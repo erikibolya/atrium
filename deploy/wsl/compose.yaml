@@ -1,0 +1,77 @@
+# Atrium local/WSL Docker Compose TEMPLATE (Postgres 17 dev layout).
+#
+# Usage from deploy/wsl (owner-approved Docker Engine in WSL; see RUNBOOK.md):
+#   install -d -m 0700 "$HOME/.config/atrium"
+#   install -m 0600 compose.env.example "$HOME/.config/atrium/compose.env"
+#   # edit "$HOME/.config/atrium/compose.env": replace CHANGE_ME placeholders
+#   docker compose --env-file "$HOME/.config/atrium/compose.env" up -d --wait postgres
+#   # optional containerised server profile (template Dockerfile.server, not the systemd path):
+#   docker compose --env-file "$HOME/.config/atrium/compose.env" --profile container-dev up -d --build server
+#
+# Notes:
+#   * Postgres publishes only on 127.0.0.1 (loopback) to avoid LAN exposure.
+#   * Leave the legacy `agentatrium-db` container (host port 5433) untouched; this template uses
+#     5432 by default and its own container/volume names.
+#   * The worker is intentionally NOT a compose service: it runs natively on Linux/WSL under
+#     systemd (atrium-worker.service) or in the foreground for smoke/dev. Renderer/worker
+#     container sandboxing is P4-02, not P2. See RUNBOOK.md for the server/worker dev layout.
+#   * Existing repository root compose.yaml remains the minimal source for CI/dev; this WSL
+#     template adds loopback binding, no-new-privileges and an optional server profile.
+
+name: atrium-wsl
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: atrium-postgres-wsl
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in the compose env file}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the compose env file}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in the compose env file}
+    ports:
+      - "127.0.0.1:${ATRIUM_DB_PORT:-5432}:5432"
+    volumes:
+      - atrium-postgres-wsl-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    command:
+      - postgres
+      - -c
+      - timezone=UTC
+    security_opt:
+      - no-new-privileges:true
+
+  server:
+    profiles: ["container-dev"]
+    build:
+      context: ../..
+      dockerfile: deploy/wsl/Dockerfile.server
+    image: atrium-server:dev
+    container_name: atrium-server-wsl-dev
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in the compose env file}
+      # Inside the container the server must listen on the container interface; the published
+      # port below is still bound to host loopback 127.0.0.1 only.
+      ATRIUM_BIND: 0.0.0.0:8080
+      ATRIUM_PUBLIC_URL: ${ATRIUM_PUBLIC_URL:-http://127.0.0.1:8080}
+      RUST_LOG: ${RUST_LOG:-atrium_server=info}
+    ports:
+      - "127.0.0.1:${ATRIUM_SERVER_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  atrium-postgres-wsl-data:

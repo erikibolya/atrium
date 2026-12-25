@@ -1,0 +1,123 @@
+/*
+ * Atrium UI Tailwind CSS 4 theme bridge.
+ *
+ * Maps the semantic `--atrium-*` custom properties from @atrium/tokens into
+ * Tailwind color, radius, typography and motion utilities. Components consume
+ * only these semantic utilities (bg-panel, text-primary, border-subtle,
+ * bg-brand, ...), never raw palette colors.
+ *
+ * Consumed by desktop and Ops stylesheets after `@import "tailwindcss";`.
+ */
+@source "./";
+
+@theme inline {
+  /* Surfaces */
+  --color-window: var(--atrium-bg-window);
+  --color-panel: var(--atrium-bg-panel);
+  --color-panel-raised: var(--atrium-bg-panel-raised);
+  --color-input: var(--atrium-bg-input);
+  --color-toolbar: var(--atrium-bg-toolbar);
+  --color-canvas: var(--atrium-bg-canvas);
+  --color-overlay: var(--atrium-bg-overlay);
+  --color-hover: var(--atrium-bg-hover);
+  --color-active: var(--atrium-bg-active);
+  --color-selected: var(--atrium-bg-selected);
+  --color-scrim: var(--atrium-bg-scrim);
+
+  /* Borders and focus */
+  --color-subtle: var(--atrium-border-subtle);
+  --color-default: var(--atrium-border-default);
+  --color-strong: var(--atrium-border-strong);
+  --color-focus-ring: var(--atrium-focus-ring);
+
+  /* Text */
+  --color-primary: var(--atrium-text-primary);
+  --color-secondary: var(--atrium-text-secondary);
+  --color-muted: var(--atrium-text-muted);
+  --color-disabled: var(--atrium-text-disabled);
+  --color-inverse: var(--atrium-text-inverse);
+  --color-link: var(--atrium-text-link);
+
+  /* Brand */
+  --color-brand: var(--atrium-brand);
+  --color-brand-hover: var(--atrium-brand-hover);
+  --color-brand-active: var(--atrium-brand-active);
+  --color-on-brand: var(--atrium-on-brand);
+
+  /* Status */
+  --color-success: var(--atrium-success);
+  --color-success-bg: var(--atrium-success-bg);
+  --color-success-border: var(--atrium-success-border);
+  --color-warning: var(--atrium-warning);
+  --color-warning-bg: var(--atrium-warning-bg);
+  --color-warning-border: var(--atrium-warning-border);
+  --color-danger: var(--atrium-danger);
+  --color-danger-bg: var(--atrium-danger-bg);
+  --color-danger-border: var(--atrium-danger-border);
+  --color-info: var(--atrium-info);
+  --color-info-bg: var(--atrium-info-bg);
+  --color-info-border: var(--atrium-info-border);
+
+  /* Evidence and editors */
+  --color-diff-add: var(--atrium-diff-add);
+  --color-diff-add-bg: var(--atrium-diff-add-bg);
+  --color-diff-remove: var(--atrium-diff-remove);
+  --color-diff-remove-bg: var(--atrium-diff-remove-bg);
+  --color-log-debug: var(--atrium-log-debug);
+  --color-log-info: var(--atrium-log-info);
+  --color-log-warn: var(--atrium-log-warn);
+  --color-log-error: var(--atrium-log-error);
+
+  --color-syntax-keyword: var(--atrium-syntax-keyword);
+  --color-syntax-string: var(--atrium-syntax-string);
+  --color-syntax-number: var(--atrium-syntax-number);
+  --color-syntax-comment: var(--atrium-syntax-comment);
+  --color-syntax-function: var(--atrium-syntax-function);
+  --color-syntax-type: var(--atrium-syntax-type);
+  --color-syntax-variable: var(--atrium-syntax-variable);
+  --color-syntax-operator: var(--atrium-syntax-operator);
+  --color-syntax-punctuation: var(--atrium-syntax-punctuation);
+  --color-syntax-property: var(--atrium-syntax-property);
+  --color-syntax-tag: var(--atrium-syntax-tag);
+  --color-syntax-attribute: var(--atrium-syntax-attribute);
+  --color-syntax-constant: var(--atrium-syntax-constant);
+
+  --color-node-bg: var(--atrium-node-bg);
+  --color-node-border: var(--atrium-node-border);
+  --color-node-text: var(--atrium-node-text);
+  --color-node-selected: var(--atrium-node-selected);
+  --color-node-running: var(--atrium-node-running);
+  --color-node-success: var(--atrium-node-success);
+  --color-node-warning: var(--atrium-node-warning);
+  --color-node-danger: var(--atrium-node-danger);
+
+  --color-annotation-yellow: var(--atrium-annotation-yellow);
+  --color-annotation-orange: var(--atrium-annotation-orange);
+  --color-annotation-red: var(--atrium-annotation-red);
+  --color-annotation-pink: var(--atrium-annotation-pink);
+  --color-annotation-purple: var(--atrium-annotation-purple);
+  --color-annotation-blue: var(--atrium-annotation-blue);
+  --color-annotation-teal: var(--atrium-annotation-teal);
+  --color-annotation-green: var(--atrium-annotation-green);
+
+  /* Geometry and typography */
+  --radius-sm: var(--atrium-radius-sm);
+  --radius-md: var(--atrium-radius-md);
+  --radius-lg: var(--atrium-radius-lg);
+  --radius-full: var(--atrium-radius-full);
+  --font-sans: var(--atrium-font-sans);
+  --font-mono: var(--atrium-font-mono);
+  --text-xs: var(--atrium-text-xs);
+  --text-xs--line-height: 1.4;
+  --text-sm: var(--atrium-text-sm);
+  --text-sm--line-height: 1.4;
+  --text-base: var(--atrium-text-base);
+  --text-base--line-height: 1.45;
+  --text-lg: var(--atrium-text-lg);
+  --text-lg--line-height: 1.4;
+
+  /* Motion */
+  --default-transition-duration: var(--atrium-motion-fast);
+  --default-transition-timing-function: var(--atrium-motion-ease);
+  --ease-emphasized: var(--atrium-motion-ease-emphasized);
+}

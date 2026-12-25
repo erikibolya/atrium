@@ -1,0 +1,10 @@
+{
+  "name": "@atrium/renderer-playwright-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Dependency-free Node 24 driver package for the first-party atrium-renderer-playwright-web adapter",
+  "engines": {
+    "node": ">=24 <25"
+  }
+}

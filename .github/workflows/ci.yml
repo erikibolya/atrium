@@ -23,6 +23,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --shm-size=512m
           --health-cmd "pg_isready -U atrium -d atrium_test"
           --health-interval 3s
           --health-timeout 3s
@@ -36,9 +37,139 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Install bubblewrap for containment tests
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Worker plugin and legacy import fixtures
+        run: |
+          node --test packages/atrium-modulator/tests/*.test.mjs scripts/legacy-import/tests/*.test.mjs crates/atrium-worker/tests/*.test.mjs
+          npm run replay --prefix packages/atrium-modulator
+      - name: Worker disk protection from a Windows Git archive
+        run: |
+          snapshot="$(mktemp -d)"
+          git -c core.autocrlf=true archive HEAD deploy/worker crates/atrium-worker/src/disk/publish_wsl.py | tar -x -C "$snapshot"
+          bash -n "$snapshot/deploy/worker/deploy-local.sh"
+          python3 "$snapshot/deploy/worker/test-deploy-local.py"
+          python3 "$snapshot/deploy/worker/test-wsl-sample.py"
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace --all-targets
+
+  annotations:
+    name: Annotations package
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/annotations
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/annotations/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+
+  extension:
+    name: Atrium Capture extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/annotations/package-lock.json
+            apps/extension/package-lock.json
+      - name: Build shared annotations package
+        run: npm ci --prefix packages/annotations && npm run build --prefix packages/annotations
+      - name: Install extension
+        run: npm ci --prefix apps/extension
+      - name: Typecheck
+        run: npm run typecheck --prefix apps/extension
+      - name: Test
+        run: npm test --prefix apps/extension
+
+  desktop-ui:
+    name: Shared UI and desktop shell
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/tokens/package-lock.json
+            packages/annotations/package-lock.json
+            packages/ui/package-lock.json
+            apps/desktop/package-lock.json
+      - name: Build tokens
+        run: npm ci --prefix packages/tokens && npm run build --prefix packages/tokens
+      - name: Build annotations
+        run: npm ci --prefix packages/annotations && npm run build --prefix packages/annotations
+      - name: Shared UI
+        run: npm ci --prefix packages/ui && npm run typecheck --prefix packages/ui && npm test --prefix packages/ui && npm run build --prefix packages/ui
+      - name: Desktop shell
+        run: npm ci --prefix apps/desktop && npm run typecheck --prefix apps/desktop && npm test --prefix apps/desktop && npm run build --prefix apps/desktop
+      - name: Desktop release policy and workstation checks
+        run: node --test scripts/desktop-release/tests/*.test.mjs
+      - name: Chrome settings and Brief smoke tests
+        working-directory: apps/desktop
+        run: npm exec -- playwright test --config playwright.config.ts
+
+  ops:
+    name: Atrium Ops web UI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/tokens/package-lock.json
+            packages/ui/package-lock.json
+            apps/ops/package-lock.json
+      - name: Build tokens
+        run: npm ci --prefix packages/tokens && npm run build --prefix packages/tokens
+      - name: Build shared UI
+        run: npm ci --prefix packages/ui && npm run build --prefix packages/ui
+      - name: Ops UI
+        run: npm ci --prefix apps/ops && npm run typecheck --prefix apps/ops && npm test --prefix apps/ops && npm run build --prefix apps/ops
+
+  tokens:
+    name: Design tokens package
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/tokens
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/tokens/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Test
+        run: npm test

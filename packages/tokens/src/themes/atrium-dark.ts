@@ -1,0 +1,106 @@
+import { DEFAULT_THEME_ID, type Theme } from "../schema.js";
+import { annotationPalette, sharedGeometryTokens } from "./shared.js";
+
+/** Atrium Dark — default graphite/slate theme. */
+export const atriumDarkTheme: Theme = {
+  schemaVersion: 1,
+  id: DEFAULT_THEME_ID,
+  name: "Atrium Dark",
+  appearance: "dark",
+  description:
+    "Default Atrium theme: compact graphite and slate surfaces with Atrium Teal accents.",
+  tokens: {
+    surfaces: {
+      "bg-window": "#0f1115",
+      "bg-panel": "#161a21",
+      "bg-panel-raised": "#1d222b",
+      "bg-input": "#11151b",
+      "bg-toolbar": "#13171d",
+      "bg-canvas": "#0b0d11",
+      "bg-overlay": "#1f2530",
+      "bg-hover": "#242b36",
+      "bg-active": "#2c3542",
+      "bg-selected": "#123d3f",
+      "bg-scrim": "rgba(0, 0, 0, 0.62)",
+    },
+    borders: {
+      "border-subtle": "#232a35",
+      "border-default": "#303a48",
+      "border-strong": "#64748b",
+      "focus-ring": "#2dd4bf",
+    },
+    text: {
+      "text-primary": "#e6ebf2",
+      "text-secondary": "#b6c0cf",
+      "text-muted": "#8b97a9",
+      "text-disabled": "#5b6575",
+      "text-inverse": "#0b0f14",
+      "text-link": "#5eead4",
+    },
+    brand: {
+      brand: "#14b8a6",
+      "brand-hover": "#2dd4bf",
+      "brand-active": "#0d9488",
+      "on-brand": "#04211e",
+    },
+    status: {
+      success: "#34d399",
+      "success-bg": "#10261f",
+      "success-border": "#1f6f54",
+      warning: "#fbbf24",
+      "warning-bg": "#2a2110",
+      "warning-border": "#8a6116",
+      danger: "#f87171",
+      "danger-bg": "#2b1518",
+      "danger-border": "#8c2f35",
+      info: "#60a5fa",
+      "info-bg": "#121f33",
+      "info-border": "#2b568f",
+    },
+    diff: {
+      "diff-add": "#4ade80",
+      "diff-add-bg": "#0f2a1d",
+      "diff-remove": "#f87171",
+      "diff-remove-bg": "#2c1619",
+    },
+    log: {
+      "log-debug": "#94a3b8",
+      "log-info": "#60a5fa",
+      "log-warn": "#fbbf24",
+      "log-error": "#f87171",
+    },
+    syntax: {
+      "syntax-keyword": "#c792ea",
+      "syntax-string": "#a5d6a7",
+      "syntax-number": "#f78c6c",
+      "syntax-comment": "#8291a6",
+      "syntax-function": "#61afef",
+      "syntax-type": "#e5c07b",
+      "syntax-variable": "#e06c75",
+      "syntax-operator": "#56b6c2",
+      "syntax-punctuation": "#b3bcc9",
+      "syntax-property": "#7dd3fc",
+      "syntax-tag": "#ff9cac",
+      "syntax-attribute": "#ffcb6b",
+      "syntax-constant": "#d2a8ff",
+    },
+    nodes: {
+      "node-bg": "#1b212b",
+      "node-border": "#3a4759",
+      "node-text": "#e6ebf2",
+      "node-selected": "#2dd4bf",
+      "node-running": "#60a5fa",
+      "node-success": "#34d399",
+      "node-warning": "#fbbf24",
+      "node-danger": "#f87171",
+    },
+    annotations: { ...annotationPalette },
+    ...sharedGeometryTokens,
+    shadow: {
+      "shadow-panel":
+        "0 10px 28px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.35)",
+      "shadow-modal":
+        "0 24px 64px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.4)",
+    },
+  },
+};

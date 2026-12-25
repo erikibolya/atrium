@@ -1,0 +1,11 @@
+/* Tailwind source input for the offline fixture generator. */
+@import "tailwindcss";
+
+html,
+body {
+  margin: 0;
+}
+
+.panel {
+  text-align: left;
+}

@@ -1,0 +1,39 @@
+{
+  "protocol_version": 1,
+  "request_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+  "action": "render",
+  "adapter": "static-html",
+  "adapter_config": {
+    "entry": "index.html",
+    "styles": "built"
+  },
+  "project": {
+    "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+    "source_dir": ".",
+    "source_commit": "9f2c1ab"
+  },
+  "output_dir": "out",
+  "variants": [
+    {
+      "id": "desktop",
+      "name": "Desktop 1440",
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "device_scale_factor": 1.0
+      },
+      "route": "/",
+      "theme": "light"
+    }
+  ],
+  "limits": {
+    "wall_timeout_ms": 180000,
+    "cpu_seconds": 120,
+    "memory_bytes": 2147483648,
+    "address_space_bytes": 6442450944,
+    "max_artifacts": 200,
+    "max_artifact_bytes": 26214400,
+    "max_total_artifact_bytes": 134217728,
+    "max_output_bytes": 1048576
+  }
+}

@@ -1,0 +1,442 @@
+import { describe, expect, it } from "vitest";
+import {
+  CaptureApiError,
+  createTauriCaptureApi,
+  createTauriCaptureModuleDefaults,
+  createTauriCaptureProvider,
+  createTauriDraftStorage,
+  parseCaptureErrorEnvelope,
+  parseTaskActionResponse,
+  parseUploadResponse,
+  toCaptureApiError,
+  type CaptureInvoke,
+  type CaptureUploadRequest,
+} from "../src/modules/capture/index";
+import {
+  CAPTURE_ID,
+  DRAFT_ID,
+  PNG_BASE64,
+  PROJECT_ID,
+  ROUND_ID,
+  ROUND_ID_2,
+  TASK_ID,
+  TINY_WEBM_BYTES,
+  clone,
+  makeDraft,
+  makeRuntime,
+} from "./p5_05_fakes";
+
+interface InvokeCall {
+  command: string;
+  args: Record<string, unknown> | undefined;
+}
+
+function createFakeInvoke(
+  handler: (command: string, args?: Record<string, unknown>) => unknown,
+): { invoke: CaptureInvoke; calls: InvokeCall[] } {
+  const calls: InvokeCall[] = [];
+  const invoke: CaptureInvoke = async (command, args) => {
+    calls.push({ command, args: args ? clone(args) : undefined });
+    return handler(command, args);
+  };
+  return { invoke, calls };
+}
+
+function uploadRequest(): CaptureUploadRequest {
+  return {
+    project_id: PROJECT_ID,
+    task_id: TASK_ID,
+    idempotency_key: "desktop-capture:0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e30",
+    metadata: {
+      schema_version: 1,
+      kind: "screenshot",
+      source: "desktop",
+      viewport: { width: 1280, height: 720, device_scale_factor: 1, scroll_x: 0, scroll_y: 0 },
+      media: { width: 1280, height: 720 },
+      annotations: [],
+      task_id: TASK_ID,
+      source_client: "desktop",
+    },
+    media: { mime: "image/png", base64: PNG_BASE64, filename: "capture.png" },
+    trace: {
+      mime: "application/json",
+      base64: Buffer.from('{"version":1,"console":[],"network":[],"actions":[]}').toString("base64"),
+      filename: "trace.json",
+    },
+  };
+}
+
+describe("P5-05 Tauri capture bridge mapping", () => {
+  it("maps provider commands and typed errors", async () => {
+    const { invoke, calls } = createFakeInvoke((command) => {
+      if (command === "capture_capabilities") {
+        return {
+          screenshots: false,
+          regions: false,
+          windows: false,
+          video: {
+            available: false,
+            max_duration_ms: 120000,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 30,
+            max_bytes: 500,
+          },
+          backend: "unavailable",
+          platform: "windows",
+          unavailable_reason: "capture_backend_unavailable",
+        };
+      }
+      if (command === "capture_list_sources") {
+        return [
+          {
+            id: "screen-1",
+            kind: "screen",
+            title: "Display 1",
+            bounds: { x: 0, y: 0, width: 1280, height: 720 },
+            scale_factor: 1,
+            primary: true,
+            preview_data_url: null,
+          },
+        ];
+      }
+      if (command === "capture_snapshot") {
+        return { id: "snap", mode: "region", image_data_url: "data:image/png;base64,AA==" };
+      }
+      if (command === "capture_thumbnail") {
+        return {
+          source_id: "screen-1",
+          source_name: "Display 1",
+          kind: "screen",
+          mime: "image/png",
+          width: 320,
+          height: 180,
+          size_bytes: 8,
+          image_data_url: "data:image/png;base64,AA==",
+          captured_at: "2026-12-16T10:00:00.000Z",
+        };
+      }
+      if (command === "capture_video_start") {
+        return { recording: true, started_at_ms: 1, max_duration_ms: 120000 };
+      }
+      return null;
+    });
+    const provider = createTauriCaptureProvider(invoke);
+    const capabilities = await provider.capabilities();
+    expect(capabilities.backend).toBe("unavailable");
+    expect(capabilities.video.available).toBe(false);
+    const sources = await provider.listSources();
+    expect(sources[0]!.id).toBe("screen-1");
+    await provider.captureSnapshot({
+      mode: "region",
+      source_id: "screen-1",
+      region: { x: 0.1, y: 0.2, width: 0.3, height: 0.4 },
+    });
+    const thumbnail = await provider.captureThumbnail({ source_id: "screen-1" });
+    expect(thumbnail.source_id).toBe("screen-1");
+    expect(thumbnail.image_data_url).toMatch(/^data:image\/png;base64,/);
+    await provider.cancelVideo();
+    const startRequest = {
+      source_id: "screen-1",
+      consent: true as const,
+      max_duration_ms: 60000,
+      width: 1280,
+      height: 720,
+      fps: 30,
+    };
+    await provider.startVideo(startRequest);
+
+    const find = (command: string) => calls.find((call) => call.command === command);
+    expect(find("capture_capabilities")?.args).toBeUndefined();
+    expect(find("capture_list_sources")?.args).toBeUndefined();
+    expect(find("capture_snapshot")?.args).toEqual({
+      request: {
+        mode: "region",
+        source_id: "screen-1",
+        region: { x: 0.1, y: 0.2, width: 0.3, height: 0.4 },
+      },
+    });
+    expect(find("capture_thumbnail")?.args).toEqual({
+      request: { source_id: "screen-1" },
+    });
+    expect(find("capture_video_cancel")?.args).toBeUndefined();
+    expect(find("capture_video_start")?.args).toEqual({
+      request: {
+        source_id: "screen-1",
+        consent: true,
+        max_duration_ms: 60000,
+        width: 1280,
+        height: 720,
+        fps: 30,
+      },
+    });
+    // Optional fields are sent as explicit nulls for Rust Option deserialization.
+    await provider.startVideo({ source_id: "screen-1", consent: true });
+    const starts = calls.filter((call) => call.command === "capture_video_start");
+    expect(starts[1]?.args).toEqual({
+      request: {
+        source_id: "screen-1",
+        consent: true,
+        max_duration_ms: null,
+        width: null,
+        height: null,
+        fps: null,
+      },
+    });
+
+    const failing = createFakeInvoke(() => {
+      throw { code: "capture_backend_unavailable", message: "Screen capture is unavailable.", status: null, retryable: false };
+    });
+    const failingProvider = createTauriCaptureProvider(failing.invoke);
+    await expect(
+      failingProvider.captureSnapshot({ mode: "screen", source_id: "screen-1" }),
+    ).rejects.toMatchObject({ code: "capture_backend_unavailable", retryable: false });
+    await expect(
+      failingProvider.captureThumbnail({ source_id: "screen-1" }),
+    ).rejects.toMatchObject({ code: "capture_backend_unavailable", retryable: false });
+  });
+
+  it("uploads multipart metadata/media/trace with idempotency key and parses receipts", async () => {
+    const { invoke, calls } = createFakeInvoke((command) => {
+      if (command === "capture_upload") {
+        return {
+          capture: {
+            id: CAPTURE_ID,
+            round_id: ROUND_ID,
+            status: "submitted",
+            annotations: [],
+          },
+          round: {
+            id: ROUND_ID,
+            capture_id: CAPTURE_ID,
+            round_number: 1,
+            status: "submitted",
+            created_at: "2026-12-16T10:00:05.000Z",
+          },
+          uploaded_parts: [],
+        };
+      }
+      if (command === "capture_intake_create_task") {
+        return {
+          task: { id: TASK_ID, title: "Fix overlap" },
+          round: { id: ROUND_ID_2, round_number: 1 },
+          link: { kind: "created_task" },
+        };
+      }
+      if (command === "capture_intake_attach") {
+        return { id: ROUND_ID_2, task_id: TASK_ID, capture_id: CAPTURE_ID };
+      }
+      return null;
+    });
+    const api = createTauriCaptureApi(invoke, () => "profile-1");
+    const result = await api.uploadCapture(uploadRequest());
+    expect(result.receipt).toEqual({
+      capture_id: CAPTURE_ID,
+      round_id: ROUND_ID,
+      round_number: 1,
+      submitted_at: "2026-12-16T10:00:05.000Z",
+    });
+    const uploadCall = calls.find((call) => call.command === "capture_upload")!;
+    expect(uploadCall.args).toMatchObject({
+      profileId: "profile-1",
+      request: {
+        project_id: PROJECT_ID,
+        task_id: TASK_ID,
+        idempotency_key: "desktop-capture:0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e30",
+        media_base64: PNG_BASE64,
+        media_mime: "image/png",
+        media_filename: "capture.png",
+        trace_mime: "application/json",
+        trace_filename: "trace.json",
+      },
+    });
+    const serialized = JSON.stringify(uploadCall.args);
+    expect(serialized).not.toContain("atr_pat_");
+    expect(serialized).not.toContain("authorization");
+    expect(serialized).not.toContain("password");
+    const metadata = (uploadCall.args!.request as Record<string, unknown>).metadata as Record<
+      string,
+      unknown
+    >;
+    expect(metadata.source).toBe("desktop");
+    expect(metadata.task_id).toBe(TASK_ID);
+
+    const request = { request_id: ROUND_ID, question: "Why?", draft: true };
+    await api.conversation!(PROJECT_ID, CAPTURE_ID, request);
+    expect(calls.at(-1)).toEqual({ command: "capture_conversation", args: {
+      profileId: "profile-1", projectId: PROJECT_ID, captureId: CAPTURE_ID, request,
+    } });
+    const approved_draft = { turn_id: ROUND_ID, documentation: "Reviewed", acceptance_criteria: "Verify" };
+    const taskResult = await api.createTaskFromCapture({
+      capture_id: CAPTURE_ID,
+      idempotency_key: "desktop-task:1",
+      request: {
+        title: "Fix overlap",
+        kind: "implementation",
+        role_key: "orchestrator",
+        queue: true,
+        approved_draft,
+      },
+    });
+    expect(taskResult).toEqual({
+      capture_id: CAPTURE_ID,
+      task_id: TASK_ID,
+      task_title: "Fix overlap",
+      round_id: ROUND_ID_2,
+      link_kind: "created_task",
+    });
+    const createCall = calls.find((call) => call.command === "capture_intake_create_task")!;
+    expect(createCall.args).toEqual({
+      profileId: "profile-1",
+      captureId: CAPTURE_ID,
+      idempotencyKey: "desktop-task:1",
+      request: {
+        title: "Fix overlap",
+        kind: "implementation",
+        role_key: "orchestrator",
+        queue: true,
+        approved_draft,
+      },
+    });
+
+    const attachResult = await api.attachCapture({
+      capture_id: CAPTURE_ID,
+      idempotency_key: "desktop-attach:1",
+      request: { task_id: TASK_ID, kind: "intake", summary: "See attached" },
+    });
+    expect(attachResult).toEqual({
+      capture_id: CAPTURE_ID,
+      task_id: TASK_ID,
+      task_title: null,
+      round_id: ROUND_ID_2,
+      link_kind: "attached",
+    });
+    const attachCall = calls.find((call) => call.command === "capture_intake_attach")!;
+    expect(attachCall.args).toEqual({
+      profileId: "profile-1",
+      captureId: CAPTURE_ID,
+      idempotencyKey: "desktop-attach:1",
+      request: { task_id: TASK_ID, kind: "intake", summary: "See attached" },
+    });
+  });
+
+  it("maps bridge error objects, envelopes and malformed server responses", async () => {
+    const failingUpload = createFakeInvoke(() => {
+      throw {
+        code: "rate_limited",
+        message: "Too many uploads",
+        status: 429,
+        retryable: true,
+        retry_after_ms: 2500,
+        request_id: "req-429",
+      };
+    });
+    const api = createTauriCaptureApi(failingUpload.invoke, () => null);
+    await expect(api.uploadCapture(uploadRequest())).rejects.toMatchObject({
+      code: "rate_limited",
+      status: 429,
+      retryable: true,
+      retryAfterMs: 2500,
+      requestId: "req-429",
+    });
+
+    const nested = createFakeInvoke(() => {
+      throw { error: { code: "payload_too_large", message: "Too large", status: 413 } };
+    });
+    await expect(
+      createTauriCaptureApi(nested.invoke).uploadCapture(uploadRequest()),
+    ).rejects.toMatchObject({ code: "payload_too_large", status: 413, retryable: false });
+
+    const typed = toCaptureApiError(new Error("boom"));
+    expect(typed.code).toBe("request_failed");
+    const envelope = parseCaptureErrorEnvelope(
+      JSON.stringify({
+        error: {
+          code: "conflict",
+          message: "Version conflict",
+          retryable: false,
+          request_id: "req-c",
+          details: { retry_after_ms: 1200 },
+        },
+      }),
+      409,
+      null,
+    );
+    expect(envelope).toBeInstanceOf(CaptureApiError);
+    expect(envelope.code).toBe("conflict");
+    expect(envelope.retryAfterMs).toBe(1200);
+    expect(envelope.requestId).toBe("req-c");
+
+    expect(() => parseUploadResponse({ capture: { id: "bad" } })).toThrow(CaptureApiError);
+    expect(() =>
+      parseUploadResponse({ capture: { id: CAPTURE_ID }, round: { id: ROUND_ID } }),
+    ).not.toThrow();
+    expect(() =>
+      parseTaskActionResponse({ task: { id: "bad" } }, {
+        capture_id: CAPTURE_ID,
+        task_id: null,
+        link_kind: "created_task",
+      }),
+    ).toThrow(CaptureApiError);
+    const attachFallback = parseTaskActionResponse(
+      { id: ROUND_ID_2 },
+      { capture_id: CAPTURE_ID, task_id: TASK_ID, link_kind: "attached" },
+    );
+    expect(attachFallback.task_id).toBe(TASK_ID);
+    expect(attachFallback.round_id).toBe(ROUND_ID_2);
+  });
+
+  it("maps draft storage commands and module defaults without tokens", async () => {
+    const draft = makeDraft();
+    const draft2 = makeDraft({ draft_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9d02" });
+    const loaded = new Map<string, unknown>([
+      [draft.draft_id, draft],
+      [draft2.draft_id, { ...draft2, upload_state: "queued" }],
+    ]);
+    const { invoke, calls } = createFakeInvoke((command, args) => {
+      if (command === "capture_draft_list") {
+        return [
+          { draft_id: draft.draft_id, updated_at: draft.updated_at, kind: "screenshot", upload_state: "local", title: "Display 1" },
+          { draft_id: draft2.draft_id, updated_at: draft2.updated_at, kind: "screenshot", upload_state: "queued", title: "Display 1" },
+        ];
+      }
+      if (command === "capture_draft_load") {
+        const id = String((args as { draftId?: string } | undefined)?.draftId ?? "");
+        return loaded.get(id) ?? null;
+      }
+      if (command === "capture_draft_delete") {
+        loaded.delete(String((args as { draftId?: string } | undefined)?.draftId ?? ""));
+        return null;
+      }
+      return null;
+    });
+    const storage = createTauriDraftStorage(invoke);
+    const listed = await storage.list();
+    expect(listed.map((item) => item.draft_id)).toEqual([draft.draft_id, draft2.draft_id]);
+    expect(calls.filter((call) => call.command === "capture_draft_load")[0]!.args).toEqual({
+      draftId: draft.draft_id,
+    });
+    expect(await storage.load("missing")).toBeNull();
+    await storage.save(draft);
+    const saveCall = calls.find((call) => call.command === "capture_draft_save")!;
+    expect(saveCall.args).toEqual({ draft });
+    expect(JSON.stringify(saveCall.args)).not.toContain("atr_pat_");
+    await storage.delete(draft.draft_id);
+    expect(calls.find((call) => call.command === "capture_draft_delete")!.args).toEqual({
+      draftId: draft.draft_id,
+    });
+    expect((await storage.list()).some((item) => item.draft_id === draft.draft_id)).toBe(false);
+
+    const defaults = createTauriCaptureModuleDefaults({
+      invoke,
+      getProfileId: () => "profile-1",
+    });
+    expect(typeof defaults.provider.capabilities).toBe("function");
+    expect(typeof defaults.provider.captureThumbnail).toBe("function");
+    expect(typeof defaults.api.uploadCapture).toBe("function");
+    expect(typeof defaults.storage.list).toBe("function");
+    const runtime = makeRuntime();
+    expect(runtime.authStatus).toBe("authenticated");
+    expect(TINY_WEBM_BYTES[0]).toBe(0x1a);
+  });
+});

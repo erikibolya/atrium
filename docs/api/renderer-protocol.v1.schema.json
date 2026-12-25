@@ -1,0 +1,894 @@
+{
+  "$defs": {
+    "AdapterDescriptor": {
+      "description": "Adapter descriptor carried in manifests.",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/RendererAdapter",
+          "description": "Adapter name."
+        },
+        "protocol_version": {
+          "description": "Adapter protocol version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "description": "Adapter semver.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "protocol_version",
+        "version"
+      ],
+      "type": "object"
+    },
+    "AdapterLogMessage": {
+      "description": "`log` NDJSON message from an adapter.",
+      "properties": {
+        "level": {
+          "$ref": "#/$defs/LogLevel",
+          "description": "Severity."
+        },
+        "message": {
+          "description": "Bounded message text (redacted by orchestrator before storage/display).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "level",
+        "message"
+      ],
+      "type": "object"
+    },
+    "AdapterMessage": {
+      "description": "One stdout NDJSON message from an adapter. Unknown message types deserialize to `Unknown` and\nare ignored by the orchestrator within protocol version 1.",
+      "oneOf": [
+        {
+          "description": "Informational/warning/error log line.",
+          "properties": {
+            "level": {
+              "$ref": "#/$defs/LogLevel",
+              "description": "Severity."
+            },
+            "message": {
+              "description": "Bounded message text.",
+              "type": "string"
+            },
+            "type": {
+              "const": "log",
+              "type": "string"
+            }
+          },
+          "required": [
+            "level",
+            "message",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Progress update.",
+          "properties": {
+            "percent": {
+              "description": "Completion percentage.",
+              "format": "double",
+              "type": "number"
+            },
+            "phase": {
+              "$ref": "#/$defs/RenderPhase",
+              "description": "Current phase."
+            },
+            "type": {
+              "const": "progress",
+              "type": "string"
+            }
+          },
+          "required": [
+            "percent",
+            "phase",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Terminal success message carrying the normalized manifest.",
+          "properties": {
+            "manifest": {
+              "$ref": "#/$defs/RenderManifest",
+              "description": "Normalized manifest."
+            },
+            "type": {
+              "const": "result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "manifest",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Terminal failure message.",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/RendererError",
+              "description": "Typed renderer error."
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "error",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Unknown future message type ignored within v1.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AdapterProgressMessage": {
+      "description": "`progress` NDJSON message from an adapter.",
+      "properties": {
+        "percent": {
+          "description": "Completion percentage (0..=100).",
+          "format": "double",
+          "type": "number"
+        },
+        "phase": {
+          "$ref": "#/$defs/RenderPhase",
+          "description": "Current phase."
+        }
+      },
+      "required": [
+        "percent",
+        "phase"
+      ],
+      "type": "object"
+    },
+    "LogLevel": {
+      "description": "Adapter log severity.",
+      "oneOf": [
+        {
+          "const": "info",
+          "description": "Informational message.",
+          "type": "string"
+        },
+        {
+          "const": "warn",
+          "description": "Warning message.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Error message.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectId": {
+      "description": "UUIDv7 string identifier (project id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "ProtocolFailureClass": {
+      "description": "Classification carried by worker/renderer protocol errors (`infrastructure` or `task`).\n\nThe server validates this proposed classification against the shared `RunFailureClassifier`;\n`task` maps to [`FailureClass::TaskAttributable`] in core domain terms.",
+      "oneOf": [
+        {
+          "const": "infrastructure",
+          "description": "Infrastructure-shaped failure; never consumes a task attempt.",
+          "type": "string"
+        },
+        {
+          "const": "task",
+          "description": "Task-attributable failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "RenderAction": {
+      "description": "Renderer request action.",
+      "oneOf": [
+        {
+          "const": "validate",
+          "description": "Validate source/config without producing final artifacts.",
+          "type": "string"
+        },
+        {
+          "const": "render",
+          "description": "Build, render and capture variants.",
+          "type": "string"
+        }
+      ]
+    },
+    "RenderArtifact": {
+      "description": "Artifact entry in a render manifest.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RenderArtifactKind",
+          "description": "Artifact kind."
+        },
+        "mime": {
+          "description": "Lowercase IANA MIME type.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Relative POSIX path under the output directory.",
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "Content hash."
+        },
+        "size_bytes": {
+          "description": "Byte size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "variant_id": {
+          "description": "Variant id when the artifact belongs to one variant.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "mime",
+        "path",
+        "sha256",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "RenderArtifactKind": {
+      "description": "Artifact kind in a render manifest.",
+      "oneOf": [
+        {
+          "const": "screenshot",
+          "description": "Screenshot image.",
+          "type": "string"
+        },
+        {
+          "const": "preview_html",
+          "description": "Preview HTML document.",
+          "type": "string"
+        },
+        {
+          "const": "pdf",
+          "description": "PDF output.",
+          "type": "string"
+        },
+        {
+          "const": "css",
+          "description": "CSS asset.",
+          "type": "string"
+        },
+        {
+          "const": "asset",
+          "description": "Other static asset.",
+          "type": "string"
+        },
+        {
+          "const": "log",
+          "description": "Captured log.",
+          "type": "string"
+        },
+        {
+          "const": "metadata",
+          "description": "JSON metadata.",
+          "type": "string"
+        }
+      ]
+    },
+    "RenderLimits": {
+      "additionalProperties": false,
+      "description": "Resource limits for one render request.",
+      "properties": {
+        "address_space_bytes": {
+          "description": "Virtual address-space limit in bytes (must be generous for .NET GC).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cpu_seconds": {
+          "description": "CPU time limit in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_artifact_bytes": {
+          "description": "Maximum size of one artifact in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_artifacts": {
+          "description": "Maximum artifact count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_output_bytes": {
+          "description": "Maximum adapter stdout/stderr output in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_total_artifact_bytes": {
+          "description": "Maximum total artifact bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "memory_bytes": {
+          "description": "Memory limit in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wall_timeout_ms": {
+          "description": "Wall-clock timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "address_space_bytes",
+        "cpu_seconds",
+        "max_artifact_bytes",
+        "max_artifacts",
+        "max_output_bytes",
+        "max_total_artifact_bytes",
+        "memory_bytes",
+        "wall_timeout_ms"
+      ],
+      "type": "object"
+    },
+    "RenderManifest": {
+      "description": "Normalized render manifest (`manifest_version: 1`).",
+      "properties": {
+        "adapter": {
+          "$ref": "#/$defs/AdapterDescriptor",
+          "description": "Adapter descriptor."
+        },
+        "artifacts": {
+          "description": "Produced artifacts.",
+          "items": {
+            "$ref": "#/$defs/RenderArtifact"
+          },
+          "type": "array"
+        },
+        "generated_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Generation timestamp."
+        },
+        "manifest_version": {
+          "description": "Manifest schema version (must be 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Open metadata object (toolchain/build details).",
+          "type": "object"
+        },
+        "request_id": {
+          "$ref": "#/$defs/RenderRequestId",
+          "description": "Request correlation id."
+        },
+        "source_commit": {
+          "description": "Source commit rendered.",
+          "type": "string"
+        },
+        "variants": {
+          "description": "Rendered variants in request order.",
+          "items": {
+            "$ref": "#/$defs/RenderVariantManifest"
+          },
+          "type": "array"
+        },
+        "warnings": {
+          "default": [],
+          "description": "Top-level warnings.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "adapter",
+        "artifacts",
+        "generated_at",
+        "manifest_version",
+        "request_id",
+        "source_commit",
+        "variants"
+      ],
+      "type": "object"
+    },
+    "RenderPhase": {
+      "description": "Renderer progress phase.",
+      "oneOf": [
+        {
+          "const": "validate",
+          "description": "Validate source and adapter config.",
+          "type": "string"
+        },
+        {
+          "const": "build",
+          "description": "Build project assets (Tailwind/CSS/.NET release).",
+          "type": "string"
+        },
+        {
+          "const": "serve",
+          "description": "Serve the built output locally.",
+          "type": "string"
+        },
+        {
+          "const": "render",
+          "description": "Render routes in viewports.",
+          "type": "string"
+        },
+        {
+          "const": "capture",
+          "description": "Capture screenshots/previews.",
+          "type": "string"
+        },
+        {
+          "const": "normalize",
+          "description": "Normalize manifest and artifacts.",
+          "type": "string"
+        }
+      ]
+    },
+    "RenderProject": {
+      "additionalProperties": false,
+      "description": "Project source context for a render request.",
+      "properties": {
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Project id."
+        },
+        "source_commit": {
+          "description": "Source commit SHA/ref requested.",
+          "type": "string"
+        },
+        "source_dir": {
+          "description": "Relative source directory inside the snapshot (`\".\"` for the root).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "source_commit",
+        "source_dir"
+      ],
+      "type": "object"
+    },
+    "RenderRequest": {
+      "additionalProperties": false,
+      "description": "One render request sent to an adapter on stdin.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/RenderAction",
+          "description": "Validate or render action."
+        },
+        "adapter": {
+          "$ref": "#/$defs/RendererAdapter",
+          "description": "Selected adapter."
+        },
+        "adapter_config": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Adapter-specific configuration object.",
+          "type": "object"
+        },
+        "limits": {
+          "$ref": "#/$defs/RenderLimits",
+          "description": "Resource and artifact limits enforced by the orchestrator."
+        },
+        "output_dir": {
+          "description": "Relative POSIX output directory.",
+          "type": "string"
+        },
+        "project": {
+          "$ref": "#/$defs/RenderProject",
+          "description": "Source project context."
+        },
+        "protocol_version": {
+          "description": "Protocol major version (must be 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "$ref": "#/$defs/RenderRequestId",
+          "description": "`UUIDv7` request correlation id."
+        },
+        "variants": {
+          "description": "Variants to validate/render.",
+          "items": {
+            "$ref": "#/$defs/RenderVariantRequest"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "action",
+        "adapter",
+        "limits",
+        "output_dir",
+        "project",
+        "protocol_version",
+        "request_id",
+        "variants"
+      ],
+      "type": "object"
+    },
+    "RenderRequestId": {
+      "description": "UUIDv7 string identifier (renderer request id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "RenderVariantManifest": {
+      "description": "Normalized manifest variant entry.",
+      "properties": {
+        "artifact_paths": {
+          "default": [],
+          "description": "All relative paths belonging to this variant.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Variant id matching the request.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Display name.",
+          "type": "string"
+        },
+        "preview_path": {
+          "description": "Relative POSIX path of the preview HTML.",
+          "type": "string"
+        },
+        "route": {
+          "description": "Route rendered.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "screenshot_path": {
+          "description": "Relative POSIX path of the representative screenshot, when the adapter captures one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "viewport": {
+          "$ref": "#/$defs/Viewport",
+          "description": "Viewport rendered."
+        },
+        "warnings": {
+          "default": [],
+          "description": "Non-fatal warnings for this variant.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "preview_path",
+        "viewport"
+      ],
+      "type": "object"
+    },
+    "RenderVariantRequest": {
+      "additionalProperties": false,
+      "description": "Variant request inside a render request.",
+      "properties": {
+        "id": {
+          "description": "Variant id (unique within the request).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Display name.",
+          "type": "string"
+        },
+        "route": {
+          "description": "Route path to render (defaults to `/`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "theme": {
+          "description": "Theme name when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "viewport": {
+          "$ref": "#/$defs/Viewport",
+          "description": "Viewport to render."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "viewport"
+      ],
+      "type": "object"
+    },
+    "RendererAdapter": {
+      "description": "First-party renderer adapter name.",
+      "oneOf": [
+        {
+          "const": "static-html",
+          "description": "Static HTML/CSS/asset snapshot adapter.",
+          "type": "string"
+        },
+        {
+          "const": "playwright-web",
+          "description": "Headless Chromium/Playwright web adapter.",
+          "type": "string"
+        },
+        {
+          "const": "blazor-static",
+          "description": "Razor/Blazor static adapter using .NET toolchain.",
+          "type": "string"
+        }
+      ]
+    },
+    "RendererError": {
+      "description": "Typed renderer error object emitted by adapters or synthesized by the orchestrator.",
+      "properties": {
+        "classification": {
+          "$ref": "#/$defs/ProtocolFailureClass",
+          "description": "Proposed classification; must equal `code.classification()`."
+        },
+        "code": {
+          "$ref": "#/$defs/RendererErrorCode",
+          "description": "Error code from the renderer protocol table."
+        },
+        "details": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Optional structured details.",
+          "type": "object"
+        },
+        "message": {
+          "description": "Short message (never contains secrets or host paths).",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Advisory retryability flag.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "classification",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "RendererErrorCode": {
+      "description": "Renderer error code table from `docs/CONTRACTS.md` §7.2 with classification mapping.",
+      "oneOf": [
+        {
+          "const": "toolchain_missing",
+          "description": "Toolchain (dotnet/node/etc.) not resolved in sandbox (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "toolchain_mismatch",
+          "description": "Toolchain version does not match project profile (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "sandbox_unavailable",
+          "description": "Sandbox unavailable (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "sandbox_start_failed",
+          "description": "Sandbox failed to start (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "sandbox_limit_exceeded",
+          "description": "Sandbox resource limit exceeded (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Wall/CPU timeout (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "oom",
+          "description": "Out of memory (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "output_limit",
+          "description": "Output byte cap exceeded (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "renderer_crash",
+          "description": "Adapter process crashed (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "protocol_error",
+          "description": "Malformed NDJSON/protocol violation (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "manifest_invalid",
+          "description": "Manifest failed validation (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "artifact_io_failed",
+          "description": "Artifact IO failure (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "hash_mismatch",
+          "description": "Artifact hash mismatch (infrastructure).",
+          "type": "string"
+        },
+        {
+          "const": "build_failed",
+          "description": "Project build failed (task).",
+          "type": "string"
+        },
+        {
+          "const": "config_invalid",
+          "description": "Project adapter profile config invalid (task).",
+          "type": "string"
+        },
+        {
+          "const": "validation_failed",
+          "description": "Validate action found source/config violations (task).",
+          "type": "string"
+        },
+        {
+          "const": "renderer_stale_build",
+          "description": "Renderer binary/adapters out of sync with expected build (infrastructure).",
+          "type": "string"
+        }
+      ]
+    },
+    "RendererRegistration": {
+      "description": "Adapter registration/capability descriptor advertised by a worker.",
+      "properties": {
+        "adapter_version": {
+          "description": "Adapter semver.",
+          "type": "string"
+        },
+        "name": {
+          "$ref": "#/$defs/RendererAdapter",
+          "description": "Adapter name."
+        },
+        "protocol_versions": {
+          "description": "Supported protocol major versions.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "adapter_version",
+        "name",
+        "protocol_versions"
+      ],
+      "type": "object"
+    },
+    "Sha256Hash": {
+      "description": "Content hash formatted as sha256:<64 lowercase hex>.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
+      "examples": [
+        "2026-12-15T12:34:56.789Z"
+      ],
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+      "type": "string"
+    },
+    "Viewport": {
+      "additionalProperties": false,
+      "description": "Viewport definition shared by requests, manifests and captures.",
+      "properties": {
+        "device_scale_factor": {
+          "description": "Device scale factor (finite, 0.5..=8.0).",
+          "format": "double",
+          "type": "number"
+        },
+        "height": {
+          "description": "Viewport height in CSS pixels (240..=7680).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "description": "Viewport width in CSS pixels (240..=7680).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "device_scale_factor",
+        "height",
+        "width"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://contracts.atrium.local/schemas/v1/renderer-protocol.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Atrium renderer adapter protocol v1 NDJSON request/response/manifest DTOs.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/RenderRequest"
+    },
+    {
+      "$ref": "#/$defs/AdapterMessage"
+    },
+    {
+      "$ref": "#/$defs/RenderManifest"
+    },
+    {
+      "$ref": "#/$defs/RendererError"
+    },
+    {
+      "$ref": "#/$defs/RendererRegistration"
+    }
+  ],
+  "title": "RendererProtocolV1",
+  "x-atrium-manifest-version": 1,
+  "x-atrium-protocol-version": 1
+}

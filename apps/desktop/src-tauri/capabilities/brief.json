@@ -1,0 +1,6 @@
+{
+  "identifier": "atrium-brief",
+  "description": "Least-privilege capability for the Atrium Brief window.",
+  "windows": ["brief"],
+  "permissions": ["core:default"]
+}

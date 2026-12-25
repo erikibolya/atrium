@@ -1,0 +1,3755 @@
+{
+  "$defs": {
+    "AccountId": {
+      "description": "UUIDv7 string identifier (account id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "ActorKind": {
+      "description": "Kind of authenticated or system actor recorded on events and audit rows.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "Human user account (session or PAT).",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "Agent identity acting through an agent token or run.",
+          "type": "string"
+        },
+        {
+          "const": "worker",
+          "description": "Registered worker executing a command.",
+          "type": "string"
+        },
+        {
+          "const": "system",
+          "description": "Server/system automation.",
+          "type": "string"
+        }
+      ]
+    },
+    "ActorRef": {
+      "description": "Actor descriptor attached to event envelopes and audit read models.",
+      "properties": {
+        "id": {
+          "description": "Actor id (entity UUID string for user/agent/worker; a stable label such as `system`).",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ActorKind",
+          "description": "Actor kind."
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "AgentInstanceId": {
+      "description": "UUIDv4 or UUIDv7 string identifier (agent instance id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "ArtifactCreatedPayload": {
+      "description": "Artifact created payload.",
+      "properties": {
+        "artifact_id": {
+          "$ref": "#/$defs/ArtifactId",
+          "description": "Artifact id."
+        },
+        "kind": {
+          "description": "Optional artifact kind.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mime": {
+          "description": "Lowercase MIME type.",
+          "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Linked run."
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "Content hash."
+        },
+        "size_bytes": {
+          "description": "Size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Linked task."
+        }
+      },
+      "required": [
+        "artifact_id",
+        "mime",
+        "sha256",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "ArtifactId": {
+      "description": "UUIDv7 string identifier (artifact id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "AuditCreatedPayload": {
+      "description": "Audit event realtime summary payload (redacted, no secrets).",
+      "properties": {
+        "action": {
+          "description": "Audit action key.",
+          "type": "string"
+        },
+        "audit_event_id": {
+          "$ref": "#/$defs/AuditEventId",
+          "description": "Audit event id."
+        },
+        "outcome": {
+          "$ref": "#/$defs/AuditOutcome",
+          "description": "Outcome."
+        }
+      },
+      "required": [
+        "action",
+        "audit_event_id",
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "AuditCreationMode": {
+      "description": "How an audit report's findings become remediation tasks.",
+      "oneOf": [
+        {
+          "const": "report_only",
+          "description": "Persist the report and wait for a human to select findings.",
+          "type": "string"
+        },
+        {
+          "const": "auto_create",
+          "description": "Create remediation tasks automatically for findings at or above the threshold, up to the\nconfigured maximum.",
+          "type": "string"
+        }
+      ]
+    },
+    "AuditEventId": {
+      "description": "UUIDv7 string identifier (audit event id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "AuditFindingDismissedPayload": {
+      "description": "Event payload for `audit.finding_dismissed`.",
+      "properties": {
+        "finding_key": {
+          "description": "Dismissed finding key.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Optional bounded redacted dismiss reason.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "report_id": {
+          "$ref": "#/$defs/AuditReportId",
+          "description": "Source report id."
+        }
+      },
+      "required": [
+        "finding_key",
+        "report_id"
+      ],
+      "type": "object"
+    },
+    "AuditFindingRestoredPayload": {
+      "description": "Event payload for `audit.finding_restored`.",
+      "properties": {
+        "finding_key": {
+          "description": "Restored finding key.",
+          "type": "string"
+        },
+        "previous_reason": {
+          "description": "Previous bounded redacted dismiss reason, retained for audit history.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "report_id": {
+          "$ref": "#/$defs/AuditReportId",
+          "description": "Source report id."
+        }
+      },
+      "required": [
+        "finding_key",
+        "report_id"
+      ],
+      "type": "object"
+    },
+    "AuditFindingSeverity": {
+      "description": "Severity allowlist for audit findings.",
+      "oneOf": [
+        {
+          "const": "critical",
+          "description": "Critical security, data-loss or safety issue.",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "description": "High-impact issue requiring prompt remediation.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "Medium-impact issue.",
+          "type": "string"
+        },
+        {
+          "const": "low",
+          "description": "Low-impact issue.",
+          "type": "string"
+        },
+        {
+          "const": "info",
+          "description": "Informational note.",
+          "type": "string"
+        }
+      ]
+    },
+    "AuditOutcome": {
+      "description": "Outcome of an audited security/administrative action.",
+      "oneOf": [
+        {
+          "const": "success",
+          "description": "Action succeeded.",
+          "type": "string"
+        },
+        {
+          "const": "failure",
+          "description": "Action was denied or failed.",
+          "type": "string"
+        }
+      ]
+    },
+    "AuditRemediationCreatedPayload": {
+      "description": "Event payload for `audit.remediation_created`.",
+      "properties": {
+        "created_count": {
+          "description": "Number of links/events created by this request.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "finding_keys": {
+          "description": "Finding keys newly linked by this request.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "remediation_task_ids": {
+          "description": "Generated remediation task ids.",
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "report_id": {
+          "$ref": "#/$defs/AuditReportId",
+          "description": "Source report id."
+        }
+      },
+      "required": [
+        "created_count",
+        "finding_keys",
+        "remediation_task_ids",
+        "report_id"
+      ],
+      "type": "object"
+    },
+    "AuditReportCreatedPayload": {
+      "description": "Event payload for `audit.report_created`.",
+      "properties": {
+        "content_bytes": {
+          "description": "Serialized report byte size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "findings_count": {
+          "description": "Number of findings.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "redacted": {
+          "description": "True when redaction changed any field.",
+          "type": "boolean"
+        },
+        "report_id": {
+          "$ref": "#/$defs/AuditReportId",
+          "description": "Report id."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "description": "Run id."
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Audit task id."
+        }
+      },
+      "required": [
+        "content_bytes",
+        "findings_count",
+        "redacted",
+        "report_id",
+        "run_id",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "AuditReportId": {
+      "description": "UUIDv7 string identifier (audit report id).",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "AuditRequestCreatedPayload": {
+      "description": "Event payload for `audit.request_created`.",
+      "properties": {
+        "auto_max_tasks": {
+          "description": "Auto-create task cap.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "auto_threshold": {
+          "$ref": "#/$defs/AuditFindingSeverity",
+          "description": "Auto-create severity threshold."
+        },
+        "budget_micros": {
+          "description": "Optional per-task budget cap in micros USD.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "focus_note_present": {
+          "description": "True when a non-empty focus note was stored.",
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/AuditCreationMode",
+          "description": "Finding remediation creation mode."
+        },
+        "request_id": {
+          "$ref": "#/$defs/AuditRequestId",
+          "description": "Created audit request id."
+        },
+        "scope": {
+          "$ref": "#/$defs/AuditScopeKind",
+          "description": "Audit scope."
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Audit task created for the request."
+        }
+      },
+      "required": [
+        "auto_max_tasks",
+        "auto_threshold",
+        "focus_note_present",
+        "mode",
+        "request_id",
+        "scope",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "AuditRequestId": {
+      "description": "UUIDv7 string identifier (audit request id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "AuditScopeKind": {
+      "description": "What a read-only audit request inspects.",
+      "oneOf": [
+        {
+          "const": "code",
+          "description": "Repository code, configuration, tests and verification gaps.",
+          "type": "string"
+        },
+        {
+          "const": "docs",
+          "description": "Documentation, runbooks, guides and their accuracy against the repository.",
+          "type": "string"
+        },
+        {
+          "const": "all",
+          "description": "Both code and documentation.",
+          "type": "string"
+        }
+      ]
+    },
+    "BoostId": {
+      "description": "UUIDv7 string identifier (temporary boost id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "BudgetBoostExpiredPayload": {
+      "description": "Budget boost expired payload.",
+      "properties": {
+        "boost_id": {
+          "description": "Boost identifier.",
+          "type": "string"
+        },
+        "released_slots": {
+          "description": "Released capacity slots.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "boost_id",
+        "released_slots"
+      ],
+      "type": "object"
+    },
+    "BudgetBoostGrantedPayload": {
+      "description": "Payload for [`EVENT_BUDGET_BOOST_GRANTED`].",
+      "properties": {
+        "boost_id": {
+          "$ref": "#/$defs/BoostId",
+          "description": "Granted boost id."
+        },
+        "expires_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Exclusive window end."
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "slots": {
+          "description": "Granted slots.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "starts_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Inclusive window start."
+        }
+      },
+      "required": [
+        "boost_id",
+        "expires_at",
+        "project_id",
+        "slots",
+        "starts_at"
+      ],
+      "type": "object"
+    },
+    "BudgetBoostRevokedPayload": {
+      "description": "Payload for [`EVENT_BUDGET_BOOST_REVOKED`].",
+      "properties": {
+        "boost_id": {
+          "$ref": "#/$defs/BoostId",
+          "description": "Revoked boost id."
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "released_slots": {
+          "description": "Slots released by the revocation.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "boost_id",
+        "project_id",
+        "released_slots"
+      ],
+      "type": "object"
+    },
+    "BudgetExhaustedPayload": {
+      "description": "Budget exhausted payload.",
+      "properties": {
+        "limit_micros": {
+          "description": "Limit in micro-units.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope": {
+          "$ref": "#/$defs/BudgetScope",
+          "description": "Exhausted scope."
+        },
+        "spent_micros": {
+          "description": "Spend in micro-units.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "limit_micros",
+        "scope",
+        "spent_micros"
+      ],
+      "type": "object"
+    },
+    "BudgetGateDecision": {
+      "description": "Budget gate decision returned to the supervisor/claim path.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "Task may be scheduled/claimed within budget.",
+          "type": "string"
+        },
+        {
+          "const": "wait",
+          "description": "Task stays Ready/waiting without consuming an attempt.",
+          "type": "string"
+        },
+        {
+          "const": "block",
+          "description": "Task cap exceeded or unknown usage blocked by policy; needs attention.",
+          "type": "string"
+        }
+      ]
+    },
+    "BudgetGateReasonCode": {
+      "description": "Stable gate reason codes.",
+      "oneOf": [
+        {
+          "const": "project_budget_exceeded",
+          "description": "Project lifetime limit exceeded.",
+          "type": "string"
+        },
+        {
+          "const": "daily_budget_exceeded",
+          "description": "Daily UTC bucket limit exceeded.",
+          "type": "string"
+        },
+        {
+          "const": "task_budget_exceeded",
+          "description": "Per-task limit exceeded.",
+          "type": "string"
+        },
+        {
+          "const": "unknown_cost",
+          "description": "Ledger contains entries with unknown cost.",
+          "type": "string"
+        },
+        {
+          "const": "unknown_tokens",
+          "description": "Ledger contains entries with unknown token counts.",
+          "type": "string"
+        }
+      ]
+    },
+    "BudgetScope": {
+      "description": "Budget scope.",
+      "oneOf": [
+        {
+          "const": "task",
+          "description": "Per-task budget.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "Per-project budget.",
+          "type": "string"
+        },
+        {
+          "const": "daily",
+          "description": "Daily global/project budget bucket.",
+          "type": "string"
+        }
+      ]
+    },
+    "BudgetSpendRecordedPayload": {
+      "description": "Payload for [`EVENT_BUDGET_SPEND_RECORDED`].",
+      "properties": {
+        "attempt": {
+          "description": "Run/command attempt number when applicable.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "bucket_date": {
+          "$ref": "#/$defs/SpendBucketDate",
+          "description": "UTC day bucket of the spend."
+        },
+        "cost_known": {
+          "description": "Whether cost was reported.",
+          "type": "boolean"
+        },
+        "cost_micros": {
+          "description": "Cost in integer micro-units.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Owning run when the spend belongs to a run."
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Owning task when the spend belongs to a task."
+        },
+        "tokens_in": {
+          "description": "Input tokens.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_known": {
+          "description": "Whether token counts were reported.",
+          "type": "boolean"
+        },
+        "tokens_out": {
+          "description": "Output tokens.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bucket_date",
+        "cost_known",
+        "cost_micros",
+        "project_id",
+        "tokens_in",
+        "tokens_known",
+        "tokens_out"
+      ],
+      "type": "object"
+    },
+    "BudgetUpdatedPayload": {
+      "description": "Budget updated payload.",
+      "properties": {
+        "limit_micros": {
+          "description": "Configured limit in micro-units when set.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/BudgetScope",
+          "description": "Scope updated."
+        },
+        "spent_micros": {
+          "description": "Spend observed in micro-units.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "type": "object"
+    },
+    "BudgetWaitClearedPayload": {
+      "description": "Payload for [`EVENT_BUDGET_WAIT_CLEARED`].",
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/BudgetGateDecision",
+          "description": "Resulting gate decision (`allow` or `block`)."
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task whose wait cleared."
+        }
+      },
+      "required": [
+        "decision",
+        "project_id",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "BudgetWaitStartedPayload": {
+      "description": "Payload for [`EVENT_BUDGET_WAIT_STARTED`].",
+      "properties": {
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "reason_codes": {
+          "default": [],
+          "description": "Stable reason codes that caused the wait.",
+          "items": {
+            "$ref": "#/$defs/BudgetGateReasonCode"
+          },
+          "type": "array"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Waiting task."
+        },
+        "wake_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Automatic wake time when waiting can clear without an external change."
+        }
+      },
+      "required": [
+        "project_id",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "CandidateStatus": {
+      "description": "Wire candidate status.",
+      "oneOf": [
+        {
+          "const": "draft",
+          "description": "Draft.",
+          "type": "string"
+        },
+        {
+          "const": "frozen",
+          "description": "Validated immutable snapshot.",
+          "type": "string"
+        },
+        {
+          "const": "promoted",
+          "description": "Promoted to a beta deployment.",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "Superseded.",
+          "type": "string"
+        }
+      ]
+    },
+    "CaptureEventPayload": {
+      "description": "Capture created/updated payload.",
+      "properties": {
+        "capture_id": {
+          "$ref": "#/$defs/CaptureId",
+          "description": "Capture id."
+        },
+        "kind": {
+          "$ref": "#/$defs/CaptureKind",
+          "description": "Capture kind."
+        },
+        "round_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoundId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Linked round."
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Linked run."
+        },
+        "source": {
+          "$ref": "#/$defs/CaptureSource",
+          "description": "Capture source."
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Linked task."
+        }
+      },
+      "required": [
+        "capture_id",
+        "kind",
+        "source"
+      ],
+      "type": "object"
+    },
+    "CaptureId": {
+      "description": "UUIDv7 string identifier (capture id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "CaptureKind": {
+      "description": "Capture media kind.",
+      "oneOf": [
+        {
+          "const": "screenshot",
+          "description": "Still screenshot image.",
+          "type": "string"
+        },
+        {
+          "const": "video",
+          "description": "Video recording.",
+          "type": "string"
+        },
+        {
+          "const": "trace",
+          "description": "Trace JSON artifact (with optional screenshot/video media).",
+          "type": "string"
+        }
+      ]
+    },
+    "CaptureSource": {
+      "description": "Capture source surface.",
+      "oneOf": [
+        {
+          "const": "extension",
+          "description": "Browser extension.",
+          "type": "string"
+        },
+        {
+          "const": "desktop",
+          "description": "Atrium Desktop capture window.",
+          "type": "string"
+        },
+        {
+          "const": "agent_proof",
+          "description": "Agent/worker proof capture.",
+          "type": "string"
+        }
+      ]
+    },
+    "CommandId": {
+      "description": "UUIDv7 string identifier (command id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "DeploymentSourceType": {
+      "description": "Wire deployment source type.",
+      "oneOf": [
+        {
+          "const": "branch",
+          "description": "Branch head.",
+          "type": "string"
+        },
+        {
+          "const": "tag",
+          "description": "Release tag.",
+          "type": "string"
+        },
+        {
+          "const": "commit",
+          "description": "Exact commit.",
+          "type": "string"
+        },
+        {
+          "const": "task",
+          "description": "Task merge commit.",
+          "type": "string"
+        },
+        {
+          "const": "candidate",
+          "description": "Immutable candidate manifest.",
+          "type": "string"
+        }
+      ]
+    },
+    "DeploymentStatus": {
+      "description": "Wire deployment status.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Accepted, awaiting provider dispatch.",
+          "type": "string"
+        },
+        {
+          "const": "building",
+          "description": "Provider build/CI running.",
+          "type": "string"
+        },
+        {
+          "const": "deploying",
+          "description": "Provider rollout in progress.",
+          "type": "string"
+        },
+        {
+          "const": "succeeded",
+          "description": "Provider/CI confirmed exact commit/tag and success.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Terminal failure.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Cancelled before completion.",
+          "type": "string"
+        },
+        {
+          "const": "rolled_back",
+          "description": "Superseded by a rollback.",
+          "type": "string"
+        }
+      ]
+    },
+    "DesignDecisionEventPayload": {
+      "description": "Design decision recorded payload (human-only decisions).",
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/DesignDecisionKind",
+          "description": "Decision kind."
+        },
+        "decision_id": {
+          "$ref": "#/$defs/DesignDecisionId",
+          "description": "Decision id."
+        },
+        "implementation_task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Implementation task created after approval."
+        },
+        "study_id": {
+          "$ref": "#/$defs/DesignStudyId",
+          "description": "Study id."
+        },
+        "variant_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DesignVariantId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Variant id when applicable."
+        }
+      },
+      "required": [
+        "decision",
+        "decision_id",
+        "study_id"
+      ],
+      "type": "object"
+    },
+    "DesignDecisionId": {
+      "description": "UUIDv7 string identifier (design decision id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "DesignDecisionKind": {
+      "description": "Human design decision kind.",
+      "oneOf": [
+        {
+          "const": "approve_brief",
+          "description": "Approve the design brief.",
+          "type": "string"
+        },
+        {
+          "const": "approve_variant",
+          "description": "Approve a rendered variant as selected.",
+          "type": "string"
+        },
+        {
+          "const": "reject_variant",
+          "description": "Reject a variant.",
+          "type": "string"
+        },
+        {
+          "const": "request_revision",
+          "description": "Request a new revision/round.",
+          "type": "string"
+        }
+      ]
+    },
+    "DesignGenerationJobEventPayload": {
+      "description": "Design generation job requested/started/completed/failed/cancelled event payload.",
+      "properties": {
+        "command_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Worker command id when enqueued."
+        },
+        "failure_class": {
+          "description": "Failure class label when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure_code": {
+          "description": "Typed failure code when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure_message": {
+          "description": "Bounded redacted failure message when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job_id": {
+          "$ref": "#/$defs/DesignGenerationJobId",
+          "description": "Generation job id."
+        },
+        "retryable": {
+          "default": false,
+          "description": "Whether a human may retry the failed job.",
+          "type": "boolean"
+        },
+        "round_id": {
+          "$ref": "#/$defs/DesignRoundId",
+          "description": "Round id."
+        },
+        "state": {
+          "$ref": "#/$defs/DesignGenerationJobState",
+          "description": "Job state."
+        },
+        "study_id": {
+          "$ref": "#/$defs/DesignStudyId",
+          "description": "Study id."
+        },
+        "variant_count": {
+          "default": 0,
+          "description": "Number of candidate variants in the plan/result.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "job_id",
+        "round_id",
+        "state",
+        "study_id"
+      ],
+      "type": "object"
+    },
+    "DesignGenerationJobId": {
+      "description": "UUIDv7 string identifier (design generation job id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "DesignGenerationJobState": {
+      "description": "Design generation job state.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Queued for supervisor dispatch / worker claim.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Running on a worker.",
+          "type": "string"
+        },
+        {
+          "const": "succeeded",
+          "description": "Succeeded with generated variants persisted.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Failed with typed failure classification.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Cancelled.",
+          "type": "string"
+        }
+      ]
+    },
+    "DesignRoundId": {
+      "description": "UUIDv7 string identifier (design round id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "DesignStudyEventPayload": {
+      "description": "Design study created payload.",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/DesignStudyStatus",
+          "description": "Study status."
+        },
+        "study_id": {
+          "$ref": "#/$defs/DesignStudyId",
+          "description": "Study id."
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Backing task id."
+        }
+      },
+      "required": [
+        "status",
+        "study_id"
+      ],
+      "type": "object"
+    },
+    "DesignStudyId": {
+      "description": "UUIDv7 string identifier (design study id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "DesignStudyStatus": {
+      "description": "Design study lifecycle status.",
+      "oneOf": [
+        {
+          "const": "draft",
+          "description": "Draft brief being authored.",
+          "type": "string"
+        },
+        {
+          "const": "brief_ready",
+          "description": "Brief approved and variants can be rendered.",
+          "type": "string"
+        },
+        {
+          "const": "generating",
+          "description": "Automatic AI generation is queued or running.",
+          "type": "string"
+        },
+        {
+          "const": "rendering",
+          "description": "Variants are being rendered.",
+          "type": "string"
+        },
+        {
+          "const": "awaiting_decision",
+          "description": "Variants are ready for a human decision.",
+          "type": "string"
+        },
+        {
+          "const": "approved",
+          "description": "A human approved a variant.",
+          "type": "string"
+        },
+        {
+          "const": "rejected",
+          "description": "A human rejected the study.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Automatic AI generation failed; visible to humans for retry/editing.",
+          "type": "string"
+        }
+      ]
+    },
+    "DesignVariantId": {
+      "description": "UUIDv7 string identifier (design variant id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "DesignVariantReadyPayload": {
+      "description": "Design variant ready payload.",
+      "properties": {
+        "name": {
+          "description": "Variant display name.",
+          "type": "string"
+        },
+        "study_id": {
+          "$ref": "#/$defs/DesignStudyId",
+          "description": "Study id."
+        },
+        "variant_id": {
+          "$ref": "#/$defs/DesignVariantId",
+          "description": "Variant id."
+        }
+      },
+      "required": [
+        "name",
+        "study_id",
+        "variant_id"
+      ],
+      "type": "object"
+    },
+    "EnvironmentCandidateEventPayload": {
+      "description": "Event payload for frozen beta candidate manifests.",
+      "properties": {
+        "candidate_id": {
+          "$ref": "#/$defs/EnvironmentCandidateId",
+          "description": "Candidate id."
+        },
+        "digest": {
+          "description": "Immutable manifest digest.",
+          "type": "string"
+        },
+        "environment_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvironmentId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Scoped environment when present."
+        },
+        "status": {
+          "$ref": "#/$defs/CandidateStatus",
+          "description": "Candidate status."
+        },
+        "task_ids": {
+          "description": "Selected task ids.",
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "candidate_id",
+        "digest",
+        "status",
+        "task_ids"
+      ],
+      "type": "object"
+    },
+    "EnvironmentCandidateId": {
+      "description": "UUIDv7 identifier (environment candidate).",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "EnvironmentDeploymentEventPayload": {
+      "description": "Event payload for deployment status transitions and provider confirmations.",
+      "properties": {
+        "commit_sha": {
+          "description": "Exact commit sha.",
+          "type": "string"
+        },
+        "deployment_id": {
+          "$ref": "#/$defs/EnvironmentDeploymentId",
+          "description": "Deployment id."
+        },
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Environment id."
+        },
+        "environment_kind": {
+          "$ref": "#/$defs/EnvironmentKind",
+          "description": "Environment kind."
+        },
+        "error_code": {
+          "description": "Redacted error when failed/cancelled.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "external_run_url": {
+          "description": "External CI/build URL.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeploymentStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Previous status."
+        },
+        "needs_attention": {
+          "default": false,
+          "description": "True when this transition needs human attention.",
+          "type": "boolean"
+        },
+        "source_type": {
+          "$ref": "#/$defs/DeploymentSourceType",
+          "description": "Source type."
+        },
+        "to_status": {
+          "$ref": "#/$defs/DeploymentStatus",
+          "description": "New status."
+        },
+        "version_tag": {
+          "description": "Version/tag label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "commit_sha",
+        "deployment_id",
+        "environment_id",
+        "environment_kind",
+        "source_type",
+        "to_status"
+      ],
+      "type": "object"
+    },
+    "EnvironmentDeploymentId": {
+      "description": "UUIDv7 identifier (environment deployment).",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "EnvironmentEventPayload": {
+      "description": "Event payload for environment lifecycle events.",
+      "properties": {
+        "changed_fields": {
+          "default": [],
+          "description": "Changed fields.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Environment id."
+        },
+        "kind": {
+          "$ref": "#/$defs/EnvironmentKind",
+          "description": "Environment kind."
+        },
+        "slug": {
+          "description": "Environment slug.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/EnvironmentStatus",
+          "description": "Environment status."
+        }
+      },
+      "required": [
+        "environment_id",
+        "kind",
+        "slug",
+        "status"
+      ],
+      "type": "object"
+    },
+    "EnvironmentId": {
+      "description": "UUIDv7 identifier (environment).",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "EnvironmentKind": {
+      "description": "Wire environment lane/kind.",
+      "oneOf": [
+        {
+          "const": "alpha",
+          "description": "Automatic alpha lane.",
+          "type": "string"
+        },
+        {
+          "const": "beta",
+          "description": "Selective manual beta lane.",
+          "type": "string"
+        },
+        {
+          "const": "production",
+          "description": "Manual-only production lane.",
+          "type": "string"
+        },
+        {
+          "const": "custom",
+          "description": "Project-defined custom environment.",
+          "type": "string"
+        }
+      ]
+    },
+    "EnvironmentStatus": {
+      "description": "Wire environment status.",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Active and deployable.",
+          "type": "string"
+        },
+        {
+          "const": "disabled",
+          "description": "Disabled/read-only.",
+          "type": "string"
+        }
+      ]
+    },
+    "EventEnvelope": {
+      "description": "Versioned realtime event envelope.\n\n`P` is the typed payload struct for the event type; use `serde_json::Value` when consuming\nunknown/future event types (`EventEnvelope<serde_json::Value>`). Consumers ignore unknown\nfields and unknown event types.",
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/ActorRef",
+          "description": "Actor descriptor."
+        },
+        "id": {
+          "$ref": "#/$defs/EventId",
+          "description": "Event `UUIDv7`."
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Timestamp when the event occurred."
+        },
+        "payload": {
+          "description": "Event-specific payload."
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Owning project; null only on account/global streams."
+        },
+        "resource": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventResource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Entity the event concerns, when applicable."
+        },
+        "seq": {
+          "description": "Strictly increasing sequence per stream.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stream_id": {
+          "$ref": "#/$defs/StreamId",
+          "description": "Stream id (`project:<id>`, `account:<id>` or `run:<id>`)."
+        },
+        "type": {
+          "$ref": "#/$defs/EventType",
+          "description": "Event type string (`<entity>.<verb>`)."
+        },
+        "version": {
+          "description": "Event payload schema version (starts at 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "actor",
+        "id",
+        "occurred_at",
+        "payload",
+        "seq",
+        "stream_id",
+        "type",
+        "version"
+      ],
+      "type": "object"
+    },
+    "EventId": {
+      "description": "UUIDv7 string identifier (event id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "EventResource": {
+      "description": "Entity reference attached to an event envelope.",
+      "properties": {
+        "id": {
+          "description": "Resource id or stable key.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Resource kind (`task`, `run`, `project`, `worker`, `capture`, `design_study`, ...).",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Resulting resource revision when applicable.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "EventType": {
+      "description": "Event type (<entity>.<past_tense_verb>). Open enum: unknown future types must be tolerated.",
+      "examples": [
+        "stream.reset",
+        "project.created",
+        "project.updated",
+        "project.archived",
+        "membership.added",
+        "membership.updated",
+        "membership.removed",
+        "token.created",
+        "token.rotated",
+        "token.revoked",
+        "task.created",
+        "task.updated",
+        "task.status_changed",
+        "task.feedback_updated",
+        "task.unblocked",
+        "task.split",
+        "run.created",
+        "run.status_changed",
+        "run.event",
+        "review.decision",
+        "worker.registered",
+        "worker.status_changed",
+        "worker.stale_build",
+        "artifact.created",
+        "loop.updated",
+        "capture.created",
+        "capture.updated",
+        "round.created",
+        "design.study_created",
+        "design.generation_requested",
+        "design.generation_started",
+        "design.generation_completed",
+        "design.generation_failed",
+        "design.generation_cancelled",
+        "design.variant_ready",
+        "design.decision_recorded",
+        "knowledge.proposed",
+        "knowledge.activated",
+        "knowledge.superseded",
+        "knowledge.approved",
+        "knowledge.rejected",
+        "knowledge.curated",
+        "budget.updated",
+        "budget.exhausted",
+        "budget.wait_started",
+        "budget.wait_cleared",
+        "budget.boost_granted",
+        "budget.boost_revoked",
+        "budget.boost_expired",
+        "budget.spend_recorded",
+        "audit.created",
+        "audit.report_created",
+        "audit.remediation_created",
+        "audit.finding_dismissed",
+        "audit.finding_restored",
+        "audit.request_created",
+        "supervisor.plan_published",
+        "supervisor.queue_started",
+        "supervisor.queue_stopped",
+        "supervisor.command_cancelled",
+        "supervisor.project_drained",
+        "supervisor.deploy_drain_started",
+        "supervisor.deploy_drain_drained",
+        "supervisor.deploy_drain_timed_out",
+        "supervisor.deploy_drain_resumed",
+        "supervisor.ready_incident_opened",
+        "supervisor.ready_incident_resolved",
+        "worker.update_requested",
+        "worker.update_verified",
+        "worker.update_draining",
+        "worker.update_installed",
+        "worker.update_restarted",
+        "worker.update_failed",
+        "checkout.sync_requested",
+        "checkout.sync_completed",
+        "checkout.sync_skipped",
+        "checkout.sync_failed",
+        "checkout.sync_retry_scheduled",
+        "environment.created",
+        "environment.updated",
+        "environment.deleted",
+        "environment.deployment_status_changed",
+        "environment.candidate_created"
+      ],
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[a-z0-9][a-z0-9._]*$",
+      "type": "string",
+      "x-atrium-known-types": [
+        "stream.reset",
+        "project.created",
+        "project.updated",
+        "project.archived",
+        "membership.added",
+        "membership.updated",
+        "membership.removed",
+        "token.created",
+        "token.rotated",
+        "token.revoked",
+        "task.created",
+        "task.updated",
+        "task.status_changed",
+        "task.feedback_updated",
+        "task.unblocked",
+        "task.split",
+        "run.created",
+        "run.status_changed",
+        "run.event",
+        "review.decision",
+        "worker.registered",
+        "worker.status_changed",
+        "worker.stale_build",
+        "artifact.created",
+        "loop.updated",
+        "capture.created",
+        "capture.updated",
+        "round.created",
+        "design.study_created",
+        "design.generation_requested",
+        "design.generation_started",
+        "design.generation_completed",
+        "design.generation_failed",
+        "design.generation_cancelled",
+        "design.variant_ready",
+        "design.decision_recorded",
+        "knowledge.proposed",
+        "knowledge.activated",
+        "knowledge.superseded",
+        "knowledge.approved",
+        "knowledge.rejected",
+        "knowledge.curated",
+        "budget.updated",
+        "budget.exhausted",
+        "budget.wait_started",
+        "budget.wait_cleared",
+        "budget.boost_granted",
+        "budget.boost_revoked",
+        "budget.boost_expired",
+        "budget.spend_recorded",
+        "audit.created",
+        "audit.report_created",
+        "audit.remediation_created",
+        "audit.finding_dismissed",
+        "audit.finding_restored",
+        "audit.request_created",
+        "supervisor.plan_published",
+        "supervisor.queue_started",
+        "supervisor.queue_stopped",
+        "supervisor.command_cancelled",
+        "supervisor.project_drained",
+        "supervisor.deploy_drain_started",
+        "supervisor.deploy_drain_drained",
+        "supervisor.deploy_drain_timed_out",
+        "supervisor.deploy_drain_resumed",
+        "supervisor.ready_incident_opened",
+        "supervisor.ready_incident_resolved",
+        "worker.update_requested",
+        "worker.update_verified",
+        "worker.update_draining",
+        "worker.update_installed",
+        "worker.update_restarted",
+        "worker.update_failed",
+        "checkout.sync_requested",
+        "checkout.sync_completed",
+        "checkout.sync_skipped",
+        "checkout.sync_failed",
+        "checkout.sync_retry_scheduled",
+        "environment.created",
+        "environment.updated",
+        "environment.deleted",
+        "environment.deployment_status_changed",
+        "environment.candidate_created"
+      ]
+    },
+    "FailureClass": {
+      "description": "Broad class of a run failure.",
+      "oneOf": [
+        {
+          "const": "infrastructure",
+          "description": "Infrastructure-shaped failure; never consumes a task attempt.",
+          "type": "string"
+        },
+        {
+          "const": "task_attributable",
+          "description": "Task-attributable failure such as verify/test failure or agent error.",
+          "type": "string"
+        },
+        {
+          "const": "review_rejection",
+          "description": "Review rejection governed by the feedback signature gate.",
+          "type": "string"
+        },
+        {
+          "const": "configuration",
+          "description": "Configuration, audit-contract or budget failure that blocks for a human.",
+          "type": "string"
+        }
+      ]
+    },
+    "FailureReason": {
+      "description": "Typed reason a run, verify step, review or task execution failed.",
+      "oneOf": [
+        {
+          "const": "worker_offline",
+          "description": "The worker disappeared or could not accept the command.",
+          "type": "string"
+        },
+        {
+          "const": "opencode_offline",
+          "description": "The `OpenCode` runtime/session lane was unavailable or offline.",
+          "type": "string"
+        },
+        {
+          "const": "worktree_failed",
+          "description": "Worktree ensure, reuse, sync, repair or cleanup failed.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "The run, verify command or renderer exceeded its time limit.",
+          "type": "string"
+        },
+        {
+          "const": "lease_expired",
+          "description": "The queue recovered an expired lease for an orphaned run.",
+          "type": "string"
+        },
+        {
+          "const": "lease_lost",
+          "description": "A lease renewal found the lease was lost or revoked while running.",
+          "type": "string"
+        },
+        {
+          "const": "sandbox_unavailable",
+          "description": "The worker sandbox was unavailable or failed.",
+          "type": "string"
+        },
+        {
+          "const": "renderer_environment_failed",
+          "description": "The renderer environment or adapter failed.",
+          "type": "string"
+        },
+        {
+          "const": "artifact_io_failed",
+          "description": "Artifact or output IO failed.",
+          "type": "string"
+        },
+        {
+          "const": "infrastructure",
+          "description": "Legacy catch-all infrastructure failure.",
+          "type": "string"
+        },
+        {
+          "const": "verify_failed",
+          "description": "A real compile, build or test failure attributable to the task.",
+          "type": "string"
+        },
+        {
+          "const": "verify_dirty_tree",
+          "description": "The verify command left the worktree dirty.",
+          "type": "string"
+        },
+        {
+          "const": "empty_diff",
+          "description": "The run produced no diff while a non-empty diff is required.",
+          "type": "string"
+        },
+        {
+          "const": "opencode_failed",
+          "description": "`OpenCode` ran but failed for a task-attributable reason.",
+          "type": "string"
+        },
+        {
+          "const": "unexpected",
+          "description": "An unexpected run failure not known to be infrastructure-shaped.",
+          "type": "string"
+        },
+        {
+          "const": "review_rejected",
+          "description": "The reviewer rejected the run.",
+          "type": "string"
+        },
+        {
+          "const": "configuration_failed",
+          "description": "Project configuration needed to run the task is missing or invalid.",
+          "type": "string"
+        },
+        {
+          "const": "reviewer_config_failed",
+          "description": "Reviewer configuration or run evidence needed for review is invalid.",
+          "type": "string"
+        },
+        {
+          "const": "budget_exhausted",
+          "description": "A task, project or daily budget was exhausted.",
+          "type": "string"
+        },
+        {
+          "const": "audit_report_invalid",
+          "description": "A read-only audit returned a missing, malformed or oversized report.",
+          "type": "string"
+        }
+      ]
+    },
+    "KnowledgeActivatedPayload": {
+      "description": "Knowledge document activated payload.",
+      "properties": {
+        "document_id": {
+          "$ref": "#/$defs/KnowledgeDocumentId",
+          "description": "Document id."
+        },
+        "key": {
+          "description": "Stable key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/KnowledgeScope",
+          "description": "Scope."
+        },
+        "version": {
+          "description": "Activated revision/version number.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "document_id",
+        "scope",
+        "version"
+      ],
+      "type": "object"
+    },
+    "KnowledgeDocumentId": {
+      "description": "UUIDv7 string identifier (knowledge document id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "KnowledgeProposedPayload": {
+      "description": "Knowledge document proposed payload.",
+      "properties": {
+        "document_id": {
+          "$ref": "#/$defs/KnowledgeDocumentId",
+          "description": "Document id."
+        },
+        "key": {
+          "description": "Stable key when present.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/KnowledgeScope",
+          "description": "Scope."
+        },
+        "title": {
+          "description": "Title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "document_id",
+        "scope",
+        "title"
+      ],
+      "type": "object"
+    },
+    "KnowledgeScope": {
+      "description": "Knowledge scope kind.",
+      "oneOf": [
+        {
+          "const": "project",
+          "description": "Project-wide knowledge document.",
+          "type": "string"
+        },
+        {
+          "const": "role",
+          "description": "Role-scoped knowledge document.",
+          "type": "string"
+        }
+      ]
+    },
+    "KnowledgeSupersededPayload": {
+      "description": "Knowledge document superseded payload.",
+      "properties": {
+        "document_id": {
+          "$ref": "#/$defs/KnowledgeDocumentId",
+          "description": "Superseded document id."
+        },
+        "superseded_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnowledgeDocumentId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Replacing document id."
+        }
+      },
+      "required": [
+        "document_id"
+      ],
+      "type": "object"
+    },
+    "LoopUpdatedPayload": {
+      "description": "Project loop state updated payload.",
+      "properties": {
+        "deadline_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional wall-clock loop deadline."
+        },
+        "pause_detail": {
+          "description": "Bounded human-readable explanation/next step for an automatic pause.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pause_reason": {
+          "description": "Machine-readable reason for an automatic configuration/auth pause.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/ProjectLoopState",
+          "description": "New loop state."
+        },
+        "stop_detail": {
+          "description": "Bounded human-readable stop/pause detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stop_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectLoopStopReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Typed stop or pause reason, when present."
+        },
+        "stopped_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the loop was stopped."
+        },
+        "updated_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Account that changed it."
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "MembershipEventPayload": {
+      "description": "Membership mutation payload.",
+      "properties": {
+        "account_id": {
+          "$ref": "#/$defs/AccountId",
+          "description": "Account affected."
+        },
+        "changed_fields": {
+          "default": [],
+          "description": "Changed field names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "role": {
+          "$ref": "#/$defs/ProjectRole",
+          "description": "Project role after the change (for removals, the previous role)."
+        }
+      },
+      "required": [
+        "account_id",
+        "role"
+      ],
+      "type": "object"
+    },
+    "OpsEventPayload": {
+      "additionalProperties": true,
+      "description": "Generic bounded/redacted payload for additive supervisor/update/checkout events.\n\nIndividual event families carry their own documented bounded fields; this schema keeps the\nevent catalog complete without tightening additive payloads into breaking shapes.",
+      "type": "object"
+    },
+    "ProjectEventPayload": {
+      "description": "Project mutation payload (`project.updated` carries changed fields only).",
+      "properties": {
+        "archived_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Archived timestamp for archive events."
+        },
+        "changed_fields": {
+          "default": [],
+          "description": "Changed field names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "New project name when changed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slug": {
+          "description": "New slug when changed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "New status when changed."
+        }
+      },
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "UUIDv7 string identifier (project id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "ProjectLoopState": {
+      "description": "Persisted project loop state (claim eligibility and stopped lifecycle).",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Workers may claim queued commands for the project.",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "Claim eligibility is paused; active runs are untouched.",
+          "type": "string"
+        },
+        {
+          "const": "draining",
+          "description": "Claim eligibility is draining; active runs finish.",
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "Claim eligibility is stopped, usually by a human or a deterministic safety gate.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectLoopStopReason": {
+      "description": "Typed reason why a project loop stopped or paused.",
+      "oneOf": [
+        {
+          "const": "stopped_by_human",
+          "description": "Explicit human stop (the default for `POST /loop/stop`).",
+          "type": "string"
+        },
+        {
+          "const": "queue_empty",
+          "description": "The queue had no claimable work (legacy/parity reason).",
+          "type": "string"
+        },
+        {
+          "const": "budget_exhausted",
+          "description": "A project or daily budget limit was exceeded.",
+          "type": "string"
+        },
+        {
+          "const": "deadline",
+          "description": "The persisted loop deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "repeated_failure",
+          "description": "The last terminal runs were task-attributable failures.",
+          "type": "string"
+        },
+        {
+          "const": "no_progress",
+          "description": "No task reached done inside the no-progress window.",
+          "type": "string"
+        },
+        {
+          "const": "paused_by_human",
+          "description": "Human pause reason.",
+          "type": "string"
+        },
+        {
+          "const": "paused_by_schedule",
+          "description": "Working-hours schedule pause.",
+          "type": "string"
+        },
+        {
+          "const": "paused_for_deploy",
+          "description": "Deploy drain pause.",
+          "type": "string"
+        },
+        {
+          "const": "opencode_unavailable",
+          "description": "`OpenCode` was unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "max_attempts",
+          "description": "Agent attempts were exhausted.",
+          "type": "string"
+        },
+        {
+          "const": "unexpected_error",
+          "description": "Unexpected supervisor error.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectRole": {
+      "description": "Project membership role.",
+      "oneOf": [
+        {
+          "const": "manager",
+          "description": "Project settings, memberships, roles and agents.",
+          "type": "string"
+        },
+        {
+          "const": "member",
+          "description": "Developer/member: tasks, runs, review and captures.",
+          "type": "string"
+        },
+        {
+          "const": "viewer",
+          "description": "Read-only plus capture/comment.",
+          "type": "string"
+        },
+        {
+          "const": "tester",
+          "description": "Tester: read plus test/capture flows.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectStatus": {
+      "description": "Project lifecycle status.",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Active project accepting mutations.",
+          "type": "string"
+        },
+        {
+          "const": "archived",
+          "description": "Soft-archived read-only project.",
+          "type": "string"
+        }
+      ]
+    },
+    "ReviewDecisionId": {
+      "description": "UUIDv7 string identifier (review decision id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "ReviewDecisionPayload": {
+      "description": "Review decision payload.",
+      "properties": {
+        "decision_id": {
+          "$ref": "#/$defs/ReviewDecisionId",
+          "description": "Decision id."
+        },
+        "feedback_signature": {
+          "description": "Canonical feedback signature when present.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "description": "Run id."
+        },
+        "source": {
+          "$ref": "#/$defs/ReviewDecisionSource",
+          "description": "Decision source."
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task id."
+        },
+        "verdict": {
+          "$ref": "#/$defs/ReviewDecisionVerdict",
+          "description": "Decision verdict."
+        }
+      },
+      "required": [
+        "decision_id",
+        "run_id",
+        "source",
+        "task_id",
+        "verdict"
+      ],
+      "type": "object"
+    },
+    "ReviewDecisionSource": {
+      "description": "Source of a recorded review decision.",
+      "oneOf": [
+        {
+          "const": "reviewer_agent",
+          "description": "Reviewer agent verdict stored as evidence/pre-policy input.",
+          "type": "string"
+        },
+        {
+          "const": "human",
+          "description": "Explicit human decision.",
+          "type": "string"
+        },
+        {
+          "const": "system",
+          "description": "Server/system policy decision.",
+          "type": "string"
+        }
+      ]
+    },
+    "ReviewDecisionVerdict": {
+      "description": "Verdict recorded on a review decision.",
+      "oneOf": [
+        {
+          "const": "approve",
+          "description": "Approve the run.",
+          "type": "string"
+        },
+        {
+          "const": "reject",
+          "description": "Reject the run and apply the feedback gate.",
+          "type": "string"
+        },
+        {
+          "const": "request_changes",
+          "description": "Request changes with feedback; treated as rejection feedback.",
+          "type": "string"
+        }
+      ]
+    },
+    "RoundCreatedPayload": {
+      "description": "Visual round created payload.",
+      "properties": {
+        "capture_id": {
+          "$ref": "#/$defs/CaptureId",
+          "description": "Capture id."
+        },
+        "kind": {
+          "$ref": "#/$defs/RoundKind",
+          "description": "Round kind."
+        },
+        "round_id": {
+          "$ref": "#/$defs/RoundId",
+          "description": "Round id."
+        },
+        "round_number": {
+          "description": "Monotonic round number.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Linked run."
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Linked task."
+        }
+      },
+      "required": [
+        "capture_id",
+        "kind",
+        "round_id",
+        "round_number"
+      ],
+      "type": "object"
+    },
+    "RoundId": {
+      "description": "UUIDv7 string identifier (visual round id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "RoundKind": {
+      "description": "Visual round kind.",
+      "oneOf": [
+        {
+          "const": "intake",
+          "description": "Original human visual intake.",
+          "type": "string"
+        },
+        {
+          "const": "proof",
+          "description": "Agent/worker proof evidence attached to a run.",
+          "type": "string"
+        },
+        {
+          "const": "revision",
+          "description": "Follow-up human revision input.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunCreatedPayload": {
+      "description": "Run created payload.",
+      "properties": {
+        "agent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentInstanceId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assigned permanent roster agent, when known."
+        },
+        "attempt_number": {
+          "description": "Attempt number starting at 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/RunStatus",
+          "description": "Initial status."
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task id."
+        },
+        "temporary_agent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TemporaryAgentId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assigned temporary externalist agent, when known."
+        }
+      },
+      "required": [
+        "attempt_number",
+        "status",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "RunEventPayload": {
+      "description": "Run evidence event summary payload.",
+      "properties": {
+        "agent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentInstanceId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assigned permanent roster agent, when known."
+        },
+        "event_type": {
+          "$ref": "#/$defs/EventType",
+          "description": "Bounded event summary type (`run.log`, `run.progress`, ...)."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "description": "Run id."
+        },
+        "summary": {
+          "description": "Bounded summary text or reference.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "temporary_agent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TemporaryAgentId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assigned temporary externalist agent, when known."
+        }
+      },
+      "required": [
+        "event_type",
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "description": "UUIDv7 string identifier (run id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "RunStatus": {
+      "description": "Lifecycle status of one run attempt.",
+      "oneOf": [
+        {
+          "const": "starting",
+          "description": "The worker claimed the command and is preparing the worktree/toolchain.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "The agent, verify command or renderer is executing.",
+          "type": "string"
+        },
+        {
+          "const": "waiting_for_approval",
+          "description": "The run is waiting for an approval decision.",
+          "type": "string"
+        },
+        {
+          "const": "succeeded",
+          "description": "The run finished successfully and its evidence is available.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The run failed; the cause is recorded as a typed failure reason.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The run was cancelled by a human, lease loss or shutdown.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunStatusChangedPayload": {
+      "description": "Run status changed payload.",
+      "properties": {
+        "failure_class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FailureClass"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Failure class when failed."
+        },
+        "failure_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FailureReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Failure reason when failed."
+        },
+        "from_status": {
+          "$ref": "#/$defs/RunStatus",
+          "description": "Previous status."
+        },
+        "to_status": {
+          "$ref": "#/$defs/RunStatus",
+          "description": "New status."
+        }
+      },
+      "required": [
+        "from_status",
+        "to_status"
+      ],
+      "type": "object"
+    },
+    "Scope": {
+      "description": "Token scope in <resource>:<action> or <resource>:* form.",
+      "pattern": "^[a-z][a-z0-9_]*:(\\*|[a-z][a-z0-9_]*)$",
+      "type": "string"
+    },
+    "Sha256Hash": {
+      "description": "Content hash formatted as sha256:<64 lowercase hex>.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "SpendBucketDate": {
+      "description": "UTC calendar day bucket (YYYY-MM-DD).",
+      "examples": [
+        "2026-12-15"
+      ],
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "type": "string"
+    },
+    "SplitChildEventRef": {
+      "description": "Child reference in a `task.split` event payload.",
+      "properties": {
+        "key": {
+          "description": "Normalized stable child key.",
+          "type": "string"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Created child task id."
+        }
+      },
+      "required": [
+        "key",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "StreamId": {
+      "description": "Realtime stream id: project:<project_id>, account:<account_id> or run:<run_id>.",
+      "examples": [
+        "project:0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00"
+      ],
+      "pattern": "^(project|account|run):[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "StreamResetPayload": {
+      "description": "Payload of a `stream.reset` event.",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/StreamResetReason",
+          "description": "Why the stream was reset."
+        },
+        "snapshot_required": {
+          "description": "Clients must refetch authoritative snapshots before resuming.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "reason",
+        "snapshot_required"
+      ],
+      "type": "object"
+    },
+    "StreamResetReason": {
+      "description": "Reason for a `stream.reset` event.",
+      "oneOf": [
+        {
+          "const": "cursor_expired",
+          "description": "Client cursor is older than the retained replay window.",
+          "type": "string"
+        },
+        {
+          "const": "stream_reset",
+          "description": "Server restarted or data was reset.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskCreatedPayload": {
+      "description": "Task created payload.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/TaskKind",
+          "description": "Task kind."
+        },
+        "parent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Parent goal when set."
+        },
+        "priority": {
+          "description": "Priority.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "Initial status."
+        },
+        "title": {
+          "description": "Task title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "priority",
+        "status",
+        "title"
+      ],
+      "type": "object"
+    },
+    "TaskFeedbackUpdatedEventPayload": {
+      "description": "Payload of the additive `task.feedback_updated` event.",
+      "properties": {
+        "retry_guidance_chars": {
+          "description": "Character length of the stored redacted retry guidance (0 when cleared).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retry_guidance_present": {
+          "description": "True when redacted retry guidance is present after the update.",
+          "type": "boolean"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task id."
+        }
+      },
+      "required": [
+        "retry_guidance_chars",
+        "retry_guidance_present",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "TaskId": {
+      "description": "UUIDv7 string identifier (task id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "TaskKind": {
+      "description": "What kind of output a task produces and which gates apply.",
+      "oneOf": [
+        {
+          "const": "implementation",
+          "description": "Normal code or documentation delivery task.",
+          "type": "string"
+        },
+        {
+          "const": "design_study",
+          "description": "Human-only Design Studio study; never automerged.",
+          "type": "string"
+        },
+        {
+          "const": "audit",
+          "description": "Read-only audit task.",
+          "type": "string"
+        },
+        {
+          "const": "visual_task",
+          "description": "Implementation task backed by visual evidence.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskSplitEventPayload": {
+      "description": "Payload of the additive `task.split` event.",
+      "properties": {
+        "child_count": {
+          "description": "Number of created children.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "children": {
+          "description": "Created children in stable-key order.",
+          "items": {
+            "$ref": "#/$defs/SplitChildEventRef"
+          },
+          "type": "array"
+        },
+        "parent_derived_status": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "Derived parent goal status."
+        },
+        "parent_status_after": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "Persisted parent status after the split."
+        },
+        "parent_task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Parent task id."
+        }
+      },
+      "required": [
+        "child_count",
+        "children",
+        "parent_derived_status",
+        "parent_status_after",
+        "parent_task_id"
+      ],
+      "type": "object"
+    },
+    "TaskStatus": {
+      "description": "Lifecycle status of a task or goal.",
+      "oneOf": [
+        {
+          "const": "backlog",
+          "description": "Captured but not queued for execution.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "Queued and claimable by a worker.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Claimed and executing in a run.",
+          "type": "string"
+        },
+        {
+          "const": "review",
+          "description": "Awaiting verify/review or a human Design Studio decision.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "Completed successfully.",
+          "type": "string"
+        },
+        {
+          "const": "blocked",
+          "description": "Stopped and needs a human decision or retry.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Closed without completion.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskStatusChangedPayload": {
+      "description": "Task status transition payload.",
+      "properties": {
+        "from_status": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "Previous status."
+        },
+        "reason": {
+          "description": "Block/needs-attention reason when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to_status": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "New status."
+        }
+      },
+      "required": [
+        "from_status",
+        "to_status"
+      ],
+      "type": "object"
+    },
+    "TaskUnblockedEventPayload": {
+      "description": "Payload of the additive `task.unblocked` event.",
+      "properties": {
+        "attempts_used": {
+          "description": "Attempts used at unblock time.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "from_status": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "Previous status (`blocked`)."
+        },
+        "granted_extra_attempts": {
+          "description": "Extra attempts granted.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_attempts": {
+          "description": "Effective max attempts after unblock.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "next_command_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Enqueued `run_task` command id when created."
+        },
+        "previous_needs_attention_reason": {
+          "description": "Previous needs-attention reason, when present (redacted/bounded).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reset_signature_streak": {
+          "description": "Whether the review signature streak/chain was reset.",
+          "type": "boolean"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task id."
+        },
+        "to_status": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "New status (`ready`)."
+        }
+      },
+      "required": [
+        "attempts_used",
+        "from_status",
+        "granted_extra_attempts",
+        "max_attempts",
+        "reset_signature_streak",
+        "task_id",
+        "to_status"
+      ],
+      "type": "object"
+    },
+    "TaskUpdatedPayload": {
+      "description": "Task updated payload (changed fields only).",
+      "properties": {
+        "changed_fields": {
+          "default": [],
+          "description": "Changed field names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "New kind."
+        },
+        "parent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "New parent id."
+        },
+        "priority": {
+          "description": "New priority.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "role_key": {
+          "description": "New role key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "New status."
+        },
+        "title": {
+          "description": "New title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TemporaryAgentId": {
+      "description": "UUIDv7 string identifier (temporary agent id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
+      "examples": [
+        "2026-12-15T12:34:56.789Z"
+      ],
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+      "type": "string"
+    },
+    "TokenEventPayload": {
+      "description": "Token lifecycle payload; carries metadata/prefix only, never plaintext or hashes.",
+      "properties": {
+        "name": {
+          "description": "Token display name.",
+          "type": "string"
+        },
+        "read_only": {
+          "description": "Read-only flag for PATs.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "scopes": {
+          "default": [],
+          "description": "Scopes granted.",
+          "items": {
+            "$ref": "#/$defs/Scope"
+          },
+          "type": "array"
+        },
+        "token_id": {
+          "description": "Token metadata id.",
+          "type": "string"
+        },
+        "token_kind": {
+          "$ref": "#/$defs/TokenKind",
+          "description": "Token kind."
+        },
+        "token_prefix": {
+          "description": "Non-secret display prefix.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "token_id",
+        "token_kind",
+        "token_prefix"
+      ],
+      "type": "object"
+    },
+    "TokenKind": {
+      "description": "Token kind in token lifecycle events.",
+      "oneOf": [
+        {
+          "const": "pat",
+          "description": "Personal access token.",
+          "type": "string"
+        },
+        {
+          "const": "agent_token",
+          "description": "Agent token.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorkerEventPayload": {
+      "description": "Worker lifecycle status payload.",
+      "properties": {
+        "build_commit": {
+          "description": "Build commit.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Worker name.",
+          "type": "string"
+        },
+        "stale_build": {
+          "description": "Stale-build flag for `worker.stale_build` events.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "Current status string.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Worker version.",
+          "type": "string"
+        },
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Worker id."
+        }
+      },
+      "required": [
+        "build_commit",
+        "name",
+        "status",
+        "version",
+        "worker_id"
+      ],
+      "type": "object"
+    },
+    "WorkerId": {
+      "description": "UUIDv7 string identifier (worker id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://contracts.atrium.local/schemas/v1/events.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Atrium realtime event envelope, payloads and event type catalog",
+  "properties": {
+    "actor": {
+      "$ref": "#/$defs/ActorRef",
+      "description": "Actor descriptor."
+    },
+    "id": {
+      "$ref": "#/$defs/EventId",
+      "description": "Event `UUIDv7`."
+    },
+    "occurred_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "Timestamp when the event occurred."
+    },
+    "payload": {
+      "description": "Event-specific payload."
+    },
+    "project_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProjectId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Owning project; null only on account/global streams."
+    },
+    "resource": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EventResource"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Entity the event concerns, when applicable."
+    },
+    "seq": {
+      "description": "Strictly increasing sequence per stream.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "stream_id": {
+      "$ref": "#/$defs/StreamId",
+      "description": "Stream id (`project:<id>`, `account:<id>` or `run:<id>`)."
+    },
+    "type": {
+      "$ref": "#/$defs/EventType",
+      "description": "Event type string (`<entity>.<verb>`)."
+    },
+    "version": {
+      "description": "Event payload schema version (starts at 1).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "actor",
+    "id",
+    "occurred_at",
+    "payload",
+    "seq",
+    "stream_id",
+    "type",
+    "version"
+  ],
+  "title": "EventEnvelope",
+  "type": "object",
+  "x-atrium-event-catalog": [
+    {
+      "payload_ref": "#/$defs/StreamResetPayload",
+      "payload_schema": "StreamResetPayload",
+      "type": "stream.reset",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/ProjectEventPayload",
+      "payload_schema": "ProjectEventPayload",
+      "type": "project.created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/ProjectEventPayload",
+      "payload_schema": "ProjectEventPayload",
+      "type": "project.updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/ProjectEventPayload",
+      "payload_schema": "ProjectEventPayload",
+      "type": "project.archived",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/MembershipEventPayload",
+      "payload_schema": "MembershipEventPayload",
+      "type": "membership.added",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/MembershipEventPayload",
+      "payload_schema": "MembershipEventPayload",
+      "type": "membership.updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/MembershipEventPayload",
+      "payload_schema": "MembershipEventPayload",
+      "type": "membership.removed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TokenEventPayload",
+      "payload_schema": "TokenEventPayload",
+      "type": "token.created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TokenEventPayload",
+      "payload_schema": "TokenEventPayload",
+      "type": "token.rotated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TokenEventPayload",
+      "payload_schema": "TokenEventPayload",
+      "type": "token.revoked",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskCreatedPayload",
+      "payload_schema": "TaskCreatedPayload",
+      "type": "task.created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskUpdatedPayload",
+      "payload_schema": "TaskUpdatedPayload",
+      "type": "task.updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskStatusChangedPayload",
+      "payload_schema": "TaskStatusChangedPayload",
+      "type": "task.status_changed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskFeedbackUpdatedEventPayload",
+      "payload_schema": "TaskFeedbackUpdatedEventPayload",
+      "type": "task.feedback_updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskUnblockedEventPayload",
+      "payload_schema": "TaskUnblockedEventPayload",
+      "type": "task.unblocked",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskSplitEventPayload",
+      "payload_schema": "TaskSplitEventPayload",
+      "type": "task.split",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/RunCreatedPayload",
+      "payload_schema": "RunCreatedPayload",
+      "type": "run.created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/RunStatusChangedPayload",
+      "payload_schema": "RunStatusChangedPayload",
+      "type": "run.status_changed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/RunEventPayload",
+      "payload_schema": "RunEventPayload",
+      "type": "run.event",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/ReviewDecisionPayload",
+      "payload_schema": "ReviewDecisionPayload",
+      "type": "review.decision",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/WorkerEventPayload",
+      "payload_schema": "WorkerEventPayload",
+      "type": "worker.registered",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/WorkerEventPayload",
+      "payload_schema": "WorkerEventPayload",
+      "type": "worker.status_changed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/WorkerEventPayload",
+      "payload_schema": "WorkerEventPayload",
+      "type": "worker.stale_build",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/ArtifactCreatedPayload",
+      "payload_schema": "ArtifactCreatedPayload",
+      "type": "artifact.created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/LoopUpdatedPayload",
+      "payload_schema": "LoopUpdatedPayload",
+      "type": "loop.updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/CaptureEventPayload",
+      "payload_schema": "CaptureEventPayload",
+      "type": "capture.created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/CaptureEventPayload",
+      "payload_schema": "CaptureEventPayload",
+      "type": "capture.updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/RoundCreatedPayload",
+      "payload_schema": "RoundCreatedPayload",
+      "type": "round.created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignStudyEventPayload",
+      "payload_schema": "DesignStudyEventPayload",
+      "type": "design.study_created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignGenerationJobEventPayload",
+      "payload_schema": "DesignGenerationJobEventPayload",
+      "type": "design.generation_requested",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignGenerationJobEventPayload",
+      "payload_schema": "DesignGenerationJobEventPayload",
+      "type": "design.generation_started",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignGenerationJobEventPayload",
+      "payload_schema": "DesignGenerationJobEventPayload",
+      "type": "design.generation_completed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignGenerationJobEventPayload",
+      "payload_schema": "DesignGenerationJobEventPayload",
+      "type": "design.generation_failed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignGenerationJobEventPayload",
+      "payload_schema": "DesignGenerationJobEventPayload",
+      "type": "design.generation_cancelled",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignVariantReadyPayload",
+      "payload_schema": "DesignVariantReadyPayload",
+      "type": "design.variant_ready",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignDecisionEventPayload",
+      "payload_schema": "DesignDecisionEventPayload",
+      "type": "design.decision_recorded",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/KnowledgeProposedPayload",
+      "payload_schema": "KnowledgeProposedPayload",
+      "type": "knowledge.proposed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/KnowledgeActivatedPayload",
+      "payload_schema": "KnowledgeActivatedPayload",
+      "type": "knowledge.activated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/KnowledgeSupersededPayload",
+      "payload_schema": "KnowledgeSupersededPayload",
+      "type": "knowledge.superseded",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/KnowledgeActivatedPayload",
+      "payload_schema": "KnowledgeActivatedPayload",
+      "type": "knowledge.approved",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/KnowledgeActivatedPayload",
+      "payload_schema": "KnowledgeActivatedPayload",
+      "type": "knowledge.rejected",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/KnowledgeActivatedPayload",
+      "payload_schema": "KnowledgeActivatedPayload",
+      "type": "knowledge.curated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetUpdatedPayload",
+      "payload_schema": "BudgetUpdatedPayload",
+      "type": "budget.updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetExhaustedPayload",
+      "payload_schema": "BudgetExhaustedPayload",
+      "type": "budget.exhausted",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetWaitStartedPayload",
+      "payload_schema": "BudgetWaitStartedPayload",
+      "type": "budget.wait_started",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetWaitClearedPayload",
+      "payload_schema": "BudgetWaitClearedPayload",
+      "type": "budget.wait_cleared",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetBoostGrantedPayload",
+      "payload_schema": "BudgetBoostGrantedPayload",
+      "type": "budget.boost_granted",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetBoostRevokedPayload",
+      "payload_schema": "BudgetBoostRevokedPayload",
+      "type": "budget.boost_revoked",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetBoostExpiredPayload",
+      "payload_schema": "BudgetBoostExpiredPayload",
+      "type": "budget.boost_expired",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetSpendRecordedPayload",
+      "payload_schema": "BudgetSpendRecordedPayload",
+      "type": "budget.spend_recorded",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/AuditCreatedPayload",
+      "payload_schema": "AuditCreatedPayload",
+      "type": "audit.created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/AuditReportCreatedPayload",
+      "payload_schema": "AuditReportCreatedPayload",
+      "type": "audit.report_created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/AuditRemediationCreatedPayload",
+      "payload_schema": "AuditRemediationCreatedPayload",
+      "type": "audit.remediation_created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/AuditFindingDismissedPayload",
+      "payload_schema": "AuditFindingDismissedPayload",
+      "type": "audit.finding_dismissed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/AuditFindingRestoredPayload",
+      "payload_schema": "AuditFindingRestoredPayload",
+      "type": "audit.finding_restored",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/AuditRequestCreatedPayload",
+      "payload_schema": "AuditRequestCreatedPayload",
+      "type": "audit.request_created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.plan_published",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.queue_started",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.queue_stopped",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.command_cancelled",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.project_drained",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.deploy_drain_started",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.deploy_drain_drained",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.deploy_drain_timed_out",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.deploy_drain_resumed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.ready_incident_opened",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.ready_incident_resolved",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_requested",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_verified",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_draining",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_installed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_restarted",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_failed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "checkout.sync_requested",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "checkout.sync_completed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "checkout.sync_skipped",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "checkout.sync_failed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "checkout.sync_retry_scheduled",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/EnvironmentEventPayload",
+      "payload_schema": "EnvironmentEventPayload",
+      "type": "environment.created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/EnvironmentEventPayload",
+      "payload_schema": "EnvironmentEventPayload",
+      "type": "environment.updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/EnvironmentEventPayload",
+      "payload_schema": "EnvironmentEventPayload",
+      "type": "environment.deleted",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/EnvironmentDeploymentEventPayload",
+      "payload_schema": "EnvironmentDeploymentEventPayload",
+      "type": "environment.deployment_status_changed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/EnvironmentCandidateEventPayload",
+      "payload_schema": "EnvironmentCandidateEventPayload",
+      "type": "environment.candidate_created",
+      "version": 1
+    }
+  ]
+}

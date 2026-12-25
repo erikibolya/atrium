@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Atrium static-html fixture</title>
+    <meta http-equiv="refresh" content="0;url=https://evil.example/refresh">
+    <link rel="stylesheet" href="styles/site.css">
+    <link rel="stylesheet" href="https://evil.example/external.css">
+    <style>
+      @import url("https://evil.example/import.css");
+      body { color: #0f172a; background: url(https://evil.example/bg.png); }
+      .bad { width: expression(alert(1)); behavior: url(x.htc); }
+    </style>
+  </head>
+  <body onload="alert('body')">
+    <h1 class="title" data-test="fixture">Static fixture</h1>
+    <img src="assets/logo.svg" alt="Atrium logo" onerror="alert('img')">
+    <img src="https://evil.example/tracker.png" alt="external">
+    <a href="javascript:alert('link')">unsafe link</a>
+    <a href="docs/page.html">relative link</a>
+    <script src="app.js"></script>
+    <script>alert('inline')</script>
+    <iframe src="https://evil.example/frame"><p>frame body</p></iframe>
+    <form action="https://evil.example/submit"><input name="q"><button>Go</button></form>
+    <svg viewBox="0 0 20 20" onload="alert('svg')">
+      <script>alert('svg script')</script>
+      <foreignObject><iframe src="https://evil.example"></iframe></foreignObject>
+      <rect width="10" height="10" fill="url(https://evil.example/paint)"></rect>
+      <circle cx="14" cy="14" r="4" fill="#14B8A6"></circle>
+    </svg>
+  </body>
+</html>

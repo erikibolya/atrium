@@ -1,0 +1,6 @@
+{
+  "identifier": "atrium-hub",
+  "description": "Least-privilege capability for the primary Atrium Hub window.",
+  "windows": ["hub"],
+  "permissions": ["core:default"]
+}

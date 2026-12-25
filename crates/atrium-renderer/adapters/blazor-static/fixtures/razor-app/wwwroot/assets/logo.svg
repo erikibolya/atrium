@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" onload="alert(1)">
+  <script>alert(2)</script>
+  <foreignObject><iframe src="https://evil.example"></iframe></foreignObject>
+  <rect width="10" height="10" fill="#14b8a6"/>
+</svg>

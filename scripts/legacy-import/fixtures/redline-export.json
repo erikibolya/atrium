@@ -1,0 +1,270 @@
+{
+  "schema": "atrium.legacy.redline.export.v1",
+  "exported_at": "2026-12-01T12:00:00.000Z",
+  "projects": [
+    {
+      "id": "redline-main",
+      "name": "Redline Legacy",
+      "slug": "redline-legacy",
+      "description": "Imported Redline project",
+      "default_branch": "dev"
+    }
+  ],
+  "sessions": [
+    {
+      "id": "20261120-100000-checkout-1a2b",
+      "project_id": "redline-main",
+      "meta": {
+        "id": "20261120-100000-checkout-1a2b",
+        "title": "Checkout button",
+        "url": "https://example.test/checkout?token=TEST_FAKE_URL_TOKEN_444",
+        "note": "Button overlaps footer. token=TEST_FAKE_NOTE_TOKEN_555",
+        "status": "submitted",
+        "created_at": "2026-11-20T10:00:00Z",
+        "submitted_at": "2026-11-20T10:15:00Z",
+        "image": "screenshot.png",
+        "image_width": 1440,
+        "image_height": 900,
+        "branch": "feat/checkout-button",
+        "feature_state": "pending",
+        "media": {
+          "kind": "image",
+          "file": "screenshot.png",
+          "mime": "image/png",
+          "width": 1440,
+          "height": 900
+        },
+        "created_by": "redline-user-erik"
+      },
+      "annotations": {
+        "session": "20261120-100000-checkout-1a2b",
+        "title": "Checkout button",
+        "url": "https://example.test/checkout",
+        "image": {
+          "file": "screenshot.png",
+          "width": 1440,
+          "height": 900
+        },
+        "submitted_at": "2026-11-20T10:15:00Z",
+        "annotations": [
+          {
+            "id": "a1",
+            "type": "rect",
+            "start": {
+              "x": 100,
+              "y": 200
+            },
+            "end": {
+              "x": 300,
+              "y": 260
+            },
+            "color": "#e11d48",
+            "width": 3
+          },
+          {
+            "id": "a2",
+            "type": "ellipse",
+            "start": {
+              "x": 400,
+              "y": 300
+            },
+            "end": {
+              "x": 500,
+              "y": 360
+            },
+            "color": "#f59e0b",
+            "width": 2
+          },
+          {
+            "id": "a3",
+            "type": "arrow",
+            "start": {
+              "x": 600,
+              "y": 400
+            },
+            "end": {
+              "x": 700,
+              "y": 450
+            },
+            "color": "#e11d48",
+            "width": 3
+          },
+          {
+            "id": "a4",
+            "type": "pen",
+            "points": [
+              {
+                "x": 10,
+                "y": 20
+              },
+              {
+                "x": 15,
+                "y": 24
+              },
+              {
+                "x": 30,
+                "y": 26
+              }
+            ],
+            "color": "#e11d48",
+            "width": 3
+          },
+          {
+            "id": "a5",
+            "type": "text",
+            "x": 720,
+            "y": 360,
+            "text": "Move this up. token=TEST_FAKE_ANNOTATION_TOKEN_666",
+            "color": "#f59e0b"
+          },
+          {
+            "id": "a6",
+            "type": "rect",
+            "start": {
+              "x": 1400,
+              "y": 850
+            },
+            "end": {
+              "x": 1500,
+              "y": 950
+            },
+            "color": "#e11d48",
+            "width": 3
+          }
+        ]
+      },
+      "files": [
+        {
+          "path": "redline/session-image/screenshot.png",
+          "role": "screenshot",
+          "mime": "image/png",
+          "filename": "screenshot.png"
+        },
+        {
+          "path": "redline/session-image/annotated.png",
+          "role": "annotated",
+          "mime": "image/png",
+          "filename": "annotated.png"
+        },
+        {
+          "path": "redline/session-image/trace.json",
+          "role": "trace",
+          "mime": "application/json",
+          "filename": "trace.json"
+        }
+      ],
+      "review_md": "# Visual review: Checkout button\n- Page: https://example.test/checkout?token=TEST_FAKE_REVIEW_TOKEN_777\n",
+      "ai_prompt_md": "Review the screen. Authorization: Bearer TEST_FAKE_AI_BEARER_888\n"
+    },
+    {
+      "id": "20261121-110000-video-flow-9c8d",
+      "project_id": "redline-main",
+      "meta": {
+        "id": "20261121-110000-video-flow-9c8d",
+        "title": "Checkout video flow",
+        "url": "https://example.test/checkout",
+        "note": "Dropdown flickers",
+        "status": "resolved",
+        "created_at": "2026-11-21T11:00:00Z",
+        "resolved_at": "2026-11-21T12:00:00Z",
+        "feature_confirmed_at": "2026-11-21T12:00:00Z",
+        "media": {
+          "kind": "video",
+          "file": "video.mp4",
+          "mime": "video/mp4",
+          "width": 1280,
+          "height": 720,
+          "duration_ms": 5000,
+          "fps": 30
+        },
+        "poster": "poster.png"
+      },
+      "annotations": {
+        "session": "20261121-110000-video-flow-9c8d",
+        "title": "Checkout video flow",
+        "url": "https://example.test/checkout",
+        "image": {
+          "file": "poster.png",
+          "width": 1280,
+          "height": 720
+        },
+        "media": {
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "duration_ms": 5000,
+          "fps": 30
+        },
+        "submitted_at": "2026-11-21T11:30:00Z",
+        "annotations": [
+          {
+            "type": "rect",
+            "start": {
+              "x": 100,
+              "y": 200
+            },
+            "end": {
+              "x": 300,
+              "y": 260
+            },
+            "color": "#e11d48",
+            "width": 4,
+            "at": 1.25,
+            "until": 2.5
+          },
+          {
+            "type": "text",
+            "x": 100,
+            "y": 100,
+            "text": "Flicker here",
+            "color": "#e11d48",
+            "at": 0.5
+          },
+          {
+            "type": "arrow",
+            "start": {
+              "x": 100,
+              "y": 100
+            },
+            "end": {
+              "x": 200,
+              "y": 200
+            },
+            "color": "#e11d48",
+            "width": 2
+          }
+        ]
+      },
+      "files": [
+        {
+          "path": "redline/session-video/video.mp4",
+          "role": "video",
+          "mime": "video/mp4",
+          "filename": "video.mp4"
+        },
+        {
+          "path": "redline/session-video/poster.png",
+          "role": "poster",
+          "mime": "image/png",
+          "filename": "poster.png"
+        }
+      ]
+    },
+    {
+      "id": "20261122-090000-missing-media-0001",
+      "project_id": "redline-main",
+      "meta": {
+        "id": "20261122-090000-missing-media-0001",
+        "title": "Missing media session",
+        "note": "No files exported",
+        "status": "open",
+        "created_at": "2026-11-22T09:00:00Z"
+      },
+      "annotations": {
+        "session": "20261122-090000-missing-media-0001",
+        "annotations": []
+      },
+      "files": []
+    }
+  ]
+}

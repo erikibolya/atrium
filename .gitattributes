@@ -1,0 +1,17 @@
+# Pin all new SQLx checksums. The server also recognizes the released CRLF form of 0027–0032.
+crates/atrium-server/migrations/*.sql text eol=lf
+# rustfmt and the contract exporter check LF bytes even on Windows checkouts.
+crates/**/*.rs text eol=lf
+docs/api/*.json text eol=lf
+# Windows-built archives must run under Bash in the Linux worker environment.
+deploy/worker/*.sh text eol=lf
+# Minisign verifies exact bytes, including newlines, on every platform.
+scripts/desktop-release/tests/fixtures/**/*.bin -text
+scripts/desktop-release/tests/fixtures/**/*.json -text
+# Legacy import manifests pin hashes and sizes of the exact source bytes.
+scripts/legacy-import/fixtures/artifacts/**/*.json text eol=lf
+scripts/legacy-import/fixtures/artifacts/agentatrium/verify.log text eol=lf
+# The worker names the installed login plugin directory by its embedded content hash.
+crates/atrium-worker/src/opencode/client/openai/login.mjs text eol=lf
+# Linux integration tests execute the embedded Python fixture via its shebang.
+crates/atrium-worker/tests/openai/serve.py text eol=lf

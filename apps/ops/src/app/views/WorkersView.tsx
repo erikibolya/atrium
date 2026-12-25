@@ -1,0 +1,937 @@
+import * as React from "react";
+import { RefreshCw, Search, Server } from "lucide-react";
+import { Badge, Button, Input, Select } from "@atrium/ui";
+import { localizedError } from "../../lib/errors";
+import { useOpsI18n } from "../../lib/i18n";
+import { useOpsQuery } from "../../lib/use-query";
+import { OpsActionSlot } from "../../features/action-slot";
+import type { OpsViewProps } from "../view-types";
+import {
+  EmptyState,
+  ErrorOrLoading,
+  KeyValue,
+  LoadingState,
+  OpsPanel,
+  StateBadge,
+  statusLabel,
+} from "../components";
+import type {
+  OpsActionReasonCode,
+  OpsWorkerDetailView,
+  StaleBuildSnapshot,
+  UpdateJobView,
+  WorkerHealthStatus,
+} from "../../lib/types";
+import {
+  OPS_ACTION_REASON_CODES,
+  OPS_ACTION_REASON_LABEL_KEYS,
+} from "../../features/actions/reason-codes";
+import {
+  ScheduleUpdateDialog,
+  UpdateJobDetailDialog,
+  WorkerUpdatesPanel,
+} from "./WorkerUpdates";
+
+const WORKER_STATUSES: WorkerHealthStatus[] = [
+  "idle",
+  "busy",
+  "draining",
+  "updating",
+  "degraded",
+  "offline",
+  "revoked",
+];
+
+function parseOverrideInput(raw: string, max: number): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) return null;
+  return parsed;
+}
+
+export function WorkersView({
+  api,
+  permissions,
+  refreshKey,
+  onAuthError,
+  renderAction,
+}: OpsViewProps) {
+  const i18n = useOpsI18n();
+  const { t, formatDuration, formatDateTime, formatNumber } = i18n;
+  const [statusFilter, setStatusFilter] = React.useState<string>("all");
+  const [nameFilter, setNameFilter] = React.useState("");
+  const [selectedId, setSelectedId] = React.useState<string | undefined>(undefined);
+  const [updatesReloadKey, setUpdatesReloadKey] = React.useState(0);
+  const [jobDetailId, setJobDetailId] = React.useState<string | undefined>(undefined);
+  const [scheduleTarget, setScheduleTarget] = React.useState<{
+    workerIds: string[];
+    expectedCommit?: string;
+  } | null>(null);
+  const [staleOverride, setStaleOverride] = React.useState<StaleBuildSnapshot | undefined>(
+    undefined,
+  );
+  const [refreshingStale, setRefreshingStale] = React.useState(false);
+  const [staleActionError, setStaleActionError] = React.useState<unknown>(undefined);
+
+  const listQuery = useOpsQuery(
+    (signal) => api.getWorkers(signal),
+    [api, refreshKey],
+    onAuthError,
+  );
+  const jobsQuery = useOpsQuery(
+    (signal) => api.listUpdateJobs({ limit: 50 }, signal),
+    [api, refreshKey, updatesReloadKey],
+    onAuthError,
+  );
+  const staleQuery = useOpsQuery(
+    (signal) => api.getStaleBuilds(signal),
+    [api, refreshKey, updatesReloadKey],
+    onAuthError,
+  );
+  const staleSnapshot = staleOverride ?? staleQuery.data;
+
+  const refreshStale = async () => {
+    if (!permissions.canManageUpdates || refreshingStale) return;
+    setRefreshingStale(true);
+    setStaleActionError(undefined);
+    try {
+      const snapshot = await api.refreshStaleBuilds();
+      setStaleOverride(snapshot);
+      setUpdatesReloadKey((key) => key + 1);
+    } catch (caught) {
+      if (onAuthError(caught)) return;
+      setStaleActionError(caught);
+    } finally {
+      setRefreshingStale(false);
+    }
+  };
+
+  const openScheduleForSelected = () => {
+    const snapshot = staleSnapshot;
+    setScheduleTarget({
+      workerIds: [],
+      ...(snapshot?.expected_commit ? { expectedCommit: snapshot.expected_commit } : {}),
+    });
+  };
+
+  const workers = React.useMemo(() => {
+    const items = listQuery.data?.workers ?? [];
+    const needle = nameFilter.trim().toLowerCase();
+    return items.filter((worker) => {
+      if (statusFilter !== "all" && worker.status !== statusFilter) return false;
+      if (!needle) return true;
+      return (
+        worker.name.toLowerCase().includes(needle) ||
+        worker.build_commit.toLowerCase().includes(needle) ||
+        worker.worker_id.toLowerCase().includes(needle)
+      );
+    });
+  }, [listQuery.data, statusFilter, nameFilter]);
+
+  React.useEffect(() => {
+    if (selectedId && listQuery.data && !listQuery.data.workers.some((w) => w.worker_id === selectedId)) {
+      setSelectedId(undefined);
+    }
+  }, [listQuery.data, selectedId]);
+
+  return (
+    <div data-testid="ops-workers" className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-sm font-semibold text-primary">{t("workers.title")}</h1>
+        <Button
+          type="button"
+          variant="primary"
+          size="xs"
+          disabled={!permissions.canManageUpdates}
+          title={!permissions.canManageUpdates ? t("access.locked.scope") : undefined}
+          onClick={openScheduleForSelected}
+        >
+          <RefreshCw aria-hidden="true" className="size-3" />
+          {t("workers.updates.schedule")}
+        </Button>
+      </div>
+      <ErrorOrLoading
+        loading={listQuery.loading}
+        error={listQuery.error}
+        onRetry={listQuery.reload}
+        loadingLabel={t("workers.loading")}
+      >
+        {listQuery.data ? (
+          <div className="flex flex-col gap-2">
+          <div className="grid min-h-[24rem] grid-cols-1 gap-2 max-xl:shrink-0 xl:grid-cols-[minmax(0,1fr)_22rem]">
+            <OpsPanel
+              title={t("workers.title")}
+              icon={<Server aria-hidden="true" />}
+              actions={
+                listQuery.data.summary ? (
+                  <span className="text-[11px] text-muted">
+                    {t("overview.workersOnline")}: {formatNumber(listQuery.data.summary.online)} /{" "}
+                    {formatNumber(listQuery.data.summary.registered)}
+                  </span>
+                ) : null
+              }
+              bodyClassName="p-0"
+            >
+              <div className="flex flex-wrap items-end gap-2 border-b border-subtle p-2">
+                <label className="flex min-w-40 flex-col gap-1 text-[11px] text-muted">
+                  {t("workers.filterStatus")}
+                  <Select
+                    aria-label={t("workers.filterStatus")}
+                    value={statusFilter}
+                    onChange={(event) => setStatusFilter(event.target.value)}
+                  >
+                    <option value="all">{t("common.all")}</option>
+                    {WORKER_STATUSES.map((status) => (
+                      <option key={status} value={status}>
+                        {statusLabel(t, status)}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+                <label className="flex min-w-48 flex-1 flex-col gap-1 text-[11px] text-muted">
+                  {t("workers.filterName")}
+                  <span className="relative">
+                    <Search
+                      aria-hidden="true"
+                      className="pointer-events-none absolute left-2 top-1/2 size-3 -translate-y-1/2 text-muted"
+                    />
+                    <Input
+                      aria-label={t("workers.filterName")}
+                      className="pl-7"
+                      placeholder={t("workers.filterPlaceholder")}
+                      value={nameFilter}
+                      onChange={(event) => setNameFilter(event.target.value)}
+                    />
+                  </span>
+                </label>
+              </div>
+              {workers.length === 0 ? (
+                <EmptyState
+                  message={
+                    listQuery.data.workers.length === 0
+                      ? t("workers.empty")
+                      : t("common.noResults")
+                  }
+                />
+              ) : (
+                <div className="overflow-auto">
+                  <table data-slot="ops-table" aria-label={t("workers.title")}>
+                    <thead>
+                      <tr>
+                        <th>{t("workers.name")}</th>
+                        <th>{t("workers.status")}</th>
+                        <th>{t("workers.heartbeat")}</th>
+                        <th>{t("workers.version")}</th>
+                        <th>{t("workers.commit")}</th>
+                        <th>{t("workers.opencode")}</th>
+                        <th>{t("workers.platform")}</th>
+                        <th>{t("workers.capacity")}</th>
+                        <th>{t("workers.staleBuild")}</th>
+                        {renderAction ? <th>{t("common.actions")}</th> : null}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {workers.map((worker) => {
+                        const selected = worker.worker_id === selectedId;
+                        return (
+                          <tr key={worker.worker_id} data-selected={selected ? "true" : "false"}>
+                            <td>
+                              <button
+                                type="button"
+                                aria-label={`${t("workers.select")}: ${worker.name}`}
+                                aria-pressed={selected}
+                                onClick={() => setSelectedId(worker.worker_id)}
+                                className="text-left text-xs font-medium text-link hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                              >
+                                {worker.name}
+                              </button>
+                              <div className="font-mono text-[10px] text-muted">{worker.worker_id}</div>
+                            </td>
+                            <td>
+                              <StateBadge
+                                state={worker.status}
+                                label={statusLabel(t, worker.status)}
+                              />
+                            </td>
+                            <td className="whitespace-nowrap">
+                              {formatDuration(worker.last_heartbeat_age_ms)}
+                            </td>
+                            <td className="font-mono text-[11px]">{worker.version}</td>
+                            <td className="font-mono text-[11px]">{worker.build_commit}</td>
+                            <td className="font-mono text-[11px]">
+                              {worker.opencode_version ?? t("common.unknown")}
+                            </td>
+                            <td className="whitespace-nowrap">
+                              {worker.platform}
+                              {worker.arch ? ` / ${worker.arch}` : ""}
+                            </td>
+                            <td className="whitespace-nowrap font-mono text-[11px]">
+                              <div>
+                                {formatNumber(worker.used_slots)} / {formatNumber(worker.capacity_slots)}
+                                {worker.capacity_override !== undefined
+                                  ? ` (${t("workers.capacityOverride")} ${formatNumber(worker.capacity_override)})`
+                                  : ""}
+                              </div>
+                              <div className="text-[10px] text-muted">
+                                {t("workers.recommendedCapacity")} {formatNumber(worker.recommended_capacity_slots ?? worker.capacity_slots)}
+                                {" · "}
+                                {t("workers.buildCapacity")} {formatNumber(worker.build_capacity_slots)}
+                              </div>
+                            </td>
+                            <td>
+                              <StateBadge
+                                state={worker.stale_build ? "warning" : "normal"}
+                                label={worker.stale_build ? t("common.yes") : t("common.no")}
+                              />
+                            </td>
+                            {renderAction ? (
+                              <td>
+                                <OpsActionSlot
+                                  target={{
+                                    kind: "worker",
+                                    id: worker.worker_id,
+                                    name: worker.name,
+                                    status: worker.status,
+                                  }}
+                                  canMutate={permissions.canMutate}
+                                  renderAction={renderAction}
+                                />
+                              </td>
+                            ) : null}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </OpsPanel>
+
+            <OpsPanel title={t("workers.detailTitle")} icon={<Server aria-hidden="true" />}>
+              {!selectedId ? (
+                <EmptyState message={t("workers.detailEmpty")} />
+              ) : (
+                <WorkerDetail
+                  api={api}
+                  workerId={selectedId}
+                  canMutate={permissions.canMutate}
+                  canManageUpdates={permissions.canManageUpdates}
+                  updateJobs={jobsQuery.data?.items ?? []}
+                  refreshKey={refreshKey}
+                  onAuthError={onAuthError}
+                  onCapacityChanged={listQuery.reload}
+                  renderAction={renderAction}
+                  onRequestUpdate={(detail) =>
+                    setScheduleTarget({
+                      workerIds: [detail.worker_id],
+                      ...(detail.expected_commit
+                        ? { expectedCommit: detail.expected_commit }
+                        : {}),
+                    })
+                  }
+                />
+              )}
+            </OpsPanel>
+          </div>
+          <WorkerUpdatesPanel
+            api={api}
+            refreshKey={refreshKey}
+            onAuthError={onAuthError}
+            permissions={permissions}
+            workers={listQuery.data.workers}
+            jobsQuery={jobsQuery}
+            staleQuery={staleQuery}
+            staleSnapshot={staleSnapshot}
+            refreshingStale={refreshingStale}
+            staleActionError={staleActionError}
+            onRefreshStale={() => void refreshStale()}
+            onInspectJob={(jobId) => setJobDetailId(jobId)}
+          />
+          </div>
+        ) : null}
+      </ErrorOrLoading>
+      {scheduleTarget ? (
+        <ScheduleUpdateDialog
+          api={api}
+          workers={listQuery.data?.workers ?? []}
+          initialWorkerIds={scheduleTarget.workerIds}
+          {...(scheduleTarget.expectedCommit ? { expectedCommit: scheduleTarget.expectedCommit } : {})}
+          onClose={() => setScheduleTarget(null)}
+          onScheduled={() => setUpdatesReloadKey((key) => key + 1)}
+          onAuthError={onAuthError}
+        />
+      ) : null}
+      {jobDetailId ? (
+        <UpdateJobDetailDialog
+          api={api}
+          jobId={jobDetailId}
+          onClose={() => setJobDetailId(undefined)}
+          onAuthError={onAuthError}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function WorkerDetail({
+  api,
+  workerId,
+  canMutate,
+  canManageUpdates,
+  updateJobs,
+  refreshKey,
+  onAuthError,
+  onCapacityChanged,
+  renderAction,
+  onRequestUpdate,
+}: {
+  api: OpsViewProps["api"];
+  workerId: string;
+  canMutate: boolean;
+  canManageUpdates: boolean;
+  updateJobs: UpdateJobView[];
+  refreshKey: number;
+  onAuthError: (error: unknown) => boolean;
+  onCapacityChanged?: () => void;
+  renderAction?: OpsViewProps["renderAction"];
+  onRequestUpdate?: (detail: OpsWorkerDetailView) => void;
+}) {
+  const i18n = useOpsI18n();
+  const { t, formatDateTime, formatDuration, formatNumber, formatBytes } = i18n;
+  const detailQuery = useOpsQuery(
+    (signal) => api.getWorkerDetail(workerId, signal),
+    [api, workerId, refreshKey],
+    onAuthError,
+  );
+  const [capacityInput, setCapacityInput] = React.useState("");
+  const [buildCapacityInput, setBuildCapacityInput] = React.useState("");
+  const [capacityReason, setCapacityReason] = React.useState<OpsActionReasonCode>("maintenance");
+  const [capacityBusy, setCapacityBusy] = React.useState(false);
+  const [capacityError, setCapacityError] = React.useState<unknown>(undefined);
+  const [capacityNotice, setCapacityNotice] = React.useState<string | undefined>(undefined);
+  const detail = detailQuery.data;
+  const disk = detail?.capabilities?.disk;
+  React.useEffect(() => {
+    if (!detail) return;
+    setCapacityInput(
+      detail.capacity_override !== undefined ? String(detail.capacity_override) : "",
+    );
+    setBuildCapacityInput(
+      detail.build_capacity_override !== undefined
+        ? String(detail.build_capacity_override)
+        : "",
+    );
+  }, [detail]);
+  const submitCapacity = async (patch: {
+    capacity_override?: number | null;
+    build_capacity_override?: number | null;
+  }) => {
+    if (!canMutate || !detail || capacityBusy) return;
+    setCapacityBusy(true);
+    setCapacityError(undefined);
+    setCapacityNotice(undefined);
+    try {
+      const call = await api.updateWorkerCapacity(detail.worker_id, {
+        reason_code: capacityReason,
+        ...patch,
+      });
+      setCapacityBusy(false);
+      setCapacityNotice(
+        call.idempotentReplay || call.data.replayed
+          ? t("workers.capacityUpdatedReplay")
+          : t("workers.capacityUpdated"),
+      );
+      detailQuery.reload();
+      onCapacityChanged?.();
+    } catch (caught) {
+      setCapacityBusy(false);
+      if (!onAuthError(caught)) setCapacityError(caught);
+    }
+  };
+  if (detailQuery.loading) return <LoadingState label={t("workers.detailLoading")} />;
+  if (detailQuery.error) {
+    return (
+      <div role="alert" className="p-2 text-xs text-danger">
+        {localizedError(i18n, detailQuery.error)}
+      </div>
+    );
+  }
+  if (!detail) return <EmptyState message={t("workers.detailEmpty")} />;
+  const latestJob = [...updateJobs]
+    .filter((job) => job.worker_id === detail.worker_id)
+    .sort((left, right) => right.created_at.localeCompare(left.created_at))[0];
+  const requestLocked =
+    !canManageUpdates || detail.status === "revoked"
+      ? detail.status === "revoked"
+        ? t("workers.updates.workerLocked")
+        : t("access.locked.scope")
+      : undefined;
+  return (
+    <div data-testid="worker-detail" className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-xs font-semibold text-primary">{detail.name}</div>
+          <div className="font-mono text-[10px] text-muted">{detail.worker_id}</div>
+        </div>
+        <div className="flex flex-wrap items-center gap-1">
+          <Button
+            type="button"
+            variant="primary"
+            size="xs"
+            data-testid="request-worker-update"
+            disabled={Boolean(requestLocked)}
+            title={requestLocked}
+            onClick={() => {
+              if (!requestLocked) onRequestUpdate?.(detail);
+            }}
+          >
+            <RefreshCw aria-hidden="true" className="size-3" />
+            {t("workers.updates.request")}
+          </Button>
+          <OpsActionSlot
+            target={{
+              kind: "worker",
+              id: detail.worker_id,
+              name: detail.name,
+              status: detail.status,
+            }}
+            canMutate={canMutate}
+            renderAction={renderAction}
+          />
+        </div>
+      </div>
+      <dl className="m-0">
+        <KeyValue label={t("workers.status")}>
+          <StateBadge state={detail.status} label={statusLabel(t, detail.status)} />
+        </KeyValue>
+        <KeyValue label={t("workers.lastHeartbeatAt")}>
+          {detail.last_heartbeat_at ? formatDateTime(detail.last_heartbeat_at) : t("common.never")}
+        </KeyValue>
+        <KeyValue label={t("workers.heartbeat")}>
+          {formatDuration(detail.last_heartbeat_age_ms)}
+        </KeyValue>
+        <KeyValue label={t("workers.expectedCommit")} mono>
+          {detail.expected_commit ?? t("common.none")}
+        </KeyValue>
+        <KeyValue label={t("workers.commit")} mono>
+          {detail.build_commit}
+        </KeyValue>
+        <KeyValue label={t("workers.version")} mono>
+          {detail.version}
+        </KeyValue>
+        <KeyValue label={t("workers.protocol")} mono>
+          {formatNumber(detail.protocol_version)}
+        </KeyValue>
+        <KeyValue label={t("workers.desiredState")}>{detail.desired_state}</KeyValue>
+        <KeyValue label={t("workers.registered")}>
+          {formatDateTime(detail.registered_at)}
+        </KeyValue>
+        <KeyValue label={t("workers.capacity")}>
+          {formatNumber(detail.used_slots)} / {formatNumber(detail.capacity_slots)}
+        </KeyValue>
+        <KeyValue label={t("workers.activeLeases")}>
+          {formatNumber(detail.active_leases)}
+        </KeyValue>
+        <KeyValue label={t("workers.staleBuild")}>
+          <StateBadge
+            state={detail.stale_build ? "warning" : "normal"}
+            label={detail.stale_build ? t("common.yes") : t("common.no")}
+          />
+        </KeyValue>
+        <KeyValue label={t("workers.usedSlots")}>{formatNumber(detail.used_slots)}</KeyValue>
+      </dl>
+
+      <section
+        aria-label={t("workers.capacityControls")}
+        data-testid="worker-capacity-controls"
+        className="rounded-sm border border-subtle p-2"
+      >
+        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {t("workers.capacityControls")}
+        </h2>
+        <dl className="m-0">
+          <KeyValue label={t("workers.recommendedCapacity")}>
+            {formatNumber(detail.recommended_capacity_slots ?? detail.capacity_slots)}
+          </KeyValue>
+          <KeyValue label={t("workers.buildCapacity")}>
+            {formatNumber(detail.build_capacity_slots)}
+          </KeyValue>
+          <KeyValue label={t("workers.capacityOverride")}>
+            {detail.capacity_override !== undefined
+              ? formatNumber(detail.capacity_override)
+              : t("workers.overrideNone")}
+          </KeyValue>
+          <KeyValue label={t("workers.buildCapacityOverride")}>
+            {detail.build_capacity_override !== undefined
+              ? formatNumber(detail.build_capacity_override)
+              : t("workers.overrideNone")}
+          </KeyValue>
+        </dl>
+        <p className="mb-2 mt-1 text-[11px] text-muted">{t("workers.capacityControlsHint")}</p>
+        <div className="flex flex-col gap-2">
+          <label className="flex max-w-48 flex-col gap-1 text-[11px] text-muted">
+            {t("actions.reason.label")}
+            <Select
+              aria-label={`${t("workers.capacityControls")} ${t("actions.reason.label")}`}
+              value={capacityReason}
+              disabled={!canMutate || capacityBusy}
+              onChange={(event) => setCapacityReason(event.target.value as OpsActionReasonCode)}
+            >
+              {OPS_ACTION_REASON_CODES.map((code) => (
+                <option key={code} value={code}>
+                  {t(OPS_ACTION_REASON_LABEL_KEYS[code])}
+                </option>
+              ))}
+            </Select>
+          </label>
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="flex w-32 flex-col gap-1 text-[11px] text-muted">
+              {t("workers.capacityOverride")}
+              <Input
+                type="number"
+                min={1}
+                max={64}
+                step={1}
+                aria-label={t("workers.capacityOverride")}
+                placeholder={t("workers.overrideNone")}
+                value={capacityInput}
+                disabled={!canMutate || capacityBusy}
+                onChange={(event) => setCapacityInput(event.target.value)}
+              />
+            </label>
+            <Button
+              type="button"
+              size="xs"
+              data-testid="worker-capacity-set"
+              disabled={
+                !canMutate ||
+                capacityBusy ||
+                parseOverrideInput(capacityInput, 64) === null
+              }
+              title={!canMutate ? t("access.locked.scope") : undefined}
+              onClick={() => {
+                const parsed = parseOverrideInput(capacityInput, 64);
+                if (parsed !== null) void submitCapacity({ capacity_override: parsed });
+              }}
+            >
+              {t("workers.overrideSet")}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              data-testid="worker-capacity-clear"
+              disabled={!canMutate || capacityBusy}
+              title={!canMutate ? t("access.locked.scope") : undefined}
+              onClick={() => void submitCapacity({ capacity_override: null })}
+            >
+              {t("workers.overrideClear")}
+            </Button>
+          </div>
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="flex w-32 flex-col gap-1 text-[11px] text-muted">
+              {t("workers.buildCapacityOverride")}
+              <Input
+                type="number"
+                min={1}
+                max={12}
+                step={1}
+                aria-label={t("workers.buildCapacityOverride")}
+                placeholder={t("workers.overrideNone")}
+                value={buildCapacityInput}
+                disabled={!canMutate || capacityBusy}
+                onChange={(event) => setBuildCapacityInput(event.target.value)}
+              />
+            </label>
+            <Button
+              type="button"
+              size="xs"
+              data-testid="worker-build-capacity-set"
+              disabled={
+                !canMutate ||
+                capacityBusy ||
+                parseOverrideInput(buildCapacityInput, 12) === null
+              }
+              title={!canMutate ? t("access.locked.scope") : undefined}
+              onClick={() => {
+                const parsed = parseOverrideInput(buildCapacityInput, 12);
+                if (parsed !== null) {
+                  void submitCapacity({ build_capacity_override: parsed });
+                }
+              }}
+            >
+              {t("workers.overrideSet")}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              data-testid="worker-build-capacity-clear"
+              disabled={!canMutate || capacityBusy}
+              title={!canMutate ? t("access.locked.scope") : undefined}
+              onClick={() => void submitCapacity({ build_capacity_override: null })}
+            >
+              {t("workers.overrideClear")}
+            </Button>
+          </div>
+          {capacityError ? (
+            <div role="alert" className="text-xs text-danger">
+              {localizedError(i18n, capacityError)}
+            </div>
+          ) : null}
+          {capacityNotice ? (
+            <div role="status" className="text-xs text-success">
+              {capacityNotice}
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      {disk && (
+        <section aria-label={t("workers.disk")} data-testid="worker-disk" className="rounded-sm border border-subtle p-2">
+          <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+            {t("workers.disk")}
+          </h2>
+          <dl className="m-0">
+            <KeyValue label={t("workers.status")}>
+              <StateBadge state={disk.pressure === "normal" ? "normal" : "warning"} label={t(`workers.disk.${disk.pressure}`)} />
+            </KeyValue>
+            <KeyValue label={t("workers.disk.local")}>
+              {disk.local_free_bytes === undefined ? t("common.unknown") : formatBytes(disk.local_free_bytes)}
+            </KeyValue>
+            {disk.host_required && (
+              <KeyValue label={t("workers.disk.host")}>
+                {disk.host_free_bytes === undefined ? t("common.unknown") : formatBytes(disk.host_free_bytes)}
+              </KeyValue>
+            )}
+            <KeyValue label={t("workers.disk.removed")}>
+              {disk.cleanup_enabled ? formatBytes(disk.removed_bytes) : t("workers.disk.cleanupOff")}
+            </KeyValue>
+            <KeyValue label={t("workers.disk.cache")}>
+              {disk.cache_gib ? `${formatNumber(disk.cache_gib)} GiB` : t("workers.disk.disabled")}
+            </KeyValue>
+          </dl>
+        </section>
+      )}
+
+      <section
+        aria-label={t("workers.opencodeLive")}
+        data-testid="worker-opencode-live"
+        className="rounded-sm border border-subtle p-2"
+      >
+        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {t("workers.opencodeLive")}
+        </h2>
+        {detail.capabilities?.opencode_live ? (
+          <dl className="m-0">
+            <KeyValue label={t("workers.status")}>
+              <StateBadge
+                state={detail.capabilities.opencode_live.online ? "normal" : "warning"}
+                label={
+                  detail.capabilities.opencode_live.online
+                    ? t("workers.online")
+                    : t("workers.offline")
+                }
+              />
+            </KeyValue>
+            <KeyValue label={t("workers.liveVersion")} mono>
+              {detail.capabilities.opencode_live.version ?? t("common.unknown")}
+            </KeyValue>
+            <KeyValue label={t("workers.liveMessage")}>
+              {detail.capabilities.opencode_live.message}
+            </KeyValue>
+            <KeyValue label={t("workers.liveProbedAt")}>
+              {formatDateTime(detail.capabilities.opencode_live.probed_at)}
+            </KeyValue>
+            <KeyValue label={t("workers.liveSessions")}>
+              {(detail.capabilities.opencode_live.sessions ?? []).length > 0 ? (
+                <ul className="m-0 grid gap-1 p-0">
+                  {(detail.capabilities.opencode_live.sessions ?? []).map((session) => (
+                    <li key={session.session_id} data-live-session={session.session_id}>
+                      <span className="font-mono">{session.session_id}</span>
+                      {session.status ? ` · ${session.status}` : ""}
+                      {session.title ? ` · ${session.title}` : ""}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                t("workers.liveNoSessions")
+              )}
+            </KeyValue>
+          </dl>
+        ) : (
+          <p className="m-0 text-[11px] text-muted">{t("workers.liveNotProbed")}</p>
+        )}
+      </section>
+
+      <section
+        aria-label={t("workers.hardware")}
+        data-testid="worker-hardware"
+        className="rounded-sm border border-subtle p-2"
+      >
+        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {t("workers.hardware")}
+        </h2>
+        {detail.capabilities?.hardware ? (
+          <dl className="m-0">
+            <KeyValue label={t("workers.logicalCores")}>
+              {detail.capabilities.hardware.logical_cores !== undefined
+                ? formatNumber(detail.capabilities.hardware.logical_cores)
+                : t("workers.hardwareUnknown")}
+            </KeyValue>
+            <KeyValue label={t("workers.physicalCores")}>
+              {detail.capabilities.hardware.physical_cores !== undefined
+                ? formatNumber(detail.capabilities.hardware.physical_cores)
+                : t("workers.hardwareUnknown")}
+            </KeyValue>
+            <KeyValue label={t("workers.totalRam")}>
+              {detail.capabilities.hardware.total_ram_bytes
+                ? formatBytes(detail.capabilities.hardware.total_ram_bytes)
+                : t("workers.hardwareUnknown")}
+            </KeyValue>
+          </dl>
+        ) : (
+          <p className="m-0 text-[11px] text-muted">{t("workers.hardwareUnknown")}</p>
+        )}
+      </section>
+
+      <section aria-label={t("workers.capabilities")} className="rounded-sm border border-subtle p-2">
+        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {t("workers.capabilities")}
+        </h2>
+        <dl className="m-0">
+          <KeyValue label={t("workers.commandKinds")}>
+            <span className="flex flex-wrap gap-1">
+              {(detail.capabilities?.command_kinds ?? []).length > 0
+                ? (detail.capabilities?.command_kinds ?? []).map((kind) => (
+                    <Badge key={kind} variant="neutral">
+                      {kind}
+                    </Badge>
+                  ))
+                : t("common.none")}
+            </span>
+          </KeyValue>
+          <KeyValue label={t("workers.sandboxes")}>
+            <span className="flex flex-wrap gap-1">
+              {(detail.capabilities?.sandboxes ?? []).length > 0
+                ? (detail.capabilities?.sandboxes ?? []).map((sandbox) => (
+                    <Badge key={sandbox} variant="neutral">
+                      {sandbox}
+                    </Badge>
+                  ))
+                : t("common.none")}
+            </span>
+          </KeyValue>
+          <KeyValue label={t("workers.opencode")} mono>
+            {detail.capabilities?.opencode?.version ?? detail.opencode_version ?? t("common.unknown")}
+          </KeyValue>
+          <KeyValue label={t("workers.renderers")}>
+            {(detail.capabilities?.renderers ?? []).length > 0
+              ? (detail.capabilities?.renderers ?? [])
+                  .map((renderer) => `${renderer.name ?? "renderer"} ${renderer.adapter_version ?? ""}`.trim())
+                  .join(", ")
+              : t("common.none")}
+          </KeyValue>
+          <KeyValue label={t("workers.capacityLabels")}>
+            {(detail.capacity_labels ?? []).length > 0
+              ? (detail.capacity_labels ?? []).join(", ")
+              : t("common.none")}
+          </KeyValue>
+          <KeyValue label={t("workers.toolchains")}>
+            {(detail.toolchains ?? []).length > 0 ? (
+              <ul className="m-0 list-none space-y-0.5 p-0 font-mono text-[11px]">
+                {(detail.toolchains ?? []).map((toolchain) => (
+                  <li key={`${toolchain.name}-${toolchain.version}`}>
+                    {toolchain.name} {toolchain.version}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              t("common.none")
+            )}
+          </KeyValue>
+        </dl>
+      </section>
+
+      <section aria-label={t("workers.projectAllowlist")} className="rounded-sm border border-subtle p-2">
+        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {t("workers.projectAllowlist")}
+        </h2>
+        {detail.project_allowlist.length === 0 ? (
+          <p className="m-0 text-xs text-muted">{t("access.tokens.noProjects")}</p>
+        ) : (
+          <ul className="m-0 list-none space-y-1 p-0 text-xs">
+            {detail.project_allowlist.map((project) => (
+              <li key={project.project_id} className="flex items-center justify-between gap-2">
+                <span className="min-w-0 truncate">{project.name}</span>
+                <StateBadge
+                  state={project.status === "active" ? "active" : "paused"}
+                  label={statusLabel(t, project.status)}
+                />
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section aria-label={t("workers.buildStatus")} className="rounded-sm border border-subtle p-2">
+        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {t("workers.buildStatus")}
+        </h2>
+        {detail.build_status ? (
+          <dl className="m-0">
+            <KeyValue label={t("workers.buildStatus")}>
+              <StateBadge
+                state={detail.build_status.degraded ? "warning" : "normal"}
+                label={detail.build_status.build_status}
+              />
+            </KeyValue>
+            <KeyValue label={t("workers.staleRenderer")}>
+              {detail.build_status.stale_renderer ? t("common.yes") : t("common.no")}
+            </KeyValue>
+            <KeyValue label={t("workers.designRenderAllowed")}>
+              {detail.build_status.design_render_allowed ? t("common.yes") : t("common.no")}
+            </KeyValue>
+            <KeyValue label={t("alerts.evaluatedAt")}>
+              {formatDateTime(detail.build_status.evaluated_at)}
+            </KeyValue>
+            <KeyValue label={t("workers.reasons")}>
+              {(detail.build_status.reasons ?? []).length > 0
+                ? JSON.stringify(detail.build_status.reasons)
+                : t("common.none")}
+            </KeyValue>
+          </dl>
+        ) : (
+          <p className="m-0 text-xs text-muted">{t("workers.buildStatusUnavailable")}</p>
+        )}
+      </section>
+
+      <section
+        aria-label={t("workers.updates.latestStatus")}
+        data-testid="worker-latest-update"
+        className="rounded-sm border border-subtle p-2"
+      >
+        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {t("workers.updates.latestStatus")}
+        </h2>
+        {latestJob ? (
+          <dl className="m-0">
+            <KeyValue label={t("workers.updates.jobId")} mono>
+              {latestJob.job_id}
+            </KeyValue>
+            <KeyValue label={t("workers.updates.status")}>
+              <StateBadge state={latestJob.status} label={statusLabel(t, latestJob.status)} />
+            </KeyValue>
+            <KeyValue label={t("workers.updates.targetVersion")} mono>
+              {latestJob.target_version}
+            </KeyValue>
+            <KeyValue label={t("workers.updates.updated")}>
+              {formatDateTime(latestJob.updated_at)}
+            </KeyValue>
+          </dl>
+        ) : (
+          <p className="m-0 text-xs text-muted">{t("workers.updates.latestNone")}</p>
+        )}
+      </section>
+    </div>
+  );
+}

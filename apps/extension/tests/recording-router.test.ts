@@ -1,0 +1,886 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { newUuidV7 } from "@atrium/annotations";
+import { createRouter } from "../src/lib/router.ts";
+import { MSG } from "../src/lib/messages.ts";
+import { saveConfig } from "../src/lib/config.ts";
+import {
+  MemoryRecordingMediaStore,
+  loadRecordingStore,
+  persistRecordingStore,
+  upsertRecordingItem,
+  emptyRecordingStore,
+  type TraceDraft,
+} from "../src/lib/recording-drafts.ts";
+import {
+  loadQueueStore,
+  loadReceiptStore,
+  parseOfflineBundle,
+} from "../src/lib/offline.ts";
+import { createMemoryStorage } from "../src/lib/storage.ts";
+import { RecordingManager } from "../src/background/recording.ts";
+import { BASE_DATE, BASE_TIME, IDS, OTHER_PAT, VALID_PAT, call, expectOk, validAuthMe, validViewport } from "./helpers.ts";
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+function b64(text: string): string {
+  return Buffer.from(text, "utf8").toString("base64");
+}
+
+const TRACE_TOKEN = `atr_pat_${"T".repeat(43)}`;
+const JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln";
+
+interface FetchCall {
+  url: string;
+  init: RequestInit;
+  form?: FormData;
+}
+
+function createHarness() {
+  const storage = createMemoryStorage();
+  const sessionStorage = createMemoryStorage();
+  const mediaStore = new MemoryRecordingMediaStore();
+  const calls = {
+    fetch: [] as FetchCall[],
+    offscreenSends: [] as unknown[],
+    debuggerAttach: [] as Array<{ tabId: number }>,
+    debuggerDetach: [] as Array<{ tabId: number }>,
+    permissionsRequest: [] as Array<{ permissions?: string[] }>,
+  };
+  let nowMs = BASE_DATE.getTime();
+  let idCounter = 0;
+  let detachListeners: Array<(source: { tabId?: number }, reason: string) => void> = [];
+  let eventListeners: Array<(source: { tabId?: number }, method: string, params?: unknown) => void> = [];
+  let tab = { id: 7, windowId: 3, url: "https://example.test/checkout", title: "Checkout" };
+  let fetchMode: "normal" | "offline" | "error" = "normal";
+  let errorToReturn: { status: number; body: unknown; headers?: Record<string, string> } | null = null;
+  let initResponse: Record<string, unknown> = {
+    max_metadata_bytes: 2 * 1024 * 1024,
+    max_image_bytes: 25 * 1024 * 1024,
+    max_video_bytes: 500 * 1024 * 1024,
+    max_trace_bytes: 5 * 1024 * 1024,
+    max_media_bytes_for_kind: 500 * 1024 * 1024,
+    max_dimension: 16_384,
+    max_pixels: 64_000_000,
+    max_duration_ms: 3_600_000,
+    max_fps: 240,
+    max_frame_count: 3_600_000,
+    max_annotations: 500,
+    max_text_chars: 4000,
+    max_trace_entries: 10_000,
+    allowed_media_mimes: ["video/webm", "video/mp4"],
+    allowed_trace_mimes: ["application/json"],
+  };
+  const successResponse = (_url: string, _init: RequestInit, _form?: FormData): Response =>
+    jsonResponse(
+      {
+        capture: { id: IDS.capture, kind: "video" },
+        round: { id: IDS.round, round_number: 1 },
+        uploaded_parts: [],
+      },
+      201,
+    );
+  let lastForm: FormData | undefined;
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const requestInit = init ?? {};
+    let form: FormData | undefined;
+    if (typeof requestInit.body === "object" && requestInit.body instanceof FormData) {
+      form = requestInit.body;
+      lastForm = form;
+    }
+    calls.fetch.push({ url, init: requestInit, ...(form ? { form } : {}) });
+    if (url.endsWith("/health/live")) return jsonResponse({ status: "ok", server_time: BASE_TIME });
+    if (url.endsWith("/api/v1/auth/me")) return jsonResponse(validAuthMe());
+    if (url.endsWith("/api/v1/projects?limit=50")) {
+      return jsonResponse({ items: [{ id: IDS.project, name: "Atrium", role: "member" }] });
+    }
+    if (url.endsWith("/captures/uploads")) {
+      if (fetchMode === "offline") throw new TypeError("offline");
+      if (errorToReturn) return jsonResponse(errorToReturn.body, errorToReturn.status, errorToReturn.headers);
+      return jsonResponse(initResponse);
+    }
+    if (url.endsWith(`/api/v1/projects/${IDS.project}/captures`)) {
+      if (fetchMode === "offline") throw new TypeError("offline");
+      if (errorToReturn) return jsonResponse(errorToReturn.body, errorToReturn.status, errorToReturn.headers);
+      return successResponse(url, requestInit, form);
+    }
+    return jsonResponse({ error: { code: "not_found", message: "no route" } }, 404);
+  }) as typeof fetch;
+
+  const manager = new RecordingManager({
+    storage,
+    sessionStorage,
+    mediaStore,
+    now: () => nowMs,
+    newId: () => {
+      idCounter += 1;
+      return newUuidV7(BASE_DATE.getTime() + idCounter * 1000);
+    },
+    permissions: {
+      contains: async () => true,
+      request: async (query) => {
+        calls.permissionsRequest.push(query);
+        return true;
+      },
+      remove: async () => true,
+    },
+    offscreen: {
+      ensureDocument: async () => {},
+      closeDocument: async () => {},
+      hasDocument: async () => true,
+      send: async (message) => {
+        calls.offscreenSends.push(message);
+        return { ok: true };
+      },
+    },
+    tabCapture: { getMediaStreamId: async () => "stream-id" },
+    debugger: {
+      attach: async (target) => {
+        calls.debuggerAttach.push(target);
+      },
+      detach: async (target) => {
+        calls.debuggerDetach.push(target);
+      },
+      sendCommand: async () => ({}),
+      onEvent: (listener) => {
+        eventListeners = [listener];
+      },
+      onDetach: (listener) => {
+        detachListeners = [listener];
+      },
+    },
+    injectActionTrace: async () => {},
+    stopActionTrace: async () => {},
+  });
+  const router = createRouter({
+    storage,
+    sessionStorage,
+    now: () => new Date(nowMs),
+    newId: () => newUuidV7(1_700_000_000_000 + calls.fetch.length + 7),
+    fetchImpl,
+    getActiveTab: async () => ({ ...tab }),
+    captureVisibleTab: async () => "data:image/png;base64,AA==",
+    readViewport: async () => validViewport(),
+    injectOverlayHost: async () => {},
+    sendToTab: async () => {},
+    recording: manager,
+  });
+  return {
+    router,
+    manager,
+    storage,
+    sessionStorage,
+    mediaStore,
+    calls,
+    setNow(value: number) {
+      nowMs = value;
+    },
+    setTab(value: Partial<typeof tab>) {
+      tab = { ...tab, ...value };
+    },
+    setFetchMode(mode: "normal" | "offline" | "error") {
+      fetchMode = mode;
+    },
+    setError(error: { status: number; body: unknown; headers?: Record<string, string> } | null) {
+      errorToReturn = error;
+    },
+    setInitResponse(value: Record<string, unknown>) {
+      initResponse = { ...initResponse, ...value };
+    },
+    get lastForm() {
+      return lastForm;
+    },
+    emitDebuggerEvent(method: string, params?: unknown) {
+      for (const listener of eventListeners) listener({ tabId: tab.id }, method, params);
+    },
+    emitDebuggerDetach(reason: string) {
+      for (const listener of detachListeners) listener({ tabId: tab.id }, reason);
+    },
+    async connect() {
+      await saveConfig(
+        {
+          server_url: "https://atrium.test",
+          token: VALID_PAT,
+          connected: true,
+          connected_at: BASE_TIME,
+          project_id: IDS.project,
+          projects: [{ id: IDS.project, name: "Atrium", role: "member" }],
+        },
+        storage,
+      );
+    },
+  };
+}
+
+type Harness = ReturnType<typeof createHarness>;
+
+async function startVideo(h: Harness, options: { attachTrace?: boolean } = {}): Promise<string> {
+  const started = expectOk(
+    await call<{ status: { recording_id: string } }>(h.router, {
+      type: MSG.recordingStart,
+      userInitiated: true,
+      attachTrace: options.attachTrace === true,
+    }),
+  );
+  const recordingId = started.status.recording_id;
+  assert.ok(recordingId);
+  h.setNow(BASE_DATE.getTime() + 500);
+  expectOk(
+    await call(h.router, {
+      type: MSG.recordingChunk,
+      recordingId,
+      seq: 1,
+      mime: "video/webm",
+      data_base64: b64("0123456789"),
+    }),
+  );
+  return recordingId;
+}
+
+async function completeVideo(h: Harness, recordingId: string, overrides: Record<string, unknown> = {}) {
+  expectOk(
+    await call(h.router, {
+      type: MSG.recordingStop,
+      kind: "video",
+    }),
+  );
+  return expectOk(
+    await call<{ status: { state: string; draft_id: string } }>(h.router, {
+      type: MSG.recordingCompleteEvent,
+      recordingId,
+      mime: "video/webm",
+      width: 1280,
+      height: 720,
+      duration_ms: 2_000,
+      fps: 30,
+      frame_count: 60,
+      stop_reason: "user",
+      truncated: false,
+      warnings: [],
+      ...overrides,
+    }),
+  );
+}
+
+test("router recording control requires explicit click/consent and manages persisted video drafts", async () => {
+  const h = createHarness();
+  await h.connect();
+  const denied = await call(h.router, {
+    type: MSG.recordingStart,
+    userInitiated: false,
+  });
+  assert.equal(denied.ok, false);
+  if (!denied.ok) {
+    assert.equal(denied.error.code, "consent_required");
+    assert.equal(denied.error.status, 422);
+  }
+  const recordingId = await startVideo(h);
+  const status = expectOk(
+    await call<{ status: { state: string; kind: string; debugger_active: boolean } }>(h.router, {
+      type: MSG.recordingStatusGet,
+    }),
+  );
+  assert.equal(status.status.state, "recording");
+  assert.equal(status.status.kind, "video");
+  assert.equal(status.status.debugger_active, false);
+  const listBefore = expectOk(
+    await call<{ store: { recordings: unknown[]; traces: unknown[] } }>(h.router, { type: MSG.recordingList }),
+  );
+  assert.equal(listBefore.store.recordings.length, 0);
+
+  const ready = await completeVideo(h, recordingId);
+  assert.equal(ready.status.state, "ready");
+  assert.equal(ready.status.draft_id, recordingId);
+  const store = expectOk(
+    await call<{ store: { recordings: Array<{ draft_id: string; kind: string; trace?: unknown }> } }>(h.router, {
+      type: MSG.recordingList,
+    }),
+  );
+  assert.equal(store.store.recordings.length, 1);
+  assert.equal(store.store.recordings[0]!.draft_id, recordingId);
+  assert.equal(store.store.recordings[0]!.kind, "video");
+
+  // Add a valid timecoded annotation through the router; invalid times are rejected typed.
+  const badAnnotation = {
+    id: IDS.user,
+    type: "rectangle",
+    x: 0.1,
+    y: 0.1,
+    width: 0.2,
+    height: 0.2,
+    style: { color: "#f43f5e", stroke_width: 0.003, opacity: 1 },
+  };
+  const invalid = await call(h.router, {
+    type: MSG.recordingSetAnnotations,
+    recordingId,
+    annotations: [badAnnotation],
+  });
+  assert.equal(invalid.ok, false);
+  if (!invalid.ok) {
+    assert.equal(invalid.error.code, "validation_failed");
+    assert.equal(invalid.error.status, 422);
+  }
+
+  const marker = {
+    id: newUuidV7(1_700_000_000_001),
+    type: "pin",
+    x: 0.5,
+    y: 0.5,
+    number: 1,
+    style: { color: "#f43f5e", stroke_width: 0.003, opacity: 1 },
+    time: { at_ms: 1_000 },
+    note: `marker note ${VALID_PAT}`,
+  };
+  const annotated = expectOk(
+    await call<{ draft: { annotations: Array<{ id: string; time: unknown }> } }>(h.router, {
+      type: MSG.recordingSetAnnotations,
+      recordingId,
+      annotations: [marker],
+    }),
+  );
+  assert.equal(annotated.draft.annotations.length, 1);
+  assert.deepEqual(annotated.draft.annotations[0]!.time, { at_ms: 1_000 });
+  const withNote = expectOk(
+    await call<{ draft: { summary: string; annotations: Array<{ note?: string }> } }>(h.router, {
+      type: MSG.recordingUpdateNote,
+      recordingId,
+      annotationId: marker.id,
+      note: `saved note ${VALID_PAT}`,
+    }),
+  );
+  assert.equal(withNote.draft.annotations[0]!.note?.includes(VALID_PAT), false);
+  const withSummary = expectOk(
+    await call<{ draft: { summary: string } }>(h.router, {
+      type: MSG.recordingSetSummary,
+      recordingId,
+      summary: `summary ${OTHER_PAT}`,
+    }),
+  );
+  assert.equal(withSummary.draft.summary.includes(OTHER_PAT), false);
+  const destination = expectOk(
+    await call<{ draft: { task_id: string | null; project_id: string | null } }>(h.router, {
+      type: MSG.recordingSetDestination,
+      recordingId,
+      projectId: IDS.project,
+      taskId: IDS.task,
+    }),
+  );
+  assert.equal(destination.draft.task_id, IDS.task);
+  assert.equal(destination.draft.project_id, IDS.project);
+  const fetched = expectOk(
+    await call<{ draft: { draft_id: string } }>(h.router, {
+      type: MSG.recordingGet,
+      recordingId,
+    }),
+  );
+  assert.equal(fetched.draft.draft_id, recordingId);
+  const selected = expectOk(
+    await call<{ store: { active_id: string } }>(h.router, {
+      type: MSG.recordingSetActive,
+      recordingId,
+    }),
+  );
+  assert.equal(selected.store.active_id, recordingId);
+
+  const deleted = expectOk(
+    await call<{ store: { recordings: unknown[] } }>(h.router, {
+      type: MSG.recordingDelete,
+      recordingId,
+    }),
+  );
+  assert.equal(deleted.store.recordings.length, 0);
+  assert.equal(await h.mediaStore.get(recordingId), null);
+});
+
+test("video upload sends P5-02 multipart metadata+media+optional trace and records receipt", async () => {
+  const h = createHarness();
+  await h.connect();
+  const recordingId = await startVideo(h, { attachTrace: true });
+  h.emitDebuggerEvent("Network.requestWillBeSent", {
+    requestId: "req1",
+    request: {
+      method: "GET",
+      url: `https://example.test/api?token=${TRACE_TOKEN}&page=1`,
+      headers: { Authorization: `Bearer ${VALID_PAT}`, Cookie: "session=cookie-secret" },
+    },
+  });
+  h.emitDebuggerEvent("Network.responseReceived", {
+    requestId: "req1",
+    response: { status: 200, headers: { "Set-Cookie": "session=cookie-secret" } },
+  });
+  h.manager.handleActionMessage({ type: MSG.traceAction, kind: "click", target: `button#pay ${TRACE_TOKEN}` }, 7);
+  await completeVideo(h, recordingId);
+  expectOk(
+    await call(h.router, {
+      type: MSG.recordingSetAnnotations,
+      recordingId,
+      annotations: [
+        {
+          id: newUuidV7(1_700_000_000_100),
+          type: "pin",
+          x: 0.5,
+          y: 0.5,
+          number: 1,
+          style: { color: "#f43f5e", stroke_width: 0.003, opacity: 1 },
+          time: { at_ms: 1_500 },
+          note: `note ${VALID_PAT}`,
+        },
+      ],
+    }),
+  );
+  const result = expectOk(
+    await call<{ result: { capture_id: string; round_id: string }; receipt: { capture_id: string; draft_id: string } }>(h.router, {
+      type: MSG.apiSubmitRecording,
+      recordingId,
+      projectId: IDS.project,
+      taskId: IDS.task,
+    }),
+  );
+  assert.equal(result.result.capture_id, IDS.capture);
+  assert.equal(result.result.round_id, IDS.round);
+  assert.equal(result.receipt.draft_id, recordingId);
+  assert.equal(result.receipt.capture_id, IDS.capture);
+  const initCall = h.calls.fetch.find((entry) => entry.url.endsWith("/captures/uploads"));
+  assert.ok(initCall);
+  const initBody = JSON.parse(String(initCall!.init.body)) as Record<string, unknown>;
+  assert.equal(initBody.kind, "video");
+  assert.equal(initBody.source, "extension");
+  assert.equal(initBody.declared_size_bytes, 10);
+  const submitCall = h.calls.fetch.find((entry) => entry.url.endsWith(`/projects/${IDS.project}/captures`));
+  assert.ok(submitCall);
+  assert.equal(submitCall!.init.method, "POST");
+  const form = submitCall!.form!;
+  assert.deepEqual([...form.keys()], ["metadata", "media", "trace"]);
+  const metadata = JSON.parse(String(form.get("metadata"))) as Record<string, unknown>;
+  assert.equal(metadata.schema_version, 1);
+  assert.equal(metadata.kind, "video");
+  assert.equal(metadata.source, "extension");
+  assert.equal(metadata.source_client, "extension");
+  assert.equal(metadata.task_id, IDS.task);
+  assert.deepEqual(metadata.media, {
+    width: 1280,
+    height: 720,
+    duration_ms: 2_000,
+    fps: 30,
+    frame_count: 60,
+  });
+  const metadataJson = JSON.stringify(metadata);
+  for (const secret of [VALID_PAT, TRACE_TOKEN, "cookie-secret"]) {
+    assert.equal(metadataJson.includes(secret), false, `metadata leaked ${secret}`);
+  }
+  const annotations = metadata.annotations as Array<{ note?: string; time?: unknown }>;
+  assert.equal(annotations.length, 1);
+  assert.equal(annotations[0]!.note?.includes(VALID_PAT), false);
+  assert.deepEqual(annotations[0]!.time, { at_ms: 1_500 });
+  const media = form.get("media") as File;
+  assert.equal(media.name, "capture.webm");
+  assert.equal(media.size, 10);
+  const trace = form.get("trace") as File;
+  assert.equal(trace.name, "trace.json");
+  const traceJson = await trace.text();
+  for (const secret of [VALID_PAT, TRACE_TOKEN, "cookie-secret"]) {
+    assert.equal(traceJson.includes(secret), false, `trace part leaked ${secret}`);
+  }
+  assert.equal(traceJson.includes("page=1"), true);
+  const headers = submitCall!.init.headers as Record<string, string>;
+  assert.equal(headers.Authorization, `Bearer ${VALID_PAT}`);
+  assert.ok(headers["Idempotency-Key"]);
+  assert.equal((await loadRecordingStore(h.storage)).recordings.length, 0);
+  assert.equal(await h.mediaStore.get(recordingId), null);
+  assert.equal((await loadQueueStore(h.storage)).items.length, 0);
+  const receipts = expectOk(await call<{ store: { receipts: Array<{ capture_id: string }> } }>(h.router, { type: MSG.receiptList }));
+  assert.equal(receipts.store.receipts[0]!.capture_id, IDS.capture);
+});
+
+test("trace-only capture uploads metadata+trace part with scrubbed JSON and typed draft", async () => {
+  const h = createHarness();
+  await h.connect();
+  h.setTab({ url: `https://example.test/checkout?token=${VALID_PAT}` });
+  const denied = await call(h.router, { type: MSG.traceStart, userInitiated: false });
+  assert.equal(denied.ok, false);
+  if (!denied.ok) assert.equal(denied.error.code, "consent_required");
+  const started = expectOk(
+    await call<{ status: { kind: string; recording_id: string } }>(h.router, {
+      type: MSG.traceStart,
+      userInitiated: true,
+    }),
+  );
+  assert.equal(started.status.kind, "trace");
+  assert.deepEqual(h.calls.debuggerAttach, [{ tabId: 7 }]);
+  h.emitDebuggerEvent("Network.requestWillBeSent", {
+    requestId: "r1",
+    request: {
+      method: "POST",
+      url: `https://example.test/pay?access_token=${TRACE_TOKEN}&x=1#frag`,
+      headers: { Cookie: "session=cookie-secret" },
+      postData: "password=hunter2",
+    },
+  });
+  h.emitDebuggerEvent("Runtime.consoleAPICalled", {
+    type: "error",
+    args: [{ value: `failed ${OTHER_PAT} ${JWT}` }],
+  });
+  await call(h.router, {
+    type: MSG.traceAction,
+    tabId: 7,
+    kind: "key",
+    target: "input#card",
+  });
+  await call(h.router, {
+    type: MSG.traceAction,
+    tabId: 7,
+    kind: "click",
+    target: `button#pay ${TRACE_TOKEN}`,
+  });
+  const stopped = expectOk(
+    await call<{ status: { state: string; draft_id: string } }>(h.router, { type: MSG.traceStop }),
+  );
+  assert.equal(stopped.status.state, "ready");
+  const recordingId = stopped.status.draft_id;
+  const store = await loadRecordingStore(h.storage);
+  assert.equal(store.traces.length, 1);
+  assert.deepEqual(h.calls.debuggerDetach, [{ tabId: 7 }]);
+  const timeout = expectOk(
+    await call<{ result: { capture_id: string }; receipt: { capture_id: string } }>(h.router, {
+      type: MSG.apiSubmitRecording,
+      recordingId,
+      projectId: IDS.project,
+    }),
+  );
+  assert.equal(timeout.result.capture_id, IDS.capture);
+  const submitCall = h.calls.fetch.find((entry) => entry.url.endsWith(`/projects/${IDS.project}/captures`));
+  assert.ok(submitCall);
+  const form = submitCall!.form!;
+  assert.deepEqual([...form.keys()], ["metadata", "trace"]);
+  const metadata = JSON.parse(String(form.get("metadata"))) as Record<string, unknown>;
+  assert.equal(metadata.kind, "trace");
+  assert.equal(metadata.source, "extension");
+  assert.deepEqual(metadata.media, { width: 1440, height: 900 });
+  assert.equal("duration_ms" in (metadata.media as Record<string, unknown>), false);
+  const traceFile = form.get("trace") as File;
+  assert.equal(traceFile.name, "trace.json");
+  const traceText = await traceFile.text();
+  for (const secret of [VALID_PAT, OTHER_PAT, TRACE_TOKEN, JWT, "cookie-secret", "hunter2", "input#card"]) {
+    assert.equal(traceText.includes(secret), false, `uploaded trace leaked ${secret}`);
+  }
+  const traceDoc = JSON.parse(traceText) as {
+    version: number;
+    console: Array<{ level: string; message: string }>;
+    network: Array<{ method: string; url: string; status?: number }>;
+    actions: Array<{ kind: string; target?: string }>;
+  };
+  assert.equal(traceDoc.version, 1);
+  assert.equal(traceDoc.network[0]!.method, "POST");
+  assert.equal(traceDoc.network[0]!.url.includes("token"), false);
+  assert.equal(traceDoc.actions.some((action) => action.kind === "key" && action.target !== undefined), false);
+  assert.equal((await loadRecordingStore(h.storage)).traces.length, 0);
+  assert.equal((await loadQueueStore(h.storage)).items.length, 0);
+});
+
+test("offline video/trace queue retries with stable idempotency key and offline export includes redacted files", async () => {
+  const h = createHarness();
+  await h.connect();
+  const recordingId = await startVideo(h);
+  await completeVideo(h, recordingId);
+  h.setFetchMode("offline");
+  const failed = await call(h.router, {
+    type: MSG.apiSubmitRecording,
+    recordingId,
+    projectId: IDS.project,
+  });
+  assert.equal(failed.ok, false);
+  if (!failed.ok) {
+    assert.equal(failed.error.code, "network_error");
+    assert.equal(failed.error.status, 0);
+  }
+  let queue = await loadQueueStore(h.storage);
+  assert.equal(queue.items.length, 1);
+  assert.equal(queue.items[0]!.status, "retry_wait");
+  const idempotencyKey = queue.items[0]!.idempotency_key;
+  assert.ok(idempotencyKey);
+  const afterFail = await loadRecordingStore(h.storage);
+  assert.equal(afterFail.recordings.length, 1);
+  assert.equal(afterFail.recordings[0]!.upload_state, "local");
+  assert.equal((await h.mediaStore.get(recordingId))?.size, 10);
+
+  const exported = expectOk(
+    await call<{ filename: string; json: string; count: number }>(h.router, { type: MSG.draftExportBundle }),
+  );
+  assert.equal(exported.count, 1);
+  const bundle = parseOfflineBundle(exported.json);
+  assert.ok(bundle.files["recordings.json"]);
+  assert.equal(exported.json.includes(VALID_PAT), false);
+  assert.equal(exported.json.includes('"server_url"'), false);
+  assert.equal(exported.json.includes('"token"'), false);
+
+  h.setFetchMode("normal");
+  const processed = expectOk(
+    await call<{ sent: string[]; remaining: number; failed: number }>(h.router, {
+      type: MSG.apiProcessQueue,
+      retryAll: true,
+    }),
+  );
+  assert.deepEqual(processed.sent, [recordingId]);
+  assert.equal(processed.remaining, 0);
+  assert.equal(processed.failed, 0);
+  const submitCall = h.calls.fetch.find((entry) => entry.url.endsWith(`/projects/${IDS.project}/captures`));
+  assert.ok(submitCall);
+  const headers = submitCall!.init.headers as Record<string, string>;
+  assert.equal(headers["Idempotency-Key"], idempotencyKey);
+  queue = await loadQueueStore(h.storage);
+  assert.equal(queue.items.length, 0);
+  assert.equal((await loadRecordingStore(h.storage)).recordings.length, 0);
+  assert.equal((await loadReceiptStore(h.storage)).receipts.length, 1);
+
+  // Offline trace draft export and import into a fresh harness.
+  const trace: TraceDraft = {
+    schema_version: 1,
+    draft_id: newUuidV7(1_700_000_050_000),
+    created_at: BASE_TIME,
+    updated_at: BASE_TIME,
+    kind: "trace",
+    source: "extension",
+    project_id: null,
+    task_id: null,
+    url: "https://example.test/checkout",
+    page_title: `Trace ${VALID_PAT}`,
+    viewport: validViewport(),
+    media: { width: 1440, height: 900 },
+    annotations: [],
+    summary: `trace summary ${OTHER_PAT}`,
+    upload_state: "local",
+    trace: {
+      version: 1,
+      console: [{ level: "error", timestamp_ms: 1, message: `error ${VALID_PAT}` }],
+      network: [{ method: "GET", url: "https://example.test/a?page=1", status: 200 }],
+      actions: [{ kind: "key", timestamp_ms: 2 }],
+    },
+  };
+  await persistRecordingStore(upsertRecordingItem(emptyRecordingStore(), trace), h.storage);
+  const exportedTrace = expectOk(
+    await call<{ json: string; count: number }>(h.router, { type: MSG.draftExportBundle }),
+  );
+  assert.equal(exportedTrace.count, 1);
+  assert.ok(parseOfflineBundle(exportedTrace.json).files["traces.json"]);
+  assert.equal(exportedTrace.json.includes(VALID_PAT), false);
+  assert.equal(exportedTrace.json.includes(OTHER_PAT), false);
+  const fresh = createHarness();
+  const imported = expectOk(
+    await call<{ imported_count: number; imported_recordings_count: number }>(fresh.router, {
+      type: MSG.draftImportBundle,
+      json: exportedTrace.json,
+    }),
+  );
+  assert.equal(imported.imported_count, 0);
+  assert.equal(imported.imported_recordings_count, 1);
+  const importedStore = await loadRecordingStore(fresh.storage);
+  assert.equal(importedStore.traces.length, 1);
+  assert.equal(JSON.stringify(importedStore).includes(VALID_PAT), false);
+  // Clear all also clears recording/trace drafts.
+  const cleared = expectOk(await call<{ store: { drafts: unknown[] } }>(fresh.router, { type: MSG.draftClearAll }));
+  assert.equal(cleared.store.drafts.length, 0);
+  const clearedRecordings = await loadRecordingStore(fresh.storage);
+  assert.equal(clearedRecordings.traces.length, 0);
+});
+
+test("upload errors 401/403/413/429 and server caps are typed, redacted and queued correctly", async () => {
+  const h = createHarness();
+  await h.connect();
+  const recordingId = await startVideo(h);
+  await completeVideo(h, recordingId);
+
+  // 401 auth failure: non-retryable failed draft, no token echo.
+  h.setError({
+    status: 401,
+    body: { error: { code: "invalid_token", message: `bad token ${VALID_PAT}`, request_id: IDS.user, retryable: false } },
+  });
+  const unauthorized = await call(h.router, {
+    type: MSG.apiSubmitRecording,
+    recordingId,
+    projectId: IDS.project,
+  });
+  assert.equal(unauthorized.ok, false);
+  if (!unauthorized.ok) {
+    assert.equal(unauthorized.error.code, "invalid_token");
+    assert.equal(unauthorized.error.status, 401);
+    assert.equal(unauthorized.error.message.includes(VALID_PAT), false);
+  }
+  let queue = await loadQueueStore(h.storage);
+  assert.equal(queue.items[0]!.status, "failed");
+  let store = await loadRecordingStore(h.storage);
+  assert.equal(store.recordings[0]!.upload_state, "failed");
+  assert.equal(store.recordings[0]!.last_error?.includes(VALID_PAT), false);
+
+  // 403 insufficient scope: non-retryable.
+  h.setError({
+    status: 403,
+    body: { error: { code: "insufficient_scope", message: "Missing capture:write scope.", retryable: false } },
+  });
+  const forbidden = await call(h.router, {
+    type: MSG.apiSubmitRecording,
+    recordingId,
+    projectId: IDS.project,
+  });
+  assert.equal(forbidden.ok, false);
+  if (!forbidden.ok) {
+    assert.equal(forbidden.error.code, "insufficient_scope");
+    assert.equal(forbidden.error.status, 403);
+  }
+
+  // 413 from server envelope is non-retryable and preserves max_bytes details.
+  h.setError({
+    status: 413,
+    body: { error: { code: "payload_too_large", message: "too large", retryable: false, details: { max_bytes: 5 } } },
+  });
+  const tooLarge = await call(h.router, {
+    type: MSG.apiSubmitRecording,
+    recordingId,
+    projectId: IDS.project,
+  });
+  assert.equal(tooLarge.ok, false);
+  if (!tooLarge.ok) {
+    assert.equal(tooLarge.error.code, "payload_too_large");
+    assert.equal(tooLarge.error.status, 413);
+    assert.deepEqual(tooLarge.error.details, { max_bytes: 5 });
+  }
+
+  // 429 rate limit is retryable with Retry-After respected.
+  h.setError({
+    status: 429,
+    headers: { "retry-after": "12" },
+    body: { error: { code: "rate_limited", message: "slow down", retryable: true, details: { retry_after_ms: 12_000 } } },
+  });
+  const limited = await call(h.router, {
+    type: MSG.apiSubmitRecording,
+    recordingId,
+    projectId: IDS.project,
+  });
+  assert.equal(limited.ok, false);
+  if (!limited.ok) {
+    assert.equal(limited.error.code, "rate_limited");
+    assert.equal(limited.error.status, 429);
+  }
+  queue = await loadQueueStore(h.storage);
+  assert.equal(queue.items[0]!.status, "retry_wait");
+  assert.equal(queue.items[0]!.next_retry_at, BASE_DATE.getTime() + 500 + 16_000);
+
+  // Server init caps reject before uploading media (413/422/415) and no capture POST occurs.
+  h.setError(null);
+  h.setFetchMode("normal");
+  h.setInitResponse({ max_media_bytes_for_kind: 5 });
+  const beforeCaptures = h.calls.fetch.filter((entry) => entry.url.endsWith(`/projects/${IDS.project}/captures`)).length;
+  const capFailure = await call(h.router, {
+    type: MSG.apiSubmitRecording,
+    recordingId,
+    projectId: IDS.project,
+  });
+  assert.equal(capFailure.ok, false);
+  if (!capFailure.ok) {
+    assert.equal(capFailure.error.code, "payload_too_large");
+    assert.equal(capFailure.error.status, 413);
+  }
+  const afterCaptures = h.calls.fetch.filter((entry) => entry.url.endsWith(`/projects/${IDS.project}/captures`)).length;
+  assert.equal(afterCaptures, beforeCaptures);
+  h.setInitResponse({
+    max_media_bytes_for_kind: 500 * 1024 * 1024,
+    max_duration_ms: 1_000,
+  });
+  const durationFailure = await call(h.router, {
+    type: MSG.apiSubmitRecording,
+    recordingId,
+    projectId: IDS.project,
+  });
+  assert.equal(durationFailure.ok, false);
+  if (!durationFailure.ok) {
+    assert.equal(durationFailure.error.code, "validation_failed");
+    assert.equal(durationFailure.error.status, 422);
+  }
+  h.setInitResponse({ max_duration_ms: 3_600_000, allowed_media_mimes: ["video/mp4"] });
+  const mimeFailure = await call(h.router, {
+    type: MSG.apiSubmitRecording,
+    recordingId,
+    projectId: IDS.project,
+  });
+  assert.equal(mimeFailure.ok, false);
+  if (!mimeFailure.ok) {
+    assert.equal(mimeFailure.error.code, "unsupported_media_type");
+    assert.equal(mimeFailure.error.status, 415);
+  }
+  h.setInitResponse({ allowed_media_mimes: ["video/webm", "video/mp4"] });
+  void store;
+});
+
+test("offline trace draft queues, exports and retries with the same idempotency key", async () => {
+  const h = createHarness();
+  await h.connect();
+  const started = expectOk(
+    await call<{ status: { recording_id: string } }>(h.router, {
+      type: MSG.traceStart,
+      userInitiated: true,
+    }),
+  );
+  h.emitDebuggerEvent("Network.requestWillBeSent", {
+    requestId: "req",
+    request: {
+      method: "GET",
+      url: `https://example.test/api?token=${TRACE_TOKEN}&page=2`,
+      headers: { Cookie: "session=cookie-secret" },
+    },
+  });
+  const stopped = expectOk(
+    await call<{ status: { draft_id: string; state: string } }>(h.router, { type: MSG.traceStop }),
+  );
+  assert.equal(stopped.status.state, "ready");
+  const recordingId = stopped.status.draft_id;
+  assert.equal(recordingId, started.status.recording_id);
+  h.setFetchMode("offline");
+  const failed = await call(h.router, {
+    type: MSG.apiSubmitRecording,
+    recordingId,
+    projectId: IDS.project,
+  });
+  assert.equal(failed.ok, false);
+  if (!failed.ok) assert.equal(failed.error.code, "network_error");
+  let queue = await loadQueueStore(h.storage);
+  assert.equal(queue.items.length, 1);
+  assert.equal(queue.items[0]!.status, "retry_wait");
+  const key = queue.items[0]!.idempotency_key;
+  const offlineStore = await loadRecordingStore(h.storage);
+  assert.equal(offlineStore.traces.length, 1);
+  assert.equal(JSON.stringify(offlineStore).includes(TRACE_TOKEN), false);
+  assert.equal(JSON.stringify(offlineStore).includes("cookie-secret"), false);
+  const exported = expectOk(await call<{ json: string; count: number }>(h.router, { type: MSG.draftExportBundle }));
+  assert.equal(exported.count, 1);
+  const bundle = parseOfflineBundle(exported.json);
+  assert.ok(bundle.files["traces.json"]);
+  assert.equal(exported.json.includes(TRACE_TOKEN), false);
+  assert.equal(exported.json.includes("cookie-secret"), false);
+
+  h.setFetchMode("normal");
+  const processed = expectOk(
+    await call<{ sent: string[]; remaining: number; failed: number }>(h.router, {
+      type: MSG.apiProcessQueue,
+      retryAll: true,
+    }),
+  );
+  assert.deepEqual(processed.sent, [recordingId]);
+  assert.equal(processed.remaining, 0);
+  const submitCall = h.calls.fetch.find((entry) => entry.url.endsWith(`/projects/${IDS.project}/captures`));
+  assert.ok(submitCall);
+  const headers = submitCall!.init.headers as Record<string, string>;
+  assert.equal(headers["Idempotency-Key"], key);
+  assert.deepEqual([...submitCall!.form!.keys()], ["metadata", "trace"]);
+  const traceJson = await (submitCall!.form!.get("trace") as File).text();
+  assert.equal(traceJson.includes(TRACE_TOKEN), false);
+  assert.equal(traceJson.includes("cookie-secret"), false);
+  assert.equal(traceJson.includes("page=2"), true);
+  queue = await loadQueueStore(h.storage);
+  assert.equal(queue.items.length, 0);
+  assert.equal((await loadRecordingStore(h.storage)).traces.length, 0);
+});

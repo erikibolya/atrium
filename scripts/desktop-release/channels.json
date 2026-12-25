@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "platform": "windows-x86_64-nsis",
+  "channels": {
+    "dev": {
+      "endpoint": "https://updates.atrium.example/atrium/dev/latest.json",
+      "artifact_base_url": "https://downloads.atrium.example/atrium/dev/"
+    },
+    "stable": {
+      "endpoint": "https://updates.atrium.example/atrium/stable/latest.json",
+      "artifact_base_url": "https://downloads.atrium.example/atrium/stable/"
+    }
+  }
+}

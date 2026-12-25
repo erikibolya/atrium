@@ -1,0 +1,6 @@
+{
+  "identifier": "atrium-capture",
+  "description": "Least-privilege capability for the Atrium Capture window.",
+  "windows": ["capture"],
+  "permissions": ["core:default"]
+}

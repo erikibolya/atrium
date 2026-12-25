@@ -1,0 +1,124 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "@atrium/tokens/themes.css";
+@import "@atrium/ui/theme.css";
+
+/* Scan the shared UI package source in addition to the Ops app source. */
+@source "../../../packages/ui/src";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    overflow: hidden;
+    background: var(--atrium-bg-window);
+    color: var(--atrium-text-primary);
+    font-family: var(--atrium-font-sans);
+    font-size: var(--atrium-text-sm);
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: var(--atrium-bg-selected);
+    color: var(--atrium-text-primary);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--atrium-border-default) transparent;
+  }
+
+  :focus-visible {
+    outline-color: var(--atrium-focus-ring);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+/* Dense Ops tables and panels keep a compact pro-tool rhythm. */
+[data-slot="ops-table"] {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-slot="ops-table"] th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--atrium-bg-toolbar);
+  color: var(--atrium-text-secondary);
+  font-size: var(--atrium-text-xs);
+  font-weight: 600;
+  text-align: left;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+[data-slot="ops-table"] th,
+[data-slot="ops-table"] td {
+  border-bottom: 1px solid var(--atrium-border-subtle);
+  padding: 0.3rem 0.5rem;
+  vertical-align: top;
+}
+
+[data-slot="ops-table"] tr[data-selected="true"] td {
+  background: var(--atrium-bg-selected);
+}
+
+.ops-scroll-region {
+  scrollbar-gutter: stable;
+}
+
+@media (width < 48rem) {
+  #ops-main [data-slot="panel-header"] {
+    height: auto;
+    min-height: 1.75rem;
+    flex-wrap: wrap;
+    padding-block: var(--atrium-space-1);
+  }
+
+  #ops-main [data-slot="panel-header"] > div {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+}
+
+/* Chart primitives consume semantic tokens without inline style attributes (strict CSP). */
+.ops-chart-axis {
+  stroke: var(--atrium-border-default);
+}
+
+.ops-chart-brand {
+  fill: var(--atrium-brand);
+}
+
+.ops-chart-success {
+  fill: var(--atrium-success);
+}
+
+.ops-chart-danger {
+  fill: var(--atrium-danger);
+}
+
+.ops-chart-info {
+  fill: var(--atrium-info);
+}

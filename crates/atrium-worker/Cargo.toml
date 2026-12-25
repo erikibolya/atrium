@@ -6,3 +6,45 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+atrium-contracts = { path = "../atrium-contracts" }
+atrium-core = { path = "../atrium-core" }
+atrium-renderer = { path = "../atrium-renderer" }
+base64 = "0.22"
+fs2 = "0.4.3"
+getrandom = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# Read-only import of a selected non-OpenAI key from the mounted OpenCode profile.
+sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio"] }
+thiserror = "2"
+tokio = { version = "1", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-root-certs = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[[test]]
+name = "p4_02_worker_fake_adapter"
+path = "tests/p4_02_worker_fake_adapter.rs"
+harness = false

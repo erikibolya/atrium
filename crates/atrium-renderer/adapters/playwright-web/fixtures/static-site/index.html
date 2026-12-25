@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Playwright static fixture</title>
+    <link rel="stylesheet" href="styles/site.css">
+  </head>
+  <body>
+    <div class="hero" data-test="hero"></div>
+    <h1 data-test="title">Playwright fixture</h1>
+    <p class="note" onclick="alert(1)">Static page</p>
+    <script>
+      document.documentElement.setAttribute('data-hydrated', 'true');
+    </script>
+    <img src="https://evil.example/tracker.png" alt="external">
+    <a href="javascript:alert(1)">bad link</a>
+  </body>
+</html>

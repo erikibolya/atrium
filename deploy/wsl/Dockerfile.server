@@ -1,0 +1,25 @@
+# syntax=docker/dockerfile:1
+# Optional dev-only server image for deploy/wsl/compose.yaml (profile: container-dev).
+# Not used by the canonical WSL systemd layout (deploy/wsl/RUNBOOK.md).
+# Build from the repository root context:
+#   docker build -f deploy/wsl/Dockerfile.server -t atrium-server:dev ../..
+#
+# This image is a convenience dev template; CI/P2-08 smoke does not depend on it. It runs as a
+# non-root user, embeds migrations at compile time, and does not configure TLS (bind the published
+# port to loopback only; use a TLS reverse proxy for any non-loopback access).
+
+FROM rust:1-bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
+COPY crates ./crates
+RUN cargo build --locked --release -p atrium-server
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin atrium
+COPY --from=builder /src/target/release/atrium-server /usr/local/bin/atrium-server
+USER atrium
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/atrium-server"]

@@ -1,0 +1,208 @@
+{
+  "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+  "server_time": "2026-12-15T12:35:56.789Z",
+  "as_of": "2026-12-15T12:35:56.789Z",
+  "as_of_seq": 42,
+  "window": {
+    "from": "2026-12-15T10:00:00.000Z",
+    "to": "2026-12-15T13:00:00.000Z",
+    "bucket": "hour"
+  },
+  "runs": {
+    "total_runs": 4,
+    "tasks_with_runs": 2,
+    "by_status": {
+      "starting": 0,
+      "running": 1,
+      "waiting_for_approval": 0,
+      "succeeded": 1,
+      "failed": 2,
+      "cancelled": 0,
+      "total": 4
+    },
+    "active_runs": 1,
+    "retry_runs": 1,
+    "max_attempt_number": 2,
+    "verify": {
+      "passed": 1,
+      "failed": 1,
+      "not_run": 2,
+      "total": 4
+    },
+    "durations": {
+      "started_runs": 3,
+      "finished_runs": 3,
+      "timed_runs": 2,
+      "total_ms": 7000,
+      "average_ms": 3500,
+      "max_ms": 5000
+    },
+    "completed_runs": 3,
+    "merged_runs": 1
+  },
+  "throughput": [
+    {
+      "bucket_start": "2026-12-15T10:00:00.000Z",
+      "bucket_end": "2026-12-15T11:00:00.000Z",
+      "runs_started": 1,
+      "runs_finished": 0,
+      "runs_succeeded": 0,
+      "runs_failed": 0,
+      "runs_cancelled": 0
+    },
+    {
+      "bucket_start": "2026-12-15T11:00:00.000Z",
+      "bucket_end": "2026-12-15T12:00:00.000Z",
+      "runs_started": 1,
+      "runs_finished": 2,
+      "runs_succeeded": 1,
+      "runs_failed": 1,
+      "runs_cancelled": 0
+    },
+    {
+      "bucket_start": "2026-12-15T12:00:00.000Z",
+      "bucket_end": "2026-12-15T13:00:00.000Z",
+      "runs_started": 1,
+      "runs_finished": 1,
+      "runs_succeeded": 0,
+      "runs_failed": 1,
+      "runs_cancelled": 0
+    }
+  ],
+  "tasks": {
+    "total_tasks": 5,
+    "by_status": {
+      "backlog": 1,
+      "ready": 1,
+      "running": 1,
+      "review": 0,
+      "done": 1,
+      "blocked": 1,
+      "cancelled": 0,
+      "total": 5
+    },
+    "blocked_tasks": 1,
+    "needs_attention_tasks": 2,
+    "repeated_failure_tasks": 1,
+    "tasks_with_feedback_signature": 1,
+    "tasks_with_agent_attempts": 2,
+    "tasks_with_infra_attempts": 1,
+    "agent_attempts_total": 3,
+    "infra_attempts_total": 2
+  },
+  "failures": {
+    "classified_failures": 2,
+    "infrastructure": 1,
+    "task_attributable": 1,
+    "review_rejection": 0,
+    "configuration": 0,
+    "non_infrastructure": 1,
+    "by_reason": [
+      {
+        "reason": "timeout",
+        "count": 1
+      },
+      {
+        "reason": "verify_failed",
+        "count": 1
+      }
+    ]
+  },
+  "reviews": {
+    "total_decisions": 3,
+    "approve": 1,
+    "reject": 1,
+    "request_changes": 1,
+    "reviewer_agent": 2,
+    "human": 1,
+    "system": 0,
+    "with_feedback_signature": 2,
+    "distinct_feedback_signatures": 2
+  },
+  "design": {
+    "studies_total": 0,
+    "studies_draft": 0,
+    "studies_brief_ready": 0,
+    "studies_rendering": 0,
+    "studies_awaiting_decision": 0,
+    "studies_approved": 0,
+    "studies_rejected": 0,
+    "variants_total": 0,
+    "variants_ready": 0,
+    "variants_approved": 0,
+    "variants_rejected": 0,
+    "decisions_total": 0,
+    "approve_brief": 0,
+    "approve_variant": 0,
+    "reject_variant": 0,
+    "request_revision": 0,
+    "render_jobs_total": 0,
+    "render_jobs_active": 0,
+    "render_jobs_succeeded": 0,
+    "render_jobs_failed": 0,
+    "render_jobs_cancelled": 0
+  },
+  "cost": {
+    "entries": 3,
+    "cost_micros": 375000,
+    "tokens_in": 1200,
+    "tokens_out": 300,
+    "total_tokens": 1500,
+    "known_cost_entries": 2,
+    "unknown_cost_entries": 1,
+    "known_token_entries": 2,
+    "unknown_token_entries": 1,
+    "by_bucket": [
+      {
+        "bucket_start": "2026-12-15T10:00:00.000Z",
+        "bucket_end": "2026-12-15T11:00:00.000Z",
+        "entries": 1,
+        "cost_micros": 125000,
+        "tokens_in": 400,
+        "tokens_out": 100,
+        "total_tokens": 500,
+        "known_cost_entries": 1,
+        "unknown_cost_entries": 0,
+        "known_token_entries": 1,
+        "unknown_token_entries": 0
+      },
+      {
+        "bucket_start": "2026-12-15T11:00:00.000Z",
+        "bucket_end": "2026-12-15T12:00:00.000Z",
+        "entries": 1,
+        "cost_micros": 250000,
+        "tokens_in": 800,
+        "tokens_out": 200,
+        "total_tokens": 1000,
+        "known_cost_entries": 1,
+        "unknown_cost_entries": 0,
+        "known_token_entries": 1,
+        "unknown_token_entries": 0
+      },
+      {
+        "bucket_start": "2026-12-15T12:00:00.000Z",
+        "bucket_end": "2026-12-15T13:00:00.000Z",
+        "entries": 1,
+        "cost_micros": 0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "total_tokens": 0,
+        "known_cost_entries": 0,
+        "unknown_cost_entries": 1,
+        "known_token_entries": 0,
+        "unknown_token_entries": 1
+      }
+    ]
+  },
+  "loop_summary": {
+    "state": "active",
+    "revision": 3,
+    "updated_at": "2026-12-15T09:00:00.000Z",
+    "ready_tasks": 1,
+    "running_tasks": 1,
+    "blocked_tasks": 1,
+    "needs_attention_tasks": 2,
+    "queued_commands": 1,
+    "active_commands": 1
+  }
+}

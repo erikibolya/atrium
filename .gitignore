@@ -3,12 +3,15 @@
 **/target
 Cargo.lock.bak
 .tools/
+/.opencode/opencode.jsonc
 
 # Node / desktop / extension
 node_modules/
 dist/
 apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
 apps/desktop/node_modules/
+apps/desktop/test-results/
 *.tsbuildinfo
 
 # Local config and secrets
@@ -16,6 +19,7 @@ apps/desktop/node_modules/
 .env.*
 *.local
 *.log
+!scripts/legacy-import/fixtures/artifacts/agentatrium/verify.log
 *.pem
 *.key
 *.pfx

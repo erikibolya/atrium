@@ -1,0 +1,69 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "@atrium/tokens/themes.css";
+@import "@atrium/ui/theme.css";
+
+/* Scan the shared UI package source in addition to the app source. */
+@source "../../../packages/ui/src";
+
+/* Honor the account density across modules and dialogs. Preserve larger custom type. */
+html[data-density="compact"] {
+  --desktop-caption: max(12px, var(--atrium-text-xs));
+  --desktop-body: max(13px, var(--atrium-text-sm));
+  --desktop-reading: max(14px, var(--atrium-text-base));
+}
+html[data-density="comfortable"] {
+  --desktop-caption: max(13px, var(--atrium-text-xs));
+  --desktop-body: max(14px, var(--atrium-text-sm));
+  --desktop-reading: max(16px, var(--atrium-text-base));
+}
+html[data-density] :is(.text-\[10px\], .text-\[11px\], .text-xs) {
+  font-size: var(--desktop-caption);
+}
+html[data-density] .text-sm { font-size: var(--desktop-body); }
+html[data-density] :is(body, .text-base) { font-size: var(--desktop-reading); }
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    overflow: hidden;
+    background: var(--atrium-bg-window);
+    color: var(--atrium-text-primary);
+    font-family: var(--atrium-font-sans);
+    font-size: var(--atrium-text-base);
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: var(--atrium-bg-selected);
+    color: var(--atrium-text-primary);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--atrium-border-default) transparent;
+  }
+
+  :focus-visible {
+    outline-color: var(--atrium-focus-ring);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}

@@ -1,0 +1,1430 @@
+[
+  {
+    "shelf": "admin",
+    "slug": "homepage",
+    "title": "Homepage",
+    "page_count": 1,
+    "pages": [
+      {
+        "title": "Homepage – login a dashboard Na homepage se nachází login, který nemá možnost registrace a je pouze ",
+        "href": "/books/homepage/page/homepage-login-a-dashboard"
+      }
+    ]
+  },
+  {
+    "shelf": "admin",
+    "slug": "tikety-r16",
+    "title": "Tikety",
+    "page_count": 14,
+    "pages": [
+      {
+        "title": "Tikety – Obecné Tikety jsou interní požadavky Admin portálu, které vznikají na základě akcí uchazeče",
+        "href": "/books/tikety-r16/page/tikety-obecne"
+      },
+      {
+        "title": "Tikety – Inzerent Detail inzerenta se z tiketu otevírá přes odkaz na inzerenta. Zobrazuje základní ú",
+        "href": "/books/tikety-r16/page/tikety-inzerent"
+      },
+      {
+        "title": "Tikety – Nabídka Detail nabídky se z tiketu otevírá přes odkaz na nabídku. Zobrazuje parametry praco",
+        "href": "/books/tikety-r16/page/tikety-nabidka"
+      },
+      {
+        "title": "Tikety – Historie nahlášení Historie nahlášení je přehled všech nahlášení konkrétního inzerentního p",
+        "href": "/books/tikety-r16/page/tikety-historie-nahlaseni"
+      },
+      {
+        "title": "Tikety – Výpis tiketů Výpis tiketů je výchozí obrazovka správy tiketů. Nahoře jsou čtyři přepínače s",
+        "href": "/books/tikety-r16/page/tikety-vypis-tiketu"
+      },
+      {
+        "title": "Tikety – Nahlášený inzerát Tiket Nahlášený inzerát vzniká na Public – Detail nabídky, když někdo nah",
+        "href": "/books/tikety-r16/page/tikety-nahlaseny-inzerat"
+      },
+      {
+        "title": "Tikety – Odblokování nabídky Tiket Odblokování nabídky vzniká, když inzerent požádá o odblokování na",
+        "href": "/books/tikety-r16/page/tikety-odblokovani-nabidky"
+      },
+      {
+        "title": "Tikety – Ověření identity firmy Tiket Ověření identity firmy vzniká, když se při registraci nepodaři",
+        "href": "/books/tikety-r16/page/tikety-overeni-identity-firmy"
+      },
+      {
+        "title": "Tikety – Převzetí již zaregistrované firmy Tiket Převzetí již zaregistrované firmy vzniká, když si u",
+        "href": "/books/tikety-r16/page/tikety-prevzeti-jiz-zaregistrovane-firmy"
+      },
+      {
+        "title": "Tikety – Schválení fakturačních údajů Tiket Schválení fakturačních údajů vzniká, když firma požádá o",
+        "href": "/books/tikety-r16/page/tikety-schvaleni-fakturacnich-udaju"
+      },
+      {
+        "title": "Tikety – Schválení loga Tiket Schválení loga vzniká, když inzerent požádá o schválení nového loga. A",
+        "href": "/books/tikety-r16/page/tikety-schvaleni-loga"
+      },
+      {
+        "title": "Tikety – Schválení názvu inzertního profilu Tiket Schválení názvu inzertního profilu vzniká, když in",
+        "href": "/books/tikety-r16/page/tikety-schvaleni-nazvu-inzertniho-profilu"
+      },
+      {
+        "title": "Tikety – Zběžná kontrola loga Tiket Zběžná kontrola loga vzniká, když inzerent přidá nebo změní logo",
+        "href": "/books/tikety-r16/page/tikety-zbezna-kontrola-loga"
+      },
+      {
+        "title": "Tikety – Zběžná kontrola názvu profilu Tiket Zběžná kontrola názvu profilu vzniká, když inzerent při",
+        "href": "/books/tikety-r16/page/tikety-zbezna-kontrola-nazvu-profilu"
+      }
+    ]
+  },
+  {
+    "shelf": "admin",
+    "slug": "inzerenti-vap",
+    "title": "Inzerenti",
+    "page_count": 25,
+    "pages": [
+      {
+        "title": "Inzerenti – Výpis Výpis všech inzerentů v administraci. Otevírá se z levého menu položkou Inzerenti.",
+        "href": "/books/inzerenti-vap/page/inzerenti-vypis"
+      },
+      {
+        "title": "Inzerenti – Hledání Modální okno hledání inzerentů. Otevírá se z výpisu kliknutím do pole Firma, pro",
+        "href": "/books/inzerenti-vap/page/inzerenti-hledani"
+      },
+      {
+        "title": "Inzerenti – Smazaní inzerenti Seznam inzerentů označených ke smazání. Otevírá se z výpisu kliknutím ",
+        "href": "/books/inzerenti-vap/page/inzerenti-smazani-inzerenti"
+      },
+      {
+        "title": "Inzerenti – Blokovaní inzerenti Seznam zablokovaných inzerentů. Otevírá se z výpisu kliknutím na pru",
+        "href": "/books/inzerenti-vap/page/inzerenti-blokovani-inzerenti"
+      },
+      {
+        "title": "Inzerenti – Hromadné akce Tlačítko Hromadné akce na výpisu otevírá menu Možnosti s akcemi, které se ",
+        "href": "/books/inzerenti-vap/page/inzerenti-hromadne-akce"
+      },
+      {
+        "title": "Inzerenti – Prodloužit služby Hromadné prodloužení členství a inzerce nabídek. Otevírá se z menu Hro",
+        "href": "/books/inzerenti-vap/page/inzerenti-prodlouzit-sluzby"
+      },
+      {
+        "title": "Inzerenti – Přidat ActiBony Hromadné přidání ActiBonů inzerentům z vybrané země. Otevírá se z menu H",
+        "href": "/books/inzerenti-vap/page/inzerenti-pridat-actibony"
+      },
+      {
+        "title": "Detail inzerenta – Stavy Detail inzerenta zobrazuje základní, kontaktní, fakturační a platební údaje",
+        "href": "/books/inzerenti-vap/page/detail-inzerenta-stavy"
+      },
+      {
+        "title": "Možnosti inzerenta Menu Možnosti se otevírá tlačítkem ve spodní části detailu inzerenta. Nabídka pol",
+        "href": "/books/inzerenti-vap/page/moznosti-inzerenta"
+      },
+      {
+        "title": "Detail inzerenta – Členství Tab Členství zobrazuje stav a historii členství inzerenta a umožňuje čle",
+        "href": "/books/inzerenti-vap/page/detail-inzerenta-clenstvi"
+      },
+      {
+        "title": "Detail inzerenta – ActiBony Tab ActiBony zobrazuje souhrn ActiBonů a historii transakcí inzerenta. O",
+        "href": "/books/inzerenti-vap/page/detail-inzerenta-actibony"
+      },
+      {
+        "title": "Detail inzerenta – Subjekty Tab Subjekty zobrazuje firmy registrované pod účtem inzerenta. Otevírá s",
+        "href": "/books/inzerenti-vap/page/detail-inzerenta-subjekty"
+      },
+      {
+        "title": "Detail inzerenta – Nabídky Tab Nabídky zobrazuje nabídky práce patřící inzerentovi. Otevírá se z det",
+        "href": "/books/inzerenti-vap/page/detail-inzerenta-nabidky"
+      },
+      {
+        "title": "Detail inzerenta – Odpovědi Tab Odpovědi zobrazuje odpovědi uchazečů na nabídky inzerenta. Otevírá s",
+        "href": "/books/inzerenti-vap/page/detail-inzerenta-odpovedi"
+      },
+      {
+        "title": "Detail inzerenta – Uživatelé Tab Uživatelé zobrazuje uživatele patřící k účtu inzerenta. Otevírá se ",
+        "href": "/books/inzerenti-vap/page/detail-inzerenta-uzivatele"
+      },
+      {
+        "title": "Detail inzerenta – Inzertní profily Tab Inzertní profily zobrazuje profily vytvořené pod účtem inzer",
+        "href": "/books/inzerenti-vap/page/detail-inzerenta-inzertni-profily"
+      },
+      {
+        "title": "Detail inzerenta – Fakturační údaje Tab Fakturační údaje zobrazuje fakturační data inzerenta, jejich",
+        "href": "/books/inzerenti-vap/page/detail-inzerenta-fakturacni-udaje"
+      },
+      {
+        "title": "Detail inzerenta – Platební údaje Platební údaje jsou součástí detailu inzerenta. Tato stránka dokum",
+        "href": "/books/inzerenti-vap/page/detail-inzerenta-platebni-udaje"
+      },
+      {
+        "title": "Objednávky – Výpis a filtry Účetnictví konkrétního inzerenta. Otevírá se z detailu inzerenta nebo z ",
+        "href": "/books/inzerenti-vap/page/objednavky-vypis-a-filtry"
+      },
+      {
+        "title": "Objednávky – Stavy Účetnictví konkrétního inzerenta. Otevírá se z detailu inzerenta nebo z menu Možn",
+        "href": "/books/inzerenti-vap/page/objednavky-stavy"
+      },
+      {
+        "title": "Doklady Účetnictví konkrétního inzerenta. Otevírá se z detailu inzerenta nebo z menu Možnosti. Konte",
+        "href": "/books/inzerenti-vap/page/doklady"
+      },
+      {
+        "title": "Převystavení a dobropis Účetnictví konkrétního inzerenta. Otevírá se z detailu inzerenta nebo z menu",
+        "href": "/books/inzerenti-vap/page/prevystaveni-a-dobropis"
+      },
+      {
+        "title": "Výběr existujícího účtu Účetnictví konkrétního inzerenta. Otevírá se z detailu inzerenta nebo z menu",
+        "href": "/books/inzerenti-vap/page/vyber-existujiciho-uctu"
+      },
+      {
+        "title": "Výpis účtu – Transakce Účetnictví konkrétního inzerenta. Otevírá se z detailu inzerenta nebo z menu ",
+        "href": "/books/inzerenti-vap/page/vypis-uctu-transakce"
+      },
+      {
+        "title": "Výpis účtu – Okna transakcí Účetnictví konkrétního inzerenta. Otevírá se z detailu inzerenta nebo z ",
+        "href": "/books/inzerenti-vap/page/vypis-uctu-okna-transakci"
+      }
+    ]
+  },
+  {
+    "shelf": "admin",
+    "slug": "uchazeci",
+    "title": "Uchazeči",
+    "page_count": 5,
+    "pages": [
+      {
+        "title": "Uchazeči – Výpis Výpis uchazečů z Public. Otevírá se v Admin → Uchazeči. Výpis uchazečů Co je vidět:",
+        "href": "/books/uchazeci/page/uchazeci-vypis"
+      },
+      {
+        "title": "Uchazeči – Filtry a řazení Filtrování a řazení se ovládá ikonami v seznamu uchazečů. Řazení Co je vi",
+        "href": "/books/uchazeci/page/uchazeci-filtry-a-razeni"
+      },
+      {
+        "title": "Uchazeči – Detail – Odpovědi Detail uchazeče má taby Odpovědi, Uložené nabídky a ActiAgenti. Tab Odp",
+        "href": "/books/uchazeci/page/uchazeci-detail-odpovedi"
+      },
+      {
+        "title": "Uchazeči – Detail – Uložené nabídky Tab Uložené nabídky zobrazuje nabídky, které si uchazeč uložil. ",
+        "href": "/books/uchazeci/page/uchazeci-detail-ulozene-nabidky"
+      },
+      {
+        "title": "Uchazeči – Detail – ActiAgenti Tab ActiAgenti zobrazuje ActiAgenty (uložená hledání) uchazeče. ActiA",
+        "href": "/books/uchazeci/page/uchazeci-detail-actiagenti"
+      }
+    ]
+  },
+  {
+    "shelf": "admin",
+    "slug": "inzerce",
+    "title": "Inzerce",
+    "page_count": 8,
+    "pages": [
+      {
+        "title": "Inzerce – Výpis Výpis inzerovaných nabídek práce v administraci. Nahoře je panel Všechny nabídky prá",
+        "href": "/books/inzerce/page/inzerce-vypis"
+      },
+      {
+        "title": "Inzerce – Hledání Hledání nabídek práce v administraci. Hledání se chová stejně jako na stránkách Pu",
+        "href": "/books/inzerce/page/inzerce-hledani"
+      },
+      {
+        "title": "Inzerce – Detail nabídky Detail inzerované nabídky práce v administraci. Detail nabídky Co je vidět:",
+        "href": "/books/inzerce/page/inzerce-detail-nabidky"
+      },
+      {
+        "title": "Inzerce – Možnosti Menu Možnosti se otevírá v detailu nabídky. Odpovědi a Historie nahlášení se otev",
+        "href": "/books/inzerce/page/inzerce-moznosti"
+      },
+      {
+        "title": "Inzerce – Odpovědi Odpovědi na konkrétní inzerovanou nabídku. Otevírá se z menu Možnosti a zobrazí s",
+        "href": "/books/inzerce/page/inzerce-odpovedi"
+      },
+      {
+        "title": "Inzerce – Historie nahlášení Historie nahlášení inzerentního profilu. Otevírá se z menu Možnosti a z",
+        "href": "/books/inzerce/page/inzerce-historie-nahlaseni"
+      },
+      {
+        "title": "Inzerce – Zablokovat nabídku Blokace nabídky se otevírá z menu Možnosti v detailu nabídky. Běžné zab",
+        "href": "/books/inzerce/page/inzerce-zablokovat-nabidku"
+      },
+      {
+        "title": "Inzerce – Odblokovat nabídku Odblokování nabídky se otevírá z menu Možnosti u zablokované nabídky. K",
+        "href": "/books/inzerce/page/inzerce-odblokovat-nabidku"
+      }
+    ]
+  },
+  {
+    "shelf": "admin",
+    "slug": "ucetnictvi",
+    "title": "Účetnictví",
+    "page_count": 7,
+    "pages": [
+      {
+        "title": "Objednávky – Výpis a filtry Výpis objednávek a faktur v administraci. Nahoře jsou taby Objednávky a ",
+        "href": "/books/ucetnictvi/page/objednavky-vypis-a-filtry"
+      },
+      {
+        "title": "Objednávky – Stavy Stavy objednávky ve výpisu. Stav určuje, jaké doklady a akce jsou u objednávky do",
+        "href": "/books/ucetnictvi/page/objednavky-stavy"
+      },
+      {
+        "title": "Doklady Doklady k objednávce — proforma faktury (PF), faktury (VF) a dobropisy (OD). Otevírají se z ",
+        "href": "/books/ucetnictvi/page/doklady"
+      },
+      {
+        "title": "Převystavení a dobropis Akce nad doklady objednávky. Otevírají se z okna Doklady tlačítkem Možnosti.",
+        "href": "/books/ucetnictvi/page/prevystaveni-a-dobropis"
+      },
+      {
+        "title": "Výběr existujícího účtu Výběr bankovního účtu pro vrácení částky u dobropisu. Otevírá se z formuláře",
+        "href": "/books/ucetnictvi/page/vyber-existujiciho-uctu"
+      },
+      {
+        "title": "Výpis účtu – Transakce Výpis bankovních transakcí v administraci. Nahoře jsou taby Objednávky a fakt",
+        "href": "/books/ucetnictvi/page/vypis-uctu-transakce"
+      },
+      {
+        "title": "Výpis účtu – Okna transakcí Okna, která se otevírají z Výpisu účtu — detail transakce, párování, ign",
+        "href": "/books/ucetnictvi/page/vypis-uctu-okna-transakci"
+      }
+    ]
+  },
+  {
+    "shelf": "admin",
+    "slug": "promokody",
+    "title": "Promokódy",
+    "page_count": 6,
+    "pages": [
+      {
+        "title": "Promokódy – Výpis Přehled promokódů v administraci. Kódy jsou rozdělené na Aktivní a Ukončené. Aktiv",
+        "href": "/books/promokody/page/promokody-vypis"
+      },
+      {
+        "title": "Promokódy – Detail kódu Detail promokódu zobrazuje všechny údaje o kódu a akce, které s ním lze prov",
+        "href": "/books/promokody/page/promokody-detail-kodu"
+      },
+      {
+        "title": "Promokódy – Tvorba kódu Tvorba nového promokódu. Otevírá se z výpisu tlačítkem Vytvořit kód. Společn",
+        "href": "/books/promokody/page/promokody-tvorba-kodu"
+      },
+      {
+        "title": "Promokódy – Řady kódů Promokódy se generují podle pevného formátu, který určuje zemi, období a typ z",
+        "href": "/books/promokody/page/promokody-rady-kodu"
+      },
+      {
+        "title": "Promokódy – Potvrzovací okna Po odeslání formuláře tvorby kódu se zobrazí potvrzovací okno s rekapit",
+        "href": "/books/promokody/page/promokody-potvrzovaci-okna"
+      },
+      {
+        "title": "Promokódy – Přidání firmy Přidání konkrétní firmy k promokódu. Používá se, když má kód platit jen pr",
+        "href": "/books/promokody/page/promokody-pridani-firmy"
+      }
+    ]
+  },
+  {
+    "shelf": "admin",
+    "slug": "zpravy",
+    "title": "Zprávy",
+    "page_count": 4,
+    "pages": [
+      {
+        "title": "Zprávy k odeslání Fronta zpráv připravených k odeslání. Nahoře jsou taby Odeslané a K odeslání, tlač",
+        "href": "/books/zpravy/page/zpravy-k-odeslani"
+      },
+      {
+        "title": "Odeslané zprávy Přehled odeslaných zpráv. Nahoře je tab Odeslané a přepínač na K odeslání. Výpis ode",
+        "href": "/books/zpravy/page/odeslane-zpravy"
+      },
+      {
+        "title": "Nová zpráva Vytvoření nové zprávy a její příprava k odeslání. Nová zpráva Co je vidět: výpis zpráv s",
+        "href": "/books/zpravy/page/nova-zprava"
+      },
+      {
+        "title": "Editor zpráv Editor e-mailové zprávy a náhled výsledku. Editor Co je vidět: pole Nadpis emailu a blo",
+        "href": "/books/zpravy/page/editor-zprav"
+      }
+    ]
+  },
+  {
+    "shelf": "admin",
+    "slug": "nastaveni-O0t",
+    "title": "Nastavení",
+    "page_count": 36,
+    "pages": [
+      {
+        "title": "Smluvní dokumenty – Výpis a detail Smluvní dokumenty v administraci. Stránka popisuje výpis dokument",
+        "href": "/books/nastaveni-O0t/page/smluvni-dokumenty-vypis-a-detail"
+      },
+      {
+        "title": "Smluvní dokumenty – Verze Verze smluvního dokumentu. Verze se vytvářejí k dokumentu a mají vlastní s",
+        "href": "/books/nastaveni-O0t/page/smluvni-dokumenty-verze"
+      },
+      {
+        "title": "Typy dokumentu Typy dokumentů určují, jaké dokumenty lze v administraci vytvářet (např. smluvní doku",
+        "href": "/books/nastaveni-O0t/page/typy-dokumentu"
+      },
+      {
+        "title": "Lokalizace Lokalizace dokumentů — překlady do jednotlivých jazyků a jejich publikování. Lokalizace s",
+        "href": "/books/nastaveni-O0t/page/lokalizace"
+      },
+      {
+        "title": "Státy – Výpis Nastavení států určuje, pro které země lze v administraci nabízet služby a jak se chov",
+        "href": "/books/nastaveni-O0t/page/staty-vypis"
+      },
+      {
+        "title": "Státy – Detail státu Detail státu zobrazuje veškeré nastavení, které platí pro danou zemi — služby, ",
+        "href": "/books/nastaveni-O0t/page/staty-detail-statu"
+      },
+      {
+        "title": "Státy – Bankovní údaje Správa bankovních údajů ActiUnit pro daný stát. Otevírá se z detailu státu tl",
+        "href": "/books/nastaveni-O0t/page/staty-bankovni-udaje"
+      },
+      {
+        "title": "Státy – Fakturační údaje Fakturační údaje ActiUnit určují, jaké údaje se používají na fakturách pro ",
+        "href": "/books/nastaveni-O0t/page/staty-fakturacni-udaje"
+      },
+      {
+        "title": "Státy – Formáty faktur Formáty faktur určují, v jakých formátech se faktury pro daný stát vystavují.",
+        "href": "/books/nastaveni-O0t/page/staty-formaty-faktur"
+      },
+      {
+        "title": "Státy – Měna Měna určuje, v jaké měně se pro daný stát účtují služby. Dialog se otevírá z detailu st",
+        "href": "/books/nastaveni-O0t/page/staty-mena"
+      },
+      {
+        "title": "Státy – Sazby DPH Sazby DPH určují výši daně pro digitální produkt v daném státě. Dialog se otevírá ",
+        "href": "/books/nastaveni-O0t/page/staty-sazby-dph"
+      },
+      {
+        "title": "Státy – Platební metody Platební metody určují, které způsoby platby lze pro daný stát použít. Dialo",
+        "href": "/books/nastaveni-O0t/page/staty-platebni-metody"
+      },
+      {
+        "title": "Státy – API služby API služby zapínají nebo vypínají jednotlivé funkce portálu pro daný stát: Regist",
+        "href": "/books/nastaveni-O0t/page/staty-api-sluzby"
+      },
+      {
+        "title": "Státy – Výchozí jazyk Výchozí jazyk určuje lokalizaci, která se pro daný stát použije. Dialog se ote",
+        "href": "/books/nastaveni-O0t/page/staty-vychozi-jazyk"
+      },
+      {
+        "title": "Banky – Výpis Banky tvoří číselník bank pro jednotlivé státy. Otevírá se v Nastavení → Banky. Výpis ",
+        "href": "/books/nastaveni-O0t/page/banky-vypis"
+      },
+      {
+        "title": "Banky – Přidání banky Nová banka se přidává tlačítkem Přidat položku v seznamu bank. Formulář Co je ",
+        "href": "/books/nastaveni-O0t/page/banky-pridani-banky"
+      },
+      {
+        "title": "Banky – Úprava banky Úprava se otevírá z menu Možnosti na řádku banky. Menu je popsané na stránce Ba",
+        "href": "/books/nastaveni-O0t/page/banky-uprava-banky"
+      },
+      {
+        "title": "Banky – Smazání banky Smazání se otevírá z menu Možnosti na řádku banky. Menu je popsané na stránce ",
+        "href": "/books/nastaveni-O0t/page/banky-smazani-banky"
+      },
+      {
+        "title": "Měny – Výpis Číselník měn pro daný stát. Otevírá se v Nastavení → Měny. Výpis měn Co je vidět: prázd",
+        "href": "/books/nastaveni-O0t/page/meny-vypis"
+      },
+      {
+        "title": "Měny – Přidání měny Přidání se otevírá tlačítkem Přidat měnu v seznamu měn. Výběr měny Co je vidět: ",
+        "href": "/books/nastaveni-O0t/page/meny-pridani-meny"
+      },
+      {
+        "title": "Měny – Smazání měny Smazání se otevírá křížkem u měny v seznamu měn. Měnu nelze smazat Chyba: „Měnu ",
+        "href": "/books/nastaveni-O0t/page/meny-smazani-meny"
+      },
+      {
+        "title": "Měnové kurzy – Výpis Měnové kurzy se nastavují pro zvolenou měnu; v ukázce Česká koruna (CZK). Výpis",
+        "href": "/books/nastaveni-O0t/page/menove-kurzy-vypis"
+      },
+      {
+        "title": "Měnové kurzy – Úprava kurzu Kurz se upravuje u konkrétní měny; v ukázce EUR vs CZK. Potvrzení Potvrz",
+        "href": "/books/nastaveni-O0t/page/menove-kurzy-uprava-kurzu"
+      },
+      {
+        "title": "Profese Číselník profesí a kategorií v Nastavení → Datové zdroje → Profese. Otevírá se z rozcestníku",
+        "href": "/books/nastaveni-O0t/page/profese"
+      },
+      {
+        "title": "Profese – Výpis a hierarchie Výpis profesí a kategorií v Nastavení → Datové zdroje → Profese. Otevír",
+        "href": "/books/nastaveni-O0t/page/profese-vypis-a-hierarchie"
+      },
+      {
+        "title": "Profese – Úprava názvu Úprava překladů názvu profese nebo kategorie. Otevírá se tlačítkem pro úpravu",
+        "href": "/books/nastaveni-O0t/page/profese-uprava-nazvu"
+      },
+      {
+        "title": "Profese – Detail profese a aliasy Detail profese zobrazuje překlady názvu, aliasy, zařazení do kateg",
+        "href": "/books/nastaveni-O0t/page/profese-detail-profese-a-aliasy"
+      },
+      {
+        "title": "Profese – Detail kategorie Detail kategorie zobrazuje překlady, popisky, zařazení a potomky kategori",
+        "href": "/books/nastaveni-O0t/page/profese-detail-kategorie"
+      },
+      {
+        "title": "Profese – Přidání profese nebo kategorie Přidání profese nebo kategorie se otevírá tlačítkem + Přida",
+        "href": "/books/nastaveni-O0t/page/profese-pridani-profese-nebo-kategorie"
+      },
+      {
+        "title": "Profese – Publikace, odpublikace a zámek Publikace, odpublikace, zamknutí a odemknutí profese nebo k",
+        "href": "/books/nastaveni-O0t/page/profese-publikace-odpublikace-a-zamek"
+      },
+      {
+        "title": "Profese – Výběry kategorií a profesí Výběrové dialogy pro přiřazení kategorií a profesí. Otevírají s",
+        "href": "/books/nastaveni-O0t/page/profese-vybery-kategorii-a-profesi"
+      },
+      {
+        "title": "Seznamy Seznamy používané v nastavení. Stav: čeká na zadání. Souvisí: Nastavení – Datové zdroje.",
+        "href": "/books/nastaveni-O0t/page/seznamy"
+      },
+      {
+        "title": "Firmy Obory činností, právní formy a typy zaměstnavatele. Právní formy Zpracováno: Právní formy – vý",
+        "href": "/books/nastaveni-O0t/page/firmy"
+      },
+      {
+        "title": "Právní formy Číselník právních forem v Nastavení → Datové zdroje → Firmy → Právní formy. Otevírá se ",
+        "href": "/books/nastaveni-O0t/page/pravni-formy"
+      },
+      {
+        "title": "Obory činností Číselník oborů činností v Nastavení → Datové zdroje → Firmy → Obory činností. Otevírá",
+        "href": "/books/nastaveni-O0t/page/obory-cinnosti"
+      },
+      {
+        "title": "Nabídky Smluvní vztahy, praxe, směnnost, vhodné i pro, vzdělání, jazyky, řidičská oprávnění a benefi",
+        "href": "/books/nastaveni-O0t/page/nabidky"
+      }
+    ]
+  },
+  {
+    "shelf": "admin",
+    "slug": "sluzby",
+    "title": "Služby",
+    "page_count": 5,
+    "pages": [
+      {
+        "title": "Členství Správa balíčků členství. Výpis členství; po kliknutí na položku nebo na Přidat členství se ",
+        "href": "/books/sluzby/page/clenstvi"
+      },
+      {
+        "title": "ActiBony Správa ActiBonů – přehled, pravidla a operace s ActiBony. Stav: čeká na zadání.",
+        "href": "/books/sluzby/page/actibony"
+      },
+      {
+        "title": "Typy inzercí Typy inzercí a jejich vlastnosti. Stav: čeká na zadání.",
+        "href": "/books/sluzby/page/typy-inzerci"
+      },
+      {
+        "title": "Ceníky Ceníky služeb a inzerce. Stav: čeká na zadání.",
+        "href": "/books/sluzby/page/ceniky"
+      },
+      {
+        "title": "Inzerce Nastavení inzerce – pravidla, druhy a parametry inzerce. Stav: čeká na zadání.",
+        "href": "/books/sluzby/page/inzerce"
+      }
+    ]
+  },
+  {
+    "shelf": "admin",
+    "slug": "navigace-adminu",
+    "title": "Navigace adminu",
+    "page_count": 3,
+    "pages": [
+      {
+        "title": "Levé menu – finální podoba Finální podoba levého menu administrace. Menu je společné pro všechny adm",
+        "href": "/books/navigace-adminu/page/leve-menu-finalni-podoba"
+      },
+      {
+        "title": "Rozcestník Nastavení Rozcestník sekce Nastavení v administraci. Otevírá se položkou Nastavení v levé",
+        "href": "/books/navigace-adminu/page/rozcestnik-nastaveni"
+      },
+      {
+        "title": "Rozcestník Datové zdroje Rozcestník sekce Nastavení → Datové zdroje. Otevírá se z rozcestníku Nastav",
+        "href": "/books/navigace-adminu/page/rozcestnik-datove-zdroje"
+      }
+    ]
+  },
+  {
+    "shelf": "business",
+    "slug": "registrace",
+    "title": "Registrace",
+    "page_count": 11,
+    "pages": [
+      {
+        "title": "Registrace Vstupní registrace firmy. Inzerent vyplní e-mail, heslo a odsouhlasí obchodní podmínky; n",
+        "href": "/books/registrace/page/registrace"
+      },
+      {
+        "title": "Vyplnění státu a iča První krok dokončení registrace – výběr státu a zadání IČO subjektu, za který c",
+        "href": "/books/registrace/page/vyplneni-statu-a-ica"
+      },
+      {
+        "title": "Společnost byla nalezena Stav po úspěšném ověření IČO v rejstříku. Co je vidět: zelené potvrzení Spo",
+        "href": "/books/registrace/page/spolecnost-byla-nalezena"
+      },
+      {
+        "title": "Společnost nebyla nalezena Stav, kdy dotaz na rejstřík proběhl, ale společnost nebyla nalezena. Co j",
+        "href": "/books/registrace/page/spolecnost-nebyla-nalezena"
+      },
+      {
+        "title": "Dokončení registrace - Smluvní dokumenty Krok registrace, ve kterém uživatel potvrzuje, že si přečet",
+        "href": "/books/registrace/page/dokonceni-registrace-smluvni-dokumenty"
+      },
+      {
+        "title": "Společnost byla nalezena - Proces doplnění náležitostí Proces pro případ, kdy je firma v rejstříku n",
+        "href": "/books/registrace/page/spolecnost-byla-nalezena-proces-doplneni-nalezitosti"
+      },
+      {
+        "title": "Dokončení registrace - Inzertní profil Krok registrace, ve kterém firma vyplňuje údaje ke svému prvn",
+        "href": "/books/registrace/page/dokonceni-registrace-inzertni-profil"
+      },
+      {
+        "title": "Společnost byla již zaregistrována Stav, kdy je firma v pořádku nalezena, ale už je na portálu zareg",
+        "href": "/books/registrace/page/spolecnost-byla-jiz-zaregistrovana"
+      },
+      {
+        "title": "Dokončení registrace - Administrátor Krok registrace, ve kterém se doplňují kontaktní údaje administ",
+        "href": "/books/registrace/page/dokonceni-registrace-administrator"
+      },
+      {
+        "title": "Společnost byla již zaregistrována - Proces pro kontaktování podpory Proces kontaktování podpory v p",
+        "href": "/books/registrace/page/spolecnost-byla-jiz-zaregistrovana-proces-pro-kontaktovani-podpory"
+      },
+      {
+        "title": "Registrace společnosti proběhla úspěšně Poslední krok registrace – potvrzení, že společnost byla zar",
+        "href": "/books/registrace/page/registrace-spolecnosti-probehla-uspesne"
+      }
+    ]
+  },
+  {
+    "shelf": "business",
+    "slug": "specialni-stavy",
+    "title": "Speciální stavy",
+    "page_count": 5,
+    "pages": [
+      {
+        "title": "Návratová stránka po přihlášení na soc. sítě a registraci Projekt: ActiJobs Kniha: Speciální stránky",
+        "href": "/books/specialni-stavy/page/navratova-stranka-po-prihlaseni-na-soc-site-a-registraci"
+      },
+      {
+        "title": "Registrační odkaz již není platný Projekt: ActiJobs Kniha: Speciální stránky a stavy Modul: Speciáln",
+        "href": "/books/specialni-stavy/page/registracni-odkaz-jiz-neni-platny"
+      },
+      {
+        "title": "Stránky nemá členství Projekt: ActiJobs Kniha: Speciální stránky a stavy Modul: Speciální stránky ne",
+        "href": "/books/specialni-stavy/page/stranky-nema-clenstvi"
+      },
+      {
+        "title": "Stránky pozastavené členství II",
+        "href": "/books/specialni-stavy/page/stranky-pozastavene-clenstvi-ii"
+      },
+      {
+        "title": "Uživatel nemá práva Projekt: ActiJobs Kniha: Speciální stránky a stavy Modul: Speciální stránky nebo",
+        "href": "/books/specialni-stavy/page/uzivatel-nema-prava"
+      }
+    ]
+  },
+  {
+    "shelf": "business",
+    "slug": "predstrankapro-firmy-a-home",
+    "title": "Předstránka,pro firmy a home",
+    "page_count": 7,
+    "pages": [
+      {
+        "title": "Předstránka Veřejná předstránka portálu pro firmy, než se projekt spustí veřejně. Běží na ní odpočet",
+        "href": "/books/predstrankapro-firmy-a-home/page/predstranka"
+      },
+      {
+        "title": "Aktivní členství - pohled administrátora Domovská stránka firemního účtu ve stavu aktivní členství, ",
+        "href": "/books/predstrankapro-firmy-a-home/page/aktivni-clenstvi-pohled-administratora"
+      },
+      {
+        "title": "Neaktivní členství - pohled administrátora Domovská stránka firemního účtu ve stavu neaktivní členst",
+        "href": "/books/predstrankapro-firmy-a-home/page/neaktivni-clenstvi-pohled-administratora"
+      },
+      {
+        "title": "Pozastavené členství - pohled administrátora Domovská stránka firemního účtu ve stavu pozastavené čl",
+        "href": "/books/predstrankapro-firmy-a-home/page/pozastavene-clenstvi-pohled-administratora"
+      },
+      {
+        "title": "Aktivní členství - pohled uživatele Pohled běžného (pod)uživatele firemního účtu. Ten má omezená prá",
+        "href": "/books/predstrankapro-firmy-a-home/page/aktivni-clenstvi-pohled-uzivatele"
+      },
+      {
+        "title": "Homepage a přihlášení Homepage a přihlášení pro firmy. Stav: popis homepage a přihlášení není v podk",
+        "href": "/books/predstrankapro-firmy-a-home/page/homepage-a-prihlaseni"
+      },
+      {
+        "title": "Pro firmy Prezentační stránka pro firmy – vysvětluje, co portál nabízí, a vede k registraci. Co je v",
+        "href": "/books/predstrankapro-firmy-a-home/page/pro-firmy"
+      }
+    ]
+  },
+  {
+    "shelf": "business",
+    "slug": "cenik",
+    "title": "Ceník",
+    "page_count": 4,
+    "pages": [
+      {
+        "title": "Přehled Ceník portálu ActiJobs. Stránka je dostupná jako samostatná stránka i jako modální okno (nap",
+        "href": "/books/cenik/page/prehled"
+      },
+      {
+        "title": "Porovnání Porovnávací tabulka členství a služeb. Zobrazuje se na stránce i v modálním okně. Na strán",
+        "href": "/books/cenik/page/porovnani"
+      },
+      {
+        "title": "Info a nápověda Vysvětlující okna k jednotlivým položkám ceníku. Otevírají se kliknutím na ikonu náp",
+        "href": "/books/cenik/page/info-a-napoveda"
+      },
+      {
+        "title": "Modální okno speciální slevy Okno se speciálními slevami pro vybrané subjekty. Co je vidět: popis „S",
+        "href": "/books/cenik/page/modalni-okno-specialni-slevy"
+      }
+    ]
+  },
+  {
+    "shelf": "business",
+    "slug": "nakup-sluzeb",
+    "title": "Nákup služeb",
+    "page_count": 16,
+    "pages": [
+      {
+        "title": "Stránka nákup služeb v defaultním stavu Stránka nákupu služeb – výběr členství, počtu ActiBonů, prom",
+        "href": "/books/nakup-sluzeb/page/stranka-nakup-sluzeb-v-defaultnim-stavu"
+      },
+      {
+        "title": "Souhrn Souhrn objednávky – rekapitulace vybraného členství, ActiBonů, fakturačních údajů, promo kódu",
+        "href": "/books/nakup-sluzeb/page/souhrn"
+      },
+      {
+        "title": "Souhrn - Stavy summary listu Stavy souhrnného seznamu objednávky – řádky se zobrazují nebo skrývají ",
+        "href": "/books/nakup-sluzeb/page/souhrn-stavy-summary-listu"
+      },
+      {
+        "title": "Souhrn - Nabídka na míru Souhrn objednávky ve variantě s nabídkou na míru. Co je vidět: souhrn s pol",
+        "href": "/books/nakup-sluzeb/page/souhrn-nabidka-na-miru"
+      },
+      {
+        "title": "Offline převod Objednávka s offline platbou – čeká na uhrazení bankovním převodem. Stránka objednávk",
+        "href": "/books/nakup-sluzeb/page/offline-prevod"
+      },
+      {
+        "title": "Souhrn - Stavy fakturačního subjektu Souhrn – stavy fakturačního subjektu. Co je vidět: název a adre",
+        "href": "/books/nakup-sluzeb/page/souhrn-stavy-fakturacniho-subjektu"
+      },
+      {
+        "title": "Souhrn - Promokody Souhrn – práce s promo kódem. Co je vidět: pole pro zadání promo kódu s tlačítkem",
+        "href": "/books/nakup-sluzeb/page/souhrn-promokody"
+      },
+      {
+        "title": "Rekapitulace objednávky Rekapitulace objednávky před odesláním k platbě. Co je vidět: název subjektu",
+        "href": "/books/nakup-sluzeb/page/rekapitulace-objednavky"
+      },
+      {
+        "title": "Souhrn - stavy Platební metody Souhrn – výběr platební metody a její stavy. Výběr metody Co je vidět",
+        "href": "/books/nakup-sluzeb/page/souhrn-stavy-platebni-metody"
+      },
+      {
+        "title": "Nedokončená online platba Stav po neúspěšné nebo zrušené online platbě – objednávka zůstává nedokonč",
+        "href": "/books/nakup-sluzeb/page/nedokoncena-online-platba"
+      },
+      {
+        "title": "Objednávka Blok objednávky – volba členství a počtu ActiBonů. Obsah bloku se mění podle zvoleného ba",
+        "href": "/books/nakup-sluzeb/page/objednavka"
+      },
+      {
+        "title": "Objednávka - Výběr actibonů Výběr počtu ActiBonů v objednávce. ActiBony jsou kredity na doplňkové sl",
+        "href": "/books/nakup-sluzeb/page/objednavka-vyber-actibonu"
+      },
+      {
+        "title": "Objednávka - Výběr členství Výběr členství v objednávce včetně akčních nabídek. Akční členství Co je",
+        "href": "/books/nakup-sluzeb/page/objednavka-vyber-clenstvi"
+      },
+      {
+        "title": "Podmíněný Promo kód, který je podmíněný nákupem určitého balíčku ActiBonů. Co je vidět: okno Promokó",
+        "href": "/books/nakup-sluzeb/page/podmineny"
+      },
+      {
+        "title": "Nepodmíněný Promo kód, který není podmíněný nákupem – uplatní se přímo. Výsledek: potvrzení „Promokó",
+        "href": "/books/nakup-sluzeb/page/nepodmineny"
+      },
+      {
+        "title": "Nabídka na míru Promo kód, který nese nabídku na míru – nahrazuje standardní balíček. Co je vidět: o",
+        "href": "/books/nakup-sluzeb/page/nabidka-na-miru"
+      }
+    ]
+  },
+  {
+    "shelf": "business",
+    "slug": "muj-ucet-sUe",
+    "title": "Můj účet",
+    "page_count": 47,
+    "pages": [
+      {
+        "title": "Rozcestník Kapitoly Peněženka – přehled ActiBonů, jejich útrat a transakcí. Objednávky a faktury – v",
+        "href": "/books/muj-ucet-sUe/page/rozcestnik"
+      },
+      {
+        "title": "Proces nákupu ActiBonů Proces dobití ActiBonů z firemního účtu (peněženka → Koupit ActiBony). Krok 1",
+        "href": "/books/muj-ucet-sUe/page/proces-nakupu-actibonu"
+      },
+      {
+        "title": "Hlavní stránka + výpis transakcí Peněženka – přehled ActiBonů a výpis transakcí. Bez dat Stav: účet ",
+        "href": "/books/muj-ucet-sUe/page/hlavni-stranka-vypis-transakci"
+      },
+      {
+        "title": "Výpis Výpis objednávek a faktur firemního účtu s filtry v horní části. Co je vidět: seznam objednáve",
+        "href": "/books/muj-ucet-sUe/page/vypis"
+      },
+      {
+        "title": "Detail Detail objednávky – přehled objednávky, její stav a dostupné akce. Ve stavu nezaplaceno lze o",
+        "href": "/books/muj-ucet-sUe/page/detail-Usw"
+      },
+      {
+        "title": "Výpis Výpis uživatelských účtů (podúčtů) firemního účtu. Stránka se liší podle toho, kdo se dívá. Po",
+        "href": "/books/muj-ucet-sUe/page/vypis-hBL"
+      },
+      {
+        "title": "Nový uživatel Vytvoření nového uživatelského účtu (podúčtu) firemního účtu. Krok 1 — Formulář Co je ",
+        "href": "/books/muj-ucet-sUe/page/novy-uzivatel"
+      },
+      {
+        "title": "Detail uživatele Detail uživatelského účtu (podúčtu). Zobrazuje stav účtu, údaje, práva a akce dostu",
+        "href": "/books/muj-ucet-sUe/page/detail-uzivatele"
+      },
+      {
+        "title": "Nový uživatel - Nelze přidat Stavy, kdy nového uživatele nelze přidat. Důvod se zobrazuje v modálním",
+        "href": "/books/muj-ucet-sUe/page/novy-uzivatel-nelze-pridat"
+      },
+      {
+        "title": "Editace údajů uživatele Úprava základních údajů uživatele. Otevírá se ikonou tužky v modulu úpravy z",
+        "href": "/books/muj-ucet-sUe/page/editace-udaju-uzivatele"
+      },
+      {
+        "title": "Práva uživatele Úprava oprávnění uživatele. Otevírá se ikonou tužky v modulu práv. Krok 1 — Formulář",
+        "href": "/books/muj-ucet-sUe/page/prava-uzivatele"
+      },
+      {
+        "title": "Možnosti Modální okno Možnosti u uživatelského účtu. Nabídka akcí se řídí stavem uživatele. Varianty",
+        "href": "/books/muj-ucet-sUe/page/moznosti-RVw"
+      },
+      {
+        "title": "Firmy a subjekty – Výpis Přehled firem a subjektů navázaných na účet. Umožňuje přidat další firmu a ",
+        "href": "/books/muj-ucet-sUe/page/firmy-a-subjekty-vypis"
+      },
+      {
+        "title": "Registrace nové firmy Registrace další firmy k účtu. Firma se po odeslání schvaluje ve všední dny, m",
+        "href": "/books/muj-ucet-sUe/page/registrace-nove-firmy"
+      },
+      {
+        "title": "Detail firmy Detail firmy zobrazuje základní údaje a stav firmy. Otevírá se z výpisu firem. Aktivní ",
+        "href": "/books/muj-ucet-sUe/page/detail-firmy"
+      },
+      {
+        "title": "Možnosti firmy Menu Možnosti se otevírá u firmy v detailu. Neaktivní firma Co je vidět: akce Smazat ",
+        "href": "/books/muj-ucet-sUe/page/moznosti-firmy"
+      },
+      {
+        "title": "Aktivovat firmu Aktivace neaktivní firmy z menu Možnosti. Potvrzení Co je vidět: dialog Aktivovat fi",
+        "href": "/books/muj-ucet-sUe/page/aktivovat-firmu"
+      },
+      {
+        "title": "Deaktivovat firmu Deaktivace aktivní firmy z menu Možnosti. Potvrzení Co je vidět: „Opravdu si přeje",
+        "href": "/books/muj-ucet-sUe/page/deaktivovat-firmu"
+      },
+      {
+        "title": "Smazat firmu Smazání firmy z účtu inzerenta z menu Možnosti. Potvrzení Co je vidět: „Opravdu si přej",
+        "href": "/books/muj-ucet-sUe/page/smazat-firmu"
+      },
+      {
+        "title": "Detail Přehled fakturačních údajů subjektu, který zaštiťuje přihlášený účet. Stav ověření určuje, zd",
+        "href": "/books/muj-ucet-sUe/page/detail-TBt"
+      },
+      {
+        "title": "Úprava fakturačních údajů Ruční úprava fakturačních údajů. Používá se jen v krajních situacích, kdy ",
+        "href": "/books/muj-ucet-sUe/page/uprava-fakturacnich-udaju"
+      },
+      {
+        "title": "Nepodařilo se ověřit Proces ověření identity firmy v případě, že se ji nepodařilo ověřit automaticky",
+        "href": "/books/muj-ucet-sUe/page/nepodarilo-se-overit"
+      },
+      {
+        "title": "Nastavení účtu Nastavení účtu – seznam funkcí pro daný účet (e-mail). Podúčet nesmí měnit e-mail, te",
+        "href": "/books/muj-ucet-sUe/page/nastaveni-uctu"
+      },
+      {
+        "title": "Správa zasílaných e-mailů Nastavení, které e-maily má firemní účet dostávat. Otevírá se v Můj účet →",
+        "href": "/books/muj-ucet-sUe/page/sprava-zasilanych-e-mailu"
+      },
+      {
+        "title": "Správa zařízení Správa zařízení, na kterých je firemní účet přihlášen. Otevírá se v Můj účet → Nasta",
+        "href": "/books/muj-ucet-sUe/page/sprava-zarizeni"
+      },
+      {
+        "title": "Zrušení účtu Zrušení účtu je několika fázové potvrzení, že uživatel opravdu chce účet zrušit (něco j",
+        "href": "/books/muj-ucet-sUe/page/zruseni-uctu"
+      },
+      {
+        "title": "Výpis Default Po otevření sekce Inzertní profily se zobrazí seznam profilů formou karet. Karta obsah",
+        "href": "/books/muj-ucet-sUe/page/vypis-2Ca"
+      },
+      {
+        "title": "Přidat profil Full modální okno – Default Po kliknutí na tlačítko Přidat profil ve výpisu se otevře ",
+        "href": "/books/muj-ucet-sUe/page/pridat-profil"
+      },
+      {
+        "title": "Detail Stránka detailu inzertního profilu. V hlavičce je název profilu, stavový štítek a tlačítko s ",
+        "href": "/books/muj-ucet-sUe/page/detail"
+      },
+      {
+        "title": "Možnosti Modální okno Možnosti je rozcestník úprav profilu. Nabídka dostupných položek se řídí stave",
+        "href": "/books/muj-ucet-sUe/page/moznosti"
+      },
+      {
+        "title": "Stavy a pravidla Interní stránka pro vývoj a testování – není součástí uživatelské dokumentace. Schv",
+        "href": "/books/muj-ucet-sUe/page/stavy-a-pravidla"
+      },
+      {
+        "title": "Logo – přidání Proces přidání loga k profilu, který logo zatím nemá. Vstupní bod: detail profilu → M",
+        "href": "/books/muj-ucet-sUe/page/logo-pridani"
+      },
+      {
+        "title": "Logo – úprava Proces změny existujícího loga. Vstupní bod: detail profilu → Možnosti → Logo → Upravi",
+        "href": "/books/muj-ucet-sUe/page/logo-uprava"
+      },
+      {
+        "title": "Logo – úprava zablokovaného Proces nápravy poté, co bylo logo vyhodnoceno jako závadné (stav Logo by",
+        "href": "/books/muj-ucet-sUe/page/logo-uprava-zablokovaneho"
+      },
+      {
+        "title": "Logo – smazání Proces odstranění loga z profilu. Vstupní bod: detail profilu → Možnosti → Logo → Sma",
+        "href": "/books/muj-ucet-sUe/page/logo-smazani"
+      },
+      {
+        "title": "Firma – změna Proces změny firmy, pod kterou je profil vedený. Vstupní bod: detail profilu → Možnost",
+        "href": "/books/muj-ucet-sUe/page/firma-zmena"
+      },
+      {
+        "title": "Název profilu – změna Proces změny názvu profilu. Vstupní bod: detail profilu → Možnosti → Název pro",
+        "href": "/books/muj-ucet-sUe/page/nazev-profilu-zmena"
+      },
+      {
+        "title": "Další údaje – úprava Proces úpravy typu profilu, počtu zaměstnanců a oborů činnosti. Vstupní bod: de",
+        "href": "/books/muj-ucet-sUe/page/dalsi-udaje-uprava"
+      },
+      {
+        "title": "Nastavení profilu – aktivace, deaktivace, smazání Akce dostupné přes ozubené kolečko v hlavičce deta",
+        "href": "/books/muj-ucet-sUe/page/nastaveni-profilu-aktivace-deaktivace-smazani"
+      },
+      {
+        "title": "Možnosti a základní údaje – stavy Přehled stavů dvou oken, ze kterých se otevírají dílčí procesy. Sl",
+        "href": "/books/muj-ucet-sUe/page/moznosti-a-zakladni-udaje-stavy"
+      },
+      {
+        "title": "Události – Odblokování nabídky Událost Odblokování nabídky vzniká, když inzerent požádá o odblokován",
+        "href": "/books/muj-ucet-sUe/page/udalosti-odblokovani-nabidky"
+      },
+      {
+        "title": "Události – Ověření identity firmy Událost Ověření identity firmy vzniká při registraci, když se nepo",
+        "href": "/books/muj-ucet-sUe/page/udalosti-overeni-identity-firmy"
+      },
+      {
+        "title": "Události – Převzetí již zaregistrované firmy Událost Převzetí již zaregistrované firmy vzniká, když ",
+        "href": "/books/muj-ucet-sUe/page/udalosti-prevzeti-jiz-zaregistrovane-firmy"
+      },
+      {
+        "title": "Události – Schválení fakturačních údajů Událost Schválení fakturačních údajů vzniká, když firma požá",
+        "href": "/books/muj-ucet-sUe/page/udalosti-schvaleni-fakturacnich-udaju"
+      },
+      {
+        "title": "Události – Schválení loga Událost Schválení loga vzniká, když inzerent nahraje nové logo a je potřeb",
+        "href": "/books/muj-ucet-sUe/page/udalosti-schvaleni-loga"
+      },
+      {
+        "title": "Události – Schválení názvu inzertního profilu Událost Schválení názvu inzertního profilu vzniká, kdy",
+        "href": "/books/muj-ucet-sUe/page/udalosti-schvaleni-nazvu-inzertniho-profilu"
+      },
+      {
+        "title": "Události – Výpis Výpis událostí zobrazuje všechny události v účtu firmy. U každé události je název, ",
+        "href": "/books/muj-ucet-sUe/page/udalosti-vypis"
+      }
+    ]
+  },
+  {
+    "shelf": "business",
+    "slug": "nabidky-4To",
+    "title": "Nabídky",
+    "page_count": 31,
+    "pages": [
+      {
+        "title": "Výpis Výpis nabídek firemního účtu. Nabídky jsou rozdělené do kategorií a dají se filtrovat. Prázdný",
+        "href": "/books/nabidky-4To/page/vypis"
+      },
+      {
+        "title": "Náhled nabídky Náhled nabídky se otevírá ikonou lupy na kartě ve výpisu. Zobrazí se full modální okn",
+        "href": "/books/nabidky-4To/page/nahled-nabidky"
+      },
+      {
+        "title": "Stavy nabídky Nabídka se může nacházet ve čtyřech stavech. Stav určuje, jaké akce jsou v nabídce dos",
+        "href": "/books/nabidky-4To/page/stavy-nabidky"
+      },
+      {
+        "title": "Filtry a hledání Filtrování a hledání ve výpisu nabídek. Panel filtrů Co je vidět: filtry Kontaktní ",
+        "href": "/books/nabidky-4To/page/filtry-a-hledani"
+      },
+      {
+        "title": "Nová nabídka – stránka Nová nabídka se vytváří na jedné stránce. Formulář je rozdělený do devíti sek",
+        "href": "/books/nabidky-4To/page/nova-nabidka-stranka"
+      },
+      {
+        "title": "Základní údaje Sekce Základní údaje je první sekcí formuláře Nová nabídka. Obsahuje název pozice a p",
+        "href": "/books/nabidky-4To/page/zakladni-udaje"
+      },
+      {
+        "title": "Kde se práce vykonává Volba místa výkonu práce v nové nabídce. Podle zvolené možnosti se mění další ",
+        "href": "/books/nabidky-4To/page/kde-se-prace-vykonava"
+      },
+      {
+        "title": "Nastavení a parametry práce Sekce Nastavení a parametry práce v nové nabídce. Určuje pracovní úvazek",
+        "href": "/books/nabidky-4To/page/nastaveni-a-parametry-prace"
+      },
+      {
+        "title": "Vzdělání a praxe Sekce Vzdělání a praxe v nové nabídce. Určuje požadované minimální vzdělání a minim",
+        "href": "/books/nabidky-4To/page/vzdelani-a-praxe"
+      },
+      {
+        "title": "Znalost jazyků Sekce Znalost jazyků v nové nabídce. Určuje, jakou úroveň češtiny práce vyžaduje, jak",
+        "href": "/books/nabidky-4To/page/znalost-jazyku"
+      },
+      {
+        "title": "Řidičské oprávnění a vozidlo uchazeče Sekce Řidičské oprávnění a vozidlo uchazeče v nové nabídce. Ur",
+        "href": "/books/nabidky-4To/page/ridicske-opravneni-a-vozidlo-uchazece"
+      },
+      {
+        "title": "Modální okna Okna, která se zobrazují při ukládání, inzerci a odchodu ze stránky. Všechna mají stejn",
+        "href": "/books/nabidky-4To/page/modalni-okna"
+      },
+      {
+        "title": "Stavy a pravidla Tlačítka na stránce nabídky jsou v každém stavu stejná — mění se jen to, která jsou",
+        "href": "/books/nabidky-4To/page/stavy-a-pravidla"
+      },
+      {
+        "title": "Průvodce (upgrade) Upgrade Tvorba nabídky průvodcem (krok za krokem) je odložena na upgrade. V aktuá",
+        "href": "/books/nabidky-4To/page/pruvodce-upgrade"
+      },
+      {
+        "title": "Mzda a benefity Sekce Mzda a benefity v nové nabídce. Určuje, jak se má zobrazovat nabízená mzda, v ",
+        "href": "/books/nabidky-4To/page/mzda-a-benefity"
+      },
+      {
+        "title": "Inzerent a kontakt Sekce Inzerent a kontakt v nové nabídce. Určuje, kdo nabídku inzeruje, kdo je kon",
+        "href": "/books/nabidky-4To/page/inzerent-a-kontakt"
+      },
+      {
+        "title": "Popis nabídky Sekce Popis nabídky v nové nabídce. Povinný rich textový editor pro popis pracovní poz",
+        "href": "/books/nabidky-4To/page/popis-nabidky"
+      },
+      {
+        "title": "Možnosti podle stavu Okno s akcemi, které lze u nabídky provést. Obsah se řídí stavem nabídky a práv",
+        "href": "/books/nabidky-4To/page/moznosti-podle-stavu"
+      },
+      {
+        "title": "Ukončení nabídky Ukončení inzerce u aktivní nabídky. Nabídka přestane být inzerovaná a přesune se do",
+        "href": "/books/nabidky-4To/page/ukonceni-nabidky"
+      },
+      {
+        "title": "Smazání nabídky Smazání nabídky nebo konceptu. Akce je nevratná. Smazání nabídky Stav: neaktivní nab",
+        "href": "/books/nabidky-4To/page/smazani-nabidky"
+      },
+      {
+        "title": "Kopírování nabídky Kopírování nabídky vytvoří novou nabídku s převzatými údaji. Akce je dostupná v M",
+        "href": "/books/nabidky-4To/page/kopirovani-nabidky"
+      },
+      {
+        "title": "Výpis + panel blokovaných Panel s upozorněním na blokované nabídky. Zobrazuje se nad výpisem ve všec",
+        "href": "/books/nabidky-4To/page/vypis-panel-blokovanych"
+      },
+      {
+        "title": "Výpis blokovaných Výpis blokovaných nabídek s důvody blokace a možností nápravy. Co je vidět: seznam",
+        "href": "/books/nabidky-4To/page/vypis-blokovanych"
+      },
+      {
+        "title": "Proces blokace Blokace nabídky znamená, že nabídka je pozastavená. Do vyřízení žádosti o odblokování",
+        "href": "/books/nabidky-4To/page/proces-blokace"
+      },
+      {
+        "title": "Odblokování nabídky Proces odblokování nabídky, kterou administrátor zablokoval. Žádost podává uživa",
+        "href": "/books/nabidky-4To/page/odblokovani-nabidky"
+      },
+      {
+        "title": "Inzerce Výběr typu inzerce pro nabídku. Uživatel volí balíček (BRONZE, SILVER, GOLD, PLATINUM) a pot",
+        "href": "/books/nabidky-4To/page/inzerce"
+      },
+      {
+        "title": "Modální okno - Rekapitulace inzerce Rekapitulace inzerce před vystavením nabídky. Co je vidět: otázk",
+        "href": "/books/nabidky-4To/page/modalni-okno-rekapitulace-inzerce"
+      },
+      {
+        "title": "Potvrzující stránka - Inzerce Potvrzení, že nabídka byla vystavena. Co je vidět: hlášení „Tato nabíd",
+        "href": "/books/nabidky-4To/page/potvrzujici-stranka-inzerce"
+      },
+      {
+        "title": "Zvýhodnění Zvýhodnění inzerce – navýšení typu inzerce u aktivní nabídky. Umožňuje posunout nabídku n",
+        "href": "/books/nabidky-4To/page/zvyhodneni"
+      },
+      {
+        "title": "Potvrzující stránka - Zvýhodnění Potvrzení, že nabídka byla zvýhodněna. Co je vidět: hlášení „Tato n",
+        "href": "/books/nabidky-4To/page/potvrzujici-stranka-zvyhodneni"
+      },
+      {
+        "title": "Modální okno - Rekapitulace zvýhodnění Rekapitulace zvýhodnění před potvrzením. Co je vidět: otázka ",
+        "href": "/books/nabidky-4To/page/modalni-okno-rekapitulace-zvyhodneni"
+      }
+    ]
+  },
+  {
+    "shelf": "business",
+    "slug": "odpovedi-8NE",
+    "title": "Odpovědi",
+    "page_count": 5,
+    "pages": [
+      {
+        "title": "Výpis Výpis odpovědí na inzerované nabídky. Odpovědi jsou rozdělené do kategorií podle stavu zpracov",
+        "href": "/books/odpovedi-8NE/page/vypis"
+      },
+      {
+        "title": "Detail - Full modální okno Detail odpovědi ve fullscreen modálním okně. Otevírá se kliknutím na odpo",
+        "href": "/books/odpovedi-8NE/page/detail-full-modalni-okno"
+      },
+      {
+        "title": "Detail - Stránka Stejný detail odpovědi jako v modálním okně, ale na samostatné stránce – slouží pro",
+        "href": "/books/odpovedi-8NE/page/detail-stranka-YrI"
+      },
+      {
+        "title": "Modální okno filtrů Modální okno Filtry pro výpis odpovědí. Obsahuje kategorie Nabídka, Kontaktní os",
+        "href": "/books/odpovedi-8NE/page/modalni-okno-filtru"
+      },
+      {
+        "title": "Modální okna zpracování uchazeče Modální okna pro zpracování uchazeče. Uchazeč se posouvá mezi sekce",
+        "href": "/books/odpovedi-8NE/page/modalni-okna-zpracovani-uchazece"
+      }
+    ]
+  },
+  {
+    "shelf": "business",
+    "slug": "podklady",
+    "title": "Podklady",
+    "page_count": 2,
+    "pages": [
+      {
+        "title": "Inzertní profil Nastavení - První krok Možnosti - První krok Úprava základních údajů - První krok Fi",
+        "href": "/books/podklady/page/inzertni-profil"
+      },
+      {
+        "title": "Odpovědi Výpis Typy nabídek ve výpisu Pravidelné pracoviště Práce s cestováním Z domova Okna ve výpi",
+        "href": "/books/podklady/page/odpovedi"
+      }
+    ]
+  },
+  {
+    "shelf": "public",
+    "slug": "registrace-a-prihlaseni-0wt",
+    "title": "Registrace a přihlášení",
+    "page_count": 2,
+    "pages": [
+      {
+        "title": "Registrace Registrace uchazeče o práci. Uživatel zadá e-mail, heslo a zažádá o registraci. Formulář ",
+        "href": "/books/registrace-a-prihlaseni-0wt/page/registrace"
+      },
+      {
+        "title": "Přihlášení Přihlášení uchazeče e-mailem a heslem. Co je vidět: vlevo přehled výhod účtu, vpravo form",
+        "href": "/books/registrace-a-prihlaseni-0wt/page/prihlaseni"
+      }
+    ]
+  },
+  {
+    "shelf": "public",
+    "slug": "home",
+    "title": "Home",
+    "page_count": 1,
+    "pages": [
+      {
+        "title": "Home Domovská stránka portálu pro uchazeče. Skládá se z úvodní (hero) sekce s vyhledáváním, bloku ry",
+        "href": "/books/home/page/home"
+      }
+    ]
+  },
+  {
+    "shelf": "public",
+    "slug": "hledani",
+    "title": "Hledání",
+    "page_count": 10,
+    "pages": [
+      {
+        "title": "Default Fullscreen modální okno s hledacími filtry, které se otevírá z homepage tlačítkem Hledat prá",
+        "href": "/books/hledani/page/default"
+      },
+      {
+        "title": "Jakou hledám práci Sekce filtru Jakou hledám práci určuje, jakou práci uživatel hledá – profesi nebo",
+        "href": "/books/hledani/page/jakou-hledam-praci"
+      },
+      {
+        "title": "Inzerenti a klíčové slovo Doplňkové vstupy sekce Jakou hledám práci – výběr inzerenta (firmy) a zadá",
+        "href": "/books/hledani/page/inzerenti-a-klicove-slovo"
+      },
+      {
+        "title": "Kde hledám práci Sekce filtru určuje lokalitu, ve které se má práce hledat. Lokalitu lze zadat texte",
+        "href": "/books/hledani/page/kde-hledam-praci"
+      },
+      {
+        "title": "Další filtry Sekce doplňkových filtrů, které zpřesňují výsledky hledání. Každý filtr se otevírá jako",
+        "href": "/books/hledani/page/dalsi-filtry"
+      },
+      {
+        "title": "Stavy tlačítek v patce okna Patička hledacího modálního okna obsahuje dvě tlačítka: vlevo tlačítko p",
+        "href": "/books/hledani/page/stavy-tlacitek-v-patce-okna"
+      },
+      {
+        "title": "Vyplněné + Uložený agent Stav, kdy uživatel nakliká filtry, které odpovídají již uloženému ActiAgent",
+        "href": "/books/hledani/page/vyplnene-ulozeny-agent"
+      },
+      {
+        "title": "Uložit hledání - Přihlášený Uložení hledání v přihlášeném stavu. Uživatel má již účet, takže se rovn",
+        "href": "/books/hledani/page/ulozit-hledani-prihlaseny"
+      },
+      {
+        "title": "Uložit hledání - Nepřihlášený Uložení hledání v nepřihlášeném stavu – uživatele nesmíme vytrhnout z ",
+        "href": "/books/hledani/page/ulozit-hledani-neprihlaseny"
+      },
+      {
+        "title": "Modální okno uloženého agenta Okno s nastavením uloženého ActiAgenta – umožňuje změnit frekvenci upo",
+        "href": "/books/hledani/page/modalni-okno-ulozeneho-agenta"
+      }
+    ]
+  },
+  {
+    "shelf": "public",
+    "slug": "nabidky",
+    "title": "Nabídky",
+    "page_count": 12,
+    "pages": [
+      {
+        "title": "Výpis Výpis a výsledky vyhledávání nabídek práce. Po kliknutí na nabídku se ve fullscreen modálním o",
+        "href": "/books/nabidky/page/vypis"
+      },
+      {
+        "title": "Výběr z ActiAgenta Po kliknutí na Zobrazit v okně ActiAgenta se uživatel přesměruje na výpis nabídek",
+        "href": "/books/nabidky/page/vyber-z-actiagenta"
+      },
+      {
+        "title": "Stavy - Typ práce a kde se práce vykonává Stavy výpisu pro různé kombinace vyplnění polí Typ práce a",
+        "href": "/books/nabidky/page/stavy-typ-prace-a-kde-se-prace-vykonava"
+      },
+      {
+        "title": "Detail - v modálním okně Detail nabídky zobrazuje nabídku v grafické formě – stejně jako náhled v bu",
+        "href": "/books/nabidky/page/detail-v-modalnim-okne"
+      },
+      {
+        "title": "Detail - na stránce Stejný detail nabídky jako v modálním okně, ale na samostatné stránce – slouží p",
+        "href": "/books/nabidky/page/detail-na-strance"
+      },
+      {
+        "title": "Modální okno - Telefoní kontakt Okno s kontaktem na osobu, která zajišťuje správu nabídky (přiřazená",
+        "href": "/books/nabidky/page/modalni-okno-telefoni-kontakt"
+      },
+      {
+        "title": "Modální okno - Možnosti Po kliknutí na tlačítko se třemi tečkami se zobrazí modální okno s možnostmi",
+        "href": "/books/nabidky/page/modalni-okno-moznosti"
+      },
+      {
+        "title": "Modální okno - Sdílení nabídky Okno pro sdílení nabídky. Nabídku lze zkopírovat nebo sdílet na sociá",
+        "href": "/books/nabidky/page/modalni-okno-sdileni-nabidky"
+      },
+      {
+        "title": "Modální okno - Nahlásit nabídku Nahlášení nabídky. Z nahlášení vzniká v Adminu tiket Nahlášený inzer",
+        "href": "/books/nabidky/page/modalni-okno-nahlasit-nabidku"
+      },
+      {
+        "title": "Detail inzerenta Samostatná stránka detailu inzerenta. Otevírá se z detailu nabídky tlačítkem Další ",
+        "href": "/books/nabidky/page/detail-inzerenta"
+      },
+      {
+        "title": "Výpis inzerentů (upgrade) Upgrade Tato obrazovka je plánovaný upgrade výpisu inzerentů – nové řešení",
+        "href": "/books/nabidky/page/vypis-inzerentu-upgrade"
+      },
+      {
+        "title": "Detail inzerenta - Výpis nabídek Po kliknutí na Další nabídky inzerenta se v novém tabu zobrazí strá",
+        "href": "/books/nabidky/page/detail-inzerenta-vypis-nabidek"
+      }
+    ]
+  },
+  {
+    "shelf": "public",
+    "slug": "odpoved",
+    "title": "Odpověď",
+    "page_count": 6,
+    "pages": [
+      {
+        "title": "Detail odpovědi Odpověď na nabídku práce. Otevírá se fullscreen modálním oknem z detailu nabídky tla",
+        "href": "/books/odpoved/page/detail-odpovedi"
+      },
+      {
+        "title": "Proces odeslání odpovědi Průběh odesílání odpovědi včetně chybových stavů a možnosti odeslání zrušit",
+        "href": "/books/odpoved/page/proces-odeslani-odpovedi"
+      },
+      {
+        "title": "Modul - Kontaktní údaje Modul kontaktních údajů v odpovědi na nabídku. Údaje se ukládají k profilu u",
+        "href": "/books/odpoved/page/modul-kontaktni-udaje"
+      },
+      {
+        "title": "Modální okna - Upravit kontaktní údaje Okno pro úpravu kontaktních údajů, které se otevírá z modulu ",
+        "href": "/books/odpoved/page/modalni-okna-upravit-kontaktni-udaje"
+      },
+      {
+        "title": "Modul kontaktní údaje - Přihlášení a Registrace Stavy modulu kontaktních údajů, kdy je potřeba se př",
+        "href": "/books/odpoved/page/modul-kontaktni-udaje-prihlaseni-a-registrace"
+      },
+      {
+        "title": "Modul a modální okna - Přílohy a zprávy Správa příloh odpovědi – uživatel může přiložit soubory z po",
+        "href": "/books/odpoved/page/modul-a-modalni-okna-prilohy-a-zpravy"
+      }
+    ]
+  },
+  {
+    "shelf": "public",
+    "slug": "muj-ucet-oX5",
+    "title": "Můj účet",
+    "page_count": 18,
+    "pages": [
+      {
+        "title": "Výpis Seznam ActiAgentů (uložených hledání). Agent hlídá nové nabídky a posílá upozornění na e-mail.",
+        "href": "/books/muj-ucet-oX5/page/vypis"
+      },
+      {
+        "title": "Přidání agenta Full modální okno pro tvorbu nového ActiAgenta. Otevírá se tlačítkem Přidat Agenta v ",
+        "href": "/books/muj-ucet-oX5/page/pridani-agenta"
+      },
+      {
+        "title": "Nastavení agenta Nastavení uloženého ActiAgenta – frekvence upozornění, přenastavení a smazání. Co j",
+        "href": "/books/muj-ucet-oX5/page/nastaveni-agenta"
+      },
+      {
+        "title": "Úprava agenta Úprava parametrů uloženého ActiAgenta na samostatné stránce. Co je vidět: formulář s n",
+        "href": "/books/muj-ucet-oX5/page/uprava-agenta"
+      },
+      {
+        "title": "Rozcestník Další úroveň rozcestníku s funkcemi účtu – stejné jako u firemního účtu. Co je vidět: dla",
+        "href": "/books/muj-ucet-oX5/page/rozcestnik-E4a"
+      },
+      {
+        "title": "Změna hesla Formulář pro změnu hesla přihlášeného účtu. Chování: uživatel zadá nové heslo a potvrzen",
+        "href": "/books/muj-ucet-oX5/page/zmena-hesla"
+      },
+      {
+        "title": "Změna emailu Formulář pro změnu e-mailu účtu. E-mail slouží jako přihlašovací údaj, proto se změna p",
+        "href": "/books/muj-ucet-oX5/page/zmena-emailu"
+      },
+      {
+        "title": "Správa zasílaných e-mailů Nastavení, které e-maily má uchazečský účet dostávat. Otevírá se v Můj úče",
+        "href": "/books/muj-ucet-oX5/page/sprava-zasilanych-e-mailu"
+      },
+      {
+        "title": "Zrušení účtu Stránka na zrušení účtu s několika fázovým potvrzením, že opravdu chceme účet zrušit (n",
+        "href": "/books/muj-ucet-oX5/page/zruseni-uctu"
+      },
+      {
+        "title": "Správa zařízení Správa zařízení, na kterých je uchazečský účet přihlášen. Otevírá se v Můj účet → Na",
+        "href": "/books/muj-ucet-oX5/page/sprava-zarizeni"
+      },
+      {
+        "title": "Rozcestník Rozcestník funkcí portálu pro uchazeče. Obsahuje rychlé odkazy na historii odpovědí, posl",
+        "href": "/books/muj-ucet-oX5/page/rozcestnik"
+      },
+      {
+        "title": "Historie odpovědí Přehled odpovědí uchazeče na inzeráty. Odpovědi jsou rozdělené do kategorií podle ",
+        "href": "/books/muj-ucet-oX5/page/historie-odpovedi"
+      },
+      {
+        "title": "Naposledy zobrazené nabídky Historie prohlédnutých nabídek (obdoba historie na Redditu), s tím rozdí",
+        "href": "/books/muj-ucet-oX5/page/naposledy-zobrazene-nabidky"
+      },
+      {
+        "title": "Zprávy – Výpis Přehled zpráv v Můj účet → Zprávy. Zprávy jsou určené uchazečům a zobrazují se zde no",
+        "href": "/books/muj-ucet-oX5/page/zpravy-vypis"
+      },
+      {
+        "title": "Zprávy – Detail Detail zprávy v Můj účet → Zprávy. Detail zprávy Co je vidět: nadpis Plánovaná odstá",
+        "href": "/books/muj-ucet-oX5/page/zpravy-detail"
+      },
+      {
+        "title": "Kontaktní údaje Formulář s kontaktními údaji uchazeče. Po prvním vyplnění v odpovědi se kontaktní in",
+        "href": "/books/muj-ucet-oX5/page/kontaktni-udaje"
+      },
+      {
+        "title": "Rozcestník profilu uchazeče Přehled účtu uchazeče a stavu jeho profilu. Dashboard účtu Co je vidět: ",
+        "href": "/books/muj-ucet-oX5/page/rozcestnik-profilu-uchazece"
+      },
+      {
+        "title": "Profil uchazeče Profil uchazeče – dovednosti, priority a míra dokončení profilu. Chování: profil urč",
+        "href": "/books/muj-ucet-oX5/page/profil-uchazece"
+      }
+    ]
+  },
+  {
+    "shelf": "public",
+    "slug": "napoveda-a-faq",
+    "title": "Nápověda a FAQ",
+    "page_count": 3,
+    "pages": [
+      {
+        "title": "FAQ Projekt: ActiJobs Kniha: Nápověda a FAQ Modul: Nápověda a FAQ Typ: screen-spec Stav: current Rod",
+        "href": "/books/napoveda-a-faq/page/faq"
+      },
+      {
+        "title": "Nápověda Projekt: ActiJobs Kniha: Nápověda a FAQ Modul: Nápověda a FAQ Typ: screen-spec Stav: curren",
+        "href": "/books/napoveda-a-faq/page/napoveda"
+      },
+      {
+        "title": "Projít celý systém a udělat nápovědy kromě ceníku a tiketů Projekt: ActiJobs / Lukáš úkoly Stav: ote",
+        "href": "/books/napoveda-a-faq/page/projit-cely-system-a-udelat-napovedy-krome-ceniku-a-tiketu"
+      }
+    ]
+  },
+  {
+    "shelf": "zadani",
+    "slug": "zadani-projektu",
+    "title": "Zadání projektu",
+    "page_count": 3,
+    "pages": [
+      {
+        "title": "Rozcestník Toto je rozcestník zadání a kontextu projektu. Původní zadání bylo přeneseno z Google Doc",
+        "href": "/books/zadani-projektu/page/rozcestnik"
+      },
+      {
+        "title": "Přehled a kontext 1. Kontext projektu ActiJobs je pracovní portál. Většina codebase už obsahuje hoto",
+        "href": "/books/zadani-projektu/page/prehled-a-kontext"
+      },
+      {
+        "title": "Pravidla spolupráce a dokumentace 3.1 Plán a kvalita Z kompletního popisu projektu, který je rozlože",
+        "href": "/books/zadani-projektu/page/pravidla-spoluprace-a-dokumentace"
+      }
+    ]
+  },
+  {
+    "shelf": "zadani",
+    "slug": "otevrene-body-a-nalezy",
+    "title": "Otevřené body a nálezy",
+    "page_count": 2,
+    "pages": [
+      {
+        "title": "Otevřené body k doplnění 7. Otevřené body k doplnění Souhrn míst, která v zadání nemají definovanou ",
+        "href": "/books/otevrene-body-a-nalezy/page/otevrene-body-k-doplneni"
+      },
+      {
+        "title": "Nálezy z dokumentace Nálezy z dokumentace (26. 11. 2026) Překlepy, nekonzistence a drobnosti nalezen",
+        "href": "/books/otevrene-body-a-nalezy/page/nalezy-z-dokumentace"
+      }
+    ]
+  }
+]

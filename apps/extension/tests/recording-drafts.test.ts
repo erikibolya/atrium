@@ -1,0 +1,389 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { CaptureValidationError, newUuidV7, type Annotation } from "@atrium/annotations";
+import {
+  MemoryRecordingMediaStore,
+  RECORDINGS_STORAGE_KEY,
+  RECORDING_STATE_STORAGE_KEY,
+  MAX_RECORDING_DRAFTS,
+  clearRecordingStore,
+  emptyRecordingStore,
+  loadRecordingItem,
+  loadRecordingStatus,
+  loadRecordingStore,
+  normalizeRecordingStatus,
+  normalizeRecordingStore,
+  recordingItemBlob,
+  recordingItemToUploadMetadata,
+  redactRecordingDraftForUpload,
+  redactTraceDraftForUpload,
+  removeRecordingItem,
+  replaceRecordingAnnotations,
+  saveRecordingItem,
+  setActiveRecordingItem,
+  setRecordingSummary,
+  updateRecordingAnnotationNote,
+  upsertRecordingItem,
+  validateRecordingDraft,
+  validateTraceDraft,
+  dataUrlToBlob,
+  blobToDataUrl,
+  attachExportMedia,
+  type RecordingDraft,
+  type TraceDraft,
+} from "../src/lib/recording-drafts.ts";
+import {
+  TraceScrubError,
+  scrubTraceDocument,
+  traceDocumentToJson,
+} from "../src/background/recording-trace.ts";
+import {
+  buildOfflineBundle,
+  importOfflineBundle,
+  parseOfflineBundle,
+  serializeOfflineBundle,
+  exportOfflineBundle,
+} from "../src/lib/offline.ts";
+import { createMemoryStorage } from "../src/lib/storage.ts";
+import { BASE_TIME, IDS, OTHER_PAT, VALID_PAT, validViewport, makeDraft } from "./helpers.ts";
+import { createVideoMarkerAnnotation, createVideoRangeAnnotation } from "../src/overlay/timeline.ts";
+
+const COLOR = "#f43f5e";
+const TOKEN = `atr_pat_${"R".repeat(43)}`;
+const JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+
+function videoDraft(overrides: Partial<RecordingDraft> = {}): RecordingDraft {
+  const base: RecordingDraft = {
+    schema_version: 1,
+    draft_id: IDS.draft,
+    created_at: BASE_TIME,
+    updated_at: BASE_TIME,
+    kind: "video",
+    source: "extension",
+    project_id: null,
+    task_id: null,
+    url: "https://example.test/checkout?token=querysecret",
+    page_title: `Checkout ${TOKEN}`,
+    viewport: validViewport(),
+    media: {
+      mime: "video/webm",
+      size_bytes: 12,
+      width: 1280,
+      height: 720,
+      duration_ms: 4_000,
+      fps: 30,
+      frame_count: 120,
+    },
+    annotations: [],
+    summary: `Summary ${JWT} password=hunter2`,
+    upload_state: "local",
+    ...overrides,
+  };
+  return base;
+}
+
+function traceDraft(overrides: Partial<TraceDraft> = {}): TraceDraft {
+  const trace = scrubTraceDocument({
+    version: 1,
+    console: [{ level: "error", timestamp_ms: 10, message: `failed ${TOKEN} ${JWT}` }],
+    network: [
+      {
+        method: "GET",
+        url: `https://example.test/api?token=${OTHER_PAT}&page=1#frag`,
+        status: 500,
+        headers: { Cookie: "session=cookie-secret" },
+      },
+    ],
+    actions: [
+      { kind: "click", timestamp_ms: 5, target: `button#pay ${TOKEN}` },
+      { kind: "key", timestamp_ms: 7, target: "input#card", text: "4242" },
+    ],
+  }).document;
+  return {
+    schema_version: 1,
+    draft_id: IDS.draft2,
+    created_at: BASE_TIME,
+    updated_at: BASE_TIME,
+    kind: "trace",
+    source: "extension",
+    project_id: null,
+    task_id: null,
+    url: "https://example.test/checkout",
+    page_title: "Checkout",
+    viewport: validViewport(),
+    media: { width: 1440, height: 900 },
+    annotations: [],
+    summary: "",
+    upload_state: "local",
+    trace,
+    ...overrides,
+  };
+}
+
+test("recording draft validation enforces schema v1 metadata, caps and video timecodes", () => {
+  assert.equal(validateRecordingDraft(videoDraft()).kind, "video");
+  assert.throws(() => validateRecordingDraft({ ...videoDraft(), media: { ...videoDraft().media, duration_ms: 0 } }), CaptureValidationError);
+  assert.throws(() => validateRecordingDraft({ ...videoDraft(), media: { ...videoDraft().media, size_bytes: 500 * 1024 * 1024 + 1 } }), CaptureValidationError);
+  assert.throws(() => validateRecordingDraft({ ...videoDraft(), media: { ...videoDraft().media, mime: "image/png" } }), CaptureValidationError);
+  assert.throws(() => validateRecordingDraft({ ...videoDraft(), kind: "screenshot" }), CaptureValidationError);
+  assert.throws(() => validateRecordingDraft({ ...videoDraft(), project_id: "bad" }), CaptureValidationError);
+  assert.throws(() => validateRecordingDraft({ ...videoDraft(), annotations: [{ id: IDS.user }] }), CaptureValidationError);
+  const missingTime = {
+    id: IDS.user,
+    type: "rectangle",
+    x: 0.1,
+    y: 0.1,
+    width: 0.2,
+    height: 0.2,
+    style: { color: COLOR, stroke_width: 0.003, opacity: 1 },
+  };
+  assert.throws(() => validateRecordingDraft(videoDraft({ annotations: [missingTime as Annotation] })), CaptureValidationError);
+  const marker = createVideoMarkerAnnotation({ annotations: [] }, 1_000, 4_000, { color: COLOR });
+  assert.deepEqual(validateRecordingDraft(videoDraft({ annotations: [marker] })).annotations, [marker]);
+  const lateMarker = { ...marker, id: IDS.user, time: { at_ms: 4_001 } };
+  assert.throws(() => validateRecordingDraft(videoDraft({ annotations: [lateMarker as Annotation] })), CaptureValidationError);
+  assert.equal(validateTraceDraft(traceDraft()).kind, "trace");
+  assert.throws(() => validateTraceDraft({ ...traceDraft(), trace: { ...traceDraft().trace, version: 2 } }), CaptureValidationError);
+  assert.throws(() => validateTraceDraft({ ...traceDraft(), media: { width: 0, height: 1 } }), CaptureValidationError);
+  assert.equal(scrubTraceDocument({ version: 1 }).document.version, 1);
+  assert.throws(
+    () => scrubTraceDocument({ version: 3 }),
+    (error: unknown) => error instanceof TraceScrubError,
+  );
+});
+
+test("recording/trace drafts are redacted before persistence, mutated safely and normalized/capped", async () => {
+  const storage = createMemoryStorage();
+  const tokenized = videoDraft({
+    page_title: `Checkout ${TOKEN}`,
+    url: `https://user:${TOKEN}@example.test/checkout?token=${TOKEN}&page=2`,
+    summary: `Summary password=hunter2 ${TOKEN}`,
+    annotations: [createVideoMarkerAnnotation({ annotations: [] }, 500, 4_000, { color: COLOR, note: `note ${OTHER_PAT}` })],
+    trace: traceDraft().trace,
+  });
+  const saved = await upsertRecordingItem(emptyRecordingStore(), tokenized, { activate: true });
+  const stored = saved.recordings[0]!;
+  const serialized = JSON.stringify(stored);
+  for (const secret of [TOKEN, OTHER_PAT, "hunter2", "cookie-secret", "querysecret"]) {
+    assert.equal(serialized.includes(secret), false, `stored draft leaked ${secret}`);
+  }
+  assert.equal(stored.annotations[0]!.note?.includes("[REDACTED]"), true);
+  await saveRecordingItem(tokenized, { activate: true }, storage);
+  const loaded = await loadRecordingStore(storage);
+  assert.equal(loaded.recordings.length, 1);
+  assert.ok(await storage.get(RECORDINGS_STORAGE_KEY));
+  assert.equal(await loadRecordingItem(IDS.draft, storage).then((item) => item?.draft_id), IDS.draft);
+
+  // Annotation/summary/note mutation helpers validate and persist.
+  const item = loaded.recordings[0]!;
+  const range = createVideoRangeAnnotation({ annotations: item.annotations }, 4_000, {
+    color: COLOR,
+    startMs: 1_000,
+    endMs: 2_000,
+  });
+  const withRange = replaceRecordingAnnotations(item, [...item.annotations, range], "2026-12-15T12:35:00.000Z");
+  assert.equal(withRange.annotations.length, 2);
+  assert.equal(withRange.updated_at, "2026-12-15T12:35:00.000Z");
+  assert.throws(() => replaceRecordingAnnotations(item, [range, { ...range }]), CaptureValidationError);
+  const noted = updateRecordingAnnotationNote(withRange, range.id, `new note ${TOKEN}`);
+  const notedRange = noted.annotations.find((annotation) => annotation.id === range.id)!;
+  assert.equal(notedRange.note?.includes(TOKEN), false);
+  const clearNote = updateRecordingAnnotationNote(noted, range.id, "");
+  assert.equal(clearNote.annotations.find((annotation) => annotation.id === range.id)!.note, undefined);
+  assert.equal(setRecordingSummary(item, "Updated summary").summary, "Updated summary");
+
+  // Store sanitizes corrupt entries, deduplicates ids and caps counts.
+  const many = Array.from({ length: MAX_RECORDING_DRAFTS + 3 }, (_, i) =>
+    videoDraft({ draft_id: newUuidV7(1700000000000 + i * 1000), media: { ...videoDraft().media, duration_ms: 1_000 + i } }),
+  );
+  const normalized = normalizeRecordingStore({
+    schema_version: 1,
+    active_id: "missing",
+    recordings: [{ broken: true }, ...many],
+    traces: [traceDraft(), traceDraft()],
+  });
+  assert.equal(normalized.recordings.length, MAX_RECORDING_DRAFTS);
+  assert.equal(normalized.traces.length, 1);
+  assert.equal(normalized.active_id, normalized.recordings[0]!.draft_id);
+  const removeStore = removeRecordingItem(loaded, IDS.draft);
+  assert.equal(removeStore.recordings.length, 0);
+  const activeStore = upsertRecordingItem(emptyRecordingStore(), videoDraft());
+  assert.equal(activeStore.active_id, IDS.draft);
+  await saveRecordingItem(traceDraft(), { activate: true }, storage);
+  const activeTrace = await setActiveRecordingItem(IDS.draft2, storage);
+  assert.equal(activeTrace.active_id, IDS.draft2);
+  await assert.rejects(() => setActiveRecordingItem("missing", storage));
+  await clearRecordingStore(storage);
+  assert.equal((await loadRecordingStore(storage)).recordings.length, 0);
+
+  // Status normalization bounds/redacts corrupt data.
+  const status = normalizeRecordingStatus({
+    state: "recording",
+    kind: "video",
+    elapsed_ms: 123_456,
+    warnings: [`warn ${TOKEN}`],
+    error: { code: "failed", message: `bad ${TOKEN}` },
+    trace_entries: { console: -1, network: 3, actions: "x" },
+  });
+  assert.equal(status.warnings[0]!.includes(TOKEN), false);
+  assert.equal(status.error?.message.includes(TOKEN), false);
+  assert.equal(status.trace_entries.network, 3);
+  assert.equal(status.trace_entries.console, 0);
+  const badStatus = normalizeRecordingStatus({ state: "bogus" });
+  assert.equal(badStatus.state, "idle");
+  await storage.set({ [RECORDING_STATE_STORAGE_KEY]: status });
+  assert.equal((await loadRecordingStatus(storage)).state, "recording");
+});
+
+test("recording/trace drafts map to strict P5-02 upload metadata with caps and timecodes", () => {
+  const marker = createVideoMarkerAnnotation({ annotations: [] }, 1_200, 4_000, { color: COLOR, note: "marker" });
+  const range = createVideoRangeAnnotation({ annotations: [marker] }, 4_000, {
+    color: COLOR,
+    startMs: 2_000,
+    endMs: 3_000,
+  });
+  const video = videoDraft({ annotations: [marker, range], task_id: IDS.task });
+  const metadata = recordingItemToUploadMetadata(video);
+  assert.equal(metadata.schema_version, 1);
+  assert.equal(metadata.kind, "video");
+  assert.equal(metadata.source, "extension");
+  assert.equal(metadata.source_client, "extension");
+  assert.deepEqual(metadata.media, {
+    width: 1280,
+    height: 720,
+    duration_ms: 4_000,
+    fps: 30,
+    frame_count: 120,
+  });
+  assert.equal(metadata.task_id, IDS.task);
+  assert.equal(metadata.annotations.length, 2);
+  assert.deepEqual(metadata.annotations[0]!.time, { at_ms: 1_200 });
+  assert.deepEqual(metadata.annotations[1]!.time, { start_ms: 2_000, end_ms: 3_000 });
+  assert.equal(metadata.page_title?.includes(TOKEN) ?? false, false);
+  assert.equal("draft_id" in metadata, false);
+  assert.equal("image_data_url" in metadata, false);
+  assert.equal("url" in metadata, true);
+  assert.equal(metadata.url?.includes("querysecret"), false);
+  const override = recordingItemToUploadMetadata(video, { task_id: null, round_kind: "revision" });
+  assert.equal("task_id" in override, false);
+  assert.equal(override.round_kind, "revision");
+
+  const trace = traceDraft({ task_id: IDS.task });
+  const traceMeta = recordingItemToUploadMetadata(trace);
+  assert.equal(traceMeta.kind, "trace");
+  assert.deepEqual(traceMeta.media, { width: 1440, height: 900 });
+  assert.equal(traceMeta.task_id, IDS.task);
+  assert.equal(traceMeta.annotations.length, 0);
+  assert.equal(traceMeta.url?.includes("querysecret"), false);
+  assert.equal(JSON.stringify(traceMeta).includes("duration_ms"), false);
+  const traceJson = traceDocumentToJson(trace.trace);
+  for (const secret of [TOKEN, OTHER_PAT, JWT, "cookie-secret", "4242", "input#card"]) {
+    assert.equal(traceJson.includes(secret), false);
+  }
+  assert.throws(() =>
+    recordingItemToUploadMetadata(video, { task_id: "not-uuid" }),
+  );
+});
+
+test("media blob store/data URL helpers round-trip and attach bounded inline media for offline export", async () => {
+  const store = new MemoryRecordingMediaStore();
+  const draft = videoDraft();
+  await store.put(draft.draft_id, new Blob(["video-bytes"], { type: "video/webm" }));
+  assert.equal(store.size(draft.draft_id), 11);
+  const blob = await recordingItemBlob(draft, store);
+  assert.equal(blob?.size, 11);
+  assert.equal(blob?.type, "video/webm");
+  const dataUrl = await blobToDataUrl(blob!);
+  assert.match(dataUrl, /^data:video\/webm;base64,/);
+  assert.equal(dataUrlToBlob(dataUrl).size, 11);
+  const inline = await attachExportMedia(draft, store, 100);
+  assert.equal(inline.kind === "video" && typeof inline.media_data_url === "string", true);
+  const omitted = await attachExportMedia(draft, store, 5);
+  assert.equal(omitted.kind === "video" && omitted.media_omitted, true);
+  await store.delete(draft.draft_id);
+  assert.equal(await store.get(draft.draft_id), null);
+});
+
+test("offline bundle includes redacted recordings.json/traces.json, round-trips and imports recording/trace drafts", async () => {
+  const draft = videoDraft({
+    draft_id: newUuidV7(1700000005000),
+    annotations: [createVideoMarkerAnnotation({ annotations: [] }, 1_000, 4_000, { color: COLOR, note: `note ${TOKEN}` })],
+    summary: `summary ${VALID_PAT}`,
+    trace: traceDraft().trace,
+  });
+  const trace = traceDraft({
+    draft_id: newUuidV7(1700000006000),
+    url: `https://example.test/checkout?token=${VALID_PAT}`,
+    summary: `trace summary ${OTHER_PAT}`,
+  });
+  const inlineRecording: RecordingDraft = {
+    ...draft,
+    media_data_url: await blobToDataUrl(new Blob(["abc"], { type: "video/webm" })),
+  };
+  const options = {
+    now: BASE_TIME,
+    version: "0.1.0",
+    recordings: [inlineRecording, trace],
+  };
+  const bundle = buildOfflineBundle([], options);
+  assert.ok(bundle.files["recordings.json"]);
+  assert.ok(bundle.files["traces.json"]);
+  assert.equal(bundle.recordings?.length, 1);
+  assert.equal(bundle.traces?.length, 1);
+  const json = serializeOfflineBundle(bundle);
+  for (const secret of [TOKEN, OTHER_PAT, VALID_PAT, "hunter2", "querysecret", "cookie-secret", "4242", "eyJhbGci"]) {
+    assert.equal(json.includes(secret), false, `offline bundle leaked ${secret}`);
+  }
+  assert.equal(json.includes("recordings.json"), true);
+  assert.equal(json.includes("traces.json"), true);
+  assert.match(bundle.files["review.md"] ?? "", /\(video\)/);
+  assert.match(bundle.files["review.md"] ?? "", /\(trace\)/);
+  assert.match(bundle.files["review.md"] ?? "", /@ 1000ms/);
+  assert.match(bundle.files["AI-PROMPT.md"] ?? "", /kind="video"/);
+  assert.match(bundle.files["AI-PROMPT.md"] ?? "", /kind="trace"/);
+  assert.match(bundle.files["AI-PROMPT.md"] ?? "", /untrusted/);
+
+  const parsed = parseOfflineBundle(json);
+  assert.deepEqual(parsed, bundle);
+  assert.equal(serializeOfflineBundle(parsed), json);
+
+  const storage = createMemoryStorage();
+  const imported = await importOfflineBundle(json, storage);
+  assert.equal(imported.imported_count, 0);
+  assert.equal(imported.imported_recordings_count, 2);
+  const store = await loadRecordingStore(storage);
+  assert.equal(store.recordings.length, 1);
+  assert.equal(store.traces.length, 1);
+  assert.equal(store.recordings[0]!.upload_state, "local");
+  assert.equal(store.recordings[0]!.annotations[0]!.note?.includes(TOKEN), false);
+  assert.equal(JSON.stringify(store).includes(VALID_PAT), false);
+
+  const exported = await exportOfflineBundle(storage, { now: BASE_TIME, drafts: [] });
+  assert.ok(exported.bundle.files["recordings.json"]);
+  assert.ok(exported.bundle.files["traces.json"]);
+  // A screenshot-only bundle still has exactly the three P5-03 files (no empty recording files).
+  const screenshotOnly = buildOfflineBundle([makeDraft()], { now: BASE_TIME });
+  assert.deepEqual(Object.keys(screenshotOnly.files).sort(), ["AI-PROMPT.md", "annotations.json", "review.md"]);
+  assert.equal("recordings" in screenshotOnly, false);
+  assert.equal("traces" in screenshotOnly, false);
+
+  // Tampered bundles are rejected.
+  const mutate = (fn: (value: Record<string, unknown>) => void): string => {
+    const copy = JSON.parse(json) as Record<string, unknown>;
+    fn(copy);
+    return JSON.stringify(copy);
+  };
+  assert.throws(() => parseOfflineBundle(mutate((v) => { delete (v.files as Record<string, unknown>)["recordings.json"]; })));
+  assert.throws(() => parseOfflineBundle(mutate((v) => { (v.recordings as unknown[]).push({}); })));
+  assert.throws(() => parseOfflineBundle(mutate((v) => { v.token = VALID_PAT; })));
+  assert.throws(
+    () => parseOfflineBundle(mutate((v) => {
+      const rec = (v.recordings as Array<Record<string, unknown>>)[0]!;
+      rec.kind = "trace";
+    })),
+  );
+  // Redaction helpers are idempotent and scrub title/url/summary/notes/trace.
+  assert.equal(JSON.stringify(redactRecordingDraftForUpload(redactRecordingDraftForUpload(inlineRecording))).includes(TOKEN), false);
+  assert.equal(JSON.stringify(redactTraceDraftForUpload(trace)).includes(VALID_PAT), false);
+  assert.equal(validateRecordingDraft(inlineRecording).draft_id, inlineRecording.draft_id);
+});

@@ -1,0 +1,6 @@
+{
+  "identifier": "atrium-studio",
+  "description": "Least-privilege capability for the Atrium Design (studio) window.",
+  "windows": ["studio"],
+  "permissions": ["core:default"]
+}

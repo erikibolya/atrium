@@ -1,0 +1,237 @@
+name: Desktop release (manual, owner-approved)
+
+# Manual-only release pipeline for P6-07. Never runs on pull_request/push, so signing secrets are
+# never exposed to forks or PR code. Does not push branches or create tags: publishing uploads to
+# an existing release tag created by the owner. Stable channel publishing requires the
+# owner-protected `desktop-release` environment configured in repository settings.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Update channel (dev/stable have separate endpoints and manifests)
+        type: choice
+        required: true
+        default: dev
+        options:
+          - dev
+          - stable
+      dry_run:
+        description: Validate configuration and print the build plan without bundling
+        type: boolean
+        required: false
+        default: false
+      publish:
+        description: Upload artifacts/manifest to an existing GitHub Release tag (owner-approved)
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: Existing GitHub Release tag to upload to when publish=true (never created by CI)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Release config + script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Setup Node 24.24.0
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.24.0
+      - name: Check release configuration
+        run: node scripts/desktop-release/check.mjs
+      - name: Release tooling tests
+        run: node --test scripts/desktop-release/tests/*.test.mjs
+
+  windows-tauri-check:
+    name: Windows Tauri Rust tests/check
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Setup Node 24.24.0
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.24.0
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+      - name: Build tokens
+        run: npm ci --prefix packages/tokens && npm run build --prefix packages/tokens
+      - name: Build annotations
+        run: npm ci --prefix packages/annotations && npm run build --prefix packages/annotations
+      - name: Build shared UI
+        run: npm ci --prefix packages/ui && npm run build --prefix packages/ui
+      - name: Install/build desktop frontend
+        run: npm ci --prefix apps/desktop && npm run build --prefix apps/desktop
+      - name: Desktop tests
+        run: npm test --prefix apps/desktop
+      - name: Format and lint
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt --all -- --check && cargo clippy --locked --all-targets -- -D warnings
+      - name: Cargo test
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked --all-targets
+      - name: Cargo check all targets
+        working-directory: apps/desktop/src-tauri
+        run: cargo check --all-targets --locked
+
+  package-windows:
+    name: Build/sign Windows NSIS + updater manifest
+    needs: [validate, windows-tauri-check]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: desktop-release
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Setup Node 24.24.0
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.24.0
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+      - name: Build tokens
+        run: npm ci --prefix packages/tokens && npm run build --prefix packages/tokens
+      - name: Build annotations
+        run: npm ci --prefix packages/annotations && npm run build --prefix packages/annotations
+      - name: Build shared UI
+        run: npm ci --prefix packages/ui && npm run build --prefix packages/ui
+      - name: Install desktop frontend
+        run: npm ci --prefix apps/desktop
+      - name: Build + sign NSIS installer/updater artifacts
+        if: ${{ !inputs.dry_run }}
+        env:
+          ATRIUM_UPDATER_PUBKEY: ${{ vars.ATRIUM_UPDATER_PUBKEY }}
+          ATRIUM_UPDATER_DEV_ENDPOINT: ${{ vars.ATRIUM_UPDATER_DEV_ENDPOINT }}
+          ATRIUM_UPDATER_STABLE_ENDPOINT: ${{ vars.ATRIUM_UPDATER_STABLE_ENDPOINT }}
+          ATRIUM_UPDATER_DEV_ARTIFACT_BASE_URL: ${{ vars.ATRIUM_UPDATER_DEV_ARTIFACT_BASE_URL }}
+          ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL: ${{ vars.ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL }}
+          ATRIUM_BUILD_COMMIT: ${{ github.sha }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/desktop-release/build.mjs --mode release --channel ${{ inputs.channel }}
+      - name: Dry-run configuration check
+        if: ${{ inputs.dry_run }}
+        env:
+          ATRIUM_UPDATER_PUBKEY: ${{ vars.ATRIUM_UPDATER_PUBKEY }}
+          ATRIUM_UPDATER_DEV_ENDPOINT: ${{ vars.ATRIUM_UPDATER_DEV_ENDPOINT }}
+          ATRIUM_UPDATER_STABLE_ENDPOINT: ${{ vars.ATRIUM_UPDATER_STABLE_ENDPOINT }}
+          ATRIUM_UPDATER_DEV_ARTIFACT_BASE_URL: ${{ vars.ATRIUM_UPDATER_DEV_ARTIFACT_BASE_URL }}
+          ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL: ${{ vars.ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL }}
+          ATRIUM_BUILD_COMMIT: ${{ github.sha }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/desktop-release/build.mjs --mode release --channel ${{ inputs.channel }} --dry-run
+      - name: Package artifacts, checksums and sign the channel manifest
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ATRIUM_UPDATER_PUBKEY: ${{ vars.ATRIUM_UPDATER_PUBKEY }}
+          ATRIUM_UPDATER_DEV_ENDPOINT: ${{ vars.ATRIUM_UPDATER_DEV_ENDPOINT }}
+          ATRIUM_UPDATER_STABLE_ENDPOINT: ${{ vars.ATRIUM_UPDATER_STABLE_ENDPOINT }}
+          ATRIUM_UPDATER_DEV_ARTIFACT_BASE_URL: ${{ vars.ATRIUM_UPDATER_DEV_ARTIFACT_BASE_URL }}
+          ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL: ${{ vars.ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL }}
+        run: >
+          node scripts/desktop-release/package.mjs
+          --bundle-dir apps/desktop/src-tauri/target/release/bundle/nsis
+          --channel ${{ inputs.channel }}
+          --out-dir release-out/desktop-${{ inputs.channel }}
+          --commit ${{ github.sha }}
+      - name: Verify the signed channel and installer with the desktop verifier
+        if: ${{ !inputs.dry_run }}
+        env:
+          ATRIUM_UPDATER_PUBKEY: ${{ vars.ATRIUM_UPDATER_PUBKEY }}
+          ATRIUM_UPDATER_ARTIFACT_BASE_URL: ${{ inputs.channel == 'dev' && vars.ATRIUM_UPDATER_DEV_ARTIFACT_BASE_URL || vars.ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL }}
+        run: >
+          cargo run --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+          --example verify_desktop_release --
+          release-out/desktop-${{ inputs.channel }}
+          ${{ inputs.channel }} ${{ github.sha }}
+      - name: Upload release bundle artifact
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: atrium-desktop-${{ inputs.channel }}
+          path: release-out/desktop-${{ inputs.channel }}/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Upload to existing GitHub Release (owner-approved)
+    needs: package-windows
+    if: ${{ inputs.publish && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: desktop-release
+    permissions:
+      contents: write
+    steps:
+      - name: Download release bundle artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: atrium-desktop-${{ inputs.channel }}
+          path: release-out
+      - name: Verify published release identity and upload new assets only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          version=$(jq -er '.version' release-out/latest.json)
+          jq -e --arg channel "$CHANNEL" --arg commit "$GITHUB_SHA" \
+            '.channel == $channel and .commit == $commit' release-out/latest.json >/dev/null
+          if [[ "$CHANNEL" == stable ]]; then
+            [[ "$RELEASE_TAG" == "v$version" ]]
+            prerelease=false
+          else
+            [[ "$CHANNEL" == dev && "$RELEASE_TAG" == "v$version-dev."* ]]
+            number=${RELEASE_TAG#"v$version-dev."}
+            [[ "$number" =~ ^[0-9]+(\.[0-9]+)*$ ]]
+            prerelease=true
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$ ]]; then
+            echo "Expected an existing owner-approved desktop release tag" >&2
+            exit 1
+          fi
+          gh release view "$RELEASE_TAG" --json tagName,isPrerelease \
+            | jq -e --arg tag "$RELEASE_TAG" --argjson pre "$prerelease" \
+              '.tagName == $tag and .isPrerelease == $pre' >/dev/null
+          [[ "$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)" == "$GITHUB_SHA" ]]
+          (cd release-out && sha256sum --strict --check SHA256SUMS.txt)
+          gh release upload "$RELEASE_TAG" release-out/*

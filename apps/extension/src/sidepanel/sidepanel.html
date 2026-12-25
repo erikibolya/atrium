@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en" data-atrium-theme="atrium-dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Atrium Capture</title>
+    <script src="theme-init.js"></script>
+    <link rel="stylesheet" href="tokens.css" />
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 19L12 5l7 14" />
+            <path d="M8.5 13h7" />
+          </svg>
+        </span>
+        <div>
+          <h1 class="app-title" data-i18n="app.name">Atrium Capture</h1>
+          <p class="app-subtitle" data-i18n="app.subtitle">Visual intake &amp; proof</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="connection-pill" class="pill pill--neutral" data-i18n="status.offline">Offline</span>
+      </div>
+    </header>
+
+    <main class="panel-stack">
+      <section id="pairing-card" class="card" aria-labelledby="pairing-heading">
+        <div class="card-head">
+          <h2 id="pairing-heading" class="card-title" data-i18n="pair.heading">Connect from Atrium Desktop</h2>
+        </div>
+        <p class="hint" data-i18n="pair.intro">Create a one-time scoped token in Atrium Desktop: Capture → Connect extension. Then enter the server URL and token in Connection below.</p>
+        <div id="pairing-steps" class="pairing-steps" role="list" aria-label="Pairing instructions" data-i18n-aria-label="pair.aria"></div>
+        <p id="pairing-status" class="status" role="status" aria-live="polite"></p>
+        <p class="hint" data-i18n="pair.security">Host permission is requested only for the configured server origin. Tokens are never rendered back or logged after save.</p>
+      </section>
+
+      <section class="card" aria-labelledby="connection-heading">
+        <div class="card-head">
+          <h2 id="connection-heading" class="card-title" data-i18n="conn.heading">Connection</h2>
+          <span id="connection-summary" class="footnote" data-i18n="conn.summaryDisconnected">Not connected</span>
+        </div>
+        <form id="connection-form" class="form-stack" novalidate>
+          <label class="field">
+            <span class="field-label" data-i18n="conn.serverUrl">Server URL</span>
+            <input id="server-url" class="input" type="url" inputmode="url" placeholder="http://127.0.0.1:8080" autocomplete="url" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span class="field-label" data-i18n="conn.token">Scoped personal access token</span>
+            <input id="pat-token" class="input" type="password" placeholder="atr_pat_…" autocomplete="off" spellcheck="false" />
+          </label>
+          <p class="hint" data-i18n="conn.tokenHint">Use a least-privilege atr_pat_ token with capture:write (never owner/admin scopes). It is stored only in this browser profile and sent only to the server URL above.</p>
+          <div class="button-row">
+            <button id="connect-button" class="button button--primary" type="submit" data-i18n="conn.connect">Connect</button>
+            <button id="disconnect-button" class="button" type="button" hidden data-i18n="conn.disconnect">Disconnect</button>
+          </div>
+        </form>
+        <div id="profile-summary" class="profile-summary" hidden>
+          <p id="profile-line" class="context-line"></p>
+          <p id="profile-scopes" class="hint"></p>
+        </div>
+        <p id="connection-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="destination-card" class="card" aria-labelledby="destination-heading">
+        <div class="card-head">
+          <h2 id="destination-heading" class="card-title" data-i18n="destination.heading">Destination</h2>
+        </div>
+        <label class="field">
+          <span class="field-label" data-i18n="project.label">Project</span>
+          <select id="project-select" class="input select" aria-label="Project" data-i18n-aria-label="project.label"></select>
+        </label>
+        <p id="project-role" class="hint"></p>
+        <label class="field">
+          <span class="field-label" data-i18n="destination.task">Task</span>
+          <select id="task-select" class="input select" aria-label="Task" data-i18n-aria-label="destination.task"></select>
+        </label>
+        <p id="tasks-status" class="hint" role="status" aria-live="polite"></p>
+        <label class="checkbox-field">
+          <input id="create-task-checkbox" type="checkbox" />
+          <span data-i18n="destination.createTask">Create task from capture after upload</span>
+        </label>
+        <label id="create-task-fields" class="field" hidden>
+          <span class="field-label" data-i18n="destination.taskTitle">Task title</span>
+          <input id="task-title-input" class="input" type="text" maxlength="200" placeholder="What should be fixed?" data-i18n-placeholder="destination.taskTitlePlaceholder" />
+        </label>
+      </section>
+
+      <section class="card" aria-labelledby="capture-heading">
+        <div class="card-head">
+          <h2 id="capture-heading" class="card-title" data-i18n="capture.heading">Capture</h2>
+        </div>
+        <p id="tab-context" class="context-line" data-i18n="capture.tabChecking">Checking the current tab…</p>
+        <button id="capture-button" class="button button--primary button--wide" type="button" data-i18n="capture.button">Screenshot current tab</button>
+        <p class="hint" data-i18n="capture.hint">Freezes the visible tab in an in-page overlay. Notes stay in this panel; shapes are stored as normalized coordinates.</p>
+        <p id="capture-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="record-card" class="card record-card" aria-labelledby="record-heading">
+        <div class="card-head">
+          <h2 id="record-heading" class="card-title" data-i18n="record.heading">Recording &amp; trace</h2>
+          <span id="record-state-badge" class="pill pill--neutral" data-i18n="record.state.idle">Idle</span>
+        </div>
+        <p class="hint" data-i18n="record.consentHint">Recording and trace capture start only when you click a button.</p>
+        <div id="record-indicator" class="record-indicator" role="status" aria-live="polite" hidden>
+          <span class="record-dot" aria-hidden="true"></span>
+          <span id="record-indicator-text"></span>
+        </div>
+        <fieldset class="diagnostics">
+          <legend data-i18n="record.diagnostics">Diagnostics</legend>
+          <label class="checkbox-field">
+            <input id="record-trace-consent" type="checkbox" />
+            <span data-i18n="record.traceConsent">Also capture a redacted action/network trace</span>
+          </label>
+          <p class="hint" data-i18n="record.traceOnlyHint">Trace capture records network metadata, console text and click/key timestamps only.</p>
+          <button id="trace-start" class="button" type="button" data-i18n="record.traceStart">Capture trace</button>
+        </fieldset>
+        <div class="button-row">
+          <button id="record-start" class="button button--primary" type="button" data-i18n="record.start">Record tab</button>
+          <button id="record-stop" class="button" type="button" data-i18n="record.stop" disabled>Stop</button>
+          <button id="record-cancel" class="button button--danger" type="button" data-i18n="record.cancel" disabled>Cancel</button>
+        </div>
+        <p class="hint" data-i18n="record.limitsHint">Bounded capture: up to 120 s, 1920×1080, 30 fps and the 500 MiB server cap.</p>
+        <p id="record-debugger-banner" class="debugger-banner" role="status" aria-live="polite" hidden data-i18n="record.debuggerBanner">Debugger attached by Atrium Capture for trace capture.</p>
+        <p id="record-status" class="status" role="status" aria-live="polite"></p>
+
+        <p id="record-list-empty" class="empty-state" data-i18n="record.listEmpty">No recording or trace drafts yet.</p>
+        <div id="record-draft-list" class="draft-list" role="list" aria-label="Recording and trace drafts" data-i18n-aria-label="record.draftListLabel"></div>
+
+        <div id="record-detail" class="record-detail" hidden>
+          <div class="card-head">
+            <h3 id="record-detail-title" class="card-title"></h3>
+            <span id="record-detail-badge" class="pill pill--neutral">Local</span>
+          </div>
+          <p id="record-detail-meta" class="footnote"></p>
+          <p id="record-trace-summary" class="hint" hidden></p>
+
+          <video id="record-video" class="record-video" controls hidden></video>
+
+          <div id="record-timeline" class="timeline" hidden>
+            <div class="timeline-toolbar" role="toolbar" aria-label="Video timeline" data-i18n-aria-label="record.timelineLabel">
+              <button id="timeline-play" class="button button--compact" type="button" data-i18n="record.play">Play</button>
+              <button id="timeline-prev-frame" class="button button--compact" type="button" data-i18n="record.prevFrame">Previous frame</button>
+              <button id="timeline-next-frame" class="button button--compact" type="button" data-i18n="record.nextFrame">Next frame</button>
+              <span id="timeline-timecode" class="timeline-timecode">00:00.000</span>
+              <button id="timeline-zoom-in" class="button button--compact" type="button" data-i18n="record.zoomIn">Zoom in timeline</button>
+              <button id="timeline-zoom-out" class="button button--compact" type="button" data-i18n="record.zoomOut">Zoom out timeline</button>
+              <button id="timeline-zoom-reset" class="button button--compact" type="button" data-i18n="record.zoomReset">Reset timeline zoom</button>
+            </div>
+            <input id="timeline-scrub" class="timeline-scrub" type="range" min="0" max="1" step="1" value="0" aria-label="Timeline position" data-i18n-aria-label="record.timelineScrub" />
+            <div id="timeline-track" class="timeline-track" tabindex="0" role="slider" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0" aria-label="Timeline markers and ranges" data-i18n-aria-label="record.timelineTrack"></div>
+            <div class="timeline-range-row">
+              <label class="field">
+                <span class="field-label" data-i18n="record.rangeStart">Range start (ms)</span>
+                <input id="timeline-range-start" class="input" type="number" min="0" step="1" />
+              </label>
+              <label class="field">
+                <span class="field-label" data-i18n="record.rangeEnd">Range end (ms)</span>
+                <input id="timeline-range-end" class="input" type="number" min="0" step="1" />
+              </label>
+            </div>
+            <div class="button-row">
+              <button id="timeline-add-marker" class="button" type="button" data-i18n="record.addMarker">Add marker at playhead</button>
+              <button id="timeline-add-range" class="button" type="button" data-i18n="record.addRange">Add time range</button>
+              <button id="timeline-undo" class="button" type="button" data-i18n="record.undo" disabled>Undo annotation</button>
+              <button id="timeline-redo" class="button" type="button" data-i18n="record.redo" disabled>Redo annotation</button>
+            </div>
+            <p id="timeline-status" class="status" role="status" aria-live="polite"></p>
+          </div>
+
+          <div id="record-trace-preview" class="trace-preview" hidden>
+            <p class="field-label" data-i18n="record.tracePreviewHeading">Scrubbed trace preview</p>
+            <p id="record-trace-lines" class="context-line trace-lines"></p>
+            <p class="hint" data-i18n="record.traceScrubNote">Scrubbed offline.</p>
+          </div>
+
+          <div id="record-contact-sheet" class="contact-sheet" hidden>
+            <p id="record-contact-sheet-text" class="hint" data-i18n="record.contactSheetHint">Contact-sheet frames are generated by Atrium after upload.</p>
+          </div>
+
+          <div id="record-annotation-list" class="annotation-list"></div>
+          <p id="record-annotation-empty" class="empty-state" data-i18n="record.noAnnotations">No timeline annotations yet.</p>
+          <label class="field">
+            <span class="field-label" data-i18n="draft.summaryLabel">Summary for Atrium</span>
+            <textarea id="record-summary" class="input textarea" rows="3" maxlength="4000" placeholder="What should the agent look at?" data-i18n-placeholder="draft.summaryPlaceholder"></textarea>
+          </label>
+          <div class="button-row">
+            <button id="record-submit" class="button button--primary" type="button" data-i18n="record.send">Send to Atrium</button>
+            <button id="record-discard" class="button button--danger" type="button" data-i18n="record.discard">Discard recording</button>
+          </div>
+          <p id="record-detail-status" class="status" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+
+      <section id="draft-card" class="card" aria-labelledby="draft-heading" hidden>
+        <div class="card-head">
+          <h2 id="draft-heading" class="card-title" data-i18n="draft.heading">Draft</h2>
+          <span id="draft-status-badge" class="pill pill--neutral">Local</span>
+        </div>
+        <div id="draft-list" class="draft-list" role="list" aria-label="Local drafts" data-i18n-aria-label="draft.listLabel"></div>
+        <p id="draft-meta" class="footnote"></p>
+        <p id="draft-context" class="context-line"></p>
+        <p id="draft-offline-note" class="offline-note" data-i18n="draft.offlineNote">Saved locally in this browser profile. Connect to send it to Atrium.</p>
+        <p id="draft-queue-note" class="queue-note" role="status" aria-live="polite" hidden></p>
+        <div id="annotation-list" class="annotation-list"></div>
+        <p id="annotation-empty" class="empty-state" data-i18n="draft.noAnnotations">No annotations yet. Draw on the page overlay with the open tools.</p>
+        <label class="field">
+          <span class="field-label" data-i18n="draft.summaryLabel">Summary for Atrium</span>
+          <textarea id="draft-summary" class="input textarea" rows="3" maxlength="4000" placeholder="What should the agent look at?" data-i18n-placeholder="draft.summaryPlaceholder"></textarea>
+        </label>
+        <div class="button-row">
+          <button id="reopen-overlay" class="button" type="button" data-i18n="draft.editOnPage">Edit on page</button>
+          <button id="submit-capture" class="button button--primary" type="button" data-i18n="draft.send">Send to Atrium</button>
+          <button id="discard-draft" class="button button--danger" type="button" data-i18n="draft.discard">Discard</button>
+        </div>
+        <p id="draft-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="receipt-card" class="card" aria-labelledby="receipt-heading" hidden>
+        <div class="card-head">
+          <h2 id="receipt-heading" class="card-title" data-i18n="receipt.heading">Last upload</h2>
+        </div>
+        <p id="receipt-line" class="context-line"></p>
+        <button id="chat-open" class="button" type="button" data-i18n="chat.open">Discuss with AI</button>
+        <section id="chat-panel" hidden>
+          <p class="context-line" data-i18n="chat.privacy"></p>
+          <div id="chat-log" role="log"></div>
+          <p class="status" id="chat-status" role="status"></p>
+          <label class="field"><span class="field-label" data-i18n="chat.question"></span>
+            <textarea class="input" id="chat-question" maxlength="4000"></textarea></label>
+          <div class="button-row">
+            <button type="button" class="button" id="chat-send" data-i18n="chat.send"></button>
+            <button type="button" class="button" id="chat-draft" data-i18n="chat.draft"></button>
+            <button type="button" class="button" id="chat-retry" data-i18n="chat.retry" hidden></button>
+            <button type="button" class="button" id="chat-close" data-i18n="chat.close"></button>
+          </div>
+          <div id="chat-review" hidden>
+            <label class="field"><span class="field-label" data-i18n="chat.review"></span>
+              <textarea class="input" id="chat-documentation" rows="6" maxlength="10000"></textarea></label>
+            <label class="field"><span class="field-label" data-i18n="chat.criteria"></span>
+              <textarea class="input" id="chat-criteria" maxlength="4000"></textarea></label>
+            <label><input id="chat-approve" type="checkbox" /><span data-i18n="chat.approve"></span></label>
+          </div>
+        </section>
+        <label class="field">
+          <span class="field-label" data-i18n="receipt.taskTitle">Task title</span>
+          <input id="receipt-task-title" class="input" type="text" maxlength="200" placeholder="Fix the visual issue" data-i18n-placeholder="receipt.taskTitlePlaceholder" />
+        </label>
+        <div class="button-row">
+          <button id="receipt-create-task" class="button button--primary" type="button" data-i18n="receipt.createTask">Create task from capture</button>
+          <button id="receipt-attach-task" class="button" type="button" data-i18n="receipt.attachTask">Attach to selected task</button>
+        </div>
+        <p id="receipt-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section class="card" aria-labelledby="settings-heading">
+        <div class="card-head">
+          <h2 id="settings-heading" class="card-title" data-i18n="settings.heading">Settings</h2>
+        </div>
+        <label class="field">
+          <span class="field-label" data-i18n="settings.language">Language</span>
+          <select id="language-select" class="input select" aria-label="Language" data-i18n-aria-label="settings.language">
+            <option value="en" data-i18n="settings.lang.en">English</option>
+            <option value="cs" data-i18n="settings.lang.cs">Čeština</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label" data-i18n="settings.theme">Theme</span>
+          <select id="theme-select" class="input select" aria-label="Theme" data-i18n-aria-label="settings.theme">
+            <option value="atrium-dark" data-i18n="settings.theme.atrium-dark">Atrium Dark</option>
+            <option value="atrium-light" data-i18n="settings.theme.atrium-light">Atrium Light</option>
+            <option value="atrium-brand" data-i18n="settings.theme.atrium-brand">Atrium Brand</option>
+            <option value="atrium-high-contrast" data-i18n="settings.theme.atrium-high-contrast">High Contrast</option>
+          </select>
+        </label>
+        <div class="button-row">
+          <button id="export-bundle" class="button" type="button" data-i18n="settings.offlineExport">Export offline bundle</button>
+          <input id="import-file" class="visually-hidden" type="file" accept="application/json,.json" />
+          <label id="import-label" class="button" for="import-file" tabindex="0" data-i18n="settings.importLabel">Import offline bundle</label>
+          <button id="clear-drafts" class="button button--danger" type="button" data-i18n="settings.clearDrafts">Clear local drafts</button>
+        </div>
+        <div class="queue-panel">
+          <p id="queue-summary" class="hint" data-i18n="settings.queueEmpty">Upload queue is empty.</p>
+          <button id="retry-queue" class="button" type="button" data-i18n="settings.retryQueue">Retry queued uploads</button>
+        </div>
+        <p id="settings-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+    </main>
+
+    <footer class="status-bar">
+      <span id="status-bar-text" data-i18n="footer.noDrafts">No local drafts</span>
+      <span id="status-bar-version" data-i18n="footer.version">Atrium Capture</span>
+    </footer>
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

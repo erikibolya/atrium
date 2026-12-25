@@ -1,0 +1,8 @@
+/* STALE committed build output. A source build must never copy or emit this file. */
+.stale-only-marker {
+  color: red;
+}
+
+.hero {
+  background-color: #ff0000 !important;
+}

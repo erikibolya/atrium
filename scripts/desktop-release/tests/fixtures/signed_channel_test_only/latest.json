@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "channel": "stable",
+  "version": "0.2.0",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "pub_date": "2026-12-24T15:13:13Z",
+  "notes": "",
+  "platforms": {
+    "windows-x86_64-nsis": {
+      "url": "https://downloads.ibolya.cz/atrium/stable/Atrium_0.2.0_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUR01tK3BmUVNiYUpneERLUjV6Y3VlWTJMdG1rbWxxZU5Fb280RkxpWUkvUlQzbkZvZ2hiOHNKaXVwTC9ySHFDTnE3S1JyWGJvQTZJR01zenBXb3hoclhieVczQWxmbHdNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTI1MTkzCWZpbGU6QXRyaXVtXzAuMi4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMAoya3ZLTGFjRGo0ZCtOaDlya1hZNkhOdmpLYVZmNEJ0R2RQdnZSWWZGL2pZcVR2WnhFRURDM21lTjU3d3BpVnd5MnlXUWFUakxkTVFiNGoxcW1iM2NDdz09Cg==",
+      "sha256": "b7c810e644cd8300d2e44caaf229a3f3d7a3f0dd0e0a7022c91965f948330e13",
+      "size_bytes": 34
+    }
+  }
+}

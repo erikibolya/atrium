@@ -1,0 +1,18 @@
+{
+  "error": {
+    "code": "validation_failed",
+    "message": "Request validation failed.",
+    "request_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01",
+    "retryable": false,
+    "details": {
+      "issues": [
+        {
+          "location": "body",
+          "path": "/title",
+          "code": "too_long",
+          "message": "Must be at most 200 characters."
+        }
+      ]
+    }
+  }
+}

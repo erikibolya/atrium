@@ -1,0 +1,26 @@
+{
+  "id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e12",
+  "seq": 1042,
+  "stream_id": "project:0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+  "type": "task.updated",
+  "version": 1,
+  "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+  "occurred_at": "2026-12-15T12:34:56.789Z",
+  "actor": {
+    "kind": "user",
+    "id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02"
+  },
+  "resource": {
+    "kind": "task",
+    "id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03",
+    "revision": 7
+  },
+  "payload": {
+    "status": "running",
+    "priority": 10,
+    "changed_fields": [
+      "priority",
+      "status"
+    ]
+  }
+}
