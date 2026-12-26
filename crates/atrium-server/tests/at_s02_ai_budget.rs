@@ -1164,6 +1164,299 @@ async fn same_phase_model_call_reservations_and_changed_source_replay_settle_onc
 }
 
 #[tokio::test]
+async fn keyed_first_allows_only_a_distinct_reserved_call_to_arrive_generically() {
+    let Some(db) = migrated_test_db_or_skip("s02_keyed_first").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project, task) = seed_project_task(pool, "s02-keyed-first").await;
+    let run = seed_run(pool, task, 1).await;
+    let now = fixed_now();
+    set_limits(pool, project, Some(10_000), now).await;
+    let reserve = |key: &'static str, phase, estimate| async move {
+        let mut tx = pool.begin().await.unwrap();
+        let decision = reserve_model_call_in_tx(
+            &mut tx,
+            &ModelCallReservationRequest {
+                phase,
+                ..reservation_request(project, task, Some(run), key, estimate, now)
+            },
+        )
+        .await
+        .unwrap()
+        .decision();
+        assert_eq!(decision, CoreDecision::Allow);
+        tx.commit().await.unwrap();
+    };
+    let keyed = |key: &'static str, usage| async move {
+        let mut tx = pool.begin().await.unwrap();
+        let result = settle_model_call_in_tx(
+            &mut tx,
+            &ModelCallSettlementRequest {
+                reservation_key: key.to_owned(),
+                usage,
+                source: None,
+                occurred_at: now + Duration::seconds(1),
+                actor: None,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        result
+    };
+    let generic = |usage| async move {
+        let mut tx = pool.begin().await.unwrap();
+        let mut result = record_run_phase_usage_in_tx(
+            &mut tx,
+            project,
+            task,
+            run,
+            1,
+            &[RunPhaseUsage::new("run_usage", usage, true, true)],
+            now + Duration::seconds(2),
+            None,
+        )
+        .await?;
+        tx.commit().await.unwrap();
+        Ok::<_, BudgetError>(result.pop().unwrap())
+    };
+    let a = "agent:keyed-first-a";
+    let b = "agent:keyed-first-b";
+    let usage_a = ReportedUsage::known(40, 20, 60);
+    let usage_b = ReportedUsage::known(50, 30, 70);
+    reserve(a, ModelCallPhase::Agent, priced_agent_estimate()).await;
+    reserve(
+        "reviewer:other-phase",
+        ModelCallPhase::Reviewer,
+        priced_reviewer_estimate(),
+    )
+    .await;
+    let first = keyed(a, usage_a).await;
+    assert!(!first.replayed);
+    // An unused reviewer slot cannot authorize a conflicting programmer report.
+    assert!(matches!(
+        generic(usage_b).await,
+        Err(BudgetError::IdempotencyConflict(_))
+    ));
+    assert_run_ledger_counts(pool, run, 1, 60, a, "conflict").await;
+    reserve(b, ModelCallPhase::Agent, priced_agent_estimate()).await;
+    assert!(generic(usage_a).await.unwrap().replayed);
+    assert_eq!(reservation_link_state(pool, b).await.0, "active");
+    let second = generic(usage_b).await.expect("unreported same-phase call");
+    assert!(!second.replayed);
+    assert_ne!(second.entry.id, first.spend.entry.id);
+    assert_run_ledger_counts(pool, run, 2, 130, b, "generic").await;
+    for (key, usage, id) in [
+        (a, usage_a, first.spend.entry.id),
+        (b, usage_b, second.entry.id),
+    ] {
+        let confirmation = keyed(key, usage).await;
+        assert!(confirmation.replayed);
+        assert_eq!(confirmation.spend.entry.id, id);
+        assert_eq!(
+            reservation_link_state(pool, key).await,
+            ("consumed".into(), Some("completed".into()), Some(id), false)
+        );
+    }
+    let duplicate = generic(usage_b).await.unwrap();
+    assert!(duplicate.replayed);
+    assert_eq!(duplicate.entry.id, second.entry.id);
+    // There is only one generic identity. Even with spare capacity, a changed
+    // payload under that identity needs its own reservation key.
+    let c = "agent:keyed-first-c";
+    reserve(c, ModelCallPhase::Agent, priced_agent_estimate()).await;
+    assert!(matches!(
+        generic(ReportedUsage::known(90, 50, 101)).await,
+        Err(BudgetError::IdempotencyConflict(_))
+    ));
+    assert_eq!(reservation_link_state(pool, c).await.0, "active");
+    assert_eq!(
+        reservation_link_state(pool, "reviewer:other-phase").await.0,
+        "active"
+    );
+    assert_run_ledger_counts(pool, run, 2, 130, b, "repeat").await;
+}
+
+#[tokio::test]
+async fn keyed_first_late_usage_stays_on_its_own_run_phase_and_releases_once() {
+    let Some(db) = migrated_test_db_or_skip("s02_keyed_late").await else {
+        return;
+    };
+    let pool = db.pool();
+    let now = fixed_now();
+    let usage_a = ReportedUsage::known(40, 20, 60);
+    let usage_b = ReportedUsage::known(50, 30, 70);
+    for (label, phase, source, estimate) in [
+        (
+            "cancelled",
+            ModelCallPhase::Agent,
+            "run_usage",
+            priced_agent_estimate(),
+        ),
+        (
+            "expired",
+            ModelCallPhase::Reviewer,
+            "reviewer_usage",
+            priced_reviewer_estimate(),
+        ),
+    ] {
+        let (_, project, task) = seed_project_task(pool, &format!("late-{label}")).await;
+        let run = seed_run(pool, task, 1).await;
+        set_limits(pool, project, Some(10_000), now).await;
+        let a = format!("{label}-a");
+        let b = format!("{label}-b");
+        let c = format!("{label}-c");
+        let d = format!("{label}-d");
+        let reserve = |key: String, run_id, at| async move {
+            let mut tx = pool.begin().await.unwrap();
+            let outcome = reserve_model_call_in_tx(
+                &mut tx,
+                &ModelCallReservationRequest {
+                    phase,
+                    ..reservation_request(project, task, run_id, &key, estimate, at)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.decision(), CoreDecision::Allow);
+            tx.commit().await.unwrap();
+        };
+        let settle = |key: String, usage, at| async move {
+            let mut tx = pool.begin().await.unwrap();
+            let result = settle_model_call_in_tx(
+                &mut tx,
+                &ModelCallSettlementRequest {
+                    reservation_key: key,
+                    usage,
+                    source: None,
+                    occurred_at: at,
+                    actor: None,
+                },
+            )
+            .await?;
+            tx.commit().await.unwrap();
+            Ok::<_, BudgetError>(result)
+        };
+        let late = now + Duration::minutes(32);
+        let generic = |usage, complete| async move {
+            let mut tx = pool.begin().await.unwrap();
+            let mut result = record_run_phase_usage_in_tx(
+                &mut tx,
+                project,
+                task,
+                run,
+                1,
+                &[RunPhaseUsage::new(source, usage, complete, complete)],
+                late,
+                None,
+            )
+            .await?;
+            tx.commit().await.unwrap();
+            Ok::<_, BudgetError>(result.pop().unwrap())
+        };
+        reserve(a.clone(), Some(run), now).await;
+        let first = settle(a.clone(), usage_a, now).await.unwrap();
+        assert!(!first.replayed);
+        reserve(d.clone(), None, now).await;
+        // A task-only reservation is not evidence for a new report on this run.
+        assert!(matches!(
+            generic(usage_b, true).await,
+            Err(BudgetError::IdempotencyConflict(_))
+        ));
+        assert_eq!(reservation_link_state(pool, &d).await.0, "active");
+        reserve(b.clone(), Some(run), now).await;
+        let released = if label == "cancelled" {
+            let mut tx = pool.begin().await.unwrap();
+            let at = now + Duration::seconds(1);
+            assert!(cancel_model_call_in_tx(&mut tx, &b, at).await.unwrap());
+            tx.commit().await.unwrap();
+            at
+        } else {
+            let at = now + Duration::minutes(31);
+            assert_eq!(
+                release_expired_reservations(pool, project, at)
+                    .await
+                    .unwrap(),
+                2
+            );
+            at
+        };
+        let next = seed_run(pool, task, 2).await;
+        reserve(c.clone(), Some(next), late).await;
+        // Admission also sweeps the expired task-only estimate, independently
+        // of late usage on the first attempt.
+        let before = reservation_link_state(pool, &d).await;
+        assert_eq!(
+            before,
+            ("released".into(), Some("expired".into()), None, false)
+        );
+        let (left, right) = tokio::join!(generic(usage_b, true), generic(usage_b, true));
+        let (left, right) = (left.unwrap(), right.unwrap());
+        assert_ne!(left.replayed, right.replayed);
+        assert_eq!(left.entry.id, right.entry.id);
+        assert_ne!(first.spend.entry.id, left.entry.id);
+        assert_eq!(
+            reservation_link_state(pool, &b).await,
+            (
+                "released".into(),
+                Some(label.into()),
+                Some(left.entry.id),
+                true
+            )
+        );
+        let confirmed = settle(b.clone(), usage_b, late).await.unwrap();
+        assert!(confirmed.replayed);
+        assert_eq!(confirmed.spend.entry.id, left.entry.id);
+        assert_eq!(
+            reservation_link_state(pool, &b).await,
+            (
+                "released".into(),
+                Some(label.into()),
+                Some(left.entry.id),
+                false
+            )
+        );
+        let at: OffsetDateTime = sqlx::query_scalar(
+            "SELECT released_at FROM budget_reservations WHERE reservation_key=$1",
+        )
+        .bind(&b)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(at, released);
+        assert!(matches!(
+            generic(usage_b, false).await,
+            Err(BudgetError::IdempotencyConflict(_))
+        ));
+        assert!(matches!(
+            settle(a.clone(), usage_b, late).await,
+            Err(BudgetError::IdempotencyConflict(_))
+        ));
+        assert!(matches!(
+            settle(b.clone(), usage_a, late).await,
+            Err(BudgetError::IdempotencyConflict(_))
+        ));
+        assert_eq!(
+            reservation_link_state(pool, &a).await,
+            (
+                "consumed".into(),
+                Some("completed".into()),
+                Some(first.spend.entry.id),
+                false
+            )
+        );
+        assert_eq!(
+            reservation_link_state(pool, &c).await,
+            ("active".into(), None, None, false)
+        );
+        assert_eq!(reservation_link_state(pool, &d).await, before);
+        assert_run_ledger_counts(pool, run, 2, 130, label, "late").await;
+        assert_run_ledger_counts(pool, next, 0, 0, label, "next").await;
+    }
+}
+
+#[tokio::test]
 async fn generic_first_with_two_same_phase_reservations_settles_two_rows_once() {
     let Some(db) = migrated_test_db_or_skip(
         "generic_first_with_two_same_phase_reservations_settles_two_rows_once",

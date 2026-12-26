@@ -2184,6 +2184,15 @@ async fn progress_only_verify_output_never_consumes_escalation() {
 
 #[tokio::test]
 async fn quiet_test_progress_never_persists_escalation_until_a_substantive_diagnostic() {
+    check_progress_before_diagnostic("running 2 tests\n..F.\n\nfailures:\n\n---- parser::tests::dotted_keys stdout ----\n\nfailures:\n\n    parser::tests::dotted_keys\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n[truncated]").await;
+}
+
+#[tokio::test]
+async fn successful_vitest_summary_never_consumes_the_only_escalation() {
+    check_progress_before_diagnostic("✓ tests/parser.test.ts (12 tests) 43ms\n[truncated]").await;
+}
+
+async fn check_progress_before_diagnostic(quiet_progress: &str) {
     let Some(db) = migrated_test_db_or_skip("ats05_quiet_progress_output").await else {
         return;
     };
@@ -2212,7 +2221,6 @@ async fn quiet_test_progress_never_persists_escalation_until_a_substantive_diagn
 
     let first = claim_next(&service, worker, project, at(1)).await;
     let first_run_id = first.run.as_ref().expect("run").id;
-    let quiet_progress = "running 2 tests\n..F.\n\nfailures:\n\n---- parser::tests::dotted_keys stdout ----\n\nfailures:\n\n    parser::tests::dotted_keys\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n[truncated]";
     let mut result = verify_failure_result(quiet_progress);
     result
         .verify

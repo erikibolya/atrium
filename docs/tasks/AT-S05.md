@@ -7,6 +7,10 @@ escalation disabled.
 
 ## Behavior
 
+- A failed process can emit a long prefix of successful test output before the error.
+  Require a failure diagnostic in the available text before deriving a verification
+  hypothesis. Runner progress, test names, pass/fail counters and a truncation marker
+  alone leave the escalation available. The next actionable error can still qualify.
 - Project policy lives in `projects.settings.escalation`:
 
   ```json

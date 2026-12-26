@@ -43,8 +43,13 @@ wait reasons in the Hub.
   non-model-call rows), while replaying one reservation under a changed source label resolves to
   its original row and is rejected as a conflict without adding spend. Cross-path reconciliation
   works in both delivery orders: a generic run-phase delivery arriving either before or after the
-  matching model-call settlement reuses the existing row/key (or conflicts on differing amounts)
-  so one ledger row, spend event and audit entry remain with unchanged totals after replay.
+  matching model-call settlement reuses the existing row/key so one ledger row, spend event
+  and audit entry remain with unchanged totals after replay. There is only one generic identity
+  per run, attempt and source. If keyed usage arrived first, different generic usage requires
+  another unlinked reservation on this exact run covering that phase. A task-only reservation,
+  a different run, or a reservation for the other phase cannot authorize it. Late usage can
+  attach to an unlinked, expired or cancelled reservation without reopening it. Any conflicting
+  redelivery of the generic identity or a confirmed reservation is still rejected.
   Reservations settled under a reservation key link to their ledger row
   (`0072_budget_reservation_spend_link.sql`) for active, consumed, and already
   released/cancelled/expired rows (released status, reason and timestamp are preserved). A newly

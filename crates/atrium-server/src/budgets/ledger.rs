@@ -297,8 +297,8 @@ fn same_spend(existing: &SpendLedgerEntry, requested: &NewSpendEntry) -> bool {
         && existing.tokens_known == requested.tokens_known
 }
 
-/// Appends one spend ledger row inside a transaction, idempotently keyed by `idempotency_key` and
-/// `(run_id, attempt, source)`.
+/// Appends one spend ledger row inside a transaction. Generic reports use
+/// `(run_id, attempt, source)` as their key; model calls have separate reservation keys.
 ///
 /// Identical replays return the stored row with `replayed = true`; a conflicting payload for the
 /// same key returns [`BudgetError::IdempotencyConflict`].
@@ -493,8 +493,8 @@ pub async fn record_run_phase_usage_in_tx(
     .await
 }
 
-/// Records reported usage entries and consumes either the named reservation or all active task
-/// reservations in the same transaction.
+/// Records reported usage entries and consumes either the named reservation or at most one
+/// matching reservation per new entry in the same transaction.
 ///
 /// # Errors
 ///
@@ -572,6 +572,43 @@ fn usage_phase(source: &str) -> Option<&'static str> {
         SOURCE_RUN_USAGE => Some("agent"),
         _ => None,
     }
+}
+
+/// Lock the reservation that a new generic report can cover. An exact run
+/// always wins over a legacy task-only reservation, then a dedicated phase
+/// over a whole-run hold. If a distinct model call already settled, only a
+/// second unlinked reservation on this run can justify *additional* spend.
+/// A released reservation can still receive late actuals without reopening it.
+async fn generic_spend_candidate(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: Uuid,
+    run_id: Uuid,
+    source: &str,
+    additional: bool,
+) -> Result<Option<Uuid>, BudgetError> {
+    let phase = usage_phase(source);
+    if additional && phase.is_none() {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM budget_reservations
+         WHERE spend_entry_id IS NULL AND phase <> 'design'
+           AND ($3::text IS NULL OR phase IN ($3, 'run'))
+           AND (status = 'active' OR ($4 AND status IN ('released', 'consumed')))
+           AND (run_id = $2 OR (NOT $4 AND task_id = $1 AND run_id IS NULL
+                                AND reservation_key NOT LIKE 'run-estimate:%'))
+         ORDER BY CASE WHEN run_id = $2 THEN 0 ELSE 1 END,
+                  CASE WHEN status = 'active' THEN 0 ELSE 1 END,
+                  CASE WHEN phase = $3 THEN 0 WHEN phase = 'run' THEN 1 ELSE 2 END,
+                  created_seq, created_at, id
+         LIMIT 1 FOR UPDATE",
+    )
+    .bind(task_id)
+    .bind(run_id)
+    .bind(phase)
+    .bind(additional)
+    .fetch_optional(tx.as_mut())
+    .await?)
 }
 
 /// Only a dedicated phase and its whole-run counterpart can share a standard
@@ -921,35 +958,44 @@ async fn record_run_phase_usage_scoped_with_key_in_tx(
             occurred_at,
             created_at: occurred_at,
         };
+        let mut candidate = None;
         if idempotency_key_override.is_none() {
-            // Reconcile cross-path deliveries in either order: a model-call reservation settlement
-            // may already have appended the same run/attempt/source usage under its
-            // `model-call:<reservation-id>` key before the generic run-phase delivery arrives.
-            // Reuse the matching row's key so the duplicate replays (no extra ledger row, event or
-            // audit) while a differing payload for the already-recorded phase still conflicts
-            // instead of silently double counting.
+            // A generic report has only one identity. Once used, a change to it
+            // must conflict even if another reservation happens to be available.
             let existing_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {SPEND_ENTRY_COLUMNS} FROM spend_ledger \
                  WHERE run_id = $1 AND attempt = $2 AND source = $3 \
-                 ORDER BY created_at ASC, id ASC"
+                 ORDER BY (idempotency_key = $4) DESC, created_at ASC, id ASC"
             )))
             .bind(run_id)
             .bind(i32::try_from(attempt).map_err(|_| BudgetError::CorruptRow)?)
             .bind(source)
+            .bind(&new_entry.idempotency_key)
             .fetch_all(tx.as_mut())
             .await?;
             let existing = existing_rows
                 .iter()
                 .map(map_entry_row)
                 .collect::<Result<Vec<_>, _>>()?;
-            if !existing.is_empty() {
-                let Some(matching) = existing.iter().find(|entry| same_spend(entry, &new_entry))
-                else {
+            if let Some(matching) = existing.iter().find(|entry| same_spend(entry, &new_entry)) {
+                new_entry.idempotency_key = matching.idempotency_key.clone();
+            } else if consume_reservation_key.is_none()
+                && existing
+                    .iter()
+                    .all(|row| row.idempotency_key.starts_with("model-call:"))
+            {
+                candidate =
+                    generic_spend_candidate(tx, task_id, run_id, source, !existing.is_empty())
+                        .await?;
+                if !existing.is_empty() && candidate.is_none() {
                     return Err(BudgetError::IdempotencyConflict(
                         "Spend ledger entry conflicts with an existing entry for the same key.",
                     ));
-                };
-                new_entry.idempotency_key = matching.idempotency_key.clone();
+                }
+            } else if !existing.is_empty() {
+                return Err(BudgetError::IdempotencyConflict(
+                    "Spend ledger entry conflicts with an existing entry for the same key.",
+                ));
             }
         }
         let outcome = append_spend_entry_in_tx(tx, &new_entry).await?;
@@ -979,45 +1025,11 @@ async fn record_run_phase_usage_scoped_with_key_in_tx(
             .bind(outcome.entry.id)
             .execute(tx.as_mut())
             .await?;
-        } else if !outcome.replayed {
-            // A generic run-phase delivery maps to at most one active reservation for this
-            // concrete run (legacy generic gate rows with no run id remain consumable). Consume
-            // the oldest matching reservation and link this ledger row to it so repeated delivery
-            // stays a no-op and another same-phase reservation remains active (holding capacity
-            // until its own delivery settles) instead of being released early. Late usage from
-            // an earlier attempt must never consume capacity reserved for a newer attempt.
-            // Generic run-phase usage maps to the reservation covering that phase (a dedicated
-            // agent/reviewer row or the whole-run `run` row), never the reservation for the other
-            // model phase and never a design-generation row. A reservation bound to this exact
-            // run always wins over an unbound task-scoped reservation, even when the exact-run
-            // row is a whole-run `run` reservation and the unbound row names the specific phase.
-            // Within the same binding class a dedicated phase row is preferred over `run`.
-            let source_phase = usage_phase(source);
-            let candidate: Option<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM budget_reservations \
-                 WHERE status = 'active' \
-                   AND phase <> 'design' \
-                   AND ($3::text IS NULL OR phase IN ($3::text, 'run')) \
-                   AND (run_id = $2 \
-                        OR (task_id = $1 AND run_id IS NULL \
-                            AND reservation_key NOT LIKE 'run-estimate:%')) \
-                 ORDER BY \
-                   CASE WHEN run_id = $2 THEN 0 ELSE 1 END, \
-                   CASE WHEN $3::text IS NOT NULL AND phase = $3::text THEN 0 \
-                        WHEN phase = 'run' THEN 1 \
-                        ELSE 2 END, \
-                   created_seq ASC, created_at ASC, id ASC \
-                 LIMIT 1 FOR UPDATE",
-            )
-            .bind(task_id)
-            .bind(run_id)
-            .bind(source_phase)
-            .fetch_optional(tx.as_mut())
-            .await?;
-            if let Some(reservation_id) = candidate {
-                link_generic_spend_in_tx(tx, reservation_id, run_id, outcome.entry.id, occurred_at)
-                    .await?;
-            }
+        } else if !outcome.replayed
+            && let Some(reservation_id) = candidate
+        {
+            link_generic_spend_in_tx(tx, reservation_id, run_id, outcome.entry.id, occurred_at)
+                .await?;
         }
         if outcome.replayed {
             outcomes.push(outcome);
