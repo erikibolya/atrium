@@ -171,6 +171,180 @@ async function openEnvironments(
 }
 
 describe("AT-S16 Environment Management desktop UI", () => {
+  const observation = {
+    environment_id: ALPHA_ID, environment_name: "Alpha", commit_sha: COMMIT_B,
+    stage: "publish", reason: "netsdk1152", run_id: 318, run_attempt: 2,
+    external_run_url: "https://git.example.test/org/repo/actions/runs/318/attempts/2",
+    updated_at: "2026-12-26T09:00:00Z",
+  } as const;
+  const observedProvider = {
+    provider: "gitea_actions", base_url: "https://git.example.test", repository: "org/repo",
+    ref: "dev", workflow: "ci.yml", image_repository: "registry.example.test/org/web",
+    secret_ref: "secret://atrium/gitea-read",
+    observe_push: {
+      publish_job: "Publish image", evidence_url: "https://check.example.test/receipts",
+      readiness_url: "https://alpha.example.invalid/ready", secret_ref: "secret://atrium/receipts",
+    },
+  };
+
+  it("observes push failures without offering another deployment or losing the last confirmed version", async () => {
+    const live = makeDeployment(ALPHA_DEPLOYMENT, ALPHA_ID, "succeeded", COMMIT_A);
+    const alpha = environment(ALPHA_ID, "Alpha", "alpha", {
+      current_deployment_id: live.id, current_deployment: live, last_deployment: live,
+      provider_config: observedProvider, push_observation: observation,
+    });
+    const api = createFakeHubApi({
+      state: { session: sessionWithRole("manager"), preferences: makePreferences({ locale: "cs" }), environments: [alpha],
+        environmentDeployments: { [ALPHA_ID]: [live] } },
+    });
+    const { panel } = await openEnvironments(api, "cs");
+    const problem = await within(panel).findByText(/NETSDK1152/);
+    const card = problem.closest("article") as HTMLElement;
+    expect(card.textContent).toContain("Publikace image");
+    expect(card.textContent).toContain("bbbbbbbbbbbb");
+    expect(card.textContent).toContain("aaaaaaaaaaaa");
+    const run = within(card).getByRole("link", { name: /318.*2/ });
+    expect(run).toHaveAttribute("href", observation.external_run_url);
+    expect(run).toHaveAttribute("rel", "noreferrer");
+    expect(card.querySelector("[data-environment-deploy],[data-environment-edit],[data-environment-delete]")).toBeNull();
+    expect(within(panel).queryByRole("button", { name: /Vrátit nasazení|Rollback/ })).toBeNull();
+  });
+
+  it("refreshes each push observation at the same environment revision and ignores event replay", async () => {
+    const alpha = environment(ALPHA_ID, "Alpha", "alpha", {
+      revision: 7, provider_config: observedProvider,
+      push_observation: { ...observation, stage: "push_ci", reason: "ci_pending" },
+    });
+    const api = createFakeHubApi({ state: { session: sessionWithRole("manager"), environments: [alpha] } });
+    const cache = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const bridge = new RealtimeQueryBridge(cache);
+    const { panel } = await openEnvironments(api, "en", cache);
+    await within(panel).findByText("Checks are in progress.");
+    const update = (seq: number, status: NonNullable<EnvironmentView["push_observation"]>) => {
+      api.state.environments[0] = { ...alpha, push_observation: status };
+      bridge.apply({
+        id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e${seq}`, seq, stream_id: `project:${PROJECT_ID}`,
+        type: "environment.push_observed", version: 1, project_id: PROJECT_ID, occurred_at: status.updated_at,
+        resource: { kind: "environment", id: ALPHA_ID, revision: alpha.revision },
+        actor: { kind: "system", id: "system" },
+        payload: { environment_id: ALPHA_ID, task_id: TASK_ID, stage: status.stage, reason: status.reason },
+      });
+    };
+    update(11, observation);
+    await within(panel).findByText(/NETSDK1152/);
+    update(12, { ...observation, stage: "activation", reason: "digest_mismatch" });
+    await within(panel).findByText(/running image does not match/i);
+    expect(within(panel).queryByText(/NETSDK1152/)).toBeNull();
+    const requests = api.calls.filter(call => call.method === "listEnvironments").length;
+    update(12, observation);
+    expect(api.calls.filter(call => call.method === "listEnvironments")).toHaveLength(requests);
+    expect(within(panel).getByText(/running image does not match/i)).toBeVisible();
+  });
+
+  it("shows why push activation is waiting on the task and never claims it is deployed", async () => {
+    const api = createFakeHubApi({ state: {
+      session: sessionWithRole("manager"),
+      taskDeployments: { [TASK_ID]: {
+        task_id: TASK_ID, project_id: PROJECT_ID, task_status: "done", deployed: false, deployments: [],
+        checkout_sync_needs_attention: false, checkout_sync_status: "succeeded",
+        push_observations: [{ ...observation, stage: "activation", reason: "digest_mismatch" }],
+      } },
+    } });
+    const user = userEvent.setup({ delay: null });
+    render(<HubModule api={api} preferencesCache={memoryCache(makePreferences())} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await screen.findByRole("heading", { name: "Deployment status" });
+    const section = document.querySelector("[data-task-deployments='true']") as HTMLElement;
+    expect(within(section).getByText("Not deployed")).toBeVisible();
+    expect(within(section).getByText(/running image does not match/i)).toBeVisible();
+    expect(section.textContent).toContain("Alpha");
+    expect(section.textContent).toContain("bbbbbbbbbbbb");
+    expect(within(section).getByRole("link", { name: /Run #318/ })).toHaveAttribute("href", observation.external_run_url);
+  });
+
+  it.each([
+    "https://git.example.test/org/repo/actions/runs/318/attempts/1",
+    "https://git.example.test/org/repo/actions/runs/318/attempts/2?token=PRIVATE_SENTINEL",
+    "https://PRIVATE_SENTINEL@git.example.test/org/repo/actions/runs/318/attempts/2",
+    "javascript:alert('PRIVATE_SENTINEL')",
+  ])("keeps the run label as plain text for an unsafe or mismatched attempt: %s", async (url) => {
+    const alpha = environment(ALPHA_ID, "Alpha", "alpha", {
+      provider_config: observedProvider, push_observation: { ...observation, external_run_url: url },
+    });
+    const api = createFakeHubApi({ state: { session: sessionWithRole("manager"), environments: [alpha] } });
+    const { panel } = await openEnvironments(api);
+    const problem = await within(panel).findByText(/NETSDK1152/);
+    const card = problem.closest("article") as HTMLElement;
+    expect(within(card).getByText(/Run #318/)).toBeVisible();
+    expect(within(card).queryByRole("link", { name: /Run #318/ })).toBeNull();
+    expect(card.innerHTML).not.toContain("PRIVATE_SENTINEL");
+  });
+
+  it("lets a signed-in owner select push observation and reopens the saved evidence source", async () => {
+    const session = sessionWithRole("manager");
+    session.account!.global_role = "owner";
+    const { observe_push, ...base } = observedProvider;
+    const alpha = environment(ALPHA_ID, "Alpha", "alpha", { provider_config: base });
+    const api = createFakeHubApi({ state: { session, environments: [alpha] } });
+    const { user, panel } = await openEnvironments(api);
+    const edit = async () => {
+      await user.click(await within(panel).findByRole("button", { name: "Edit" }));
+      return within(await screen.findByRole("dialog"));
+    };
+    const form = await edit();
+    await user.click(form.getByRole("checkbox", { name: "Watch existing push workflow" }));
+    for (const [label, value] of [
+      ["Publish job", observe_push.publish_job], ["Evidence URL", observe_push.evidence_url],
+      ["Readiness URL", observe_push.readiness_url], ["Evidence key reference", observe_push.secret_ref],
+    ] as const) {
+      await user.type(form.getByLabelText(label), value);
+    }
+    await user.click(form.getByRole("button", { name: "Save environment" }));
+    await waitFor(() => expect(api.state.environments[0]?.provider_config).toEqual(observedProvider));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(panel.querySelector("[data-environment-deploy]")).toBeNull();
+    const reopened = await edit();
+    expect(reopened.getByRole("checkbox", { name: "Watch existing push workflow" })).toBeChecked();
+    expect(reopened.getByLabelText("Evidence URL")).toHaveValue(observe_push.evidence_url);
+    await user.click(reopened.getByRole("checkbox", { name: "Watch existing push workflow" }));
+    expect(reopened.getByLabelText("Deploy policy")).toHaveValue("manual");
+    expect(reopened.getByText(/will require a manual request/)).toBeVisible();
+    await user.click(reopened.getByRole("button", { name: "Save environment" }));
+    await waitFor(() => expect(api.state.environments[0]?.provider_config).toEqual(base));
+    expect(api.state.environments[0]?.deploy_policy).toBe("manual");
+    expect(api.calls.some((call) => call.method === "triggerDeployment")).toBe(false);
+  });
+
+  it("restores edited targets when watch mode is deselected before saving", async () => {
+    const session = sessionWithRole("manager");
+    session.account!.global_role = "owner";
+    const { observe_push: _watch, ...base } = observedProvider;
+    const provider = { ...base, candidate_workflow: "build.yml", ref: "integration" };
+    const alpha = environment(ALPHA_ID, "Alpha", "alpha", {
+      target_tag: "build-1", target_branch: "integration", protected: true, deploy_policy: "manual",
+      provider_config: provider,
+    });
+    const api = createFakeHubApi({ state: { session, environments: [alpha] } });
+    const { user, panel } = await openEnvironments(api);
+    await user.click(await within(panel).findByRole("button", { name: "Edit" }));
+    const form = within(await screen.findByRole("dialog"));
+    const toggle = form.getByRole("checkbox", { name: "Watch existing push workflow" });
+    await user.type(form.getByLabelText("Target branch"), "-next");
+    await user.click(toggle);
+    expect(form.getByLabelText("Target branch")).toHaveValue("dev");
+    expect(form.getByLabelText("Target tag")).toBeDisabled();
+    await user.click(toggle);
+    expect(form.getByLabelText("Target branch")).toHaveValue("integration-next");
+    expect(form.getByLabelText("Target tag")).toHaveValue("build-1");
+    expect(form.getByLabelText("Protected")).toBeChecked();
+    expect(form.getByLabelText("Git ref")).toHaveValue("integration");
+    await user.click(form.getByRole("button", { name: "Save environment" }));
+    await waitFor(() => expect(api.state.environments[0]?.target_branch).toBe("integration-next"));
+    expect(api.state.environments[0]).toMatchObject({
+      target_tag: "build-1", protected: true, deploy_policy: "manual", provider_config: provider,
+    });
+  });
+
   it("shows service permissions and refreshes the measured check after a verification request", async () => {
     const api = createFakeHubApi({ state: {
       session: sessionWithRole("manager"), preferences: makePreferences({ locale: "cs" }),
@@ -178,6 +352,7 @@ describe("AT-S16 Environment Management desktop UI", () => {
     const check = {
       key: "import", expected: "Two matching accounts", test: "Read and compare",
       service: { environment: "alpha", operation: "ledger.read", import: true },
+      deployment_id: ALPHA_DEPLOYMENT, deployment_commit: COMMIT_B,
       environment_id: ALPHA_ID, outcome: "denied", reported_at: "2026-12-25T10:01:00Z",
       last_success: "2026-12-24T10:00:00Z", data_at_ms: null, fresh: true,
     };
@@ -196,6 +371,8 @@ describe("AT-S16 Environment Management desktop UI", () => {
     const services = within(await within(panel).findByRole("region", { name: "Napojené služby" }));
     expect(await services.findByText("Ledger sync")).toBeVisible();
     expect(services.getByText("alpha · ledger.read")).toBeVisible();
+    expect(services.getByTitle(COMMIT_B)).toHaveTextContent("bbbbbbbbbb");
+    expect(services.getByTitle(COMMIT_A)).toBeVisible();
     expect(services.getByText(/Chybí oprávnění k operaci/)).toBeVisible();
     expect(services.getByText(/Poslední úspěch/)).toBeVisible();
     await user.click(services.getByRole("button", { name: "Ověřit znovu" }));
@@ -1982,6 +2159,15 @@ describe("AT-S16 Environment Management desktop UI", () => {
     expect(keys).toContain(JSON.stringify(queryKeys.environments(PROJECT_ID)));
     expect(keys).toContain(JSON.stringify(queryKeys.taskDeployments(TASK_ID)));
     expect(keys).toContain(JSON.stringify(queryKeys.board(PROJECT_ID)));
+
+    invalidateSpy.mockClear();
+    bridge.apply(envelope(703, "environment.push_observed", {
+      task_id: TASK_ID, environment_id: ALPHA_ID, stage: "publish", reason: "netsdk1152",
+    }));
+    keys = invalidateSpy.mock.calls.map(([arg]) => JSON.stringify(arg?.queryKey));
+    expect(keys).toContain(JSON.stringify(queryKeys.environments(PROJECT_ID)));
+    expect(keys).toContain(JSON.stringify(queryKeys.taskDeployments(TASK_ID)));
+    expect(keys).toContain(JSON.stringify(queryKeys.taskDeploymentsAll));
   });
 });
 
@@ -2298,6 +2484,29 @@ describe("AT-S16 provider configuration preservation on edit", () => {
 
 describe("AT-S16 board task deployment state", () => {
   const DONE_TASK_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e45";
+
+  it("explains the pending step directly on the card without claiming success", async () => {
+    const api = createFakeHubApi({ state: {
+      session: sessionWithRole("member"),
+      taskDeployments: { [DONE_TASK_ID]: {
+        task_id: DONE_TASK_ID, project_id: PROJECT_ID, task_status: "done",
+        deployed: false, deployments: [], checkout_sync_needs_attention: false,
+        push_observations: [{
+          environment_id: ALPHA_ID, environment_name: "Alpha", stage: "readiness",
+          commit_sha: COMMIT_B, reason: "not_ready", updated_at: "2026-12-26T09:00:00Z",
+        }],
+      } },
+    } });
+    const user = userEvent.setup({ delay: null });
+    render(<HubModule api={api} preferencesCache={memoryCache(makePreferences())} />);
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("tab", { name: /^Done/ }));
+    const stage = await screen.findByText("Service readiness");
+    expect(stage.closest("[data-board-card]")).toHaveAttribute("data-board-card", DONE_TASK_ID);
+    expect(stage).toHaveAttribute("title", "The service has not confirmed readiness.");
+    expect(stage.closest("[data-push-stage]")).toHaveTextContent("Alpha");
+    expect(screen.queryByText("Deployed")).toBeNull();
+  });
 
   it("renders deployed environment and checkout-sync attention honestly on board cards", async () => {
     const deployedApi = createFakeHubApi({

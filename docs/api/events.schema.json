@@ -1681,6 +1681,7 @@
         "environment.updated",
         "environment.deleted",
         "environment.deployment_status_changed",
+        "environment.push_observed",
         "environment.candidate_created"
       ],
       "maxLength": 128,
@@ -1770,6 +1771,7 @@
         "environment.updated",
         "environment.deleted",
         "environment.deployment_status_changed",
+        "environment.push_observed",
         "environment.candidate_created"
       ]
     },
@@ -2301,6 +2303,134 @@
         {
           "const": "archived",
           "description": "Soft-archived read-only project.",
+          "type": "string"
+        }
+      ]
+    },
+    "PushObservationEventPayload": {
+      "description": "Event and audit payload. It contains only identifiers and safe status codes.",
+      "properties": {
+        "commit_sha": {
+          "description": "Full commit from the merged PR.",
+          "type": "string"
+        },
+        "deployment_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvironmentDeploymentId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set only after confirmation."
+        },
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Alpha environment."
+        },
+        "image_digest": {
+          "description": "Immutable digest from the registry evidence.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job_id": {
+          "description": "Checkout whose Git verification led to the observation.",
+          "type": "string"
+        },
+        "local_commit": {
+          "description": "Original reviewed local merge.",
+          "type": "string"
+        },
+        "publish_job_id": {
+          "description": "Verified publish job.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Safe diagnostic code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_attempt": {
+          "description": "Attempt within that run.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "description": "Gitea Actions run identifier.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stage": {
+          "$ref": "#/$defs/PushObservationStage",
+          "description": "Latest delivery step."
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Originating task."
+        }
+      },
+      "required": [
+        "commit_sha",
+        "environment_id",
+        "job_id",
+        "local_commit",
+        "stage"
+      ],
+      "type": "object"
+    },
+    "PushObservationStage": {
+      "description": "Delivery progress of an existing push pipeline.",
+      "oneOf": [
+        {
+          "const": "push_ci",
+          "description": "Waiting for an exact, post-merge push run.",
+          "type": "string"
+        },
+        {
+          "const": "publish",
+          "description": "Waiting for the configured publish job.",
+          "type": "string"
+        },
+        {
+          "const": "activation",
+          "description": "Checking signed registry and runtime evidence.",
+          "type": "string"
+        },
+        {
+          "const": "readiness",
+          "description": "Verifying the environment is serving requests.",
+          "type": "string"
+        },
+        {
+          "const": "confirmed",
+          "description": "The environment was confirmed serving this digest.",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "Another build or destination took precedence.",
           "type": "string"
         }
       ]
@@ -3743,6 +3873,12 @@
       "payload_ref": "#/$defs/EnvironmentDeploymentEventPayload",
       "payload_schema": "EnvironmentDeploymentEventPayload",
       "type": "environment.deployment_status_changed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/PushObservationEventPayload",
+      "payload_schema": "PushObservationEventPayload",
+      "type": "environment.push_observed",
       "version": 1
     },
     {

@@ -38,6 +38,7 @@ import { queryKeys } from "../../lib/events/reconcile";
 import type { HubMessageKey, TranslateParams } from "./catalog";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
+import { PushProgress } from "./PushProgress";
 import type { HubPermissions } from "./permissions";
 import { AcceptancePanel, acceptanceReason } from "./AcceptancePanel";
 import { attentionLabel } from "./attention";
@@ -1043,7 +1044,7 @@ export function TaskDetail({
                         ? t("environments.task.deployed")
                         : t("environments.task.notDeployed")}
                     </Badge>
-                    {deploymentSummary.checkout_sync_status ? (
+                    {deploymentSummary.checkout_sync_status && !deploymentSummary.push_observations?.length ? (
                       <span className="text-muted">
                         {deploymentSummary.checkout_sync_status}
                       </span>
@@ -1061,8 +1062,11 @@ export function TaskDetail({
                         : ""}
                     </p>
                   ) : null}
+                  {deploymentSummary.push_observations?.map((item) => (
+                    <PushProgress key={item.environment_id} observation={item} showName />
+                  ))}
                   {deploymentSummary.deployments.length === 0 ? (
-                    <p className="text-muted">{t("environments.task.empty")}</p>
+                    !deploymentSummary.push_observations?.length && <p className="text-muted">{t("environments.task.empty")}</p>
                   ) : (
                     <ul role="list" className="grid gap-1">
                       {deploymentSummary.deployments.map((deployment) => (

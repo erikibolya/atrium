@@ -48,6 +48,7 @@ pub async fn load_active_secret_bindings_in_tx(
          JOIN accounts a ON a.id = b.authorized_by \
          WHERE b.project_id = $1 AND a.status = 'active' \
            AND a.global_role IN ('owner', 'admin') \
+           AND (b.provider <> 'push_evidence' OR a.global_role='owner') \
          ORDER BY b.provider, b.secret_ref, b.destination FOR SHARE OF b, a",
     )
     .bind(project_id)

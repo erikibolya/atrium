@@ -34,7 +34,8 @@ pub struct ObservationReport {
     pub expected_revision: u64,
     /// Full commit of the tested integrated build.
     pub build_commit: String,
-    /// Other required child merges confirmed in the tested build's ancestry.
+    /// Required child merges, followed by the plan's original local build
+    /// when the tested deployment is a distinct, verified remote merge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub included_commits: Vec<String>,
     /// Exact key from the plan.

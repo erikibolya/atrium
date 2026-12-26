@@ -278,6 +278,27 @@ Use an isolated `TEST_DATABASE_URL` with database creation rights. A missing
 database, Windows-only run or a scripted PR response cannot establish live
 forge readiness. See [AT-S16.1](tasks/AT-S16.1.md).
 
+## Observed alpha delivery
+
+`atrium-server/tests/at_s16_1_protected_integration/push.rs` runs inside
+`at_s16_1_protected_integration` with PostgreSQL 17 and a loopback HTTP
+provider. It uses synthetic project, registry, Gitea and service identities.
+
+| User path | Automated check |
+|---|---|
+| Owner enables observation, edits a tagged target, disables after revocation or returns to manual | `observation_requires_an_owner_session_and_both_exact_bindings_and_disables_dispatch`, `edit_tagged_environment_to_observe_and_leave_safely_after_revocation`, `observing_stops_on_revocation_preview_or_changed_destination_and_is_project_scoped`. Assert status, stored fields, absence of dispatch and cross-project denial. |
+| Actual Git → PR → verified remote merge → alpha | Unix `real_git::protected_integration_worker_runtime_end_to_end_real_git_http_pg_and_gitea` checks the worker, SSH fixture, verified SHA pair, absence of early deployment and final task attribution through HTTP. |
+| Push checks, publication, activation, readiness, failed publish logs and last good deployment | `observes_push_ci_publish_signed_digest_and_readiness_without_dispatch`, `duplicate_changed_or_withdrawn_publish_evidence_blocks_confirmation`, `recheck_pins_the_latest_seen_attempt_even_when_the_provider_later_lags`. Assert pagination, attempt link, exact job, two fresh receipts, readiness failures, audit redaction, idempotency and GET-only observations. |
+| Newer build during a poll or before publication | `newer_verified_build_overtakes_unpublished_work_and_does_not_regress`, `later_verified_tip_overtakes_an_inflight_readiness_even_with_stale_provider_responses`. Assert a single current snapshot and attribution of both verified predecessors and the new task. |
+| Provider failure, withdrawal of review, role change, re-grant and concurrent reads | `sustained_provider_failure_backs_off_recovers_and_honors_withdrawn_review`, `slow_readiness_releases_project_and_binding_locks_and_honors_inflight_revocation`, `withdrawn_review_or_demoted_evidence_owner_stops_further_http_during_a_poll`, `replacing_a_grant_or_reenabling_the_environment_requires_a_fresh_poll`. Check actual HTTP request counts, leases, stored reason and attempts. |
+| Isolated Design preview vs. active or expired poll | `expired_observation_can_be_reclaimed_once_and_no_longer_blocks_preview_selection` and `p9_09_design_generation`: competing reconcilers, stop, create study, `loop/resume`, stale observer and absence of unrelated work. |
+| Service check on a different remote SHA | `independent_acceptance_uses_remote_build_and_rechecks_every_original_local_revision`, CLI `p2_07_cli`, server `p9_06_intake_orchestrator_http`: missing ancestors, wrong builds, stale inputs, accepted evidence and preserved plan. |
+| Final database write | `final_write_rechecks_grant_identity_and_review_after_database_waits` and `missing_readiness_target_or_late_lease_expiry_keeps_the_last_confirmed_deployment`: change a grant, withdraw review or expire the lease during the transaction. Require rollback of the new deployment and timeline, the previous confirmed snapshot and a fresh poll before recovery. |
+| Desktop Hub | `apps/desktop/tests/at-s16-environments.test.tsx`: edit, save, reopen, restore unsaved fields, manual exit, permission gates, English/Czech card, task and board diagnostics, safe attempt link and service build. Deliver multiple SSE events at the same environment revision, check the rendered transition and replay the final event without a duplicate fetch. |
+| Existing lanes and contract compatibility | `at_s16_environments_migration`, `at_s16_environments_http`, `team_pat`, contracts `schema_export` and `events`. |
+
+See [AT-S16.2](tasks/AT-S16.2.md) for what each stage establishes.
+
 ## AT-S14 — worker ChatGPT sign-in
 
 | User path | Automated checks |

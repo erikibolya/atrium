@@ -472,6 +472,9 @@ pub enum KnownEventType {
     /// Environment deployment status changed or provider-confirmed.
     #[serde(rename = "environment.deployment_status_changed")]
     EnvironmentDeploymentStatusChanged,
+    /// An existing push workflow, image or readiness check changed.
+    #[serde(rename = "environment.push_observed")]
+    EnvironmentPushObserved,
     /// Environment beta candidate manifest frozen.
     #[serde(rename = "environment.candidate_created")]
     EnvironmentCandidateCreated,
@@ -562,6 +565,7 @@ impl KnownEventType {
         Self::EnvironmentUpdated,
         Self::EnvironmentDeleted,
         Self::EnvironmentDeploymentStatusChanged,
+        Self::EnvironmentPushObserved,
         Self::EnvironmentCandidateCreated,
     ];
 
@@ -651,6 +655,7 @@ impl KnownEventType {
             Self::EnvironmentUpdated => "environment.updated",
             Self::EnvironmentDeleted => "environment.deleted",
             Self::EnvironmentDeploymentStatusChanged => "environment.deployment_status_changed",
+            Self::EnvironmentPushObserved => "environment.push_observed",
             Self::EnvironmentCandidateCreated => "environment.candidate_created",
         }
     }
@@ -1794,6 +1799,11 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         event_type: KnownEventType::EnvironmentDeploymentStatusChanged,
         version: 1,
         payload_schema: "EnvironmentDeploymentEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::EnvironmentPushObserved,
+        version: 1,
+        payload_schema: "PushObservationEventPayload",
     },
     EventCatalogEntry {
         event_type: KnownEventType::EnvironmentCandidateCreated,

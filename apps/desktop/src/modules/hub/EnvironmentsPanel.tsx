@@ -23,6 +23,7 @@ import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import {
   DEPLOY_POLICIES,
   ENVIRONMENT_KINDS,
+  observesPush,
   type DeployPolicy,
   type DeploymentSourceType,
   type DeploymentStatus,
@@ -35,6 +36,7 @@ import {
 } from "./environments";
 import { useHubI18n } from "./i18n";
 import { AcceptancePanel } from "./AcceptancePanel";
+import { PushProgress } from "./PushProgress";
 import type { HubPermissions } from "./permissions";
 import type { BoardCardView, HubApi } from "./types";
 
@@ -88,6 +90,7 @@ function canOperateDeploymentLane(
   environment: EnvironmentView,
   permissions: HubPermissions,
 ): boolean {
+  if (observesPush(environment)) return false;
   return environment.kind === "production"
     ? permissions.canApproveEnvironment
     : permissions.canDeployEnvironment;
@@ -179,7 +182,11 @@ function buildProviderConfig(
   const sameProvider =
     originalConfig != null &&
     canonicalProviderLabel(originalConfig.provider) === fields.provider;
-  const config: Record<string, unknown> = sameProvider ? { ...originalConfig } : {};
+  const config: Record<string, unknown> = sameProvider && !fields.watch ? { ...originalConfig } : {};
+  if (sameProvider && fields.watch && typeof originalConfig.candidate_workflow === "string") {
+    config.candidate_workflow = originalConfig.candidate_workflow;
+  }
+  delete config.observe_push;
   config.provider = fields.provider;
 
   const setField = (key: string, value: string) => {
@@ -212,6 +219,14 @@ function buildProviderConfig(
     setField("workflow", fields.workflow);
     setField("ref", fields.ref);
     setField("image_repository", fields.imageRepository);
+    if (kind === "alpha" && fields.watch) {
+      config.observe_push = {
+        publish_job: fields.publishJob.trim(),
+        evidence_url: fields.evidenceUrl.trim(),
+        readiness_url: fields.readinessUrl.trim(),
+        secret_ref: fields.evidenceKey.trim(),
+      };
+    }
   }
   if (fields.provider === "generic_webhook") {
     setAliasedField(["webhook_url", "url"], fields.webhookUrl);
@@ -220,7 +235,6 @@ function buildProviderConfig(
     setField("image_repository", fields.imageRepository);
   }
   setField("secret_ref", fields.secretRef);
-  void kind;
   return config;
 }
 
@@ -235,6 +249,11 @@ interface ProviderFields {
   statusUrl: string;
   cancelUrl: string;
   secretRef: string;
+  watch: boolean;
+  publishJob: string;
+  evidenceUrl: string;
+  readinessUrl: string;
+  evidenceKey: string;
 }
 
 const EMPTY_PROVIDER: ProviderFields = {
@@ -248,6 +267,11 @@ const EMPTY_PROVIDER: ProviderFields = {
   statusUrl: "",
   cancelUrl: "",
   secretRef: "",
+  watch: false,
+  publishJob: "",
+  evidenceUrl: "",
+  readinessUrl: "",
+  evidenceKey: "",
 };
 
 function providerFieldsFrom(view: EnvironmentView | null): ProviderFields {
@@ -262,6 +286,9 @@ function providerFieldsFrom(view: EnvironmentView | null): ProviderFields {
     return "";
   };
   const canonical = canonicalProviderLabel(config.provider);
+  const watch = observesPush(view);
+  const source = (config.observe_push ?? {}) as Record<string, unknown>;
+  const field = (key: string) => typeof source[key] === "string" ? source[key] : "";
   const provider =
     canonical === "generic_webhook" || canonical === "gitea_actions" ? canonical : "gitea_actions";
   return {
@@ -275,6 +302,11 @@ function providerFieldsFrom(view: EnvironmentView | null): ProviderFields {
     statusUrl: text("status_url"),
     cancelUrl: text("cancel_url"),
     secretRef: text("secret_ref"),
+    watch,
+    publishJob: field("publish_job"),
+    evidenceUrl: field("evidence_url"),
+    readinessUrl: field("readiness_url"),
+    evidenceKey: field("secret_ref"),
   };
 }
 
@@ -291,6 +323,31 @@ interface EnvironmentFormState {
   protected: boolean;
   status: "active" | "disabled";
   provider: ProviderFields;
+  beforeWatch?: {
+    targetBranch: string;
+    targetTag: string;
+    deployPolicy: DeployPolicy;
+    protected: boolean;
+    ref: string;
+  };
+}
+
+function toggleWatch(form: EnvironmentFormState, watch: boolean): EnvironmentFormState {
+  const { targetBranch, targetTag, deployPolicy, protected: protectedTarget, provider, beforeWatch } = form;
+  if (watch) {
+    return {
+      ...form,
+      beforeWatch: { targetBranch, targetTag, deployPolicy, protected: protectedTarget, ref: provider.ref },
+      targetBranch: "dev", targetTag: "", deployPolicy: "auto", protected: false,
+      provider: { ...provider, watch, ref: "dev" },
+    };
+  }
+  // An existing observer has no previous dispatch settings in this form.
+  // Keep the new policy manual until the owner explicitly chooses another.
+  const { ref, ...target } = beforeWatch ?? { deployPolicy: "manual" as const, ref: provider.ref };
+  const next = { ...form, ...target, provider: { ...provider, watch, ref } };
+  delete next.beforeWatch;
+  return next;
 }
 
 function defaultForm(kind: EnvironmentKind = "custom"): EnvironmentFormState {
@@ -532,6 +589,22 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
     }
     const validProviderUrl = (value: string) =>
       /^https?:\/\/\S+$/i.test(value.trim()) && !value.includes("@");
+    const provider = form.provider;
+    if (provider.watch && (
+      !permissions.canManagePushObservation || form.kind !== "alpha" || form.deployPolicy !== "auto" ||
+      form.protected || form.targetBranch.trim() !== "dev" || form.targetTag.trim() ||
+      provider.provider !== "gitea_actions" || provider.ref.trim() !== "dev" ||
+      !/^[\w][\w.-]*\.ya?ml$/.test(provider.workflow.trim()) ||
+      !provider.imageRepository.trim() || !provider.publishJob.trim() ||
+      !validProviderUrl(form.url) || !validProviderUrl(provider.evidenceUrl) ||
+      !validProviderUrl(provider.readinessUrl) ||
+      !provider.readinessUrl.trim().startsWith(`${form.url.trim().replace(/\/+$/, "")}/`) ||
+      !/^(secret|env|vault|ref):\/\/\S+$/i.test(provider.evidenceKey.trim()) ||
+      provider.evidenceKey.trim() === provider.secretRef.trim()
+    )) {
+      setFormError(t("push.invalid"));
+      return;
+    }
     if (
       form.provider.provider === "gitea_actions" &&
       (!form.provider.baseUrl.trim() ||
@@ -983,9 +1056,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                             ) : null}
                             {deployment.status === "succeeded" &&
                             deployment.id !== selectedEnvironment.current_deployment_id &&
-                            (selectedEnvironment.kind === "production"
-                              ? permissions.canApproveEnvironment
-                              : permissions.canDeployEnvironment) ? (
+                            canOperateDeploymentLane(selectedEnvironment, permissions) ? (
                               <Button
                                 variant="ghost"
                                 size="sm"
@@ -1184,6 +1255,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                 {t("environments.kind")}
                 <Select
                   id="env-form-kind"
+                  disabled={form.provider.watch}
                   value={form.kind}
                   onChange={(event) => {
                     const kind = event.target.value as EnvironmentKind;
@@ -1220,6 +1292,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                 {t("environments.policy")}
                 <Select
                   id="env-form-policy"
+                  disabled={form.provider.watch}
                   value={form.deployPolicy}
                   onChange={(event) => updateForm("deployPolicy", event.target.value as DeployPolicy)}
                 >
@@ -1253,6 +1326,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                 {t("environments.branch")}
                 <Input
                   id="env-form-branch"
+                  disabled={form.provider.watch}
                   value={form.targetBranch}
                   onChange={(event) => updateForm("targetBranch", event.target.value)}
                   placeholder="dev"
@@ -1262,6 +1336,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                 {t("environments.tag")}
                 <Input
                   id="env-form-tag"
+                  disabled={form.provider.watch}
                   value={form.targetTag}
                   onChange={(event) => updateForm("targetTag", event.target.value)}
                 />
@@ -1294,7 +1369,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                 id="env-form-protected"
                 type="checkbox"
                 checked={form.protected}
-                disabled={form.kind === "production"}
+                disabled={form.kind === "production" || form.provider.watch}
                 onChange={(event) => updateForm("protected", event.target.checked)}
               />
               {t("environments.protected")}
@@ -1317,6 +1392,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                 {t("environments.provider")}
                 <Select
                   id="env-form-provider"
+                  disabled={form.provider.watch}
                   value={form.provider.provider}
                   onChange={(event) => updateProvider("provider", event.target.value)}
                 >
@@ -1325,6 +1401,27 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                 </Select>
               </label>
             </div>
+            {permissions.canManagePushObservation && form.kind === "alpha" && form.provider.provider === "gitea_actions" && (
+              <div className="grid gap-1">
+                <label className="flex items-center gap-2 text-xs font-medium text-primary">
+                  <input
+                    type="checkbox"
+                    checked={form.provider.watch}
+                    onChange={(event) => {
+                      const watch = event.target.checked;
+                      setForm((previous) => toggleWatch(previous, watch));
+                    }}
+                  />
+                  {t("push.watch")}
+                </label>
+                {form.provider.watch && <p className="text-xs text-secondary">{t("push.hint")}</p>}
+                {!form.provider.watch && editing && observesPush(editing) && (
+                  <p className="text-xs text-warning" role="status">
+                    {t(form.deployPolicy === "auto" ? "push.leaveAutomatic" : "push.leaveManual")}
+                  </p>
+                )}
+              </div>
+            )}
             {form.provider.provider === "gitea_actions" ? (
               <div className="grid grid-cols-2 gap-2">
                 <label className="grid gap-1 text-xs text-secondary" htmlFor="env-form-base-url">
@@ -1351,13 +1448,14 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                     id="env-form-workflow"
                     value={form.provider.workflow}
                     onChange={(event) => updateProvider("workflow", event.target.value)}
-                    placeholder=".gitea/workflows/deploy.yml"
+                    placeholder={form.provider.watch ? "ci.yml" : ".gitea/workflows/deploy.yml"}
                   />
                 </label>
                 <label className="grid gap-1 text-xs text-secondary" htmlFor="env-form-ref">
                   {t("environments.provider.ref")}
                   <Input
                     id="env-form-ref"
+                    disabled={form.provider.watch}
                     value={form.provider.ref}
                     onChange={(event) => updateProvider("ref", event.target.value)}
                     placeholder="dev"
@@ -1374,6 +1472,22 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                 </label>
               </div>
             ) : null}
+            {form.provider.watch && (
+              <div className="grid gap-2">
+                {(["publishJob", "evidenceUrl", "readinessUrl", "evidenceKey"] as const).map((field) => (
+                  <label key={field} className="grid gap-1 text-xs text-secondary" htmlFor={`env-form-${field}`}>
+                    {t(`push.${field}`)}
+                    <Input
+                      id={`env-form-${field}`}
+                      value={form.provider[field]}
+                      onChange={(event) => updateProvider(field, event.target.value)}
+                      placeholder={field === "evidenceKey" ? "secret://atrium/receipts" : undefined}
+                      required
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
             {form.provider.provider === "generic_webhook" ? (
               <div className="grid gap-2">
                 <label className="grid gap-1 text-xs text-secondary" htmlFor="env-form-webhook-url">
@@ -1670,6 +1784,7 @@ function EnvironmentCard({
       : null);
   const hasLive = Boolean(current || environment.current_deployment_id);
   const isProduction = environment.kind === "production";
+  const watching = observesPush(environment);
   return (
     <article
       data-environment-id={environment.id}
@@ -1696,13 +1811,13 @@ function EnvironmentCard({
           {t(`environments.status.${environment.status}`)}
         </Badge>
         <Badge variant={environment.deploy_policy === "auto" ? "info" : "outline"}>
-          {t(`environments.policy.${environment.deploy_policy}`)}
+          {watching ? t("push.readOnly") : t(`environments.policy.${environment.deploy_policy}`)}
         </Badge>
         {environment.protected ? (
           <Badge variant="warning">{t("environments.protected")}</Badge>
         ) : null}
         <div className="ml-auto flex flex-wrap items-center gap-1">
-          {!isProduction && permissions.canDeployEnvironment && environment.status === "active" ? (
+          {!watching && !isProduction && permissions.canDeployEnvironment && environment.status === "active" ? (
             <Button
               variant="secondary"
               size="sm"
@@ -1713,7 +1828,7 @@ function EnvironmentCard({
               {t("environments.deploy")}
             </Button>
           ) : null}
-          {permissions.canManageEnvironments ? (
+          {permissions.canManageEnvironments && (!watching || permissions.canManagePushObservation) ? (
             <>
               <Button
                 variant="ghost"
@@ -1791,7 +1906,8 @@ function EnvironmentCard({
           )}
         </div>
       ) : null}
-      <div
+      {watching && environment.push_observation && <PushProgress observation={environment.push_observation} />}
+      {(!watching || !hasLive) && <div
         data-environment-last-deployment={last?.id ?? "none"}
         className="flex flex-wrap items-center gap-2"
       >
@@ -1811,7 +1927,7 @@ function EnvironmentCard({
             {t("environments.notDeployed")}
           </span>
         )}
-      </div>
+      </div>}
       {isProduction ? (
         <ProductionPanel
           api={api}

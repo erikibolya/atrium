@@ -24,6 +24,7 @@ export interface HubPermissions {
   canApproveKnowledge: boolean;
   canReadEnvironments: boolean;
   canManageEnvironments: boolean;
+  canManagePushObservation: boolean;
   canDeployEnvironment: boolean;
   canApproveEnvironment: boolean;
 }
@@ -44,6 +45,7 @@ const NO_PERMISSIONS: HubPermissions = {
   canApproveKnowledge: false,
   canReadEnvironments: false,
   canManageEnvironments: false,
+  canManagePushObservation: false,
   canDeployEnvironment: false,
   canApproveEnvironment: false,
 };
@@ -136,6 +138,8 @@ export function derivePermissions(
       mutatingAllowed &&
       isManager &&
       (session.principal.kind === "session" || principalHasScope(session, "environment:manage")),
+    canManagePushObservation:
+      mutatingAllowed && humanSession && session.account.global_role === "owner",
     canDeployEnvironment:
       mutatingAllowed &&
       isMember &&

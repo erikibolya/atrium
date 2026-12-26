@@ -11,6 +11,8 @@
 
 #[path = "p7_03_support/mod.rs"]
 mod p7_03_support;
+#[path = "at_s16_1_protected_integration/push.rs"]
+mod push;
 #[path = "support/mod.rs"]
 mod support;
 
@@ -110,6 +112,7 @@ struct GiteaState {
     requests: Vec<(String, String, Value)>,
     max_page_size: Option<usize>,
     substitute_number: Option<u64>,
+    push: push::Fixture,
 }
 
 struct MockGitea {
@@ -139,6 +142,7 @@ impl MockGitea {
         }));
         let router = axum::Router::new()
             .route("/api/v1/repos/{*path}", any(gitea_handler))
+            .fallback(push::endpoint)
             .with_state(state.clone());
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -276,12 +280,22 @@ async fn gitea_handler(
         .unwrap_or_default();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let mut state = state.lock().expect("lock");
-    if auth.as_deref() != Some(&format!("token {GITEA_SECRET}")) {
+    let observing =
+        path.starts_with("/api/v1/repos/org/repo/actions/") || path.ends_with("/branches/dev");
+    let expected = if observing {
+        push::READ_TOKEN
+    } else {
+        GITEA_SECRET
+    };
+    if auth.as_deref() != Some(&format!("token {expected}")) {
         return status_json(StatusCode::UNAUTHORIZED, json!({"message": "unauthorized"}));
     }
     state
         .requests
         .push((method.to_string(), uri.clone(), body.clone()));
+    if observing {
+        return push::gitea(&mut state, &method, &path, &uri);
+    }
     let Some(rest) = path.strip_prefix("/api/v1/repos/") else {
         return status_json(StatusCode::NOT_FOUND, json!({"message": "not found"}));
     };
@@ -902,12 +916,8 @@ mod real_git {
             return;
         };
         let gitea = MockGitea::start().await;
-        let app = TestApp::new_with_providers_and_gitea(
-            &db,
-            now(),
-            EnvironmentProviderRegistry::with_fake(),
-            gitea_client(),
-        );
+        let app =
+            TestApp::new_with_providers_and_gitea(&db, now(), push::registry(), gitea_client());
         let pool = app.pool.clone();
         let owner = seed_account(&pool, "ats161-e2e-owner@example.test", "owner").await;
         let project = seed_project(&pool, "ats161-e2e", "AT-S16.1 Worker E2E", owner).await;
@@ -1044,6 +1054,7 @@ mod real_git {
             "body: {}",
             configured.text
         );
+        push::configure(&app, &owner_session, project, &gitea).await;
 
         fixture_git(
             &git_exe,
@@ -1379,6 +1390,19 @@ mod real_git {
             .await
             .expect("deployments");
         assert_eq!(deployments, 0, "protected sync never marks deployment");
+        push::run(&gitea, &remote_merge, 801);
+        let report = atrium_server::environments::reconcile_once(&app.state)
+            .await
+            .unwrap();
+        assert_eq!(report.alpha_deployments_dispatched, 0);
+        assert_eq!(report.confirmed_deployments, 1);
+        let delivered = push::summary(&app, &owner_session, task).await;
+        assert_eq!(delivered["deployed"], true);
+        assert_eq!(delivered["deployments"][0]["commit_sha"], remote_merge);
+        assert_eq!(
+            push::summary(&app, &owner_session, bad_task).await["deployed"],
+            false
+        );
 
         shutdown.cancel(CommandCancelReason::Shutdown);
         let runtime_outcome = tokio::time::timeout(StdDuration::from_secs(5), runtime_task)

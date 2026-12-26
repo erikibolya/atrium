@@ -2935,7 +2935,9 @@ pub async fn apply_project_loop_transition_in_tx(
         let busy: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM worker_commands WHERE project_id=$1 AND status IN ('claimed','running')) \
              OR EXISTS(SELECT 1 FROM autonomy_sessions WHERE project_id=$1 AND state IN ('starting','running','finalizing')) \
-             OR ($2 AND EXISTS(SELECT FROM checkout_sync_jobs WHERE project_id=$1 AND status='running'))",
+             OR ($2 AND (EXISTS(SELECT FROM checkout_sync_jobs WHERE project_id=$1 AND status='running') \
+                OR EXISTS(SELECT FROM environment_push_observations WHERE project_id=$1 \
+                           AND poll_id IS NOT NULL AND poll_until>clock_timestamp())))",
         ).bind(project_id).bind(only_generation_job_id.is_some()).fetch_one(tx.as_mut()).await?;
         if busy {
             return Err(QueueError::Conflict(

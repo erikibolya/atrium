@@ -32,6 +32,8 @@ pub const ENVIRONMENT_UPDATED_EVENT: &str = "environment.updated";
 pub const ENVIRONMENT_DELETED_EVENT: &str = "environment.deleted";
 /// Event emitted when a deployment status changes.
 pub const DEPLOYMENT_STATUS_CHANGED_EVENT: &str = "environment.deployment_status_changed";
+/// A read-only push observation changed for an automatic alpha.
+pub const PUSH_OBSERVED_EVENT: &str = "environment.push_observed";
 /// Event emitted when a beta candidate manifest is frozen.
 pub const CANDIDATE_CREATED_EVENT: &str = "environment.candidate_created";
 
@@ -558,6 +560,127 @@ pub struct EnvironmentView {
     /// confirmation; distinct from `last_deployment`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_deployment: Option<EnvironmentDeploymentView>,
+    /// Latest progress of an owner-configured, read-only push workflow observer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_observation: Option<PushObservationView>,
+}
+
+/// Owner-supplied `provider_config` for watching an existing Gitea workflow.
+/// Available only on an unprotected automatic alpha targeting `dev`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PushObserverConfig {
+    /// Must be `gitea_actions`.
+    pub provider: String,
+    /// Gitea base URL, matching the protected checkout.
+    pub base_url: String,
+    /// Exact `owner/repo` of the protected checkout.
+    pub repository: String,
+    /// Workflow file name, e.g. `ci.yml`.
+    pub workflow: String,
+    /// Preserved for a future change of mode. Never dispatched by an observer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_workflow: Option<String>,
+    /// Must be `dev`.
+    #[serde(rename = "ref")]
+    pub branch: String,
+    /// Registry and repository without a mutable tag.
+    pub image_repository: String,
+    /// Owner-bound Gitea read credential reference.
+    pub secret_ref: String,
+    /// Exact publish and evidence sources. Presence disables deployment operations.
+    pub observe_push: PushEvidenceSource,
+}
+
+/// Read-only inputs for checking publication, activation, and readiness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PushEvidenceSource {
+    /// Exact display name of the single publish job.
+    pub publish_job: String,
+    /// Owner-bound endpoint that attests to the registry and running digests.
+    pub evidence_url: String,
+    /// Independent readiness endpoint on the alpha origin.
+    pub readiness_url: String,
+    /// Separate `push_evidence` key reference, resolved only on the server.
+    pub secret_ref: String,
+}
+
+/// Observing a push has no deploy, cancel, or rollback authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PushObservationView {
+    /// Observed alpha environment.
+    pub environment_id: EnvironmentId,
+    /// Human-readable environment name.
+    pub environment_name: String,
+    /// Full post-merge commit on the authorized branch.
+    pub commit_sha: String,
+    /// Last observation stage.
+    pub stage: PushObservationStage,
+    /// Stable diagnostic code. No provider text or logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Gitea workflow run ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<i64>,
+    /// Gitea run attempt, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<i64>,
+    /// Attempt URL derived from the approved repository and the observed numeric IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_run_url: Option<String>,
+    /// Verified registry manifest digest for this run, even while waiting for activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    /// Last state change.
+    pub updated_at: Timestamp,
+}
+
+/// Delivery progress of an existing push pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PushObservationStage {
+    /// Waiting for an exact, post-merge push run.
+    PushCi,
+    /// Waiting for the configured publish job.
+    Publish,
+    /// Checking signed registry and runtime evidence.
+    Activation,
+    /// Verifying the environment is serving requests.
+    Readiness,
+    /// The environment was confirmed serving this digest.
+    Confirmed,
+    /// Another build or destination took precedence.
+    Superseded,
+}
+
+/// Event and audit payload. It contains only identifiers and safe status codes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PushObservationEventPayload {
+    /// Alpha environment.
+    pub environment_id: EnvironmentId,
+    /// Checkout whose Git verification led to the observation.
+    pub job_id: String,
+    /// Originating task.
+    pub task_id: Option<TaskId>,
+    /// Latest delivery step.
+    pub stage: PushObservationStage,
+    /// Safe diagnostic code.
+    pub reason: Option<String>,
+    /// Full commit from the merged PR.
+    pub commit_sha: String,
+    /// Original reviewed local merge.
+    pub local_commit: String,
+    /// Gitea Actions run identifier.
+    pub run_id: Option<i64>,
+    /// Attempt within that run.
+    pub run_attempt: Option<i64>,
+    /// Verified publish job.
+    pub publish_job_id: Option<i64>,
+    /// Immutable digest from the registry evidence.
+    pub image_digest: Option<String>,
+    /// Set only after confirmation.
+    pub deployment_id: Option<EnvironmentDeploymentId>,
 }
 
 /// Deployment read model.
@@ -763,7 +886,7 @@ pub struct CreateEnvironmentRequest {
     /// Deploy policy (production defaults to approval; others manual).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_policy: Option<DeployPolicy>,
-    /// Non-secret provider config (secret refs only).
+    /// Non-secret provider config. See `PushObserverConfig` for the owner-only `observe_push` mode.
     #[serde(default)]
     pub provider_config: Metadata,
     /// Required approvals.
@@ -879,18 +1002,30 @@ pub struct UpdateEnvironmentRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<i32>,
     /// New URL (null clears).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::deserialize_double_option"
+    )]
     pub url: Option<Option<String>>,
     /// New target branch (null clears).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::deserialize_double_option"
+    )]
     pub target_branch: Option<Option<String>>,
     /// New target tag (null clears).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::deserialize_double_option"
+    )]
     pub target_tag: Option<Option<String>>,
     /// New policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_policy: Option<DeployPolicy>,
-    /// New provider config.
+    /// New provider config. Entering or leaving `PushObserverConfig` requires an owner session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_config: Option<Metadata>,
     /// New required approvals.
@@ -1365,6 +1500,9 @@ pub struct TaskDeploymentSummaryView {
     pub deployed: bool,
     /// Current-snapshot environment visibility plus in-flight/terminal relevant deployments.
     pub deployments: Vec<TaskDeploymentView>,
+    /// Current push observations for this task, with failures independent of checkout status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub push_observations: Vec<PushObservationView>,
     /// True when checkout sync failed with needs-attention and the task must not be presented as
     /// deployed.
     pub checkout_sync_needs_attention: bool,
@@ -1467,7 +1605,7 @@ pub struct EnvironmentSecretBindingView {
     pub id: EnvironmentSecretBindingId,
     /// Owning project.
     pub project_id: ProjectId,
-    /// Canonical provider name (`gitea_actions` or `generic_webhook`).
+    /// Binding purpose (`gitea_actions`, `generic_webhook` or `push_evidence`).
     pub provider: String,
     /// Non-secret secret reference (`secret://`, `env://`, `vault://`, `ref://`).
     pub secret_ref: String,
@@ -1492,7 +1630,7 @@ pub struct EnvironmentSecretBindingListResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateEnvironmentSecretBindingRequest {
-    /// Provider adapter (`gitea_actions` or `generic_webhook`).
+    /// Binding purpose (`gitea_actions`, `generic_webhook` or `push_evidence`).
     pub provider: String,
     /// Non-secret secret reference.
     pub secret_ref: String,
@@ -1506,12 +1644,12 @@ impl Validate for CreateEnvironmentSecretBindingRequest {
         let provider = self.provider.trim().to_ascii_lowercase();
         if !matches!(
             provider.as_str(),
-            "gitea_actions" | "gitea" | "generic_webhook" | "webhook"
+            "gitea_actions" | "gitea" | "generic_webhook" | "webhook" | "push_evidence"
         ) {
             issues.push(ValidationIssue::body(
                 "/provider",
                 "invalid_value",
-                "Provider must be gitea_actions or generic_webhook.",
+                "Provider must be gitea_actions, generic_webhook or push_evidence.",
             ));
         }
         let secret_ref = self.secret_ref.trim();

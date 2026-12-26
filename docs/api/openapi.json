@@ -4260,6 +4260,127 @@
         ],
         "type": "object"
       },
+      "CreateEnvironmentRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/projects/{project_id}/environments` request.",
+        "properties": {
+          "deploy_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeployPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Deploy policy (production defaults to approval; others manual)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/EnvironmentKind",
+            "description": "Lane/kind."
+          },
+          "name": {
+            "description": "Display name.",
+            "type": "string"
+          },
+          "order": {
+            "description": "Sort order (defaults to 100).",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "protected": {
+            "description": "Protected flag (production always protected).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "provider_config": {
+            "additionalProperties": true,
+            "default": {},
+            "description": "Non-secret provider config. See `PushObserverConfig` for the owner-only `observe_push` mode.",
+            "type": "object"
+          },
+          "required_approvals": {
+            "description": "Required approvals.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "slug": {
+            "description": "Stable slug.",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Initial status."
+          },
+          "target_branch": {
+            "description": "Target branch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_tag": {
+            "description": "Target tag.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "Public URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "slug"
+        ],
+        "type": "object"
+      },
+      "CreateEnvironmentSecretBindingRequest": {
+        "additionalProperties": false,
+        "description": "Request to authorize a provider secret reference for a project and destination.",
+        "properties": {
+          "destination": {
+            "description": "Provider destination URL (Gitea repository URL or webhook/status/cancel URL).",
+            "type": "string"
+          },
+          "provider": {
+            "description": "Binding purpose (`gitea_actions`, `generic_webhook` or `push_evidence`).",
+            "type": "string"
+          },
+          "secret_ref": {
+            "description": "Non-secret secret reference.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination",
+          "provider",
+          "secret_ref"
+        ],
+        "type": "object"
+      },
       "CreateProjectRequest": {
         "additionalProperties": false,
         "description": "`POST /api/v1/projects` request body.",
@@ -5519,6 +5640,96 @@
           "updated_at"
         ],
         "type": "object"
+      },
+      "DeployPolicy": {
+        "description": "Wire deployment policy.",
+        "oneOf": [
+          {
+            "const": "auto",
+            "description": "Automatic (alpha only).",
+            "type": "string"
+          },
+          {
+            "const": "manual",
+            "description": "Manual trigger.",
+            "type": "string"
+          },
+          {
+            "const": "approval",
+            "description": "Approval required (mandatory for production).",
+            "type": "string"
+          }
+        ]
+      },
+      "DeploymentSourceType": {
+        "description": "Wire deployment source type.",
+        "oneOf": [
+          {
+            "const": "branch",
+            "description": "Branch head.",
+            "type": "string"
+          },
+          {
+            "const": "tag",
+            "description": "Release tag.",
+            "type": "string"
+          },
+          {
+            "const": "commit",
+            "description": "Exact commit.",
+            "type": "string"
+          },
+          {
+            "const": "task",
+            "description": "Task merge commit.",
+            "type": "string"
+          },
+          {
+            "const": "candidate",
+            "description": "Immutable candidate manifest.",
+            "type": "string"
+          }
+        ]
+      },
+      "DeploymentStatus": {
+        "description": "Wire deployment status.",
+        "oneOf": [
+          {
+            "const": "queued",
+            "description": "Accepted, awaiting provider dispatch.",
+            "type": "string"
+          },
+          {
+            "const": "building",
+            "description": "Provider build/CI running.",
+            "type": "string"
+          },
+          {
+            "const": "deploying",
+            "description": "Provider rollout in progress.",
+            "type": "string"
+          },
+          {
+            "const": "succeeded",
+            "description": "Provider/CI confirmed exact commit/tag and success.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "Terminal failure.",
+            "type": "string"
+          },
+          {
+            "const": "cancelled",
+            "description": "Cancelled before completion.",
+            "type": "string"
+          },
+          {
+            "const": "rolled_back",
+            "description": "Superseded by a rollback.",
+            "type": "string"
+          }
+        ]
       },
       "DerivationStatus": {
         "description": "Derivation processing state for derived evidence (annotated image/thumbnail/contact sheet).",
@@ -8001,10 +8212,586 @@
         },
         "type": "object"
       },
+      "EnvironmentCandidateId": {
+        "description": "UUIDv7 identifier (environment candidate).",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
+      "EnvironmentDeploymentEventListResponse": {
+        "description": "List response for deployment events.",
+        "properties": {
+          "items": {
+            "description": "Timeline events oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentDeploymentEventView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EnvironmentDeploymentEventView": {
+        "description": "Deployment timeline event read model.",
+        "properties": {
+          "actor_id": {
+            "description": "Actor account/worker id/type summary.",
+            "type": "string"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Event timestamp."
+          },
+          "deployment_id": {
+            "$ref": "#/components/schemas/EnvironmentDeploymentId",
+            "description": "Deployment id."
+          },
+          "environment_id": {
+            "$ref": "#/components/schemas/EnvironmentId",
+            "description": "Environment id."
+          },
+          "event_type": {
+            "description": "Event type label.",
+            "type": "string"
+          },
+          "from_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeploymentStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Previous status when a status change."
+          },
+          "id": {
+            "description": "Monotonic event id.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "default": {},
+            "description": "Redacted event payload.",
+            "type": "object"
+          },
+          "to_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeploymentStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New status when a status change."
+          }
+        },
+        "required": [
+          "actor_id",
+          "created_at",
+          "deployment_id",
+          "environment_id",
+          "event_type",
+          "id"
+        ],
+        "type": "object"
+      },
       "EnvironmentDeploymentId": {
         "description": "UUIDv7 identifier (environment deployment).",
         "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         "type": "string"
+      },
+      "EnvironmentDeploymentListResponse": {
+        "description": "List response for deployment timeline.",
+        "properties": {
+          "items": {
+            "description": "Deployments newest first.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentDeploymentView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EnvironmentDeploymentView": {
+        "description": "Deployment read model.",
+        "properties": {
+          "approved_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Approving account (production)."
+          },
+          "candidate_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentCandidateId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Candidate snapshot when deployed from beta candidate."
+          },
+          "commit_sha": {
+            "description": "Exact commit sha.",
+            "type": "string"
+          },
+          "confirmed_commit_sha": {
+            "description": "Exact commit confirmed by provider/CI (only set on confirmed success).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "confirmed_version_tag": {
+            "description": "Exact tag/version confirmed by provider/CI.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "environment_id": {
+            "$ref": "#/components/schemas/EnvironmentId",
+            "description": "Environment id."
+          },
+          "error": {
+            "description": "Redacted failure/cancel error.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external_run_url": {
+            "description": "External CI/build run URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Terminal timestamp."
+          },
+          "id": {
+            "$ref": "#/components/schemas/EnvironmentDeploymentId",
+            "description": "Deployment id."
+          },
+          "idempotency_key": {
+            "description": "Durable idempotency key.",
+            "type": "string"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project."
+          },
+          "provider_status": {
+            "description": "Provider status raw label/result summary (non-secret).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Reason/approval note.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Requesting account."
+          },
+          "rollback_of_deployment_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Previous deployment superseded by this rollback deployment."
+          },
+          "snapshot": {
+            "additionalProperties": true,
+            "default": {},
+            "description": "Immutable request snapshot.",
+            "type": "object"
+          },
+          "source_ref": {
+            "description": "Source reference (branch/tag/task/candidate) when applicable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_type": {
+            "$ref": "#/components/schemas/DeploymentSourceType",
+            "description": "Source descriptor type."
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Provider dispatch start timestamp."
+          },
+          "status": {
+            "$ref": "#/components/schemas/DeploymentStatus",
+            "description": "Deployment status."
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Source task when task-originated."
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last update timestamp."
+          },
+          "version_tag": {
+            "description": "Version/tag when applicable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "commit_sha",
+          "created_at",
+          "environment_id",
+          "id",
+          "idempotency_key",
+          "project_id",
+          "source_type",
+          "status",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "EnvironmentId": {
+        "description": "UUIDv7 identifier (environment).",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
+      "EnvironmentKind": {
+        "description": "Wire environment lane/kind.",
+        "oneOf": [
+          {
+            "const": "alpha",
+            "description": "Automatic alpha lane.",
+            "type": "string"
+          },
+          {
+            "const": "beta",
+            "description": "Selective manual beta lane.",
+            "type": "string"
+          },
+          {
+            "const": "production",
+            "description": "Manual-only production lane.",
+            "type": "string"
+          },
+          {
+            "const": "custom",
+            "description": "Project-defined custom environment.",
+            "type": "string"
+          }
+        ]
+      },
+      "EnvironmentListResponse": {
+        "description": "List response for environments.",
+        "properties": {
+          "items": {
+            "description": "Environments ordered by sort order/name.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EnvironmentSecretBindingId": {
+        "description": "UUIDv7 identifier (environment secret binding).",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
+      "EnvironmentSecretBindingListResponse": {
+        "description": "List response for owner-authorized provider secret bindings.",
+        "properties": {
+          "items": {
+            "description": "Bindings ordered by provider/secret reference/destination.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentSecretBindingView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EnvironmentSecretBindingView": {
+        "description": "Owner-authorized provider secret binding view (never contains secret values).",
+        "properties": {
+          "authorized_by": {
+            "$ref": "#/components/schemas/AccountId",
+            "description": "Global owner/admin account that authorized the binding."
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "destination": {
+            "description": "Normalized provider destination authorized for the reference.",
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/EnvironmentSecretBindingId",
+            "description": "Binding id."
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project."
+          },
+          "provider": {
+            "description": "Binding purpose (`gitea_actions`, `generic_webhook` or `push_evidence`).",
+            "type": "string"
+          },
+          "secret_ref": {
+            "description": "Non-secret secret reference (`secret://`, `env://`, `vault://`, `ref://`).",
+            "type": "string"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last update timestamp."
+          }
+        },
+        "required": [
+          "authorized_by",
+          "created_at",
+          "destination",
+          "id",
+          "project_id",
+          "provider",
+          "secret_ref",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "EnvironmentStatus": {
+        "description": "Wire environment status.",
+        "oneOf": [
+          {
+            "const": "active",
+            "description": "Active and deployable.",
+            "type": "string"
+          },
+          {
+            "const": "disabled",
+            "description": "Disabled/read-only.",
+            "type": "string"
+          }
+        ]
+      },
+      "EnvironmentView": {
+        "description": "Environment read model.",
+        "properties": {
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "current_deployment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Currently live deployment loaded from `current_deployment_id` (only set after provider\nconfirmation; distinct from `last_deployment`)."
+          },
+          "current_deployment_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Currently live deployment (only set after provider confirmation)."
+          },
+          "deploy_policy": {
+            "$ref": "#/components/schemas/DeployPolicy",
+            "description": "Deployment policy."
+          },
+          "id": {
+            "$ref": "#/components/schemas/EnvironmentId",
+            "description": "Environment id."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/EnvironmentKind",
+            "description": "Environment lane/kind."
+          },
+          "last_deployment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest deployment for list/summary rendering (may be failed/cancelled even when a\nprevious deployment is still live)."
+          },
+          "name": {
+            "description": "Display name.",
+            "type": "string"
+          },
+          "order": {
+            "description": "Display sort order.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project."
+          },
+          "protected": {
+            "description": "Protected flag (always true for production).",
+            "type": "boolean"
+          },
+          "provider_config": {
+            "additionalProperties": true,
+            "default": {},
+            "description": "Non-secret provider configuration (secret references only).",
+            "type": "object"
+          },
+          "push_observation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PushObservationView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest progress of an owner-configured, read-only push workflow observer."
+          },
+          "required_approvals": {
+            "description": "Required approvals (production always >= 1).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revision": {
+            "description": "Optimistic concurrency revision.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "slug": {
+            "description": "Stable project-unique slug.",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/EnvironmentStatus",
+            "description": "Environment status."
+          },
+          "target_branch": {
+            "description": "Target branch for the lane when applicable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_tag": {
+            "description": "Target tag for the lane when applicable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last update timestamp."
+          },
+          "url": {
+            "description": "Public environment URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "created_at",
+          "deploy_policy",
+          "id",
+          "kind",
+          "name",
+          "order",
+          "project_id",
+          "protected",
+          "required_approvals",
+          "revision",
+          "slug",
+          "status",
+          "updated_at"
+        ],
+        "type": "object"
       },
       "ErrorCode": {
         "description": "Stable machine error code. New codes may be added additively in v1; clients must fall back to the HTTP status for unknown codes.",
@@ -8190,6 +8977,7 @@
           "environment.updated",
           "environment.deleted",
           "environment.deployment_status_changed",
+          "environment.push_observed",
           "environment.candidate_created"
         ],
         "maxLength": 128,
@@ -8279,6 +9067,7 @@
           "environment.updated",
           "environment.deleted",
           "environment.deployment_status_changed",
+          "environment.push_observed",
           "environment.candidate_created"
         ]
       },
@@ -10326,7 +11115,7 @@
             "type": "integer"
           },
           "included_commits": {
-            "description": "Other required child merges confirmed in the tested build's ancestry.",
+            "description": "Required child merges, followed by the plan's original local build\nwhen the tested deployment is a distinct, verified remote merge.",
             "items": {
               "type": "string"
             },
@@ -12784,6 +13573,196 @@
             "type": "string"
           }
         ]
+      },
+      "PushEvidenceSource": {
+        "additionalProperties": false,
+        "description": "Read-only inputs for checking publication, activation, and readiness.",
+        "properties": {
+          "evidence_url": {
+            "description": "Owner-bound endpoint that attests to the registry and running digests.",
+            "type": "string"
+          },
+          "publish_job": {
+            "description": "Exact display name of the single publish job.",
+            "type": "string"
+          },
+          "readiness_url": {
+            "description": "Independent readiness endpoint on the alpha origin.",
+            "type": "string"
+          },
+          "secret_ref": {
+            "description": "Separate `push_evidence` key reference, resolved only on the server.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "evidence_url",
+          "publish_job",
+          "readiness_url",
+          "secret_ref"
+        ],
+        "type": "object"
+      },
+      "PushObservationStage": {
+        "description": "Delivery progress of an existing push pipeline.",
+        "oneOf": [
+          {
+            "const": "push_ci",
+            "description": "Waiting for an exact, post-merge push run.",
+            "type": "string"
+          },
+          {
+            "const": "publish",
+            "description": "Waiting for the configured publish job.",
+            "type": "string"
+          },
+          {
+            "const": "activation",
+            "description": "Checking signed registry and runtime evidence.",
+            "type": "string"
+          },
+          {
+            "const": "readiness",
+            "description": "Verifying the environment is serving requests.",
+            "type": "string"
+          },
+          {
+            "const": "confirmed",
+            "description": "The environment was confirmed serving this digest.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Another build or destination took precedence.",
+            "type": "string"
+          }
+        ]
+      },
+      "PushObservationView": {
+        "description": "Observing a push has no deploy, cancel, or rollback authority.",
+        "properties": {
+          "commit_sha": {
+            "description": "Full post-merge commit on the authorized branch.",
+            "type": "string"
+          },
+          "environment_id": {
+            "$ref": "#/components/schemas/EnvironmentId",
+            "description": "Observed alpha environment."
+          },
+          "environment_name": {
+            "description": "Human-readable environment name.",
+            "type": "string"
+          },
+          "external_run_url": {
+            "description": "Attempt URL derived from the approved repository and the observed numeric IDs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image_digest": {
+            "description": "Verified registry manifest digest for this run, even while waiting for activation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Stable diagnostic code. No provider text or logs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_attempt": {
+            "description": "Gitea run attempt, when known.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "Gitea workflow run ID.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stage": {
+            "$ref": "#/components/schemas/PushObservationStage",
+            "description": "Last observation stage."
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last state change."
+          }
+        },
+        "required": [
+          "commit_sha",
+          "environment_id",
+          "environment_name",
+          "stage",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "PushObserverConfig": {
+        "additionalProperties": false,
+        "description": "Owner-supplied `provider_config` for watching an existing Gitea workflow.\nAvailable only on an unprotected automatic alpha targeting `dev`.",
+        "properties": {
+          "base_url": {
+            "description": "Gitea base URL, matching the protected checkout.",
+            "type": "string"
+          },
+          "candidate_workflow": {
+            "description": "Preserved for a future change of mode. Never dispatched by an observer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image_repository": {
+            "description": "Registry and repository without a mutable tag.",
+            "type": "string"
+          },
+          "observe_push": {
+            "$ref": "#/components/schemas/PushEvidenceSource",
+            "description": "Exact publish and evidence sources. Presence disables deployment operations."
+          },
+          "provider": {
+            "description": "Must be `gitea_actions`.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "Must be `dev`.",
+            "type": "string"
+          },
+          "repository": {
+            "description": "Exact `owner/repo` of the protected checkout.",
+            "type": "string"
+          },
+          "secret_ref": {
+            "description": "Owner-bound Gitea read credential reference.",
+            "type": "string"
+          },
+          "workflow": {
+            "description": "Workflow file name, e.g. `ci.yml`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "base_url",
+          "image_repository",
+          "observe_push",
+          "provider",
+          "ref",
+          "repository",
+          "secret_ref",
+          "workflow"
+        ],
+        "type": "object"
       },
       "ReadinessStatus": {
         "description": "Readiness status.",
@@ -16235,6 +17214,135 @@
         ],
         "type": "object"
       },
+      "TaskDeploymentSummaryView": {
+        "description": "Task deployment projection returned by `GET /api/v1/tasks/{task_id}/deployments`.",
+        "properties": {
+          "checkout_sync_message": {
+            "description": "Redacted checkout sync failure message when needs attention.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkout_sync_needs_attention": {
+            "description": "True when checkout sync failed with needs-attention and the task must not be presented as\ndeployed.",
+            "type": "boolean"
+          },
+          "checkout_sync_status": {
+            "description": "Latest checkout sync status for this task when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deployed": {
+            "description": "True only when at least one environment's current confirmed snapshot includes this task.",
+            "type": "boolean"
+          },
+          "deployments": {
+            "description": "Current-snapshot environment visibility plus in-flight/terminal relevant deployments.",
+            "items": {
+              "$ref": "#/components/schemas/TaskDeploymentView"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Project id."
+          },
+          "push_observations": {
+            "description": "Current push observations for this task, with failures independent of checkout status.",
+            "items": {
+              "$ref": "#/components/schemas/PushObservationView"
+            },
+            "type": "array"
+          },
+          "task_id": {
+            "$ref": "#/components/schemas/TaskId",
+            "description": "Task id."
+          },
+          "task_status": {
+            "$ref": "#/components/schemas/TaskStatus",
+            "description": "Task status."
+          }
+        },
+        "required": [
+          "checkout_sync_needs_attention",
+          "deployed",
+          "deployments",
+          "project_id",
+          "task_id",
+          "task_status"
+        ],
+        "type": "object"
+      },
+      "TaskDeploymentView": {
+        "description": "Task deployment summary: which environments' **current snapshot** actually has a confirmed\nsuccessful deployment that includes this task. Superseded or rolled-back deployments never\ncount as currently deployed.",
+        "properties": {
+          "commit_sha": {
+            "description": "Exact commit sha.",
+            "type": "string"
+          },
+          "deployed": {
+            "description": "True only when the deployment was confirmed succeeded by provider/CI and is the\nenvironment's current live deployment containing this task.",
+            "type": "boolean"
+          },
+          "deployment_id": {
+            "$ref": "#/components/schemas/EnvironmentDeploymentId",
+            "description": "Deployment for this task in the environment (the environment's current confirmed\ndeployment when it includes the task, otherwise the latest relevant pending/terminal one)."
+          },
+          "environment_id": {
+            "$ref": "#/components/schemas/EnvironmentId",
+            "description": "Environment id."
+          },
+          "environment_kind": {
+            "$ref": "#/components/schemas/EnvironmentKind",
+            "description": "Environment kind."
+          },
+          "environment_name": {
+            "description": "Environment name.",
+            "type": "string"
+          },
+          "environment_url": {
+            "description": "Environment public URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_current": {
+            "default": false,
+            "description": "True when this entry is the environment's current confirmed deployment snapshot.",
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/DeploymentStatus",
+            "description": "Deployment status."
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last update timestamp."
+          },
+          "version_tag": {
+            "description": "Version/tag label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "commit_sha",
+          "deployed",
+          "deployment_id",
+          "environment_id",
+          "environment_kind",
+          "environment_name",
+          "status",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "TaskId": {
         "description": "UUIDv7 string identifier (task id)",
         "format": "uuid",
@@ -16800,6 +17908,115 @@
           },
           "title": {
             "description": "New study title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateEnvironmentRequest": {
+        "additionalProperties": false,
+        "description": "`PATCH /api/v1/projects/{project_id}/environments/{environment_id}` request.",
+        "properties": {
+          "deploy_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeployPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New policy."
+          },
+          "expected_revision": {
+            "description": "Optimistic concurrency precondition.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New kind."
+          },
+          "name": {
+            "description": "New display name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "order": {
+            "description": "New sort order.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "protected": {
+            "description": "New protected flag.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "provider_config": {
+            "additionalProperties": true,
+            "description": "New provider config. Entering or leaving `PushObserverConfig` requires an owner session.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "required_approvals": {
+            "description": "New required approvals.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New status."
+          },
+          "target_branch": {
+            "description": "New target branch (null clears).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_tag": {
+            "description": "New target tag (null clears).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "New URL (null clears).",
             "type": [
               "string",
               "null"
@@ -22813,6 +24030,492 @@
         ]
       }
     },
+    "/api/v1/projects/{project_id}/environment-secret-bindings": {
+      "get": {
+        "operationId": "environment_bindings_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentSecretBindingListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "List reference bindings without secret values",
+        "tags": [
+          "environments"
+        ]
+      },
+      "post": {
+        "operationId": "environment_bindings_create",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateEnvironmentSecretBindingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentSecretBindingView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Authorize a reference for an exact destination; push_evidence requires an owner session",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environment-secret-bindings/{binding_id}": {
+      "delete": {
+        "operationId": "environment_bindings_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "binding_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Revoke a reference binding",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments": {
+      "get": {
+        "operationId": "environments_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Read environments and their latest push observations",
+        "tags": [
+          "environments"
+        ]
+      },
+      "post": {
+        "operationId": "environments_create",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateEnvironmentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Create an environment; observing a push requires an owner session",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}": {
+      "delete": {
+        "operationId": "environments_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Delete an unused environment",
+        "tags": [
+          "environments"
+        ]
+      },
+      "get": {
+        "operationId": "environments_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Read the last confirmed deployment and current observation",
+        "tags": [
+          "environments"
+        ]
+      },
+      "patch": {
+        "operationId": "environments_update",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateEnvironmentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Update an environment; observing a push requires an owner session",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}/deployments": {
+      "get": {
+        "operationId": "environment_deployments",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentDeploymentListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "List deployments starting with the most recent",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}/events": {
+      "get": {
+        "operationId": "environment_deployment_events",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentDeploymentEventListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Read deployment history",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
     "/api/v1/projects/{project_id}/loop": {
       "get": {
         "operationId": "loop_get",
@@ -24313,6 +26016,48 @@
         "summary": "List direct child tasks",
         "tags": [
           "tasks"
+        ]
+      }
+    },
+    "/api/v1/tasks/{task_id}/deployments": {
+      "get": {
+        "operationId": "task_deployments",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskDeploymentSummaryView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Read current deployment attribution and outstanding push observations",
+        "tags": [
+          "environments"
         ]
       }
     },

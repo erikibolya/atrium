@@ -327,6 +327,36 @@ fn events_schema_envelope_catalog_and_payloads() {
 }
 
 #[test]
+fn environment_observation_documents_the_read_only_path_and_event() {
+    let api = parse(&export_openapi());
+    let schemas = &api["components"]["schemas"];
+    for (model, property) in [
+        ("EnvironmentView", "push_observation"),
+        ("TaskDeploymentSummaryView", "push_observations"),
+        ("PushObserverConfig", "observe_push"),
+        ("PushEvidenceSource", "publish_job"),
+        ("PushEvidenceSource", "secret_ref"),
+    ] {
+        assert!(
+            schemas[model]["properties"][property].is_object(),
+            "{model}.{property}"
+        );
+    }
+    let paths = &api["paths"];
+    assert!(paths["/api/v1/tasks/{task_id}/deployments"]["get"].is_object());
+    assert!(paths["/api/v1/projects/{project_id}/environment-secret-bindings"]["post"].is_object());
+    let catalog = parse(&export_events_schema());
+    assert!(
+        catalog["x-atrium-event-catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["type"] == "environment.push_observed"
+                && entry["payload_schema"] == "PushObservationEventPayload")
+    );
+}
+
+#[test]
 fn protected_checkout_documents_claim_capability_evidence_and_scoped_operations() {
     let api = parse(&export_openapi());
     let worker = parse(&export_worker_schema());

@@ -2071,6 +2071,7 @@ export interface GoalAcceptance {
     service?: { environment: string; operation: string; import: boolean };
     environment_id: string | null;
     deployment_id?: string | null;
+    deployment_commit?: string | null;
     outcome: string | null;
     reported_at: string | null;
     last_success: string | null;

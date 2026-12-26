@@ -67,7 +67,11 @@ export class RealtimeQueryBridge {
     if (this.appliedEventIds.has(event.id)) return;
     this.rememberEvent(event.id);
 
-    const key = event.resource ? `${event.resource.kind}:${event.resource.id}` : null;
+    // Several push observations can share one environment revision. Deployment
+    // revisions are also independent of environment settings. These events
+    // only refetch authoritative snapshots, so deduplicate them by event ID.
+    const delivery = event.type.startsWith("environment.") || event.type.startsWith("checkout.sync_");
+    const key = !delivery && event.resource ? `${event.resource.kind}:${event.resource.id}` : null;
     const revision = event.resource?.revision;
     if (key && typeof revision === "number") {
       const previous = this.appliedRevisions.get(key);
@@ -96,7 +100,7 @@ export class RealtimeQueryBridge {
     }
     // AT-S16: environment/deployment/candidate events reconcile the Environment Management
     // queries and task deployment summaries (SSE live updates).
-    if (event.type.startsWith("environment.") || event.type.startsWith("checkout.sync_")) {
+    if (delivery) {
       if (projectId) {
         this.invalidate(queryKeys.environments(projectId));
         this.invalidate(queryKeys.needsAttention(projectId));

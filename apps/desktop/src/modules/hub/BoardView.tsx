@@ -22,6 +22,7 @@ import {
 import { queryKeys } from "../../lib/events/reconcile";
 import { WorkspaceEmpty } from "../WorkspaceHeader";
 import { useHubI18n } from "./i18n";
+import { PushProgress } from "./PushProgress";
 import { attentionLabel } from "./attention";
 import { localizedError, isNetworkError } from "./errors";
 import { TaskCreateDialog } from "./TaskCreateDialog";
@@ -846,7 +847,8 @@ function BoardDeploymentBadge({
     ),
   );
   const hasDeployments = summary.deployments.length > 0;
-  const show = summary.deployed || summary.checkout_sync_needs_attention || hasDeployments || done;
+  const observation = summary.push_observations?.[0];
+  const show = summary.deployed || summary.checkout_sync_needs_attention || hasDeployments || observation || done;
   if (!show) return null;
   if (summary.deployed) {
     return (
@@ -882,6 +884,7 @@ function BoardDeploymentBadge({
       </span>
     );
   }
+  if (observation) return <PushProgress observation={observation} compact showName />;
   return (
     <Badge variant="outline" data-board-deployment="not_deployed">
       {t("environments.task.notDeployed")}

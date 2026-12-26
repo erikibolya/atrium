@@ -17,6 +17,7 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
 | `environment_candidates` | Frozen immutable manifests with canonical SHA-256 digest, exact composed commit SHA, tree SHA, immutable artifact digest (`request_digest`, `composed_commit_sha`, `composition_tree_sha`, `artifact_digest`, `composition_provider`) and task/merge/base/head commit links. |
 | `environment_deployments` | Durable deployment records with exact commit/tag, idempotency key, immutable snapshot, redacted error, provider handle (non-secret, bound to the exact dispatch) and confirmed commit/tag. |
 | `environment_pending_alpha_deployments` | Distinct reviewed default-branch commits confirmed by checkout sync while an alpha deployment was active; monotonic `queue_seq` preserves exact arrival order; dispatched FIFO at most once after the active deployment becomes terminal. |
+| `environment_push_observations` | [Read-only alternative for an existing push pipeline](#observe-a-push-to-alpha). Records delivery progress starting with a protected Git verification. Only a complete signed proof with a successful independent readiness check creates a deployment. |
 | `environment_dispatch_claims` | Durable provider dispatch intents keyed by `(environment_id, idempotency_key)` and committed autonomously before the provider request, so a later transaction/commit failure can never replay the external trigger. Contains non-secret identifiers only. |
 | `environment_production_approvals` | Append-only rows recording each distinct human production approver (unique per deployment/approver) so `required_approvals > 1` cannot be satisfied by repeating one account. |
 | `environment_secret_bindings` | Owner/admin-authorized `(project, provider, secret_ref, destination)` bindings. Stores non-secret references and normalized destinations only; a provider secret is never resolved for another project or unbound destination. |
@@ -35,6 +36,9 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
   production approval, production refresh/cancel and production rollback). Non-production
   refresh/cancel still requires the member deploy rights above (`environment:deploy`).
 - Worker/agent tokens are rejected for all environment routes. Read-only PATs cannot mutate.
+- Only a signed-in global owner can configure, disable or remove an observing
+  environment or grant/revoke its `push_evidence` binding. A scoped PAT cannot
+  stand in for the owner. Team-limited tokens cannot inspect project-wide environments.
 
 ## Configuring an environment
 
@@ -79,11 +83,12 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
 5. An active global `owner`/`admin` must authorize the exact secret reference for the project and
    destination before an environment using `secret_ref` can be created or updated. Register the
    binding through `POST /api/v1/projects/{project_id}/environment-secret-bindings` with
-   `provider` (`gitea_actions` or `generic_webhook`), `secret_ref` and `destination`:
+   `provider` (`gitea_actions`, `generic_webhook` or owner-only `push_evidence`), `secret_ref` and `destination`:
    - Gitea destination is `<base_url>/<repository>` (for example
      `https://gitea.example.invalid/atrium/orchid`);
    - generic webhook requires one binding for each configured URL (`webhook_url` and the
      required `status_url`, plus `cancel_url` when present).
+   - `push_evidence` binds the signing key reference to the exact evidence endpoint.
    - URL alias fields (`base_url`/`gitea_url`, `webhook_url`/`url`) must resolve to the same
      normalized URL; conflicting aliases are rejected with `422 validation_failed`
      (`conflicting_url_aliases`) before persistence or dispatch so an owner-authorized binding
@@ -202,7 +207,164 @@ work. Keep forge protections enabled. Setting
 `ATRIUM_CHECKOUT_SYNC_RECONCILE_INTERVAL_MS=0` disables the periodic sweep
 globally; claim/result processing and explicit reconciliation are separate.
 
+## Observe a push to alpha
+
+Use this when an existing push to `dev` already builds, publishes and rolls
+out the image. Atrium reads the existing workflow and evidence. It never
+dispatches, reruns, cancels or rolls back that pipeline. Manual beta and
+approval-only production keep their existing controls.
+
+### Owner setup
+
+1. Obtain approval for the specific project. Complete the [protected checkout](#protected-gitea-checkout)
+   checks and install migration 0092. Keep the environment disabled until the
+   owner has verified the sources. Finish any active and deferred deployments
+   before switching an existing lane. Historical checkout jobs are left alone.
+2. Verify the forge supports a branch GET, filtered workflow runs, attempt
+   numbers, run jobs and job logs. Use the same `base_url` and `owner/repo`
+   as the protected checkout. Give the observer a separate read-only credential
+   for that repository's branch, Actions runs, jobs and logs. It needs no Git
+   write, PR merge, dispatch, registry write or container access. Keep the PR
+   credential and the worker's Git permissions separate.
+3. Configure an owner-controlled evidence source with read access to verified
+   publication metadata and the active workload's manifest digest. Bind it
+   to this project, environment and serving target. Use independent deployment
+   telemetry. Do not mount a Docker socket, trust a mutable tag, infer a
+   manifest digest from a container ID or accept a caller's claim about the
+   running image. An absent issuer or missing digest blocks confirmation.
+4. Provision the Gitea token on the server and a separate high-entropy signing
+   secret (at least 32 bytes) on the issuer and server only. Use different
+   references and values. With a global owner session and CSRF, send each
+   of these example objects as a separate `POST` to
+   `/api/v1/projects/{project_id}/environment-secret-bindings`:
+
+   ```json
+   {"provider":"gitea_actions","secret_ref":"secret://atrium/example-read","destination":"https://git.example.invalid/org/repo"}
+   ```
+   ```json
+   {"provider":"push_evidence","secret_ref":"secret://atrium/example-evidence","destination":"https://evidence.example.invalid/alpha"}
+   ```
+
+5. In **Hub → Environments**, add or edit an **Alpha** environment, select
+   **Gitea Actions → Watch existing push workflow** and enter the values
+   below. The equivalent `POST /api/v1/projects/{project_id}/environments`
+   request uses only non-secret references:
+
+   ```json
+   {
+     "name": "Alpha", "slug": "alpha", "kind": "alpha", "status": "disabled",
+     "deploy_policy": "auto", "protected": false, "target_branch": "dev",
+     "url": "https://alpha.example.invalid",
+     "provider_config": {
+       "provider": "gitea_actions", "base_url": "https://git.example.invalid",
+       "repository": "org/repo", "workflow": "ci.yml", "ref": "dev",
+       "image_repository": "registry.example.invalid/org/app",
+       "secret_ref": "secret://atrium/example-read",
+       "observe_push": {
+         "publish_job": "Publish image",
+         "evidence_url": "https://evidence.example.invalid/alpha",
+         "readiness_url": "https://alpha.example.invalid/health/ready",
+         "secret_ref": "secret://atrium/example-evidence"
+       }
+     }
+   }
+   ```
+
+   Use the workflow **file name**, the exact unique publish job display name
+   and a registry/repository without a tag or digest. For a PATCH supply
+   `expected_revision` from a fresh GET and clear any `target_tag` with
+   `null`. Use canonical HTTPS URLs with no credentials, query, fragment or
+   redirects. HTTP is for numeric loopback fixtures only. Readiness must be
+   below the environment URL on the same origin. The environment's
+   `protected: false` is independent of branch protection on `dev`.
+6. Map the returned environment UUID in the issuer. Verify the workflow,
+   access, serving target and health response with the owner. Only after
+   approval, enable via the editor or PATCH the environment with
+   `{"status":"active","expected_revision":1}` using its **actual** revision.
+   The next verified checkout creates an observation. Verify its full SHA,
+   run and attempt, publish job, two matching readings and `push_confirmed`
+   timeline entry. Check the task and any separate service acceptance.
+
+### Evidence protocol
+
+On each reading the server sends a GET with `X-Atrium-Challenge` (32 fresh
+random bytes as unpadded base64url), `X-Atrium-Environment` (UUID),
+`X-Atrium-Commit` (full remote SHA) and `Cache-Control: no-store`. Validate
+the requested identity against the issuer's own mapping and measurements.
+Never echo an unverified claim into signed data. The issuer receives no Gitea
+credential or signing key over HTTP. Respond with HTTP 200 and a JSON object:
+
+```json
+{"payload":"<exact serialized JSON string>","signature":"sha256=<lowercase hex>"}
+```
+
+Sign the UTF-8 bytes of `atrium.push.v1`, one LF byte and the exact `payload`
+string with HMAC-SHA256. No trailing newline or reserialization. The payload
+is at most 16 KiB, with exactly these fields (illustrative values):
+
+```json
+{
+  "version": 1, "challenge": "<request challenge>",
+  "project_id": "00000000-0000-4000-8000-000000000001",
+  "environment_id": "00000000-0000-4000-8000-000000000002",
+  "base_url": "https://git.example.invalid", "repository": "org/repo",
+  "workflow": "ci.yml", "branch": "dev",
+  "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "run_id": 101, "run_attempt": 2, "publish_job_id": 501,
+  "image_repository": "registry.example.invalid/org/app",
+  "readiness_url": "https://alpha.example.invalid/health/ready",
+  "published_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "running_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "observed_at_ms": 1800000000000
+}
+```
+
+Use the Actions API `id` for `run_id`, the exact attempt and the actual
+publish job ID. Report comparable OCI manifest digests, including the same
+platform when using a multi-platform index. Use Unix milliseconds for the
+actual measurement, at most 120 seconds old and at most 5 seconds ahead.
+Keep clocks synchronized. If the running digest is different, report it.
+If a fact is missing, decline the reading. Never reuse a signed response.
+
+Atrium queries readiness independently, without a token, between two fresh
+readings. Return HTTP 200 and JSON such as `{"status":"Healthy","ready":true}`.
+`status` must be `ok` or `healthy` (case-insensitive). If supplied, `ready`
+must be true, `database` and `storage` must be healthy, and `checks`,
+`entries` or `components` must be nonempty maps of healthy statuses or
+nested status objects. A redirect, blank response or failing component blocks
+confirmation. Both readings must name the same published and running digest.
+
+### Diagnose or stop
+
+- **Push checks:** inspect `dev`, the merged SHA and the exact workflow.
+  PR checks and shortened SHAs are insufficient. An older response cannot
+  replace a newer attempt. Enumeration is bounded at 10 pages of 50 results.
+- **Image publication:** open the attempt link in Hub. Check the job name
+  and conclusion. For `NETSDK1152`, resolve duplicate publish paths in the
+  project. Atrium stores a reason code and discards provider log text.
+- **Running image / Service readiness:** compare the published and active
+  digests and check the issuer's mapping, signature, clock and health target.
+  Keep the last confirmed deployment visible while the next build is pending.
+- **Access denied:** verify the original checkout grant, the separate read
+  grant, owner role and evidence grant. Restore access explicitly. A replaced
+  binding invalidates an in-flight poll. Missing independent review requires
+  review of the affected revisions.
+- **Service unavailable:** the default sweep interval is 15 s. Each poll
+  has 12 s for HTTP and a 20 s reclaimable lease. After three consecutive
+  outages, retry delays grow from 30 s to 5 min. Each sweep selects up to
+  32 environments and reads at most four concurrently. Keep
+  `ATRIUM_ENVIRONMENT_RECONCILE_INTERVAL_MS` nonzero to enable the sweep.
+  A preview-only project selection suspends observation.
+- **Stop:** disable the environment as owner, even if a key was revoked.
+  Revoking an evidence binding blocks subsequent reads. Existing CI and
+  rollout systems continue independently. To leave watch mode, explicitly
+  choose a deployment policy. The editor defaults to manual. Check for
+  duplicate automation before deliberately selecting automatic dispatch.
+
 ## Alpha automatic deployment (ORCHID-like Gitea Actions + Watchtower)
+
+The following dispatch path applies to direct synchronization and environments
+without `observe_push`.
 
 1. A reviewed merge completes on the default branch (for example `dev`) and creates a durable
    checkout-sync job.

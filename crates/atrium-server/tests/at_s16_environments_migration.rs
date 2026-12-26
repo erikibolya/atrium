@@ -10,7 +10,7 @@ use support::db::{empty_test_db_or_skip, migrated_test_db_or_skip};
 
 const DEV_MIGRATION_COUNT: usize = 55;
 const ENVIRONMENT_MIGRATION_VERSIONS: std::ops::RangeInclusive<i64> = 57..=66;
-const TOTAL_MIGRATION_COUNT: usize = 90;
+const TOTAL_MIGRATION_COUNT: usize = 91;
 
 async fn applied_migrations(pool: &PgPool) -> Vec<(i64, Vec<u8>, bool)> {
     sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version ASC")
@@ -49,6 +49,9 @@ async fn assert_environment_schema(pool: &PgPool) {
         "environment_pending_alpha_deployments",
         "environment_dispatch_claims",
         "environment_secret_bindings",
+        "environment_push_observations",
+        "confirmed_push_deployments",
+        "verified_push_checkouts",
     ] {
         let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(format!("public.{table}"))

@@ -84,7 +84,9 @@ async fn list(
            || jsonb_build_object('outcome',r.outcome,'reported_at',r.reported_at,
            'observed_at_ms',r.observed_at_ms,'data_at_ms',r.data_at_ms,
            'environment_id',r.environment_id,'deployment_id',
-              CASE WHEN r.deployment_id=ANY($6) THEN r.deployment_id END,'current',r.current_request,
+              CASE WHEN r.deployment_id=ANY($6) THEN r.deployment_id END,
+           'deployment_commit',CASE WHEN r.deployment_id=ANY($6) THEN r.deployment_commit END,
+           'current',r.current_request,
            'last_success', (SELECT max(h.reported_at) FROM goal_acceptance_reports h
               WHERE h.version=a.version AND h.check_key=r.definition->>'key' AND h.outcome='passed'),
            'fresh',r.applicable AND r.observed_at_ms >= $3 AND (r.expires_at IS NULL OR r.expires_at>$4)
@@ -358,9 +360,11 @@ async fn observe(
     let (Json(check), requested, deployment) = sqlx::query_as::<_, (Json<GoalCheck>, OffsetDateTime, Option<Uuid>)>(
         "SELECT s.definition,a.requested_at,s.deployment_id
          FROM goal_acceptance_plans a JOIN goal_check_state s ON s.version=a.version
-         WHERE a.version=$1 AND a.task_id=$2 AND a.build_commit=$3
+         WHERE a.version=$1 AND a.task_id=$2 AND a.build_commit IS NOT NULL
+          AND COALESCE(s.deployment_commit,a.build_commit)=$3
           AND s.definition->>'key'=$4 AND a.requested_at IS NOT NULL
-          AND a.required_commits=$5
+          AND CASE WHEN s.deployment_commit<>a.build_commit THEN array_append(a.required_commits,a.build_commit)
+                   ELSE a.required_commits END=$5
           AND a.accepted_at IS NULL AND NOT EXISTS(
               SELECT FROM tasks t WHERE t.parent_id=a.task_id AND (t.status<>'done' OR t.deleted_at IS NOT NULL))
          AND a.children <@ ARRAY(SELECT id FROM tasks WHERE parent_id=a.task_id)

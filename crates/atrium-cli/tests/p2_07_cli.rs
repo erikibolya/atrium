@@ -174,6 +174,84 @@ fn remove_if_exists(path: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verifier_uses_the_deployed_commit_and_demands_the_whole_local_history() {
+    use axum::{
+        Json, Router,
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    let project = Uuid::now_v7();
+    let task = Uuid::now_v7();
+    let version = Uuid::now_v7();
+    let deployment = Uuid::now_v7();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let service = json!({"environment":"alpha","operation":"ledger.read","import":false});
+    let queue = json!({"items":[{"task_id":task,"version":version,"revision":3,"reason":"goal_external_dependency",
+        "build_commit":"b".repeat(40),"required_commits":["a".repeat(40)],
+        "checks":[{"key":"read","service":service,"fresh":false,"current":false,
+            "deployment_id":deployment,"deployment_commit":"c".repeat(40)}]}]});
+    let (sender, mut reports) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let mut app = Router::new()
+        .route(
+            &format!("/api/v1/projects/{project}/acceptance"),
+            get(move || async move { Json(queue) }),
+        )
+        .route(
+            &format!("/api/v1/tasks/{task}/acceptance"),
+            post(move |Json(report): Json<Value>| async move {
+                sender.send(report).unwrap();
+                Json(json!({"status":"blocked","revision":4}))
+            }),
+        );
+    for (name, commit, history) in [
+        ("old", "b", vec!["a".repeat(40)]),
+        ("missing", "c", vec!["a".repeat(40)]),
+        ("complete", "c", vec!["a".repeat(40), "b".repeat(40)]),
+    ] {
+        app=app.route(&format!("/{name}"),get(move |headers:HeaderMap| async move {
+            assert!(!headers.contains_key("authorization"));
+            Json(json!({"result":"passed","value":2,"deployment_id":deployment,"build_commit":commit.repeat(40),
+                "data_at_ms":OffsetDateTime::now_utc().unix_timestamp_nanos()/1_000_000,"included_commits":history}))
+        }));
+    }
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (name, expected) in [
+        ("old", "stale"),
+        ("missing", "stale"),
+        ("complete", "passed"),
+    ] {
+        let config=write_temp("push-verifier",json!({"project":project,"checks":[
+            {"version":version,"key":"read","service":service,"target":format!("{base}/{name}"),"expected":2}
+        ]}).to_string().as_bytes());
+        let result = run_cli(
+            &[
+                "--json",
+                "--server",
+                &base,
+                "acceptance",
+                "verify",
+                "--config",
+                config.to_str().unwrap(),
+            ],
+            &[("ATRIUM_TOKEN", "fixture-only")],
+            None,
+        );
+        remove_if_exists(&config);
+        assert!(result.success(), "{}", result.stderr);
+        let report = reports.try_recv().unwrap();
+        assert_eq!(report["result"], expected, "{name}");
+        assert_eq!(report["deployment_id"], json!(deployment));
+        assert_eq!(report["build_commit"], "c".repeat(40));
+        assert_eq!(
+            report["included_commits"],
+            json!(["a".repeat(40), "b".repeat(40)])
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_prototype_seeds_and_drives_api_without_leaking_secrets() {
     let db = match TestDatabase::create_migrated().await {
         Ok(db) => db,

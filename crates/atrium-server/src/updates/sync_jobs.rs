@@ -264,7 +264,7 @@ impl CheckoutSyncRow {
 
 /// Sync has its own lifecycle after a reviewed merge. An explicit preview
 /// restriction keeps it on hold even when the preview finishes or is stopped.
-async fn checkout_permitted_in_tx(
+pub(crate) async fn checkout_permitted_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
@@ -1219,6 +1219,23 @@ impl CheckoutSyncService {
                     }),
                 )
                 .await?;
+                if protected {
+                    // This is a local subscription to an existing push. No
+                    // CI requests or provider dispatch in the worker lease.
+                    crate::environments::service::push::subscribe(
+                        &mut tx,
+                        updated.project_id,
+                        updated.id,
+                        input.now,
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        crate::environments::EnvironmentError::Database(db) => {
+                            UpdateError::Database(db)
+                        }
+                        _ => UpdateError::Internal("push_observation"),
+                    })?;
+                }
                 // AT-S16: a confirmed checkout sync of the exact reviewed merge commit on the
                 // default branch idempotently triggers alpha auto-deployments. Failures here
                 // never undo the confirmed sync; they are logged and remain visible through the
@@ -2730,6 +2747,39 @@ async fn authorize_protected_sync_in_tx(
         gitea,
         bindings,
     }))
+}
+
+/// Reauthorize a completed Git proof before reading provider data for alpha.
+/// A lost or revoked binding cannot be replaced with another project's grant.
+pub(crate) async fn observation_bindings(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    job_id: Uuid,
+    base_url: &str,
+    repository: &str,
+) -> Result<Result<Vec<ProviderSecretBinding>, &'static str>, UpdateError> {
+    let sql = format!("SELECT {SYNC_COLUMNS} FROM checkout_sync_jobs
+        WHERE id=$1 AND project_id=$2 AND status='succeeded' AND sync_phase='verify_merge' FOR SHARE");
+    let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(job_id)
+        .bind(project_id)
+        .fetch_optional(tx.as_mut())
+        .await?
+    else {
+        return Ok(Err("review_evidence_missing"));
+    };
+    let job = CheckoutSyncRow::from_row(&row)?;
+    Ok(match authorize_protected_sync_in_tx(tx, &job).await? {
+        Ok(target)
+            if target.gitea.base_url.trim_end_matches('/') == base_url
+                && target.gitea.repository == repository =>
+        {
+            Ok(target.bindings)
+        }
+        Err(("secret_binding_denied", _)) => Err("access_denied"),
+        Err(("review_evidence_missing", _)) => Err("review_evidence_missing"),
+        Ok(_) | Err(_) => Err("target_changed"),
+    })
 }
 
 /// True only when the job's immutable reviewed base/head snapshot matches the persisted run

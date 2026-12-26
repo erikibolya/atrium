@@ -526,6 +526,7 @@ fn register_event_payload_types(generator: &mut SchemaGenerator) {
     let _ = register_type::<OpsEventPayload>(generator);
     let _ = register_type::<EnvironmentEventPayload>(generator);
     let _ = register_type::<EnvironmentDeploymentEventPayload>(generator);
+    let _ = register_type::<crate::environments::PushObservationEventPayload>(generator);
     let _ = register_type::<EnvironmentCandidateEventPayload>(generator);
     let _ = register_type::<EventResource>(generator);
     let _ = register_type::<EventEnvelope<serde_json::Value>>(generator);
@@ -927,6 +928,106 @@ fn checkout_sync_paths(doc: &mut OpenApiDoc) {
         "200",
     );
     doc.paths[reconcile]["post"]["security"] = json!([{"sessionCookie":[]}]);
+}
+
+fn environment_paths(doc: &mut OpenApiDoc) {
+    use crate::environments::{
+        CreateEnvironmentRequest, CreateEnvironmentSecretBindingRequest,
+        EnvironmentDeploymentEventListResponse, EnvironmentDeploymentListResponse,
+        EnvironmentListResponse, EnvironmentSecretBindingListResponse,
+        EnvironmentSecretBindingView, EnvironmentView, PushObserverConfig,
+        TaskDeploymentSummaryView, UpdateEnvironmentRequest,
+    };
+    let _ = doc.schemas.reference::<PushObserverConfig>();
+    let list = "/api/v1/projects/{project_id}/environments";
+    let item = "/api/v1/projects/{project_id}/environments/{environment_id}";
+    let keys = "/api/v1/projects/{project_id}/environment-secret-bindings";
+    let binding = "/api/v1/projects/{project_id}/environment-secret-bindings/{binding_id}";
+    let task = "/api/v1/tasks/{task_id}/deployments";
+    let deployments = "/api/v1/projects/{project_id}/environments/{environment_id}/deployments";
+    let events = "/api/v1/projects/{project_id}/environments/{environment_id}/events";
+    doc.add_get::<EnvironmentListResponse>(
+        list,
+        "environments_list",
+        "environments",
+        "Read environments and their latest push observations",
+        &[],
+    );
+    doc.add_post::<CreateEnvironmentRequest, EnvironmentView>(
+        list,
+        "environments_create",
+        "environments",
+        "Create an environment; observing a push requires an owner session",
+        "200",
+    );
+    doc.add_get::<EnvironmentView>(
+        item,
+        "environments_get",
+        "environments",
+        "Read the last confirmed deployment and current observation",
+        &[],
+    );
+    doc.add_patch::<UpdateEnvironmentRequest, EnvironmentView>(
+        item,
+        "environments_update",
+        "environments",
+        "Update an environment; observing a push requires an owner session",
+    );
+    revisioned(&mut doc.paths[item]["patch"]);
+    doc.add_delete_no_content(
+        item,
+        "environments_delete",
+        "environments",
+        "Delete an unused environment",
+    );
+    doc.add_get::<EnvironmentSecretBindingListResponse>(
+        keys,
+        "environment_bindings_list",
+        "environments",
+        "List reference bindings without secret values",
+        &[],
+    );
+    doc.add_post::<CreateEnvironmentSecretBindingRequest, EnvironmentSecretBindingView>(
+        keys,
+        "environment_bindings_create",
+        "environments",
+        "Authorize a reference for an exact destination; push_evidence requires an owner session",
+        "200",
+    );
+    doc.add_delete_no_content(
+        binding,
+        "environment_bindings_delete",
+        "environments",
+        "Revoke a reference binding",
+    );
+    doc.add_get::<TaskDeploymentSummaryView>(
+        task,
+        "task_deployments",
+        "environments",
+        "Read current deployment attribution and outstanding push observations",
+        &[],
+    );
+    doc.add_get::<EnvironmentDeploymentListResponse>(
+        deployments,
+        "environment_deployments",
+        "environments",
+        "List deployments starting with the most recent",
+        &[],
+    );
+    doc.add_get::<EnvironmentDeploymentEventListResponse>(
+        events,
+        "environment_deployment_events",
+        "environments",
+        "Read deployment history",
+        &[],
+    );
+    for path in [list, item, keys, binding, task, deployments, events] {
+        if let Some(operations) = doc.paths[path].as_object_mut() {
+            for operation in operations.values_mut() {
+                operation["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
+            }
+        }
+    }
 }
 
 fn capture_discussion_paths(doc: &mut OpenApiDoc) {
@@ -1766,5 +1867,6 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         &[],
     );
     checkout_sync_paths(doc);
+    environment_paths(doc);
     studio::paths(doc);
 }

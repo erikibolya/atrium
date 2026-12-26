@@ -131,6 +131,7 @@ export const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "environment.updated",
   "environment.deleted",
   "environment.deployment_status_changed",
+  "environment.push_observed",
   "environment.candidate_created",
   // P5-07 additive notification events (pending server contract; listed for forward tolerance).
   "notification.created",

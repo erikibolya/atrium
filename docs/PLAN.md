@@ -490,9 +490,10 @@ Tasks:
 
 - [ ] **[AT-S16.1](tasks/AT-S16.1.md)** — verify owner-scoped Gitea PR publication,
   exact reviewed history and remote ancestry through the worker and PostgreSQL.
-- [ ] **AT-S16.2** — observe the existing post-merge push workflow; require
-  publication, an immutable image digest and trusted alpha readiness before
-  changing the current deployment.
+- [ ] **[AT-S16.2](tasks/AT-S16.2.md)** — observe the existing post-merge push workflow;
+  require the exact publication, signed registry and runtime digests, and independent
+  alpha readiness. Verify Git ancestry through service acceptance. Local fixtures
+  cover the read-only path; independent review and the owner’s evidence source are pending.
 - [ ] **AT-S16.3** — explicit owner authorization, version and permission checks,
   then prove the first automatic delivery in the approved project. Preserve
   historical jobs, manual beta promotion and protected production.

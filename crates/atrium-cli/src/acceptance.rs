@@ -47,6 +47,7 @@ struct Check {
     key: String,
     service: Option<ServiceRequirement>,
     deployment_id: Option<EnvironmentDeploymentId>,
+    deployment_commit: Option<String>,
     outcome: Option<ObservationState>,
     fresh: bool,
     current: bool,
@@ -235,14 +236,28 @@ fn observe(
     probe: &Probe,
     commit: &str,
 ) -> Result<ObservationReport, CliError> {
+    let mut included_commits = task.required_commits.clone();
+    let deployed = check.deployment_commit.as_deref().unwrap_or(commit);
+    if deployed != commit {
+        if check.service.is_none()
+            || check.deployment_id.is_none()
+            || !atrium_contracts::updates::is_full_commit_oid(deployed)
+        {
+            return Err(CliError::api("Invalid deployment identity."));
+        }
+        // The remote PR merge can differ from the final local merge. Both
+        // the original revision and all other required children must be
+        // present in the independent probe's observed Git history.
+        included_commits.push(commit.to_owned());
+    }
     let mut report = ObservationReport {
         version: task.version,
         expected_revision: task.revision,
         check_key: probe.key.clone(),
         service: probe.service.clone(),
         deployment_id: check.deployment_id,
-        build_commit: commit.to_owned(),
-        included_commits: task.required_commits.clone(),
+        build_commit: deployed.to_owned(),
+        included_commits,
         result: Observation::Skipped,
         observed_at_ms: 0,
         evidence: None,
