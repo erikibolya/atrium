@@ -118,7 +118,9 @@ merge recovery and failure handling. `p8_01_http.rs` covers Brief classification
 - Authz: project isolation returns 404/403 consistently; agent tokens only worker routes; read-only
   PAT cannot mutate; expired/revoked tokens rejected; CSRF enforced on cookie mutations.
 - Upload/artifact safety: MIME/size caps, symlink/path traversal denied, sanitized HTML/CSS/SVG,
-  CSP on previews, no script execution.
+  CSP on previews, no script execution. `p4_01_store_db` submits a filename containing NUL
+  with a request UUID ending in `bad`. It checks correlation in both the header and JSON,
+  redaction on both sides of the NUL, and unchanged artifact and blob counts.
 - Worker/sandbox: host config/registry reads/writes denied; writes confined to worktree/artifact
   temp; renderer resource/time limits; path containment under configured roots.
 - Failure classification: infrastructure failures do not consume task attempts or stop loops;
