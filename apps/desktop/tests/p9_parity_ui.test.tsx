@@ -333,13 +333,14 @@ describe("P9 project settings parity tabs", () => {
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Edit role" })).not.toBeInTheDocument(),
     );
-    expect(api.calls.find((call) => call.method === "updateRole")?.args[2]).toMatchObject({
+    expect(api.calls.find((call) => call.method === "updateRole")?.args[2]).toEqual({
       model: null,
       prompt: "Design accessible interfaces.",
-      permissions: { edit: "allow", shell: "deny" },
       expected_revision: 1,
     });
     expect(api.state.roles.find((role) => role.id === createdRole.id)?.model).toBeUndefined();
+    expect(api.state.roles.find((role) => role.id === createdRole.id)?.permissions)
+      .toEqual({ edit: "allow", shell: "deny" });
 
     // Agent filters.
     await user.selectOptions(within(dialog).getByLabelText("Role"), "programmer");

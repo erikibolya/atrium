@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Ban,
   CheckCircle2,
+  Ellipsis,
   ExternalLink,
   ListTree,
   Pencil,
@@ -25,6 +26,10 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
   Input,
   Textarea,
   cn,
@@ -35,6 +40,9 @@ import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
 import type { HubPermissions } from "./permissions";
 import { AcceptancePanel, acceptanceReason } from "./AcceptancePanel";
+import { attentionLabel } from "./attention";
+import { localizedRoleName } from "./model-display";
+import { TaskRecoveryDialog, recoveryOptions, type RecoveryTarget } from "./TaskRecovery";
 import { Submission } from "./Submission";
 import { PermanentDeleteDialog } from "./PermanentDeleteDialog";
 import { RemediationChatPanel } from "./RemediationChatPanel";
@@ -55,9 +63,11 @@ import {
   type RunDetailView,
   type RunEventView,
   type RunView,
+  type SplitTaskRequest,
   type TaskFeedbackView,
   type TaskStatus,
   type TaskView,
+  type UnblockRequest,
   type UpdateTaskInput,
 } from "./types";
 
@@ -68,6 +78,7 @@ export interface TaskDetailProps {
   permissions: HubPermissions;
   currentAccountId?: string;
   onBack: () => void;
+  onSelectTask?: (taskId: string) => void;
   onDeleted?: () => void;
   onOpenModule?: (
     module: "design" | "capture" | "brief" | "ops" | "hub",
@@ -108,6 +119,15 @@ function attentionNextStepKey(reason: string): HubMessageKey {
   switch (reason) {
     case "run_stopped":
       return "task.attentionNextStep.run_stopped";
+    case "scope_budget_escalation":
+    case "multiple_blockers":
+    case "distinct_signature_limit":
+      return "task.attentionNextStep.scope";
+    case "external_dependency":
+      return "task.attentionNextStep.external";
+    case "same_signature":
+    case "repeated_failure_signature":
+      return "task.attentionNextStep.repeated";
     case "infrastructure_exhausted":
       return "task.attentionNextStep.infrastructure_exhausted";
     case "merge_conflict":
@@ -121,6 +141,8 @@ function attentionNextStepKey(reason: string): HubMessageKey {
     case "review_configuration_failure":
     case "reviewer_config_failed":
       return "task.attentionNextStep.configuration_failure";
+    case "agent_budget":
+    case "attempts_exhausted":
     case "max_attempts":
       return "task.attentionNextStep.max_attempts";
     case "budget_exhausted":
@@ -137,6 +159,7 @@ export function TaskDetail({
   permissions,
   currentAccountId,
   onBack,
+  onSelectTask,
   onDeleted,
   onOpenModule,
 }: TaskDetailProps) {
@@ -202,12 +225,7 @@ export function TaskDetail({
   const [cancelTarget, setCancelTarget] = React.useState<{
     kind: "task" | "run"; id: string; revision: number;
   } | null>(null);
-  const [unblockOpen, setUnblockOpen] = React.useState(false);
-  const [unblockReason, setUnblockReason] = React.useState("");
-  const [unblockExtra, setUnblockExtra] = React.useState("0");
-  const [unblockResetStreak, setUnblockResetStreak] = React.useState(false);
-  const [splitOpen, setSplitOpen] = React.useState(false);
-  const [splitTitles, setSplitTitles] = React.useState("");
+  const [recovery, setRecovery] = React.useState<RecoveryTarget | null>(null);
   const [reviewDecision, setReviewDecision] = React.useState<ReviewVerdict | null>(null);
   const [reviewFeedback, setReviewFeedback] = React.useState("");
   const [stopReason, setStopReason] = React.useState("");
@@ -231,6 +249,7 @@ export function TaskDetail({
     setSelectedRunId(undefined);
     setRunEventsByRunId({});
     setCancelTarget(null);
+    setRecovery(null);
     setStopReason("");
     setNotice(null);
     setActionError(null);
@@ -346,9 +365,16 @@ export function TaskDetail({
     task.status !== "done" &&
     task.status !== "cancelled";
   const goalReason = acceptanceReason(task.needs_attention_reason);
-  const canUnblock = !readOnlyNotice && permissions.canWriteTask && task.status === "blocked" && !stopped && !goalReason;
+  const reasonLabel = attentionLabel(t, task.needs_attention_reason) ?? task.needs_attention_reason;
+  const related = projectTasks.filter(other => other.project_id === task.project_id && other.id !== task.id);
+  const children = related.filter(other => other.parent_id === task.id);
+  const parent = related.find(other => other.id === task.parent_id);
+  const options = recoveryOptions(task, feedback, children.length);
+  const canUnblock = !readOnlyNotice && task.status === "blocked" && !stopped && !goalReason &&
+    (permissions.canReviewHuman || (permissions.canUnblockTask && !options.guidance));
   const canSplit =
-    !readOnlyNotice && permissions.canWriteTask && task.status !== "cancelled" && task.status !== "done";
+    !readOnlyNotice && permissions.canWriteTask && task.kind !== "design_study" &&
+    ["backlog", "ready", "review", "blocked"].includes(task.status);
   const canEdit = !readOnlyNotice && permissions.canWriteTask;
   const canDelete = canEdit;
   const canEditRetry = canEdit;
@@ -358,25 +384,6 @@ export function TaskDetail({
   const activeRun = runDetail?.run;
   const review = runDetail?.evidence.review;
   const reviewAwaiting = review?.awaiting_human ?? false;
-  const normalizedAttentionReason = (task.needs_attention_reason ?? "").trim().toLowerCase();
-  const blockedAgentBudget =
-    task.status === "blocked" &&
-    ["agent_budget", "max_attempts", "attempts_exhausted"].includes(normalizedAttentionReason);
-  const suggestedContinueAttempts = blockedAgentBudget ? 2 : 0;
-  const latestDecision = decisions[0];
-  const latestFeedbackText =
-    latestDecision &&
-    latestDecision.verdict !== "approve" &&
-    (latestDecision.feedback?.trim() || latestDecision.findings[0]?.message?.trim());
-  const latestReviewerFeedback = latestFeedbackText
-    ? latestFeedbackText.length > 500
-      ? `${latestFeedbackText.slice(0, 500)}…`
-      : latestFeedbackText
-    : undefined;
-  const continueAttempts = Number.parseInt(unblockExtra, 10);
-  const continueAttemptsCount = Number.isFinite(continueAttempts)
-    ? Math.min(25, Math.max(0, continueAttempts))
-    : suggestedContinueAttempts;
   const canStopRun =
     !readOnlyNotice &&
     permissions.canStopRun &&
@@ -401,9 +408,7 @@ export function TaskDetail({
     if (cancelConflict) reloadAfterMutation();
   };
   const taskDependencies = task.depends_on_task_ids ?? [];
-  const dependencyCandidates = projectTasks.filter(
-    (candidate) => candidate.id !== task.id,
-  );
+  const dependencyCandidates = related;
 
   const toggleEditDependency = (id: string) => {
     setEditDependencies((previous) =>
@@ -435,43 +440,35 @@ export function TaskDetail({
     });
   };
 
-  const handleUnblock = () => {
+  const openRecovery = (mode: RecoveryTarget["mode"]) => {
+    setActionError(null);
+    setRecovery({ ...options, mode });
+  };
+  const recoveryChanged = recovery !== null && (recovery.taskId !== task.id ||
+    recovery.revision !== task.revision || recovery.decisionId !== options.decisionId ||
+    recovery.guidance !== options.guidance ||
+    (recovery.mode === "split" ? !canSplit || recovery.remaining !== options.remaining : !canUnblock));
+  const handleUnblock = (input: UnblockRequest) => {
+    if (recoveryChanged || working || !canUnblock) return;
     void runAction("unblock", async () => {
-      const parsed = Number.parseInt(unblockExtra, 10);
-      const extra = Number.isFinite(parsed) ? Math.min(25, Math.max(0, parsed)) : 0;
-      const reason = unblockReason.trim();
-      const result = await api.unblockTask(task.id, {
-        reset_signature_streak: unblockResetStreak,
-        grant_extra_attempts: extra,
-        ...(reason ? { reason } : {}),
-        expected_revision: task.revision,
-      });
+      const result = await api.unblockTask(task.id, input);
       setTaskCache(result.task);
-      setUnblockOpen(false);
-      setUnblockReason("");
-      setUnblockExtra("0");
-      setUnblockResetStreak(false);
+      setRecovery(null);
       setNotice({ key: "task.action.unblockDone" });
       reloadAfterMutation();
     });
   };
 
-  const splitLines = splitTitles
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-
-  const handleSplit = () => {
-    if (splitLines.length === 0) return;
+  const handleSplit = (input: SplitTaskRequest) => {
+    if (recoveryChanged || working || !canSplit) return;
     void runAction("split", async () => {
-      const result = await api.splitTask(task.id, {
-        children: splitLines.map((title) => ({ title })),
-        expected_revision: task.revision,
-      });
+      const result = await api.splitTask(task.id, input);
       setTaskCache(result.parent);
-      setSplitOpen(false);
-      setSplitTitles("");
-      setNotice({ key: "task.action.splitDone", params: { count: result.children.length } });
+      setRecovery(null);
+      const count = result.children.length;
+      setNotice({ key: count === 1 ? "task.action.splitDoneOne" :
+        count <= 4 ? "task.action.splitDoneFew" : "task.action.splitDone", params: { count } });
+      void queryClient.invalidateQueries({ queryKey: ["hub", "project-tasks", projectId] });
       reloadAfterMutation();
     });
   };
@@ -644,10 +641,9 @@ export function TaskDetail({
           <ArrowLeft className="size-3.5" aria-hidden="true" />
           {t("task.back")}
         </Button>
-        <div className="min-w-0 flex-1">
-          <h2 className="truncate text-sm font-semibold text-primary">{task.title}</h2>
+        <div className="min-w-0 flex-1 basis-56">
+          <h2 className="text-sm font-semibold text-primary [overflow-wrap:anywhere]">{task.title}</h2>
           <Submission task={task} account={currentAccountId} />
-          <p className="truncate text-xs text-muted">{task.id}</p>
         </div>
         <div className="flex flex-wrap items-center gap-1">
           <Badge variant={taskStatusTone[task.status]} data-task-status={task.status}>
@@ -657,16 +653,36 @@ export function TaskDetail({
           <Badge variant={task.priority >= 5 ? "warning" : "neutral"}>
             {t("board.priorityValue", { priority: task.priority })}
           </Badge>
-          {task.needs_attention_reason ? (
-            <Badge variant="warning" title={goalReason ? t(goalReason) : stopped ? t("task.runStopped") : task.needs_attention_reason}>
-              {t("task.field.needsAttention")}
-            </Badge>
-          ) : null}
+          {canDelete && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="ghost" size="sm" disabled={working} aria-label={t("task.action.more")}>
+                  <Ellipsis aria-hidden="true" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem variant="destructive" onSelect={() => {
+                  setDeleteError(null);
+                  setDeleteOpen(true);
+                }}>
+                  <Trash2 aria-hidden="true" />
+                  {t("task.delete")}
+                </DropdownMenuItem>
+                <DropdownMenuItem variant="destructive" data-testid="task-permanent-delete" onSelect={() => {
+                  setPermanentDeleteError(null);
+                  setPermanentDeleteOpen(true);
+                }}>
+                  <Trash2 aria-hidden="true" />
+                  {t("task.permanentDelete")}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto p-3">
-        <div className="mx-auto grid max-w-5xl gap-3">
+        <div className="mx-auto grid max-w-5xl grid-cols-1 gap-3">
           {notice ? (
             <div
               role="status"
@@ -677,7 +693,7 @@ export function TaskDetail({
               {t(notice.key, notice.params)}
             </div>
           ) : null}
-          {actionError && !cancelTarget ? (
+          {actionError && !cancelTarget && !recovery ? (
             <div
               role="alert"
               data-hub-state={isRevokedError(actionError) ? "revoked" : "error"}
@@ -693,13 +709,8 @@ export function TaskDetail({
           ) : null}
 
           <PanelSection title={t("task.section.overview")}>
-            <dl className="grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
-              <MetaItem label={t("task.field.status")} value={t(`status.${task.status}`)} />
-              <MetaItem label={t("task.field.priority")} value={String(task.priority)} />
-              <MetaItem label={t("task.field.kind")} value={t(`kind.${task.kind}`)} />
-              <MetaItem label={t("task.field.role")} value={task.role_key ?? "—"} />
-              <MetaItem label={t("task.field.branch")} value={task.branch_name ?? "—"} />
-              <MetaItem label={t("task.field.parent")} value={task.parent_id ?? "—"} />
+            <dl className="flex flex-wrap gap-x-6 gap-y-2 text-xs">
+              {task.role_key && <MetaItem label={t("task.field.role")} value={localizedRoleName(t, task.role_key)} />}
               <MetaItem
                 label={t("task.field.attempts")}
                 value={t("task.field.attemptsValue", {
@@ -707,28 +718,30 @@ export function TaskDetail({
                   max: task.max_attempts,
                 })}
               />
-              <MetaItem
-                label={t("task.field.infraAttempts")}
-                value={`${task.infrastructure_attempts} / ${feedback?.max_infrastructure_attempts ?? "—"}`}
-              />
-              <MetaItem
-                label={t("task.field.streak")}
-                value={String(feedback?.same_signature_streak ?? task.same_signature_streak)}
-              />
-              <MetaItem label={t("task.field.revision")} value={String(task.revision)} />
+              {parent && (
+                <div className="min-w-0">
+                  <dt className="text-muted">{t("task.field.parent")}</dt>
+                  <dd>
+                    {onSelectTask ? (
+                      <button type="button" className="text-left text-primary underline [overflow-wrap:anywhere]"
+                        onClick={() => onSelectTask(parent.id)} disabled={working}>{parent.title}</button>
+                    ) : parent.title}
+                  </dd>
+                </div>
+              )}
             </dl>
             {(goalReason || task.role_key === "orchestrator" || task.status === "done") && (
               <AcceptancePanel api={api} projectId={projectId} taskId={taskId} canReview={permissions.canReviewHuman} />
             )}
             {task.needs_attention_reason ? (
-              <div className="mt-2 rounded-sm border border-warning-border bg-warning-bg px-2 py-1 text-xs text-warning">
-                <p data-task-attention-reason="true">
+              <div className="mt-2 rounded-sm border border-warning-border bg-warning-bg px-3 py-2 text-xs text-warning [overflow-wrap:anywhere]">
+                <p data-task-attention-reason="true" data-reason-code={task.needs_attention_reason}>
                   <span className="font-semibold">{t("task.field.reason")}:</span>{" "}
-                  {goalReason ? t(goalReason) : stopped ? t("task.runStopped") : task.needs_attention_reason}
+                  {reasonLabel}
                 </p>
                 <p data-task-attention-next-step="true">
                   <span className="font-semibold">{t("task.attentionNextStep")}:</span>{" "}
-                  {t(attentionNextStepKey(task.needs_attention_reason))}
+                  {t(options.needsScope ? "task.attentionNextStep.scope" : attentionNextStepKey(task.needs_attention_reason))}
                 </p>
               </div>
             ) : null}
@@ -748,30 +761,25 @@ export function TaskDetail({
               ) : null}
               {canUnblock ? (
                 <Button
-                  variant="secondary"
+                  variant="primary"
                   size="sm"
-                  onClick={() => {
-                    setUnblockExtra(String(suggestedContinueAttempts));
-                    setUnblockReason("");
-                    setUnblockResetStreak(false);
-                    setUnblockOpen(true);
-                  }}
+                  onClick={() => openRecovery("unblock")}
                   disabled={working}
                   className="motion-reduce:transition-none"
                 >
                   <Unlock className="size-3.5" aria-hidden="true" />
-                  {blockedAgentBudget
-                    ? t("task.action.continueWithAttempts", {
-                        count: suggestedContinueAttempts,
-                      })
-                    : t("task.action.unblock")}
+                  {options.guidance === "evidence" ? t("task.action.provideEvidence") :
+                    options.needsScope ? t("task.action.reviseScope") :
+                     options.suggested ? t(options.suggested === 1 ? "task.action.continueWithOneAttempt"
+                       : "task.action.continueWithAttempts", { count: options.suggested }) :
+                    t("task.action.unblock")}
                 </Button>
               ) : null}
               {canSplit ? (
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => setSplitOpen(true)}
+                  onClick={() => openRecovery("split")}
                   disabled={working}
                   className="motion-reduce:transition-none"
                 >
@@ -806,37 +814,6 @@ export function TaskDetail({
                   {t("task.edit")}
                 </Button>
               ) : null}
-              {canDelete ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setDeleteError(null);
-                    setDeleteOpen(true);
-                  }}
-                  disabled={working}
-                  className="text-danger motion-reduce:transition-none"
-                >
-                  <Trash2 className="size-3.5" aria-hidden="true" />
-                  {t("task.delete")}
-                </Button>
-              ) : null}
-              {canDelete ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setPermanentDeleteError(null);
-                    setPermanentDeleteOpen(true);
-                  }}
-                  disabled={working}
-                  className="text-danger motion-reduce:transition-none"
-                  data-testid="task-permanent-delete"
-                >
-                  <Trash2 className="size-3.5" aria-hidden="true" />
-                  {t("task.permanentDelete")}
-                </Button>
-              ) : null}
               {onOpenModule ? (
                 <Button
                   variant="ghost"
@@ -849,12 +826,50 @@ export function TaskDetail({
                 </Button>
               ) : null}
             </div>
+            <details className="mt-3 border-t border-subtle pt-2 text-xs">
+              <summary className="cursor-pointer text-secondary">{t("task.section.technical")}</summary>
+              <dl className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                <MetaItem label={t("task.field.id")} value={task.id} />
+                <MetaItem label={t("task.field.revision")} value={String(task.revision)} />
+                <MetaItem label={t("task.field.branch")} value={task.branch_name ?? "—"} />
+                {task.parent_id && <MetaItem label={t("task.field.parent")} value={task.parent_id} />}
+                <MetaItem label={t("task.field.infraAttempts")}
+                  value={`${task.infrastructure_attempts} / ${feedback?.max_infrastructure_attempts ?? "—"}`} />
+                <MetaItem label={t("task.field.streak")}
+                  value={String(feedback?.same_signature_streak ?? task.same_signature_streak)} />
+              </dl>
+            </details>
           </PanelSection>
 
-          <PanelSection title={t("task.section.dependencies")}>
-            {taskDependencies.length === 0 ? (
-              <p className="text-xs text-muted">{t("task.noDependencies")}</p>
-            ) : (
+          <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-2">
+            <PanelSection title={t("task.section.description")}>
+              <p className="whitespace-pre-wrap text-sm text-primary [overflow-wrap:anywhere]">
+                {task.description ?? t("task.noDescription")}
+              </p>
+            </PanelSection>
+            <PanelSection title={t("task.section.acceptance")}>
+              <p className="whitespace-pre-wrap text-sm text-primary [overflow-wrap:anywhere]">
+                {task.acceptance_criteria ?? t("task.noAcceptance")}
+              </p>
+            </PanelSection>
+          </div>
+          {children.length > 0 && (
+            <PanelSection title={t("task.section.children")}>
+              <ul aria-label={t("task.section.children")} className="grid gap-1">
+                {children.map(child => (
+                  <li key={child.id} className="flex min-w-0 items-center gap-2 rounded-sm bg-panel-raised px-2 py-1.5 text-xs">
+                    <Badge className="shrink-0" variant={taskStatusTone[child.status]}>{t(`status.${child.status}`)}</Badge>
+                    {onSelectTask ? (
+                      <button type="button" onClick={() => onSelectTask(child.id)} disabled={working}
+                        className="min-w-0 text-left text-primary underline [overflow-wrap:anywhere]">{child.title}</button>
+                    ) : child.title}
+                  </li>
+                ))}
+              </ul>
+            </PanelSection>
+          )}
+          {taskDependencies.length > 0 && (
+            <PanelSection title={t("task.section.dependencies")}>
               <ul className="grid gap-1.5" data-task-dependencies="true">
                 {taskDependencies.map((dependencyId) => {
                   const dependency = projectTasks.find(
@@ -889,21 +904,8 @@ export function TaskDetail({
                   );
                 })}
               </ul>
-            )}
-          </PanelSection>
-
-          <div className="grid gap-3 lg:grid-cols-2">
-            <PanelSection title={t("task.section.description")}>
-              <p className="whitespace-pre-wrap break-words text-xs text-primary">
-                {task.description ?? t("task.noDescription")}
-              </p>
             </PanelSection>
-            <PanelSection title={t("task.section.acceptance")}>
-              <p className="whitespace-pre-wrap break-words text-xs text-primary">
-                {task.acceptance_criteria ?? t("task.noAcceptance")}
-              </p>
-            </PanelSection>
-          </div>
+          )}
 
           <PanelSection title={t("task.section.attachments")}>
             {artifactsQuery.isPending ? (
@@ -1241,109 +1243,16 @@ export function TaskDetail({
         onConfirm={handleCancel}
       />
 
-      <Dialog open={unblockOpen} onOpenChange={setUnblockOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("task.action.unblockTitle")}</DialogTitle>
-            <DialogDescription>{t("task.action.unblockDesc")}</DialogDescription>
-          </DialogHeader>
-          {blockedAgentBudget ? (
-            <div
-              data-unblock-agent-budget="true"
-              className="rounded-sm border border-warning-border bg-warning-bg px-2 py-1.5 text-xs text-warning"
-            >
-              <p>{t("task.action.continueWithAttemptsHint")}</p>
-              {latestReviewerFeedback ? (
-                <p className="mt-1 whitespace-pre-wrap break-words" data-unblock-reviewer-feedback="true">
-                  {t("task.action.lastReviewerFeedback", {
-                    feedback: latestReviewerFeedback,
-                  })}
-                </p>
-              ) : null}
-            </div>
-          ) : null}
-          <div className="grid gap-2">
-            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-unblock-reason">
-              {t("task.action.unblockReason")}
-              <Textarea
-                id="hub-unblock-reason"
-                value={unblockReason}
-                onChange={(event) => setUnblockReason(event.target.value)}
-              />
-            </label>
-            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-unblock-extra">
-              {t("task.action.unblockExtraAttempts")}
-              <Input
-                id="hub-unblock-extra"
-                type="number"
-                min={0}
-                max={25}
-                value={unblockExtra}
-                onChange={(event) => setUnblockExtra(event.target.value)}
-              />
-            </label>
-            <label className="flex items-center gap-1.5 text-xs text-secondary">
-              <input
-                type="checkbox"
-                checked={unblockResetStreak}
-                onChange={(event) => setUnblockResetStreak(event.target.checked)}
-                className="size-3.5 accent-[var(--atrium-brand)]"
-              />
-              {t("task.action.unblockResetStreak")}
-            </label>
-          </div>
-          <DialogFooter>
-            <Button variant="secondary" onClick={() => setUnblockOpen(false)} disabled={working}>
-              {t("common.cancel")}
-            </Button>
-            <Button variant="primary" onClick={handleUnblock} disabled={working}>
-              {pendingAction === "unblock"
-                ? t("task.action.working")
-                : blockedAgentBudget
-                  ? t("task.action.continueWithAttempts", {
-                      count: continueAttemptsCount,
-                    })
-                  : t("task.action.unblock")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={splitOpen} onOpenChange={setSplitOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("task.action.splitTitle")}</DialogTitle>
-            <DialogDescription>{t("task.action.splitDesc")}</DialogDescription>
-          </DialogHeader>
-          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-split-titles">
-            {t("task.action.splitChildren")}
-            <Textarea
-              id="hub-split-titles"
-              rows={4}
-              value={splitTitles}
-              onChange={(event) => setSplitTitles(event.target.value)}
-              aria-describedby={splitLines.length === 0 ? "hub-split-required" : undefined}
-            />
-          </label>
-          {splitTitles.length > 0 && splitLines.length === 0 ? (
-            <p id="hub-split-required" className="text-xs text-danger">
-              {t("task.action.splitRequired")}
-            </p>
-          ) : null}
-          <DialogFooter>
-            <Button variant="secondary" onClick={() => setSplitOpen(false)} disabled={working}>
-              {t("common.cancel")}
-            </Button>
-            <Button
-              variant="primary"
-              onClick={handleSplit}
-              disabled={working || splitLines.length === 0}
-            >
-              {pendingAction === "split" ? t("task.action.working") : t("task.action.split")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {recovery && recovery.taskId === task.id ? (
+        <TaskRecoveryDialog target={recovery} working={working} stale={recoveryChanged}
+          error={actionError} onUnblock={handleUnblock} onSplit={handleSplit}
+          onClose={() => {
+            if (working) return;
+            if (recoveryChanged || actionError) reloadAfterMutation();
+            setActionError(null);
+            setRecovery(null);
+          }} />
+      ) : null}
 
       <Dialog
         open={reviewDecision !== null}
@@ -1743,8 +1652,8 @@ function PanelSection({
   children: React.ReactNode;
 }) {
   return (
-    <section className="rounded-md border border-subtle bg-panel p-3">
-      <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-secondary">{title}</h3>
+    <section className="min-w-0 rounded-md border border-subtle bg-panel p-3">
+      <h3 className="mb-2 text-sm font-semibold text-primary">{title}</h3>
       {children}
     </section>
   );
@@ -1753,7 +1662,7 @@ function PanelSection({
 function MetaItem({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0">
-      <dt className="text-xs uppercase tracking-wide text-muted">{label}</dt>
+      <dt className="text-xs text-muted">{label}</dt>
       <dd className="break-words text-primary">{value}</dd>
     </div>
   );

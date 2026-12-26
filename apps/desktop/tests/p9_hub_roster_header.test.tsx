@@ -113,7 +113,8 @@ describe("Hub roster panel and merged header", () => {
     const roster = await screen.findByRole("complementary", { name: "Team roster" });
     expect(roster).toHaveAttribute("data-roster-readonly", "false");
     expect(within(roster).getByText("Checkout Revamp")).toBeInTheDocument();
-    expect(within(roster).getByText("Live")).toBeInTheDocument();
+    expect(within(roster).getByRole("heading", { name: "Team roster" })).toHaveAttribute("title", "Checkout Revamp");
+    expect(within(roster).queryByText("Live")).toBeNull();
     await waitFor(() => expect(within(roster).getByText("Builder")).toBeInTheDocument());
 
     const builderRow = roster.querySelector(`[data-roster-agent="${AGENT_ID}"]`) as HTMLElement;
@@ -135,7 +136,7 @@ describe("Hub roster panel and merged header", () => {
 
     // Teams are collapsible groups.
     const developmentToggle = within(roster).getByRole("button", { name: "Development" });
-    expect(within(roster).getByText("Agents 2 · active 2 · tasks 2 · roles 1 · boosts 0")).toBeInTheDocument();
+    expect(developmentToggle).toHaveAccessibleDescription("Agents 2 · active 2 · tasks 2 · roles 1 · boosts 0");
     expect(within(roster).getByRole("list", { name: "Design agents" })).toContainElement(scribeRow);
     expect(developmentToggle).toHaveAttribute("aria-expanded", "true");
     await user.click(developmentToggle);
@@ -167,8 +168,11 @@ describe("Hub roster panel and merged header", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
-    expect(within(roster).getByRole("button", { name: "New agent" })).toBeInTheDocument();
-    expect(within(roster).getByRole("button", { name: "Hire" })).toBeInTheDocument();
+    expect(within(roster).queryByRole("button", { name: "Hire" })).toBeNull();
+    await user.click(within(roster).getByRole("button", { name: "New agent" }));
+    dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    expect(within(dialog).getByRole("tab", { name: "Roles & Agents" })).toHaveAttribute("aria-selected", "true");
+    expect(within(dialog).getByRole("button", { name: "New agent" })).toBeEnabled();
     expect(api.calls.some((call) => call.method === "listTeams" && call.args[0] === PROJECT_ID)).toBe(
       true,
     );
@@ -213,9 +217,9 @@ describe("Hub roster panel and merged header", () => {
     expect(screen.getByRole("menuitem", { name: "New project" })).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
-    // Hub tabs remain below the merged header.
+    // Hub tabs and project actions share the same header.
     for (const tabName of ["Board", "Knowledge", "Runs", "Autonomy", "Audits", "Metrics", "Theme"]) {
-      expect(screen.getByRole("tab", { name: tabName })).toBeInTheDocument();
+      expect(within(header).getByRole("tab", { name: tabName })).toBeInTheDocument();
     }
 
     // Board toolbar is retained intact.
@@ -275,12 +279,15 @@ describe("Hub roster panel and merged header", () => {
     const toggle = screen.getByRole("button", { name: "Open roster" });
     expect(toggle).toHaveClass("lg:hidden");
     await user.click(toggle);
-    expect(roster).toHaveAttribute("data-roster-mode", "drawer");
-    expect(roster).toHaveClass("fixed");
-    const closeButton = within(roster).getByRole("button", { name: "Close roster" });
+    const drawer = await screen.findByRole("dialog", { name: "Team roster" });
+    expect(drawer).toHaveClass("fixed");
+    const panel = within(drawer).getByRole("complementary", { name: "Team roster" });
+    expect(panel).toHaveAttribute("data-roster-mode", "drawer");
+    const closeButton = within(panel).getByRole("button", { name: "Close roster" });
     await user.click(closeButton);
-    expect(roster).toHaveAttribute("data-roster-mode", "docked");
-    expect(roster).toHaveClass("hidden", "lg:flex");
+    const docked = await screen.findByRole("complementary", { name: "Team roster" });
+    expect(docked).toHaveAttribute("data-roster-mode", "docked");
+    expect(docked).toHaveClass("hidden", "lg:flex");
     expect(screen.getByRole("heading", { name: "Checkout Revamp" })).toBeInTheDocument();
   });
 
@@ -461,7 +468,7 @@ describe("Hub roster panel and merged header", () => {
     const builderRow = roster.querySelector(`[data-roster-agent="${AGENT_ID}"]`) as HTMLElement;
     expect(within(builderRow).getByText("Programmer")).toBeInTheDocument();
     expect(within(builderRow).getByText("Current run: Running")).toBeInTheDocument();
-    expect(within(roster).getByText("1 active runs")).toBeInTheDocument();
+    expect(within(roster).getByText("1 active run")).toBeInTheDocument();
   });
 
   it("shows a loading state while the projects query is still pending", async () => {
@@ -517,6 +524,7 @@ describe("Hub roster panel and merged header", () => {
     expect(await screen.findByText("Živé aktualizace")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Otevřít v" })).toBeInTheDocument();
     expect(within(roster).getByRole("button", { name: "Nový tým" })).toBeInTheDocument();
-    expect(within(roster).getAllByText("Aktivní").length).toBeGreaterThan(0);
+    expect(within(roster).getByRole("heading", { name: "Soupiska týmu" })).toBeVisible();
+    expect(within(roster).queryByText("Aktivní")).toBeNull();
   });
 });

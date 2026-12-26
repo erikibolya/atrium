@@ -439,7 +439,7 @@ export function makeRuntimeServer(options: {
     return notFound();
   };
 
-  return { handler, state, requestIds, designStudies };
+  return { handler, state, requestIds, designStudies, designGenerationJobs, session };
 }
 
 export function createRuntimeForTest(options: {
@@ -454,14 +454,15 @@ export function createRuntimeForTest(options: {
     initialAuth: "authenticated",
     apiHandler: server.handler,
     session: {
-      account: makeRuntimeSession().account,
-      principal: makeRuntimeSession().principal,
-      available_projects: makeRuntimeSession().available_projects,
+      account: server.session.account,
+      principal: server.session.principal,
+      available_projects: server.session.available_projects,
     },
     settings: options.locale ? { locale: options.locale } : undefined,
   });
   const commands: Array<{ command: string; args?: Record<string, unknown> }> = [];
-  const draft = options.captureDraft ?? null;
+  const drafts = new Map<string, DesktopCaptureDraft>();
+  if (options.captureDraft) drafts.set(options.captureDraft.draft_id, structuredClone(options.captureDraft));
   const invoke = async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
     commands.push({ command, args });
     switch (command) {
@@ -487,11 +488,17 @@ export function createRuntimeForTest(options: {
       case "capture_upload":
         return defaultReceipt();
       case "capture_draft_list":
-        return draft ? [{ draft_id: draft.draft_id }] : [];
+        return Array.from(drafts.keys(), draft_id => ({ draft_id }));
       case "capture_draft_load":
-        return draft && args?.draftId === draft.draft_id ? draft : null;
-      case "capture_draft_save":
+        return structuredClone(drafts.get(String(args?.draftId)) ?? null);
+      case "capture_draft_save": {
+        const draft = args?.draft as DesktopCaptureDraft;
+        drafts.set(draft.draft_id, structuredClone(draft));
+        return null;
+      }
       case "capture_draft_delete":
+        drafts.delete(String(args?.draftId));
+        return null;
       case "capture_hotkey_unregister":
         return null;
       default:

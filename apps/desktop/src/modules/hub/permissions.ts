@@ -17,6 +17,7 @@ export interface HubPermissions {
   canManageAutonomy: boolean;
   canQueueTask: boolean;
   canWriteTask: boolean;
+  canUnblockTask?: boolean;
   canReviewHuman: boolean;
   canStopRun: boolean;
   canProposeKnowledge: boolean;
@@ -114,6 +115,7 @@ export function derivePermissions(
       mutatingAllowed &&
       isMember &&
       (session.principal.kind === "session" || principalHasScope(session, "task:write")),
+    canUnblockTask: mutatingAllowed && isMember && principalHasScope(session, "task:review"),
     canReviewHuman:
       mutatingAllowed &&
       isMember &&

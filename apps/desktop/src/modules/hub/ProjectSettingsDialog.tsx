@@ -53,6 +53,7 @@ export interface ProjectSettingsDialogProps {
   permissions?: HubPermissions;
   /** Tab selected when the dialog opens (roster admin links). */
   initialTab?: ProjectSettingsTab;
+  initialRoleKey?: string;
 }
 
 interface SettingsNotice {
@@ -75,6 +76,7 @@ export function ProjectSettingsDialog({
   onDeleted,
   permissions,
   initialTab = "general",
+  initialRoleKey,
 }: ProjectSettingsDialogProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
@@ -529,7 +531,8 @@ export function ProjectSettingsDialog({
               <TeamsTab api={api} projectId={activeProject.id} canManage={canManage} />
             </TabsContent>
             <TabsContent value="roles-agents" className="outline-none">
-              <RolesAgentsTab api={api} projectId={activeProject.id} canManage={canManage} />
+              <RolesAgentsTab key={activeProject.id} api={api} projectId={activeProject.id}
+                canManage={canManage} initialRoleKey={initialRoleKey} />
             </TabsContent>
             <TabsContent value="quota" className="outline-none">
               <QuotaTab api={api} projectId={activeProject.id} canManage={canManage} />

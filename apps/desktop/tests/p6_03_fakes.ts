@@ -1951,6 +1951,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         ...state.task,
         status: "ready",
         needs_attention_reason: undefined,
+        ...(input.reason?.startsWith("Guidance: ") ? { retry_guidance: input.reason.slice(10) } : {}),
         same_signature_streak: input.reset_signature_streak ? 0 : state.task.same_signature_streak,
         max_attempts: state.task.max_attempts + (input.grant_extra_attempts ?? 0),
         revision: state.task.revision + 1,
@@ -1963,7 +1964,8 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     },
     async splitTask(taskId, input) {
       calls.push({ method: "splitTask", args: [taskId, clone(input)] });
-      const children = input.children.map((child, index) => ({
+      const drafts = input.children ?? input.findings.map(finding => ({ title: finding.message }));
+      const children = drafts.map((child, index) => ({
         key: `child-${index + 1}`,
         task: makeTask({
           id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(index + 1).padStart(2, "0")}`,
@@ -1973,9 +1975,10 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
           revision: 1,
         }),
       }));
+      state.projectTasks.push(...children.map(child => child.task));
       state.task = { ...state.task, revision: state.task.revision + 1 };
       return clone({
-        parent: { ...state.task, status: "backlog" },
+        parent: state.task,
         parent_derived_status: "backlog",
         children,
       });

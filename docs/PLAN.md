@@ -5,6 +5,19 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
 
 ## Working model
 
+- [x] **Desktop workspaces (local)**: use one project switcher and consistent headers
+  across Hub, Design, Brief and Capture. Keep the roster alongside Hub navigation,
+  place the current tab summary above its results and preserve filters on return.
+  Verify narrow windows, larger text, keyboard navigation and a saved Capture pin.
+- [x] **Design recovery (local)**: catch a missing managed Designer model at dispatch
+  and claim, retain the brief and link the failure to the editable role.
+- [x] **Review recovery (local)**: surface the required human input, split current
+  findings into Backlog and reject stale dialogs. See [AT-S17](tasks/AT-S17.md).
+- [x] **Regression checks (local)**: reconcile distinct same-phase
+  [calls](tasks/AT-S02.md), protect the one [escalation](tasks/AT-S05.md) from
+  runner summaries and preserve small [preview images](tasks/AT-S06.md).
+- [ ] Verify the actual Design study with an operator-approved model, a single
+  authorized generation and human selection. Keep the project queue on hold.
 - [x] Verify structured review retries and bounded diagnosis through worker HTTP,
   Git and PostgreSQL with scripted model responses.
 - [ ] Confirm a consecutive rejection and read-only diagnosis on a live autonomous run.

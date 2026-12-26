@@ -48,6 +48,7 @@ import {
   type CaptureAnnotationColor,
 } from "./annotation-state";
 import { CaptureDiscussion } from "./CaptureDiscussion";
+import { WorkspaceHeader } from "../WorkspaceHeader";
 import { CaptureEditor } from "./CaptureEditor";
 import { CaptureSetup } from "./CaptureSetup";
 import { CaptureI18nProvider, useCaptureI18n } from "./i18n";
@@ -229,6 +230,8 @@ export interface CaptureModuleProps {
   downloadBundle?: (filename: string, json: string) => void;
   /** Reserved for P6-05 pairing/connection status; rendered in the header. */
   connectionSlot?: React.ReactNode;
+  /** The surrounding desktop already displays the profile and connection status. */
+  shellStatus?: boolean;
   className?: string;
 }
 
@@ -264,6 +267,7 @@ function CaptureModuleInner({
   onOpenDesignStudy,
   downloadBundle,
   connectionSlot,
+  shellStatus = false,
   className,
 }: CaptureModuleProps) {
   const i18n = useCaptureI18n();
@@ -522,6 +526,7 @@ function CaptureModuleInner({
   const waiting = captureWaitingReason(runtime);
   const queuedCount = queueSnapshot.drafts.filter((draft) => draft.upload_state === "queued").length;
   const failedCount = queueSnapshot.drafts.filter((draft) => draft.upload_state === "failed").length;
+  const draftCount = queueSnapshot.drafts.length;
 
   const resetTransientMessages = () => {
     setNotice(null);
@@ -1150,73 +1155,13 @@ function CaptureModuleInner({
         className,
       )}
     >
-      <header className="flex h-9 shrink-0 items-center gap-2 border-b border-subtle bg-toolbar px-2.5">
-        <ImageIcon className="size-4 text-brand" aria-hidden="true" />
-        <h1 className="text-xs font-semibold text-primary">{t("capture.title")}</h1>
-        <span className="hidden truncate text-xs text-muted lg:inline">
-          {t("capture.subtitle")}
-        </span>
-        <div className="ml-auto flex items-center gap-1.5">
-          {connectionSlot}
-          <span
-            role="status"
-            aria-label={t("capture.connection.aria")}
-            data-connection-state={runtime.connection}
-            className="inline-flex h-6 items-center gap-1 rounded-full border border-default bg-panel-raised px-2 text-xs text-secondary"
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                "size-1.5 rounded-full",
-                runtime.connection === "online" || runtime.connection === "unknown"
-                  ? "bg-success"
-                  : runtime.connection === "reconnecting"
-                    ? "bg-warning"
-                    : "bg-danger",
-              )}
-            />
-            {t(connectionLabelKey(runtime.connection))}
-          </span>
-          <span
-            role="status"
-            data-auth-state={runtime.authStatus}
-            className="inline-flex h-6 items-center gap-1 rounded-full border border-default bg-panel-raised px-2 text-xs text-secondary"
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                "size-1.5 rounded-full",
-                runtime.authStatus === "authenticated"
-                  ? "bg-success"
-                  : runtime.authStatus === "loading"
-                    ? "bg-info"
-                    : "bg-warning",
-              )}
-            />
-            {t(AUTH_LABEL_KEYS[runtime.authStatus] ?? "capture.status.auth.signed_out")}
-          </span>
-        </div>
-      </header>
-
-      {runtime.profileId || runtime.profileName ? (
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-panel px-2.5 py-1 text-xs text-muted">
-          <span>
-            {runtime.profileName
-              ? t("capture.status.profile", { profile: runtime.profileName })
-              : t("capture.status.noProfile")}
-          </span>
-          {runtime.keyring ? <span>{runtime.keyring}</span> : null}
-          <span data-testid="capture-header-drafts">
-            {t("capture.status.drafts", { count: i18n.formatNumber(queueSnapshot.drafts.length) })}
-          </span>
-          <span data-testid="capture-header-queue">
-            {t("capture.status.queue", {
-              queued: i18n.formatNumber(queuedCount),
-              failed: i18n.formatNumber(failedCount),
-            })}
-          </span>
-        </div>
-      ) : null}
+      <WorkspaceHeader
+        workspace="capture"
+        icon={ImageIcon}
+        heading={t("capture.title")}
+        description={t("capture.subtitle")}
+        actions={connectionSlot}
+      />
 
       {runtime.connection !== "online" && runtime.connection !== "unknown" ? (
         <div
@@ -1251,19 +1196,45 @@ function CaptureModuleInner({
         </div>
       ) : null}
 
-      <div className="flex min-h-0 flex-1">
+      <div className={cn(
+        "grid min-h-0 min-w-0 flex-1 grid-cols-1 overflow-y-auto",
+        workingDraft
+          ? "grid-rows-[minmax(24rem,1fr)_auto_auto] md:grid-cols-[minmax(0,1fr)_17rem] md:grid-rows-[minmax(24rem,1fr)_auto] lg:grid-cols-[16rem_minmax(0,1fr)_18rem] lg:grid-rows-[minmax(0,1fr)]"
+          : "grid-rows-[minmax(24rem,1fr)_auto] md:grid-cols-[16rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]",
+      )}>
         <Panel
-          className="w-60 shrink-0 border-r border-subtle"
+          className={cn(
+            "border-subtle",
+            workingDraft
+              ? "max-lg:order-last max-lg:col-span-full max-lg:h-52 max-lg:border-t lg:border-r"
+              : "max-md:order-last max-md:h-52 max-md:border-t md:border-r",
+          )}
           data-testid="capture-drafts-panel"
         >
           <PanelHeader
             title={t("capture.draft.title")}
-            actions={
+            className="h-10 px-3"
+            actions={workingDraft &&
               <Button variant="secondary" size="xs" onClick={() => requestReplacement(startNewCapture)}>
                 {t("capture.draft.new")}
               </Button>
             }
           />
+          {draftCount > 0 && (
+            <div className="flex flex-wrap gap-2 border-b border-subtle px-3 py-1.5 text-xs text-secondary" role="status">
+              <span data-testid="capture-header-drafts">
+                {t(draftCount === 1 ? "capture.status.draft" : "capture.status.drafts", {
+                  count: i18n.formatNumber(draftCount),
+                })}
+              </span>
+              <span data-testid="capture-header-queue" className={cn(failedCount > 0 && "text-warning")}>
+                {t("capture.status.queue", {
+                  queued: i18n.formatNumber(queuedCount),
+                  failed: i18n.formatNumber(failedCount),
+                })}
+              </span>
+            </div>
+          )}
           <PanelBody className="space-y-2 p-1.5">
             {recoveryError && <p role="alert" className="text-xs text-danger">{t("capture.recovery.error")}</p>}
             {queueSnapshot.loaded && recoveries.map((copy) => {
@@ -1308,7 +1279,7 @@ function CaptureModuleInner({
             ) : queueSnapshot.drafts.length === 0 ? (
               <div className="px-1 py-2 text-xs text-secondary" data-testid="capture-drafts-empty">
                 <p>{t("capture.draft.empty")}</p>
-                <p className="mt-1 text-xs text-muted">{t("capture.draft.offlineNote")}</p>
+                {waiting === "offline" && <p className="mt-1 text-xs text-muted">{t("capture.draft.offlineNote")}</p>}
               </div>
             ) : (
               <ul role="list" aria-label={t("capture.draft.title")} className="space-y-1">
@@ -1459,15 +1430,13 @@ function CaptureModuleInner({
           )}
         </main>
 
-        <Panel
-          className="w-72 shrink-0 border-l border-subtle"
+        {workingDraft && <Panel
+          className="border-subtle max-md:border-t md:border-l"
           data-testid="capture-inspector"
         >
-          <PanelHeader title={t("capture.editor.notes.title")} />
-          <PanelBody className="space-y-3 p-2">
-            {!workingDraft ? (
-              <p className="text-xs text-muted">{t("capture.editor.notes.empty")}</p>
-            ) : selectedAnnotations.length === 0 ? (
+          <PanelHeader title={t("capture.editor.notes.title")} className="h-10 px-3" />
+          <PanelBody className="space-y-3 p-3 max-md:flex-none max-md:overflow-visible">
+            {selectedAnnotations.length === 0 ? (
               <p className="text-xs text-muted" data-testid="capture-notes-empty">
                 {t("capture.editor.notes.empty")}
               </p>
@@ -1725,14 +1694,17 @@ function CaptureModuleInner({
               ) : null}
             </section>
           </PanelBody>
-        </Panel>
+        </Panel>}
       </div>
 
-      <StatusBar
+      {!shellStatus && <StatusBar
         label={t("capture.title")}
         left={
           <>
             <StatusBarItem
+              role="status"
+              aria-label={t("capture.connection.aria")}
+              data-connection-state={runtime.connection}
               tone={connectionTone(runtime.connection)}
               dot
               data-testid="capture-status-connection"
@@ -1740,6 +1712,7 @@ function CaptureModuleInner({
               {t(connectionLabelKey(runtime.connection))}
             </StatusBarItem>
             <StatusBarItem
+              data-auth-state={runtime.authStatus}
               tone={authTone(runtime.authStatus)}
               dot
               data-testid="capture-status-auth"
@@ -1750,23 +1723,14 @@ function CaptureModuleInner({
         }
         right={
           <>
-            <StatusBarItem data-testid="capture-status-drafts">
-              {t("capture.status.drafts", {
-                count: i18n.formatNumber(queueSnapshot.drafts.length),
-              })}
+            <StatusBarItem>
+              {runtime.profileName ? t("capture.status.profile", { profile: runtime.profileName })
+                : t("capture.status.noProfile")}
             </StatusBarItem>
-            <StatusBarItem
-              tone={failedCount > 0 ? "warning" : "neutral"}
-              data-testid="capture-status-queue"
-            >
-              {t("capture.status.queue", {
-                queued: i18n.formatNumber(queuedCount),
-                failed: i18n.formatNumber(failedCount),
-              })}
-            </StatusBarItem>
+            {runtime.keyring && <StatusBarItem>{runtime.keyring}</StatusBarItem>}
           </>
         }
-      />
+      />}
 
       <ConfirmDialog
         open={pendingReplacement !== null}

@@ -7,7 +7,6 @@ import {
   ChevronDown,
   ClipboardList,
   FileText,
-  FolderGit2,
   FolderKanban,
   Menu,
   MoreHorizontal,
@@ -48,7 +47,8 @@ import { AuditsPanel } from "./AuditsPanel";
 import { ArchiveWarning } from "./ArchiveWarning";
 import { AutonomyPanel } from "./AutonomyPanel";
 import { EnvironmentsPanel } from "./EnvironmentsPanel";
-import { BoardView } from "./BoardView";
+import { BoardView, type BoardLocation } from "./BoardView";
+import { WorkspaceHeader } from "../WorkspaceHeader";
 import { BudgetStatusBar } from "./BudgetStatusBar";
 import type { HubMessageKey, TranslateParams } from "./catalog";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
@@ -213,6 +213,7 @@ function HubShell({
     : internalSelectedProjectId;
   const [view, setView] = React.useState<HubView>(initialView);
   const [selectedTaskId, setSelectedTaskId] = React.useState<string | undefined>(initialTaskId);
+  const [boardLocation, setBoardLocation] = React.useState<BoardLocation>();
   const [createOpen, setCreateOpen] = React.useState(false);
   const [newName, setNewName] = React.useState("");
   const [newSlug, setNewSlug] = React.useState("");
@@ -227,6 +228,7 @@ function HubShell({
   const [settingsTab, setSettingsTab] = React.useState<ProjectSettingsTab>("general");
   const [rosterRefreshKey, setRosterRefreshKey] = React.useState(0);
   const [rosterDrawerOpen, setRosterDrawerOpen] = React.useState(false);
+  const rosterTrigger = React.useRef<HTMLButtonElement>(null);
   const [pending, setPending] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<unknown>(null);
   const [notice, setNotice] = React.useState<{ key: HubMessageKey; params?: TranslateParams } | null>(
@@ -363,6 +365,7 @@ function HubShell({
 
   const openSettings = React.useCallback((tab: ProjectSettingsTab = "general") => {
     setActionError(null);
+    setRosterDrawerOpen(false);
     setSettingsTab(tab);
     setSettingsOpen(true);
   }, []);
@@ -376,6 +379,7 @@ function HubShell({
 
   React.useEffect(() => {
     setRosterDrawerOpen(false);
+    setBoardLocation(undefined);
   }, [selectedProjectId]);
 
   const stateKind = isRevokedError(loadError)
@@ -442,18 +446,37 @@ function HubShell({
         <Tabs
           value={view}
           onValueChange={handleViewChange}
-          className="flex min-h-0 min-w-0 flex-1 flex-col"
+          className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
         >
-          <div
+          {selectedProject ? (
+            <ProjectRosterPanel
+              api={api}
+              project={selectedProject}
+              permissions={permissions}
+              onOpenSettings={openSettings}
+              refreshKey={rosterRefreshKey}
+              drawerOpen={rosterDrawerOpen}
+              drawerTrigger={rosterTrigger}
+              onCloseDrawer={() => setRosterDrawerOpen(false)}
+            />
+          ) : null}
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <WorkspaceHeader
+            workspace="hub"
             data-hub-header="merged"
-            className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-2 py-1.5"
+            className="gap-1 px-2"
           >
-            <div className="flex min-w-0 items-center gap-1.5">
+              <h1 data-hub-project-name="true" className="sr-only">
+                {selectedProject?.name ?? t("hub.projects.none")}
+                {selectedProject && showProjectSlug ? ` · ${selectedProject.slug}` : null}
+              </h1>
               {selectedProject ? (
                 <Button
                   variant="ghost"
                   size="xs"
                   aria-label={t("hub.roster.open")}
+                  ref={rosterTrigger}
+                  aria-haspopup="dialog"
                   aria-expanded={rosterDrawerOpen}
                   data-hub-roster-toggle="true"
                   onClick={() => setRosterDrawerOpen(true)}
@@ -462,31 +485,41 @@ function HubShell({
                   <Menu className="size-3.5" aria-hidden="true" />
                 </Button>
               ) : null}
-              <FolderGit2 className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
-              <h1
-                data-hub-project-name="true"
-                className="flex min-w-0 items-baseline gap-1.5 text-sm font-semibold text-primary"
+              <TabsList
+                aria-label={t("hub.nav.aria")}
+                className="h-auto min-w-0 shrink overflow-x-auto border-none bg-transparent p-1"
               >
-                <span className="max-w-56 truncate" title={selectedProject?.name}>
-                  {selectedProject?.name ?? t("hub.projects.none")}
-                </span>
-                {selectedProject && showProjectSlug ? (
-                  <span
-                    className="max-w-56 truncate text-xs font-normal text-secondary"
-                    title={selectedProject.slug}
+                {([["board", FolderKanban], ["runs", Activity], ["knowledge", BookOpen]] as const).map(([id, Icon]) => (
+                  <TabsTrigger
+                    key={id}
+                    value={id}
+                    className="h-7 text-sm data-[state=active]:bg-selected data-[state=active]:text-brand motion-reduce:transition-none"
                   >
-                    {selectedProject.slug}
-                  </span>
-                ) : null}
-              </h1>
+                    <Icon className="size-3.5" aria-hidden="true" />
+                    {t(`hub.nav.${id}`)}
+                  </TabsTrigger>
+                ))}
+                <div role="group" aria-label={t("hub.nav.advanced")} className="ml-1 flex gap-1 border-l border-subtle pl-1.5">
+                  {([["autonomy", Timer], ["audits", ClipboardList], ["environments", Server], ["metrics", BarChart3], ["theme", Palette]] as const).map(([id, Icon]) => (
+                    <TabsTrigger
+                      key={id}
+                      value={id}
+                      aria-label={t(`hub.nav.${id}`)}
+                      title={t(`hub.nav.${id}`)}
+                      className="min-h-7 min-w-7 px-1.5 text-sm data-[state=active]:bg-selected data-[state=active]:text-brand motion-reduce:transition-none"
+                    >
+                      <Icon className="size-3.5" aria-hidden="true" />
+                      <span className={view === id ? undefined : "hidden xl:inline"}>{t(`hub.nav.${id}`)}</span>
+                    </TabsTrigger>
+                  ))}
+                </div>
+              </TabsList>
               {selectedProject?.status === "archived" ? (
                 <Badge variant="warning" data-project-archived="true">
                   {t("hub.projects.archived")}
                 </Badge>
               ) : null}
-            </div>
-
-            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
               {pending ? (
                 <span role="status" className="text-xs text-muted">
                   {t("common.working")}
@@ -593,38 +626,7 @@ function HubShell({
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
-          </div>
-
-          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-2 py-1">
-            <TabsList aria-label={t("hub.nav.aria")} className="h-auto min-w-0 flex-wrap gap-1">
-              <TabsTrigger value="board" className="text-sm motion-reduce:transition-none">
-                <FolderKanban className="size-3.5" aria-hidden="true" />
-                {t("hub.nav.board")}
-              </TabsTrigger>
-              <TabsTrigger value="runs" className="text-sm motion-reduce:transition-none">
-                <Activity className="size-3.5" aria-hidden="true" />
-                {t("hub.nav.runs")}
-              </TabsTrigger>
-              <TabsTrigger value="knowledge" className="text-sm motion-reduce:transition-none">
-                <BookOpen className="size-3.5" aria-hidden="true" />
-                {t("hub.nav.knowledge")}
-              </TabsTrigger>
-              <div role="group" aria-label={t("hub.nav.advanced")} className="flex flex-wrap gap-1 border-l border-subtle pl-1.5">
-                {([["autonomy", Timer], ["audits", ClipboardList], ["environments", Server], ["metrics", BarChart3], ["theme", Palette]] as const).map(([id, Icon]) => (
-                  <TabsTrigger
-                    key={id}
-                    value={id}
-                    aria-label={t(`hub.nav.${id}`)}
-                    title={t(`hub.nav.${id}`)}
-                    className="min-h-7 min-w-7 px-1.5 text-xs motion-reduce:transition-none"
-                  >
-                    <Icon className="size-3.5" aria-hidden="true" />
-                    <span className={view === id ? undefined : "hidden xl:inline"}>{t(`hub.nav.${id}`)}</span>
-                  </TabsTrigger>
-                ))}
-              </div>
-            </TabsList>
-          </div>
+          </WorkspaceHeader>
 
           <ArchiveWarning query={projectsQuery} />
 
@@ -671,19 +673,6 @@ function HubShell({
             />
           ) : null}
 
-          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-            {selectedProject ? (
-              <ProjectRosterPanel
-                api={api}
-                project={selectedProject}
-                permissions={permissions}
-                onOpenSettings={openSettings}
-                refreshKey={rosterRefreshKey}
-                drawerOpen={rosterDrawerOpen}
-                onCloseDrawer={() => setRosterDrawerOpen(false)}
-              />
-            ) : null}
-            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             {projects.length === 0 && !projectsQuery.archiveError ? (
               <div
                 data-hub-state="empty"
@@ -706,12 +695,14 @@ function HubShell({
               </div>
             ) : selectedTaskId && selectedProject ? (
               <TaskDetail
+                key={`${selectedProject.id}:${selectedTaskId}`}
                 api={api}
                 projectId={selectedProject.id}
                 taskId={selectedTaskId}
                 permissions={permissions}
                 currentAccountId={session.account.id}
                 onBack={() => setSelectedTaskId(undefined)}
+                onSelectTask={setSelectedTaskId}
                 onDeleted={() => {
                   setSelectedTaskId(undefined);
                   setNotice({ key: "task.deleted" });
@@ -723,11 +714,16 @@ function HubShell({
               <>
                 <TabsContent value="board" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
                   <BoardView
+                    key={selectedProject.id}
                     currentAccountId={session.account.id}
                     api={api}
                     projectId={selectedProject.id}
                     permissions={permissions}
-                    onSelectTask={(taskId) => setSelectedTaskId(taskId)}
+                    initialLocation={boardLocation?.projectId === selectedProject.id ? boardLocation : undefined}
+                    onSelectTask={(taskId, location) => {
+                      setBoardLocation(location);
+                      setSelectedTaskId(taskId);
+                    }}
                   />
                 </TabsContent>
                 <TabsContent value="knowledge" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
@@ -782,7 +778,6 @@ function HubShell({
                 </TabsContent>
               </>
             ) : null}
-            </div>
           </div>
         </Tabs>
       ) : null}

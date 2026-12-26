@@ -427,7 +427,8 @@ describe("Hub task authoring and editing", () => {
     });
     expect(within(detail).getByText("Check the new regression test.")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Delete task" }));
+    await user.click(screen.getByRole("button", { name: "More task actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Delete task" }));
     const confirm = await screen.findByText("Delete this task?");
     const confirmDialog = confirm.closest('[role="dialog"]') as HTMLElement;
     expect(

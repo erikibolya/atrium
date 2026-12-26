@@ -914,6 +914,10 @@ export interface StudioApi {
 
 /** Injected shell runtime context (navigation, session/projects, theme-agnostic). */
 export interface StudioRuntimeContext {
+  /** The enclosing window already provides project selection and protects unsaved work. */
+  projectSelectionInShell?: boolean;
+  /** Opens this project's role settings in place. Null means the account cannot manage roles. */
+  configureDesigner?: (() => void) | null;
   onSelectProject?: (projectId: string) => void;
   /** The shell asks before discarding an unfinished study during navigation. */
   onDraftDirtyChange?: (dirty: boolean) => void;

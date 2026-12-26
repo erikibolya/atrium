@@ -673,18 +673,21 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
 
   it("keeps the Brief project context in sync with the shell project dropdown", async () => {
     const user = userEvent.setup();
-    await renderAuthenticated({ apiHandler: apiForProjects() }, { initialLabel: "brief" });
+    const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() }, { initialLabel: "brief" });
     const briefModule = document.querySelector('[data-brief-module="brief"]') as HTMLElement;
     await waitFor(() => {
-      expect(within(briefModule).getAllByText(/Checkout Revamp/).length).toBeGreaterThan(0);
+      expect(briefModule).toHaveAttribute("data-brief-project-id", PROJECTS[0]!.id);
+      expect(fake.calls.api.some(r => r.path.includes(`/projects/${PROJECTS[0]!.id}/briefs`))).toBe(true);
     });
     await user.click(
       await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
     );
     await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
     await waitFor(() => {
-      expect(within(briefModule).getAllByText(/Billing Portal/).length).toBeGreaterThan(0);
+      expect(briefModule).toHaveAttribute("data-brief-project-id", PROJECTS[1]!.id);
+      expect(fake.calls.api.some(r => r.path.includes(`/projects/${PROJECTS[1]!.id}/briefs`))).toBe(true);
     });
+    expect(screen.getByRole("button", { name: /Switch project .*Billing Portal/ })).toBeVisible();
   });
 
   it("protects a dismissed Studio draft during shell navigation and update preparation", async () => {
@@ -701,18 +704,23 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     await user.click(within(toolbar).getByRole("button", { name: "New study" }));
     await user.type(await screen.findByLabelText("Study title"), "Draft checkout");
     await user.keyboard("{Escape}");
-    const switcher = screen.getByLabelText("Switch project");
-    await user.selectOptions(switcher, PROJECTS[1]!.id);
+    expect(screen.queryByLabelText("Switch project")).toBeNull();
+    const switcher = screen.getByRole("button", { name: "Switch project (current: Checkout Revamp)" });
+    await user.click(switcher);
+    await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
     const confirm = await screen.findByRole("dialog", { name: "Discard unsaved changes?" });
     await user.click(within(confirm).getByRole("button", { name: "Keep editing" }));
-    expect(switcher).toHaveValue(PROJECTS[0]!.id);
+    expect(switcher).toHaveAccessibleName("Switch project (current: Checkout Revamp)");
     expect(document.querySelector('[data-update-pending="true"]')).not.toBeNull();
     await user.click(within(toolbar).getByRole("button", { name: "New study" }));
     expect(await screen.findByLabelText("Study title")).toHaveValue("Draft checkout");
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
     expect(document.querySelector('[data-update-pending="true"]')).toBeNull();
-    await user.selectOptions(switcher, PROJECTS[1]!.id);
-    await waitFor(() => expect(screen.getByLabelText("Switch project")).toHaveValue(PROJECTS[1]!.id));
+    await user.click(switcher);
+    await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
+    expect(await screen.findByRole("button", { name: "Switch project (current: Billing Portal)" })).toBeVisible();
+    await waitFor(() => expect(fake.calls.api.some(r =>
+      r.path.includes(`/projects/${PROJECTS[1]!.id}/design/studies`))).toBe(true));
     expect(fake.calls.api.filter(r => r.method === "POST" && r.path.endsWith("/design/studies"))).toHaveLength(0);
   });
 

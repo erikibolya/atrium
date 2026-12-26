@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { QueryClient } from "@tanstack/react-query";
+import { queryKeys } from "../src/lib/events/reconcile";
 import { HubModule, catalogs } from "../src/modules/hub";
 import {
   HubApiError,
@@ -46,6 +48,228 @@ async function openTask(
 }
 
 describe("Hub task detail, evidence and human review", () => {
+  it("explains external review evidence and sends only the human's evidence at the displayed revision", async () => {
+    const user = userEvent.setup();
+    const task = makeTask({ status: "blocked", needs_attention_reason: "external_dependency" });
+    const api = createFakeHubApi({ state: {
+      task, feedback: makeFeedback({ task_status: "blocked" }), runs: [],
+    } });
+    const card = api.state.board.items.find((item) => item.tab === "queued")!;
+    api.state.board.items = [{ ...card, tab: "failed", status: "blocked", needs_attention: true,
+      needs_attention_reason: task.needs_attention_reason }];
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("tab", { name: "Blocked: 1" }));
+    expect(await screen.findByText(/Waiting for evidence from the owner/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
+    expect(await screen.findByText(/Get the requested evidence/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Provide evidence" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const submit = dialog.getByRole("button", { name: "Unblock task" });
+    const evidence = dialog.getByLabelText("Evidence for the reviewer");
+    expect(evidence).toHaveValue("");
+    expect(submit).toBeDisabled();
+    await user.type(evidence, "   ");
+    expect(submit).toBeDisabled();
+    await user.type(evidence, "Signed record in docs/build.txt");
+    await user.click(submit);
+    expect(await screen.findByText("Task unblocked")).toBeVisible();
+    expect(api.calls.find(c => c.method === "unblockTask")?.args).toEqual([TASK_ID, {
+      expected_revision: 4, grant_extra_attempts: 0, reset_signature_streak: false,
+      reason: "Guidance: Signed record in docs/build.txt",
+    }]);
+    expect(api.state.task.status).toBe("ready");
+    expect(api.state.task.retry_guidance).toBe("Signed record in docs/build.txt");
+  });
+
+  it("offers a deliberate split of the latest review findings, skipping reset markers without granting attempts", async () => {
+    const user = userEvent.setup();
+    const feedback = makeFeedback({ task_status: "blocked" });
+    const review = feedback.decisions.items[0]!;
+    const second = { file: "src/other.ts", line: 42, severity: "blocker" as const, message: "Restore keyboard access" };
+    review.findings.push(second);
+    feedback.decisions.items.unshift({ ...review, id: "reset", source: "human", feedback: "reset",
+      policy_snapshot: { action: "human_unblock" }, findings: [] });
+    const api = createFakeHubApi({ state: {
+      task: makeTask({ status: "blocked", needs_attention_reason: "scope_budget_escalation" }), feedback, runs: [],
+    } });
+    await openTask(api, user);
+    expect(screen.getByText(/Split the remaining findings/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Split task" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const submit = dialog.getByRole("button", { name: "Split task" });
+    expect(dialog.getByText(/src\/receipt.ts:14/)).toBeVisible();
+    expect(submit).toBeDisabled();
+    await user.click(dialog.getByRole("checkbox", { name: /Restore keyboard access/ }));
+    expect(dialog.getByLabelText("Child titles")).toBeDisabled();
+    await user.click(submit);
+    expect(await screen.findByText("Created 1 child task")).toBeVisible();
+    expect(api.calls.find(c => c.method === "splitTask")?.args).toEqual([TASK_ID, {
+      expected_revision: 4, findings: [second],
+    }]);
+    expect(api.state.task.revision).toBe(5);
+    const children = await screen.findByRole("list", { name: "Child tasks" });
+    expect(within(children).getByText("Backlog")).toBeVisible();
+    expect(within(children).getByText("Restore keyboard access")).toBeVisible();
+    expect(api.state.projectTasks.filter(t => t.parent_id === TASK_ID)).toEqual([
+      expect.objectContaining({ title: "Restore keyboard access", status: "backlog" }),
+    ]);
+    expect(api.calls.some(c => ["unblockTask","queueTask"].includes(c.method))).toBe(false);
+  });
+
+  it("requires a fresh scope and an explicit grant when review recovery is exhausted", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi({ state: {
+      task: makeTask({ status: "blocked", needs_attention_reason: "agent_budget", attempts_used: 3 }),
+      feedback: makeFeedback({ task_status: "blocked", unblock_guidance: "revised_scope" }), runs: [],
+    } });
+    await openTask(api, user);
+    await user.click(screen.getByRole("button", { name: "Revise scope" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const submit = dialog.getByRole("button", { name: "Unblock task" });
+    await user.type(dialog.getByLabelText("Revised scope"), "Only restore keyboard access.");
+    const grant = dialog.getByLabelText("Grant extra attempts");
+    expect(grant).toHaveValue(0);
+    expect(submit).toBeDisabled();
+    await user.clear(grant);
+    await user.type(grant, "1");
+    await user.click(submit);
+    expect(await screen.findByText("Task unblocked")).toBeVisible();
+    expect(api.state.task.max_attempts).toBe(4);
+    expect(api.state.task.retry_guidance).toBe("Only restore keyboard access.");
+  });
+
+  it("keeps evidence submission human-only and never proposes findings superseded by approval", async () => {
+    const user = userEvent.setup();
+    const feedback = makeFeedback({ task_status: "blocked" });
+    feedback.decisions.items.unshift({ ...feedback.decisions.items[0]!, id: "approved", verdict: "approve" });
+    const api = createFakeHubApi({ state: {
+      session: makeSession({ principal: { ...makeSession().principal, kind: "pat", scopes: ["task:write","task:review"] } }),
+      task: makeTask({ status: "blocked", needs_attention_reason: "external_dependency" }), feedback, runs: [],
+    } });
+    await openTask(api, user);
+    expect(screen.queryByRole("button", { name: /Provide evidence|Unblock task/ })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Split task" }));
+    expect(within(await screen.findByRole("dialog")).queryByRole("checkbox")).toBeNull();
+  });
+
+  it.each(["Split task", "Revise scope"])("does not redirect %s to a refreshed revision", async button => {
+    const user = userEvent.setup();
+    const task = makeTask({ status: "blocked", needs_attention_reason: "scope_budget_escalation" });
+    const api = createFakeHubApi({ state: { task, feedback: makeFeedback({ task_status: "blocked" }), runs: [] } });
+    const queryClient = new QueryClient();
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await user.click(await screen.findByRole("button", { name: button }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const split = button === "Split task";
+    await user.type(dialog.getByLabelText(split ? "Child titles" : "Revised scope"), "Fix keyboard access.");
+    const submit = dialog.getByRole("button", { name: split ? "Split task" : "Unblock task" });
+    expect(submit).toBeEnabled();
+    await act(async () => { queryClient.setQueryData(queryKeys.task(TASK_ID), { ...task, revision: 5 }); });
+    expect(await dialog.findByRole("alert")).toBeVisible();
+    expect(submit).toBeDisabled();
+    await user.click(submit);
+    expect(api.calls.some(c => ["splitTask", "unblockTask"].includes(c.method))).toBe(false);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("keeps the audit reason private when granting attempts requires new instructions", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi({ state: {
+      task: makeTask({ status: "blocked", needs_attention_reason: "configuration_failure", max_attempts: 99 }),
+      feedback: makeFeedback({ task_status: "blocked", unblock_guidance: "extra_attempts" }), runs: [],
+    } });
+    await openTask(api, user);
+    await user.click(screen.getByRole("button", { name: "Unblock task" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const submit = dialog.getByRole("button", { name: "Unblock task" });
+    const grant = dialog.getByLabelText("Grant extra attempts");
+    await user.type(dialog.getByLabelText("Unblock reason"), "Operator approved.");
+    await user.clear(grant);
+    await user.type(grant, "1");
+    const scope = dialog.getByLabelText("Revised scope");
+    expect(scope).toHaveValue("");
+    expect(submit).toBeDisabled();
+    await user.type(scope, "Fix keyboard access.");
+    await user.clear(grant);
+    expect(dialog.getByLabelText("Unblock reason")).toHaveValue("Operator approved.");
+    await user.type(grant, "2");
+    expect(dialog.getByLabelText("Revised scope")).toHaveValue("Fix keyboard access.");
+    expect(submit).toBeDisabled();
+    await user.clear(grant);
+    await user.type(grant, "1");
+    await user.click(submit);
+    expect(await screen.findByText("Task unblocked")).toBeVisible();
+    expect(api.state.task.max_attempts).toBe(100);
+    expect(api.state.task.retry_guidance).toBe("Fix keyboard access.");
+    expect(api.calls.find(c => c.method === "unblockTask")?.args[1]).toMatchObject({
+      expected_revision: 4, grant_extra_attempts: 1, reason: "Guidance: Fix keyboard access.",
+    });
+  });
+
+  it("counts children already in the project and rejects duplicate titles and stale review findings", async () => {
+    const user = userEvent.setup();
+    const task = makeTask({ status: "blocked", needs_attention_reason: "scope_budget_escalation" });
+    const feedback = makeFeedback({ task_status: "blocked" });
+    const review = feedback.decisions.items[0]!;
+    review.findings.push({ ...review.findings[0]!, message: "Missing   PAGINATION check" });
+    review.findings.push({ ...review.findings[0]!, message: "Check keyboard navigation" });
+    const api = createFakeHubApi({ state: {
+      task, feedback, runs: [],
+      projectTasks: [task, ...Array.from({ length: 18 }, (_, i) =>
+        makeTask({ id: `existing-${i}`, parent_id: TASK_ID, title: `Existing ${i}` }))],
+    } });
+    const queryClient = new QueryClient();
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await screen.findByText("Existing 17");
+    await user.click(screen.getByRole("button", { name: "Split task" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const submit = dialog.getByRole("button", { name: "Split task" });
+    expect(dialog.getAllByRole("checkbox")).toHaveLength(2);
+    const titles = dialog.getByLabelText("Child titles");
+    await user.type(titles, "Fix labels\nFix   LABELS");
+    expect(submit).toBeDisabled();
+    expect(dialog.getByText("Give each child a different title.")).toBeVisible();
+    await user.clear(titles);
+    await user.type(titles, "One\nTwo");
+    expect(submit).toBeEnabled();
+    await user.type(titles, "\nThree");
+    expect(submit).toBeDisabled();
+    expect(dialog.getByText(/up to 2 titles/)).toBeVisible();
+    await user.clear(titles);
+    await user.click(dialog.getByRole("checkbox", { name: /keyboard/ }));
+    expect(submit).toBeEnabled();
+    await act(async () => { queryClient.setQueryData(queryKeys.taskFeedback(TASK_ID), {
+      ...feedback, decisions: { items: [{ ...review, id: "newer", verdict: "approve" }], has_more: false },
+    }); });
+    expect(await dialog.findByRole("alert")).toBeVisible();
+    expect(submit).toBeDisabled();
+    expect(api.calls.some(c => c.method === "splitTask")).toBe(false);
+  });
+
+  it("keeps the task readable and its permanent actions away from the retry controls", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi({ state: { runs: [] } });
+    const detail = await openTask(api, user);
+    expect(within(detail).queryByRole("button", { name: "Delete permanently" })).toBeNull();
+    const technical = within(detail).getByText("Technical details");
+    expect(within(detail).getByText("feat/receipt-pdf")).not.toBeVisible();
+    expect(within(detail).getByText(/Export a receipt as PDF/)).toBeVisible();
+    await user.click(technical);
+    expect(within(detail).getByText("feat/receipt-pdf")).toBeVisible();
+    expect(within(detail).getByText(TASK_ID)).toBeVisible();
+    expect(within(detail).getByText("Revision")).toBeVisible();
+    expect(detail).not.toHaveTextContent("{revision}");
+    const more = within(detail).getByRole("button", { name: "More task actions" });
+    await user.click(more);
+    expect(await screen.findByRole("menuitem", { name: "Delete permanently" })).toBeVisible();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(more).toHaveFocus());
+    expect(api.calls.some(c => /delet/i.test(c.method))).toBe(false);
+  });
+
   it("explains the blocked service on the board and requests proof without unblocking implementation", async () => {
     const user = userEvent.setup();
     const task = makeTask({ status: "blocked", needs_attention_reason: "goal_external_dependency" });
@@ -323,7 +547,7 @@ describe("Hub task detail, evidence and human review", () => {
     const extra = within(dialog).getByLabelText("Grant extra attempts");
     await user.clear(extra);
     await user.type(extra, "5");
-    await user.click(within(dialog).getByLabelText("Reset feedback signature streak"));
+    await user.click(within(dialog).getByLabelText("Reset the count of consecutive identical reviews"));
     await user.click(within(dialog).getByRole("button", { name: "Unblock task" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(await screen.findByText("Task unblocked")).toBeInTheDocument();
@@ -977,9 +1201,8 @@ describe("Hub task detail, evidence and human review", () => {
     expect(nextStep).toHaveTextContent("no duplicate merge was scheduled");
     expect(nextStep).toHaveTextContent("unblock the task");
     // The task overview also shows the block reason and next human step.
-    expect(document.querySelector("[data-task-attention-reason]")).toHaveTextContent(
-      "infrastructure_exhausted",
-    );
+    expect(document.querySelector("[data-task-attention-reason]")).toHaveTextContent("Worker retries exhausted");
+    expect(document.querySelector("[data-task-attention-reason]")).toHaveAttribute("data-reason-code", "infrastructure_exhausted");
     expect(document.querySelector("[data-task-attention-next-step]")).toHaveTextContent(
       "Check worker connectivity and infrastructure health, then unblock the task",
     );
@@ -1188,9 +1411,8 @@ describe("Hub task detail, evidence and human review", () => {
     expect(nextStep).toHaveTextContent("requeued automatically without consuming an attempt");
     expect(nextStep).not.toHaveTextContent("infrastructure budget was exhausted");
     // The task overview still surfaces the current block reason and human next step.
-    expect(document.querySelector("[data-task-attention-reason]")).toHaveTextContent(
-      "infrastructure_exhausted",
-    );
+    expect(document.querySelector("[data-task-attention-reason]")).toHaveTextContent("Worker retries exhausted");
+    expect(document.querySelector("[data-task-attention-reason]")).toHaveAttribute("data-reason-code", "infrastructure_exhausted");
   });
 
   it("shows no_action guidance instead of automatic takeover when no replacement was scheduled", async () => {
@@ -1406,9 +1628,8 @@ describe("Hub task detail, evidence and human review", () => {
       },
     });
     await openTask(api, user);
-    expect(document.querySelector("[data-task-attention-reason]")).toHaveTextContent(
-      "provider_auth_required",
-    );
+    expect(document.querySelector("[data-task-attention-reason]")).toHaveTextContent("Provider sign-in expired");
+    expect(document.querySelector("[data-task-attention-reason]")).toHaveAttribute("data-reason-code", "provider_auth_required");
     const taskNextStep = document.querySelector(
       "[data-task-attention-next-step]",
     ) as HTMLElement;

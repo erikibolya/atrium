@@ -20,6 +20,7 @@ export interface GenerationPanelProps {
   permissions: StudioPermissions;
   onRetryGeneration: (jobId: string) => Promise<DesignGenerationResponse>;
   onRequestGeneration: (variantCount: 2 | 3) => Promise<DesignGenerationResponse>;
+  configureDesigner?: (() => void) | null;
 }
 
 function progressPercent(state: DesignGenerationJobState): number {
@@ -56,6 +57,7 @@ export function GenerationPanel({
   permissions,
   onRetryGeneration,
   onRequestGeneration,
+  configureDesigner,
 }: GenerationPanelProps) {
   const i18n = useStudioI18n();
   const { t } = i18n;
@@ -84,6 +86,9 @@ export function GenerationPanel({
   const failureClass = latestJob?.failure_class ?? study.generation_failure_class;
   const failureCode = latestJob?.failure_code ?? study.generation_failure_code;
   const failureMessage = latestJob?.failure_message ?? study.generation_failure_message;
+  const needsDesignerModel = failureCode === "designer_model_required" ||
+    (failureCode === "opencode_config_invalid" &&
+      failureMessage?.includes("Managed sign-in requires an explicit provider/model"));
   const failed = state === "failed";
   const retryable = failed && latestJob?.state === "failed" && latestJob.retryable;
   const snapshot = latestJob?.metadata?.availability;
@@ -305,30 +310,43 @@ export function GenerationPanel({
           >
             <span className="inline-flex items-center gap-1 font-semibold">
               <AlertTriangle className="size-3" aria-hidden="true" />
-              {t("studio.generation.failure")}
+              {needsDesignerModel ? t("studio.generation.modelRequired") : t("studio.generation.failure")}
             </span>
-            <span>
-              {t("studio.generation.failureClass")}:{" "}
-              <span className="font-mono" data-generation-failure-class={failureClass ?? "unknown"}>
-                {failureClass ?? "—"}
-              </span>
-            </span>
-            {failureCode ? (
-              <span>
-                {t("studio.generation.failureCode")}:{" "}
-                <span className="font-mono">{failureCode}</span>
-              </span>
-            ) : null}
-            {failureMessage ? (
-              <span className="whitespace-pre-wrap break-words text-secondary">
-                {failureMessage}
-              </span>
-            ) : null}
-            <span className="text-secondary">
-              {failureClass === "infrastructure"
-                ? t("studio.generation.failureInfra")
+            {failureMessage && !needsDesignerModel && (
+              <span className="whitespace-pre-wrap break-words text-secondary">{failureMessage}</span>
+            )}
+            <p className="text-secondary">
+              {needsDesignerModel ? t(configureDesigner === null ? "studio.generation.askManager"
+                : configureDesigner ? "studio.generation.editModel" : "studio.generation.setModel")
+                : failureClass === "configuration" ? t("studio.generation.failureConfig")
+                : failureClass === "infrastructure" ? t("studio.generation.failureInfra")
                 : t("studio.generation.failureTask")}
-            </span>
+            </p>
+            {needsDesignerModel && configureDesigner && (
+              <Button variant="secondary" size="sm" className="justify-self-start" onClick={configureDesigner}>
+                {t("studio.generation.configureDesigner")}
+              </Button>
+            )}
+            <details className="break-words text-secondary">
+              <summary className="cursor-pointer font-medium">{t("studio.generation.details")}</summary>
+              <div className="mt-1 grid gap-1">
+                <span>
+                  {t("studio.generation.failureClass")}:{" "}
+                  <span className="font-mono" data-generation-failure-class={failureClass ?? "unknown"}>
+                    {failureClass ?? "—"}
+                  </span>
+                </span>
+                {failureCode && (
+                  <span>
+                    {t("studio.generation.failureCode")}:{" "}
+                    <span className="font-mono">{failureCode}</span>
+                  </span>
+                )}
+                {failureMessage && needsDesignerModel && (
+                  <span className="whitespace-pre-wrap">{failureMessage}</span>
+                )}
+              </div>
+            </details>
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
               {retryable ? (
                 permissions.canWriteDesign ? (
@@ -350,7 +368,7 @@ export function GenerationPanel({
                     {writeDeniedMessage(i18n, permissions.writeDeniedReason)}
                   </span>
                 )
-              ) : (
+              ) : !needsDesignerModel && (
                 <span className="text-secondary" data-generation-retry-unavailable="true">
                   {t("studio.generation.retryNotAvailable")}
                 </span>

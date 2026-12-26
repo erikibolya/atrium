@@ -210,7 +210,7 @@ describe("P5-05 Capture window setup, status and provider states", () => {
     expect(screen.getByTestId("capture-status-connection")).toHaveTextContent("Offline");
     expect(screen.getByTestId("capture-status-auth")).toHaveTextContent("Sign in required");
     expect(screen.getByTestId("capture-drafts-panel")).toHaveClass("border-subtle");
-    expect(screen.getByTestId("capture-inspector")).toHaveClass("border-subtle");
+    expect(screen.queryByTestId("capture-inspector")).toBeNull();
     expect(provider.calls.capabilities).toBe(1);
     expect(provider.calls.listSources).toBe(0);
 
@@ -831,7 +831,7 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
       expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Uploaded"),
     );
     expect(api.calls.upload).toHaveLength(2);
-    expect(screen.getByTestId("capture-status-queue")).toHaveTextContent("0 queued · 0 failed");
+    expect(screen.getByTestId("capture-header-queue")).toHaveTextContent("0 queued · 0 failed");
     await user.click(screen.getByTestId("capture-create-task"));
     expect(await screen.findByTestId("capture-action-result")).toHaveTextContent(TASK_ID);
     expect(api.calls.createTask).toHaveLength(1);
@@ -1054,9 +1054,9 @@ describe("P9 Capture → design study auto-generation and deep link", () => {
       onOpenDesignStudy,
     });
 
-    const action = await screen.findByTestId("capture-create-study");
-    expect(action).toBeDisabled();
-    await user.click(action);
+    expect(await screen.findByText("Loading local drafts…")).toBeVisible();
+    expect(screen.queryByTestId("capture-inspector")).toBeNull();
+    expect(screen.queryByTestId("capture-create-study")).toBeNull();
     expect(createDesignStudy).not.toHaveBeenCalled();
     await act(async () => { restore(); await loading; });
     expect(await screen.findByLabelText("Summary")).toHaveValue("Fix the overlapping checkout button");

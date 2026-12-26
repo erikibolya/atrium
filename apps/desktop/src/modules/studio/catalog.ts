@@ -7,6 +7,7 @@ import type { StudioLocale } from "./types";
  */
 const en = {
   "studio.title": "Atrium Design",
+  "studio.subtitle": "Compare proposals and choose a design",
   "studio.loading": "Loading Atrium Design…",
   "studio.studyLoading": "Loading study…",
   "studio.connection": "Connection",
@@ -55,6 +56,8 @@ const en = {
   "studio.studies.loading": "Loading design studies…",
   "studio.studies.error": "Could not load design studies.",
   "studio.studies.empty": "No design studies yet.",
+  "studio.studies.emptyHint": "Choose New study and describe what you want to change. You can compare the proposals before approving one.",
+  "studio.studies.filterHint": "Try a different search or select All statuses.",
   "studio.studies.emptyFiltered": "No matching design studies.",
   "studio.studies.loadMore": "Load more",
   "studio.studies.loadingMore": "Loading more…",
@@ -348,6 +351,13 @@ const en = {
   "studio.generation.isolatedCommit": "Isolated commit",
   "studio.generation.jobId": "Generation job {id}",
   "studio.generation.failure": "Generation failure",
+  "studio.generation.modelRequired": "Choose a model for the Designer role",
+  "studio.generation.configureDesigner": "Configure Designer",
+  "studio.generation.editModel": "Edit the Designer role, save its model, then choose Generate again. Your brief is saved.",
+  "studio.generation.askManager": "Ask a project manager to set the Designer model. Your brief is saved.",
+  "studio.generation.setModel": "In Hub, go to Project settings → Roles & Agents. Set a provider/model for the Designer role, then return to this study and choose Generate again. Your brief is saved.",
+  "studio.generation.failureConfig": "Check the project or worker settings. This did not use a task attempt.",
+  "studio.generation.details": "Technical details",
   "studio.generation.failureClass": "Classification",
   "studio.generation.failureCode": "Code",
   "studio.generation.failureInfra":
@@ -508,6 +518,7 @@ export type StudioMessageKey = keyof typeof en;
 
 const cs: Record<StudioMessageKey, string> = {
   "studio.title": "Atrium Design",
+  "studio.subtitle": "Porovnejte návrhy a vyberte si vzhled",
   "studio.loading": "Načítání Atrium Design…",
   "studio.studyLoading": "Načítání studie…",
   "studio.connection": "Připojení",
@@ -556,6 +567,8 @@ const cs: Record<StudioMessageKey, string> = {
   "studio.studies.loading": "Načítání designových studií…",
   "studio.studies.error": "Designové studie se nepodařilo načíst.",
   "studio.studies.empty": "Zatím žádné designové studie.",
+  "studio.studies.emptyHint": "Zvolte Nová studie a popište, co chcete změnit. Návrhy si můžete před schválením porovnat.",
+  "studio.studies.filterHint": "Zkuste jiný výraz nebo zobrazte všechny stavy.",
   "studio.studies.emptyFiltered": "Žádné odpovídající designové studie.",
   "studio.studies.loadMore": "Načíst další",
   "studio.studies.loadingMore": "Načítání dalších…",
@@ -850,6 +863,13 @@ const cs: Record<StudioMessageKey, string> = {
   "studio.generation.isolatedCommit": "Izolovaný commit",
   "studio.generation.jobId": "Úloha generování {id}",
   "studio.generation.failure": "Selhání generování",
+  "studio.generation.modelRequired": "Pro roli Designér chybí model",
+  "studio.generation.configureDesigner": "Nastavit roli Designér",
+  "studio.generation.editModel": "Upravte roli Designér, uložte model a zvolte Vygenerovat znovu. Zadání zůstalo uložené.",
+  "studio.generation.askManager": "Požádejte správce projektu, aby nastavil model pro roli Designér. Zadání zůstalo uložené.",
+  "studio.generation.setModel": "V Hubu otevřete Nastavení projektu → Role a agenti. U role Designér nastavte poskytovatele a model ve tvaru poskytovatel/model. Pak se vraťte ke studii a zvolte Vygenerovat znovu. Zadání zůstalo uložené.",
+  "studio.generation.failureConfig": "Zkontrolujte nastavení projektu nebo workeru. Žádný pokus úkolu se nespotřeboval.",
+  "studio.generation.details": "Technické podrobnosti",
   "studio.generation.failureClass": "Klasifikace",
   "studio.generation.failureCode": "Kód",
   "studio.generation.failureInfra":

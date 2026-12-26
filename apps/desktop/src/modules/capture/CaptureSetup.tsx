@@ -334,8 +334,8 @@ export function CaptureSetup({
     >
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
         <div>
-          <h1 className="text-base font-semibold text-primary">{t("capture.setup.title")}</h1>
-          <p className="mt-0.5 text-xs text-secondary">{t("capture.setup.subtitle")}</p>
+          <h2 className="text-base font-semibold text-primary">{t("capture.setup.title")}</h2>
+          <p className="mt-1 text-sm text-secondary">{t("capture.setup.subtitle")}</p>
         </div>
 
         <div className="rounded-md border border-subtle bg-panel p-3 shadow-[var(--atrium-shadow-panel)]">
@@ -343,7 +343,7 @@ export function CaptureSetup({
             <span id="capture-mode-label" className="text-xs font-semibold uppercase tracking-wide text-muted">
               {t("capture.mode.label")}
             </span>
-            <div role="group" aria-labelledby="capture-mode-label" className="inline-flex rounded-sm border border-subtle bg-toolbar p-0.5">
+            <div role="group" aria-labelledby="capture-mode-label" className="inline-flex flex-wrap rounded-sm border border-subtle bg-toolbar p-0.5">
               {(["screen", "window", "region"] as const).map((item) => {
                 const active = mode === item;
                 return (
@@ -601,9 +601,9 @@ export function CaptureSetup({
         >
           <div className="flex flex-wrap items-center gap-2">
             <ImagePlus className="size-4 text-brand" aria-hidden="true" />
-            <h2 className="text-xs font-semibold text-primary">{t("capture.import.title")}</h2>
+            <h2 className="text-sm font-semibold text-primary">{t("capture.import.title")}</h2>
           </div>
-          <p className="mt-1 text-xs text-secondary">{t("capture.import.hint")}</p>
+          <p className="mt-1 text-sm text-secondary">{t("capture.import.hint")}</p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <input
               ref={importInputRef}
@@ -649,7 +649,7 @@ export function CaptureSetup({
         <div className="rounded-md border border-subtle bg-panel p-3 shadow-[var(--atrium-shadow-panel)]">
           <div className="flex flex-wrap items-center gap-2">
             <Video className="size-4 text-brand" aria-hidden="true" />
-            <h2 className="text-xs font-semibold text-primary">{t("capture.video.title")}</h2>
+            <h2 className="text-sm font-semibold text-primary">{t("capture.video.title")}</h2>
             {!capabilities ? null : capabilities.video.available ? (
               <Badge variant="outline">
                 {t("capture.video.caps", {

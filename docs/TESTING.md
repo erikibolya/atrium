@@ -5,6 +5,17 @@ feature without an automated test; no bug fix without a regression test that fai
 
 ## Test layers
 
+### Workspace and recovery regressions
+
+| Path | Observable result and stored evidence |
+|---|---|
+| Hub, Design, Brief and Capture | `apps/desktop/tests/e2e/workspaces.spec.ts` uses the real shell with synthetic project data. Check geometry at 1920, 1440, 960 and 680 px, Czech at 125%, light and high contrast, one project switcher, roster focus and model details, controls above lists, and the empty state. Edit a draft, switch modules and reopen its saved pin, text and destination. `p6_03_hub_board` covers filters, expansion, children and return navigation. |
+| Designer setup and regeneration | `p2_02_worker_runtime` checks registration. `p9_09_design_generation::managed_designer_*` uses PostgreSQL and HTTP for early and late admission, compatible peers, attempts, budget rows, scoped role PATCH and a new command with the original brief. `p6_04_studio_generation` and `workspaces.spec.ts` cover legacy and new diagnostics, manager configuration, member restrictions, retry and reopen. `tests/studio-live` separately exercises the worker and saved previews. |
+| Review and split | `p3_02_gate_db`, `p3_02_http` and `p3_02_feedback_db` check guidance, human authorization, revision conflicts, replay, child rows and parent history. `p6_03_hub_task` and `workspaces.spec.ts` select findings, supply evidence, reopen results and navigate between parent and child. `p6_03_hub_core_ui` and `p9_permanent_delete` verify the task menu and confirmation safeguards. |
+| Budget, escalation and previews | `at_s02_ai_budget::keyed_first_*` checks exact run and phase, expiry, cancellation, concurrent replay and totals. `atrium-core/tests/escalation.rs` and `at_s05_escalation_db` distinguish runner summaries from a qualifying error. `at_s06_brief_images` checks independent PNG bytes after original loss, concurrent repair and invalid input. `brief-map.spec.ts` verifies the separate WebP journey fallback and persisted links; `at_s07_design_brief_link` covers the active variant and explicit node. |
+
+### Integration coverage
+
 - Review retries: `at_s02_worker_server_e2e.rs` (`self_repair_*`) drives the
   selected loop through worker HTTP, PostgreSQL and Git. It checks structured
   reviewer findings beyond 2 KiB in the next builder prompt, independent review

@@ -5,7 +5,6 @@ import {
   Activity,
   ChevronDown,
   ChevronRight,
-  Cpu,
   Plus,
   RefreshCw,
   UserPlus,
@@ -13,7 +12,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { Badge, Button, cn } from "@atrium/ui";
+import { Badge, Button, Dialog, DialogContent, DialogTitle, cn } from "@atrium/ui";
 import { isUnavailableError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
 import {
@@ -49,6 +48,7 @@ export interface ProjectRosterPanelProps {
   /** Narrow-width drawer state. */
   drawerOpen?: boolean;
   onCloseDrawer?: () => void;
+  drawerTrigger?: React.RefObject<HTMLButtonElement | null>;
 }
 
 interface RosterData {
@@ -128,6 +128,7 @@ export function ProjectRosterPanel({
   refreshKey = 0,
   drawerOpen = false,
   onCloseDrawer,
+  drawerTrigger,
 }: ProjectRosterPanelProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
@@ -182,6 +183,14 @@ export function ProjectRosterPanel({
   React.useEffect(() => {
     setCollapsed(new Set());
   }, [project.id]);
+
+  React.useEffect(() => {
+    if (!drawerOpen || !window.matchMedia) return;
+    const wide = window.matchMedia("(min-width: 64rem)");
+    const dock = () => { if (wide.matches) onCloseDrawer?.(); };
+    wide.addEventListener("change", dock);
+    return () => wide.removeEventListener("change", dock);
+  }, [drawerOpen, onCloseDrawer]);
 
   const archived = project.status === "archived";
   const canOpenAdminLinks = !archived && permissions.canManageSettings;
@@ -239,7 +248,7 @@ export function ProjectRosterPanel({
   const roleLabelFor = React.useCallback(
     (roleKey: string) => {
       if (roleKey === "__unassigned__") return t("hub.roster.unknownRole");
-      return rolesByKey.get(roleKey)?.name ?? roleKey;
+      return localizedRoleName(t, roleKey, rolesByKey.get(roleKey)?.name);
     },
     [rolesByKey, t],
   );
@@ -363,10 +372,9 @@ export function ProjectRosterPanel({
         data.roles.find(r => r.key === roleKey && !r.team_id) ??
         data.roles.find(r => r.key === roleKey && r.team_id === data.teams.find(team => team.is_default)?.id)
         : undefined);
-    const roleLabel = role?.name ?? roleLabelFor(roleKey ?? "__unassigned__");
+    const roleLabel = role ? localizedRoleName(t, roleKey, role.name) : roleLabelFor(roleKey ?? "__unassigned__");
     const { effective: effectiveModel, variant, source, hasEffective } = agentModel(t, agent, role);
     const activeModel = agent.active_model?.trim();
-    const ModelIcon = state.run ? Activity : Cpu;
     const runSnapshots = roleKey
       ? (runSnapshotsByRole.get(roleKey) ?? []).filter((snapshot) =>
           snapshotAppliesToAgent(snapshot, roleKey, agent.team_id, agent.id),
@@ -384,45 +392,35 @@ export function ProjectRosterPanel({
         data-agent-state={state.key}
         data-agent-busy={state.key === "busy" ? "true" : "false"}
         data-agent-model-unavailable={pausedForAgent ? "true" : "false"}
-        className="flex items-center gap-2 px-1 py-2 text-xs"
+        className="py-1 text-xs"
       >
-        <span aria-hidden="true" className="grid size-7 shrink-0 place-items-center rounded-full bg-brand/10 font-semibold uppercase text-brand">
-          {Array.from(agent.name.trim())[0]}
-        </span>
-        <div className="min-w-0 flex-1 space-y-0.5 text-secondary">
-          <div className="flex flex-wrap items-baseline gap-x-1.5">
-            <span className="text-sm font-semibold text-primary [overflow-wrap:anywhere]">
-              {agent.name}
+        <details
+          className="group text-secondary"
+          open={Boolean(state.run || activeModel || runSnapshots.length || pausedForAgent)}
+        >
+          <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md px-1 py-1.5 hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring">
+            <span aria-hidden="true" className="grid size-7 shrink-0 place-items-center rounded-full bg-brand/10 font-semibold uppercase text-brand">
+              {Array.from(agent.name.trim())[0]}
             </span>
-            <span className="[overflow-wrap:anywhere]" data-agent-role={roleKey ?? ""}>
-              {roleLabel}
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-semibold text-primary [overflow-wrap:anywhere]">{agent.name}</span>
+              <span className="block [overflow-wrap:anywhere]" data-agent-role={roleKey ?? ""}>{roleLabel}</span>
             </span>
+            <span data-agent-state-badge={state.key} className={cn(
+              "flex min-w-0 max-w-[42%] items-center gap-1 [overflow-wrap:anywhere]",
+              state.run ? "text-success" : "text-muted",
+            )}>
+              {state.run ? <Activity className="size-3.5 shrink-0" aria-hidden="true" /> : null}
+              {state.label}
+            </span>
+            <ChevronRight className="size-3.5 shrink-0 text-muted group-open:rotate-90" aria-hidden="true" />
+          </summary>
+          <div className="grid gap-1 pb-1 pl-10 pr-1 [overflow-wrap:anywhere]">
             {roleKey === "orchestrator" ? (
               <span data-roster-orchestrator-singleton="true">{t("hub.roster.systemManaged")}</span>
             ) : null}
-          </div>
-          <span className={cn("flex items-center gap-1", state.run && "text-success")}>
-            <ModelIcon className="size-3.5 shrink-0" aria-hidden="true" />
-            <span data-agent-state-badge={state.key}>{state.label}</span>
-            {showActiveModel || (!activeModel && !hasEffective) ? <>
-              <span aria-hidden="true">·</span>
-              {activeModel && <span>{t("models.currentRun")}:</span>}
-              <span className="min-w-0 [overflow-wrap:anywhere]">{activeModel || effectiveModel}</span>
-            </> : null}
-          </span>
-          {state.run ? (
-            <span
-              className="block text-success"
-              data-agent-current-run={state.run.id}
-              data-agent-current-task={state.run.task_id}
-              title={state.run.task_id}
-            >
-              {t("hub.roster.currentRun", {
-                status: t(`status.${state.run.status}`),
-              })}
-            </span>
-          ) : null}
-          <div className="flex min-w-0 flex-wrap items-center gap-1 text-[11px] text-secondary">
+            {showActiveModel && <span>{t("models.currentRun")}: <span>{activeModel}</span></span>}
+            {!activeModel && !hasEffective && <span>{effectiveModel}</span>}
             {hasEffective && (
               <span className="min-w-0 [overflow-wrap:anywhere]"
                 data-agent-effective-model={effectiveModel}
@@ -435,28 +433,29 @@ export function ProjectRosterPanel({
             )}
             {(hasEffective || (!activeModel && effectiveModel !== t("hub.roster.modelUnset"))) &&
               <ModelSourceBadge source={source} data-agent-source-badge={source} />}
-            {pausedForAgent && (
-              <Badge variant="warning" data-agent-model-paused="true">
-                {t("models.unavailable.activeForAgent")}
-              </Badge>
-            )}
+            <RoleRunSnapshots snapshots={runSnapshots} scope="agent" />
           </div>
-          <RoleRunSnapshots snapshots={runSnapshots} scope="agent" />
-        </div>
+        </details>
+        {state.run && (
+          <span
+            className="block pb-1 pl-10 text-success"
+            data-agent-current-run={state.run.id}
+            data-agent-current-task={state.run.task_id}
+            title={state.run.task_id}
+          >
+            {t("hub.roster.currentRun", { status: t(`status.${state.run.status}`) })}
+          </span>
+        )}
+        {pausedForAgent && (
+          <Badge className="ml-10" variant="warning" data-agent-model-paused="true">
+            {t("models.unavailable.activeForAgent")}
+          </Badge>
+        )}
       </li>
     );
   };
 
-  return (
-    <>
-      {drawerOpen ? (
-        <button
-          type="button"
-          aria-label={t("hub.roster.close")}
-          onClick={onCloseDrawer}
-          className="fixed inset-0 z-[var(--atrium-z-modal)] bg-scrim lg:hidden"
-        />
-      ) : null}
+  const panel = (
       <aside
         aria-label={t("hub.roster.aria")}
         data-hub-roster="true"
@@ -465,25 +464,30 @@ export function ProjectRosterPanel({
         className={cn(
           "min-h-0 min-w-0 flex-col border-r border-subtle bg-panel text-primary",
           drawerOpen
-            ? "fixed inset-y-0 left-0 z-[var(--atrium-z-modal)] flex w-72 max-w-[85vw] shadow-[var(--atrium-shadow-modal)] lg:hidden"
+            ? "flex h-full w-full"
             : "hidden w-64 shrink-0 lg:flex",
         )}
       >
-        <div data-slot="panel-header" className="shrink-0 space-y-1.5 border-b border-subtle bg-panel-raised p-2">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <Users className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
-            <span
-              data-roster-project-name="true"
-              className="min-w-0 flex-1 truncate text-xs font-semibold text-primary"
-            >
-              {project.name}
-            </span>
-            <Badge
-              variant={archived ? "warning" : "success"}
-              data-roster-project-status={archived ? "archived" : "live"}
-            >
-              {archived ? t("hub.projects.archived") : t("hub.roster.live")}
-            </Badge>
+        <div data-slot="panel-header" className="shrink-0 border-b border-subtle">
+          <div className="flex min-h-12 min-w-0 items-center gap-1.5 border-b border-subtle bg-toolbar px-3">
+            <Users className="size-4 shrink-0 text-brand" aria-hidden="true" />
+            <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-primary" title={project.name}>
+              {t("hub.roster.title")}
+            </h2>
+            <span data-roster-project-name="true" className="sr-only">{project.name}</span>
+            {archived ? (
+              <Badge variant="warning" data-roster-project-status="archived">{t("hub.projects.archived")}</Badge>
+            ) : data.activeRuns.length > 0 ? (
+              <Badge variant="info" data-roster-active-runs={data.activeRuns.length}>
+                {t(data.activeRuns.length === 1 ? "hub.roster.oneActiveRun" : "hub.roster.activeRuns",
+                  { count: i18n.formatNumber(data.activeRuns.length) })}
+              </Badge>
+            ) : null}
+            <Button size="xs" variant="ghost" className="size-7 px-0" aria-label={t("hub.roster.refresh")}
+              disabled={roster.isFetching || availability.isFetching}
+              onClick={() => { void roster.refetch(); void availability.refetch(); }}>
+              <RefreshCw className="size-3.5" aria-hidden="true" />
+            </Button>
             {drawerOpen ? (
               <Button
                 variant="ghost"
@@ -496,25 +500,8 @@ export function ProjectRosterPanel({
               </Button>
             ) : null}
           </div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-medium uppercase tracking-wide text-muted">
-              {t("hub.roster.title")}
-            </span>
-            <Button size="xs" variant="ghost" className="size-6 px-0" aria-label={t("hub.roster.refresh")}
-              disabled={roster.isFetching || availability.isFetching}
-              onClick={() => { void roster.refetch(); void availability.refetch(); }}>
-              <RefreshCw className="size-3" aria-hidden="true" />
-            </Button>
-            {data.activeRuns.length > 0 ? (
-              <Badge variant="info" data-roster-active-runs={data.activeRuns.length}>
-                {t("hub.roster.activeRuns", {
-                  count: i18n.formatNumber(data.activeRuns.length),
-                })}
-              </Badge>
-            ) : null}
-          </div>
           {canOpenAdminLinks ? (
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex min-h-11 flex-wrap items-center justify-between gap-0.5 px-1 py-1.5">
               <Button
                 variant="ghost"
                 size="xs"
@@ -538,16 +525,6 @@ export function ProjectRosterPanel({
               <Button
                 variant="ghost"
                 size="xs"
-                data-roster-action="hire"
-                onClick={() => onOpenSettings("roles-agents")}
-                className="motion-reduce:transition-none"
-              >
-                <UserPlus className="size-3" aria-hidden="true" />
-                {t("hub.roster.hire")}
-              </Button>
-              <Button
-                variant="ghost"
-                size="xs"
                 data-roster-action="boost"
                 onClick={() => onOpenSettings("budgets")}
                 className="motion-reduce:transition-none"
@@ -557,7 +534,7 @@ export function ProjectRosterPanel({
               </Button>
             </div>
           ) : archived ? (
-            <p data-roster-readonly-note="true" className="text-xs text-warning">
+            <p data-roster-readonly-note="true" className="px-3 py-2 text-xs text-warning">
               {t("hub.roster.readOnly")}
             </p>
           ) : null}
@@ -603,6 +580,14 @@ export function ProjectRosterPanel({
               {grouped.map((group) => {
                 const isCollapsed = collapsed.has(group.id);
                 const panelId = `hub-roster-team-${group.id}`;
+                const counts = group.team?.counts;
+                const summary = counts ? t("teams.counts", {
+                  agents: i18n.formatNumber(counts.agents),
+                  active: i18n.formatNumber(counts.active_agents),
+                  tasks: i18n.formatNumber(counts.tasks),
+                  roles: i18n.formatNumber(counts.roles),
+                  boosts: i18n.formatNumber(counts.boosts),
+                }) : undefined;
                 return (
                   <li
                     key={group.id}
@@ -612,10 +597,12 @@ export function ProjectRosterPanel({
                     <button
                       type="button"
                       aria-label={group.name}
+                      title={summary ? `${group.name} · ${summary}` : group.name}
+                      aria-describedby={summary ? `${panelId}-counts` : undefined}
                       aria-expanded={!isCollapsed}
-                      aria-controls={panelId}
+                      aria-controls={isCollapsed ? undefined : panelId}
                       onClick={() => toggleCollapsed(group.id)}
-                      className="flex w-full items-center gap-1.5 rounded-t-md px-2 py-1.5 text-left text-xs text-primary transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring motion-reduce:transition-none"
+                      className="flex w-full items-center gap-1.5 rounded-md px-1 py-2 text-left text-sm text-primary transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring motion-reduce:transition-none"
                     >
                       {isCollapsed ? (
                         <ChevronRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
@@ -630,17 +617,7 @@ export function ProjectRosterPanel({
                         {group.agents.length}
                       </span>
                     </button>
-                    {group.team ? (
-                      <p className="px-2 pb-1.5 text-xs leading-snug text-muted">
-                        {t("teams.counts", {
-                          agents: i18n.formatNumber(group.team.counts?.agents ?? 0),
-                          active: i18n.formatNumber(group.team.counts?.active_agents ?? 0),
-                          tasks: i18n.formatNumber(group.team.counts?.tasks ?? 0),
-                          roles: i18n.formatNumber(group.team.counts?.roles ?? 0),
-                          boosts: i18n.formatNumber(group.team.counts?.boosts ?? 0),
-                        })}
-                      </p>
-                    ) : null}
+                    {summary && <span className="sr-only" id={`${panelId}-counts`}>{summary}</span>}
                     {!isCollapsed ? (
                       <div id={panelId}>
                         {group.agents.length === 0 ? (
@@ -663,6 +640,22 @@ export function ProjectRosterPanel({
           )}
         </div>
       </aside>
-    </>
+  );
+  if (!drawerOpen) return panel;
+  return (
+    <Dialog open onOpenChange={open => { if (!open) onCloseDrawer?.(); }}>
+      <DialogContent
+        showCloseButton={false}
+        aria-describedby={undefined}
+        className="left-0 top-0 flex h-dvh w-72 max-w-[85vw] translate-x-0 translate-y-0 gap-0 rounded-none border-0 p-0"
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          drawerTrigger?.current?.focus();
+        }}
+      >
+        <DialogTitle className="sr-only">{t("hub.roster.title")}</DialogTitle>
+        {panel}
+      </DialogContent>
+    </Dialog>
   );
 }

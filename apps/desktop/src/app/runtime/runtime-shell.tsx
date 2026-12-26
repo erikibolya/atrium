@@ -648,7 +648,7 @@ export function RuntimeShell({
   }, [activeModule, onDirtyChange, setDraftDirty]);
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
-  const [projectSettingsOpen, setProjectSettingsOpen] = React.useState(false);
+  const [projectSettings, setProjectSettings] = React.useState<"general" | "designer" | null>(null);
   const [createProjectOpen, setCreateProjectOpen] = React.useState(false);
   const [notificationsOpen, setNotificationsOpen] = React.useState(false);
   React.useEffect(() => setConnectedWorker(undefined), [notificationsOpen, signInOwner]);
@@ -682,7 +682,7 @@ export function RuntimeShell({
   // Keep one valid project selected across shell top dropdown, Hub left list, Hub select,
   // Capture and Brief.
   React.useEffect(() => {
-    setProjectSettingsOpen(false);
+    setProjectSettings(null);
   }, [selectedProjectId]);
 
   React.useEffect(() => {
@@ -1291,7 +1291,9 @@ export function RuntimeShell({
     projectLoadError: projectsQuery.isError ? "projects_load_failed" : null,
   };
   const studioRuntime = {
-    onSelectProject: handleShellSelectProject,
+    projectSelectionInShell: true,
+    configureDesigner: shellPermissions.canManageSettings && selectedProject?.status === "active"
+      ? () => setProjectSettings("designer") : null,
     onDraftDirtyChange: onDirtyChange,
     session: studioSession,
     projects: studioProjects,
@@ -1339,7 +1341,7 @@ export function RuntimeShell({
                   canManageProject={shellPermissions.canManageProject}
                   canCreateProject={shellPermissions.canCreateProject}
                   onSelectProject={handleShellSelectProject}
-                  onOpenProjectSettings={() => setProjectSettingsOpen(true)}
+                  onOpenProjectSettings={() => setProjectSettings("general")}
                   onCreateProject={() => setCreateProjectOpen(true)}
                 />
               </>
@@ -1578,6 +1580,7 @@ export function RuntimeShell({
         {activeModule === "capture" ? (
           <ModuleErrorBoundary key="capture" title="Atrium Capture" {...errorBoundaryLabels}>
             <CaptureModule
+              shellStatus
               key={captureGeneration}
               accountId={recoveryOwner}
               discardRecoveryRef={discardRecoveryRef}
@@ -1806,16 +1809,18 @@ export function RuntimeShell({
         onCreated={handleProjectCreated}
       />
 
-      {selectedProject && projectSettingsOpen ? (
+      {selectedProject && projectSettings ? (
         <HubI18nProvider locale={locale === "cs" ? "cs" : "en"}>
           <ProjectSettingsDialog
             api={hubApi}
             project={selectedProject}
-            open={projectSettingsOpen}
-            onOpenChange={setProjectSettingsOpen}
+            open
+            initialTab={projectSettings === "designer" ? "roles-agents" : "general"}
+            initialRoleKey={projectSettings === "designer" ? "designer" : undefined}
+            onOpenChange={(open) => { if (!open) setProjectSettings(null); }}
             permissions={shellPermissions}
             onDeleted={() => {
-              setProjectSettingsOpen(false);
+              setProjectSettings(null);
               setHubTaskId(null);
             }}
           />

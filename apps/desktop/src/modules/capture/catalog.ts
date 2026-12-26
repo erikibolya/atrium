@@ -7,7 +7,7 @@ import type { CaptureLocale } from "./types";
 
 const en = {
   "capture.title": "Atrium Capture",
-  "capture.subtitle": "Capture a screen, annotate it and submit visual intake.",
+  "capture.subtitle": "Mark up a screenshot to create a task or a design study",
   "capture.connection.aria": "Capture connection status",
   "capture.status.online": "Online",
   "capture.status.offline": "Offline",
@@ -21,6 +21,7 @@ const en = {
   "capture.status.profile": "Profile: {profile}",
   "capture.status.noProfile": "No server profile",
   "capture.status.queue": "{queued} queued · {failed} failed",
+  "capture.status.draft": "1 draft",
   "capture.status.drafts": "{count} drafts",
   "capture.status.hotkey": "Hotkey: {hotkey}",
   "capture.status.hotkeyNone": "No hotkey",
@@ -45,7 +46,7 @@ const en = {
   "capture.sources.thumbnailUnavailable": "Preview unavailable",
   "capture.sources.unavailable": "Screen capture is unavailable on this build.",
   "capture.sources.unavailableBody":
-    "No native capture backend is connected. Local drafts and offline export still work.",
+    "Paste a screenshot with Ctrl+V or choose an image file below. Your drafts are still available.",
   "capture.capture.button": "Capture {mode}",
   "capture.capture.screen": "Capture screen",
   "capture.capture.window": "Capture window",
@@ -318,7 +319,7 @@ export type CaptureMessageParams = Record<string, string | number>;
 /** Czech catalog is a complete record; missing or extra keys fail typecheck. */
 const cs: Record<CaptureMessageKey, string> = {
   "capture.title": "Atrium Capture",
-  "capture.subtitle": "Zachyťte obrazovku, okomentujte ji a odešlete vizuální podnět.",
+  "capture.subtitle": "Vyznačte změny na snímku a vytvořte úkol nebo studii",
   "capture.connection.aria": "Stav připojení Capture",
   "capture.status.online": "Online",
   "capture.status.offline": "Offline",
@@ -332,7 +333,8 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.status.profile": "Profil: {profile}",
   "capture.status.noProfile": "Žádný profil serveru",
   "capture.status.queue": "{queued} ve frontě · {failed} selhalo",
-  "capture.status.drafts": "{count} konceptů",
+  "capture.status.draft": "1 koncept",
+  "capture.status.drafts": "Koncepty: {count}",
   "capture.status.hotkey": "Zkratka: {hotkey}",
   "capture.status.hotkeyNone": "Bez zkratky",
   "capture.status.offlineBanner":
@@ -356,7 +358,7 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.sources.thumbnailUnavailable": "Náhled není dostupný",
   "capture.sources.unavailable": "Zachytávání obrazovky není v této sestavě dostupné.",
   "capture.sources.unavailableBody":
-    "Není připojen žádný nativní backend zachytávání. Lokální koncepty a offline export fungují dál.",
+    "Vložte snímek pomocí Ctrl+V nebo níže vyberte obrázek ze souboru. Koncepty zůstávají dostupné.",
   "capture.capture.button": "Zachytit {mode}",
   "capture.capture.screen": "Zachytit obrazovku",
   "capture.capture.window": "Zachytit okno",

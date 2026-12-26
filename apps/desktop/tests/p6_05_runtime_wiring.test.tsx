@@ -384,18 +384,23 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(await screen.findByRole("heading", { name: "Atrium Design" })).toBeVisible();
   });
 
-  it("keeps Studio and shell project selection in sync in both directions", async () => {
+  it("uses one project switcher and reloads Studio for each selection", async () => {
     const user = userEvent.setup();
     const { server } = await renderWindow({ initialLabel: "studio" });
     await screen.findByText("No design studies yet.");
     await user.click(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ }));
     await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
-    const select = () => document.getElementById("studio-project-switcher")!;
-    expect(select()).toHaveValue(RUNTIME_PROJECT_ID_2);
+    expect(document.getElementById("studio-project-switcher")).toBeNull();
+    const billing = screen.getByRole("button", { name: /Switch project .*Billing Portal/ });
+    expect(billing).toBeVisible();
     await waitFor(() => expect(server.requestIds.some(id =>
       id.includes(`/projects/${RUNTIME_PROJECT_ID_2}/design/studies`))).toBe(true));
-    await user.selectOptions(select(), RUNTIME_PROJECT_ID);
+    const before = server.requestIds.length;
+    await user.click(billing);
+    await user.click(await screen.findByRole("menuitemradio", { name: "Checkout Revamp" }));
     expect(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ })).toBeVisible();
+    await waitFor(() => expect(server.requestIds.slice(before).some(id =>
+      id.includes(`/projects/${RUNTIME_PROJECT_ID}/design/studies`))).toBe(true));
   });
 
   it("discards Capture edits only after confirming a project switch", async () => {
@@ -444,7 +449,9 @@ describe("P6-05 runtime shell module wiring", () => {
       ]);
       await user.click(screen.getByRole("button", { name: /Switch project .*Billing Portal/ }));
       await user.click(await screen.findByRole("menuitemradio", { name: "Checkout Revamp" }));
-      expect(document.getElementById("studio-project-switcher")).toHaveValue(RUNTIME_PROJECT_ID);
+      expect(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ })).toBeVisible();
+      await waitFor(() => expect(server.requestIds.some(id =>
+        id.includes(`/projects/${RUNTIME_PROJECT_ID}/design/studies`))).toBe(true));
     } finally {
       window.history.replaceState(null, "", previousUrl);
     }
@@ -575,9 +582,10 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(screen.getByRole("heading", { name: "Atrium Design" })).toBeInTheDocument();
     expect(document.querySelector('[data-studio-module="studio"]')).not.toBeNull();
     expect(screen.queryByText("window: studio")).not.toBeInTheDocument();
-    await waitFor(() => {
-      expect(screen.getByRole("option", { name: "Checkout Revamp" })).toBeInTheDocument();
-    });
+    expect(await screen.findByRole("button", {
+      name: "Switch project (current: Checkout Revamp)",
+    })).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "Switch project" })).toBeNull();
     expect(await screen.findByText("No design studies yet.")).toBeInTheDocument();
     expect(
       english.server.requestIds.some((entry) =>
@@ -627,7 +635,7 @@ describe("P6-05 runtime shell module wiring", () => {
         ]),
       );
     });
-    expect(await screen.findByTestId("capture-header-drafts")).toHaveTextContent("1 drafts");
+    expect(await screen.findByTestId("capture-header-drafts")).toHaveTextContent("1 draft");
     expect(screen.getByTestId("capture-header-queue")).toHaveTextContent("0 queued · 1 failed");
     const draftItem = await waitFor(() => {
       const item = document.querySelector('[data-upload-state="failed"]');
@@ -636,10 +644,11 @@ describe("P6-05 runtime shell module wiring", () => {
     });
     expect(draftItem).toHaveTextContent("Display 1");
     expect(draftItem).toHaveTextContent("Upload failed");
-    expect(screen.getByRole("status", { name: "Capture connection status" })).toHaveAttribute(
-      "data-connection-state",
-      "online",
-    );
+    const status = screen.getByRole("contentinfo", { name: "Status bar" });
+    const liveUpdates = await within(status).findByText("Live updates");
+    expect(liveUpdates).toBeVisible();
+    expect(liveUpdates.closest("[data-connection-state]")).toHaveAttribute("data-connection-state", "live");
+    expect(screen.queryByTestId("capture-status-connection")).toBeNull();
 
     // Pairing wizard opens from the Capture header connectionSlot and calls the P5-01 token API.
     const trigger = screen.getByRole("button", { name: "Connect extension" });
@@ -730,7 +739,8 @@ describe("P6-05 runtime shell module wiring", () => {
     });
     await user.click(link);
     await waitFor(() => expect(document.querySelector('[data-study-detail="loaded"]')).toBeVisible());
-    expect(document.getElementById("studio-project-switcher")).toHaveValue(RUNTIME_PROJECT_ID_2);
+    expect(screen.getByRole("button", { name: /Switch project .*Billing Portal/ })).toBeVisible();
+    expect(document.getElementById("studio-project-switcher")).toBeNull();
     await user.click(screen.getByRole("button", { name: /Switch project .*Billing Portal/ }));
     await user.click(await screen.findByRole("menuitemradio", { name: "Checkout Revamp" }));
     expect(await screen.findByText("No design studies yet.")).toBeVisible();
@@ -815,7 +825,8 @@ describe("P6-05 runtime shell module wiring", () => {
     // The shell shares one auto-selected project with Hub, Capture and Brief.
     await waitFor(() => {
       const briefModule = document.querySelector('[data-brief-module="brief"]') as HTMLElement;
-      expect(within(briefModule).getAllByText(/Checkout Revamp/).length).toBeGreaterThan(0);
+      expect(briefModule).toHaveAttribute("data-brief-project-id", RUNTIME_PROJECT_ID);
+      expect(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ })).toBeVisible();
     });
     expect(screen.queryByText("Select a project in the shell to author briefs.")).not.toBeInTheDocument();
     expect(screen.queryByText("Brief authoring arrives in P8-01")).not.toBeInTheDocument();
@@ -853,14 +864,16 @@ describe("P6-05 runtime shell module wiring", () => {
       expect(screen.getAllByText(/Checkout Revamp/).length).toBeGreaterThan(0);
     });
     const briefModule = document.querySelector('[data-brief-module="brief"]') as HTMLElement;
-    expect(within(briefModule).getByText(/Checkout Revamp/)).toBeInTheDocument();
+    expect(briefModule).toHaveAttribute("data-brief-project-id", RUNTIME_PROJECT_ID);
+    expect(await within(briefModule).findByText("Checkout brief")).toBeVisible();
     expect(document.body.textContent ?? "").not.toContain("atr_pat_");
     english.unmount();
 
     const cs = await renderWindow({ initialLabel: "brief", locale: "cs" });
     await waitFor(() => {
       const briefModule = document.querySelector('[data-brief-module="brief"]') as HTMLElement;
-      expect(within(briefModule).getAllByText(/Checkout Revamp/).length).toBeGreaterThan(0);
+      expect(briefModule).toHaveAttribute("data-brief-project-id", RUNTIME_PROJECT_ID);
+      expect(within(briefModule).getByText("Checkout brief")).toBeVisible();
     });
     expect(
       screen.queryByText("Pro tvorbu zadání vyberte v obalu aplikace projekt."),

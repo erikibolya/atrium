@@ -284,6 +284,7 @@ export interface TaskFeedbackView {
   last_feedback_signature?: string;
   same_signature_streak: number;
   needs_attention_reason?: string;
+  unblock_guidance?: "evidence" | "revised_scope" | "extra_attempts";
   attempts_used: number;
   max_attempts: number;
   infrastructure_attempts: number;
@@ -507,10 +508,10 @@ export interface SplitChildDraftRequest {
   priority?: number;
   parent_id?: string;
 }
-export interface SplitTaskRequest {
-  children: SplitChildDraftRequest[];
-  expected_revision?: number;
-}
+export type SplitTaskRequest = { expected_revision?: number } & (
+  | { children: SplitChildDraftRequest[]; findings?: never }
+  | { findings: ReviewFinding[]; children?: never }
+);
 export interface SplitChildView {
   key: string;
   task: TaskView;

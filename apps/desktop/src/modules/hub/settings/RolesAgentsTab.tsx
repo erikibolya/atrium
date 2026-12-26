@@ -50,6 +50,7 @@ export interface RolesAgentsTabProps {
   api: HubApi;
   projectId: string;
   canManage: boolean;
+  initialRoleKey?: string;
 }
 
 interface RoleFormState {
@@ -116,7 +117,7 @@ function buildPermissions(
   return result;
 }
 
-export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProps) {
+export function RolesAgentsTab({ api, projectId, canManage, initialRoleKey = "" }: RolesAgentsTabProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
   const [teams, setTeams] = React.useState<TeamView[]>([]);
@@ -140,9 +141,9 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
 
   const [roleScope, setRoleScope] = React.useState("");
   const [roleTeamFilter, setRoleTeamFilter] = React.useState("");
-  const [roleKeyFilter, setRoleKeyFilter] = React.useState("");
+  const [roleKeyFilter, setRoleKeyFilter] = React.useState(initialRoleKey);
   const [agentTeamFilter, setAgentTeamFilter] = React.useState("");
-  const [agentRoleFilter, setAgentRoleFilter] = React.useState("");
+  const [agentRoleFilter, setAgentRoleFilter] = React.useState(initialRoleKey);
   const [agentStatusFilter, setAgentStatusFilter] = React.useState("");
 
   const [roleFormOpen, setRoleFormOpen] = React.useState(false);
@@ -158,6 +159,13 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
 
   React.useEffect(() => {
     let cancelled = false;
+    // A prefiltered deep link still needs the complete directory for agent
+    // inheritance and the role selector, even before the filter is cleared.
+    if (initialRoleKey) {
+      void api.listRoles(projectId).then(items => {
+        if (!cancelled) setRoleDirectory(items);
+      }).catch(() => { if (!cancelled) setRoleDirectory([]); });
+    }
     api
       .listTeams(projectId)
       .then((items) => {
@@ -169,7 +177,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
     return () => {
       cancelled = true;
     };
-  }, [api, projectId, reloadKey]);
+  }, [api, projectId, reloadKey, initialRoleKey]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -326,7 +334,6 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
       return;
     }
     setRoleFormError(null);
-    setPending("save-role");
     setActionError(null);
     setNotice(null);
     const permissions = buildPermissions(roleForm.permissions);
@@ -334,14 +341,24 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
     const agentName = roleForm.agentName.trim();
     const model = roleForm.model.trim();
     const prompt = roleForm.prompt;
+    const previousPermissions = editingRole && rolePermissionsFrom(editingRole);
+    const changes = editingRole && {
+      ...(name !== editingRole.name ? { name } : {}),
+      ...(description !== (editingRole.description ?? "").trim() ? { description: description || null } : {}),
+      ...(agentName && agentName !== editingRole.agent_name ? { agent_name: agentName } : {}),
+      ...(model !== (editingRole.model ?? "").trim() ? { model: model || null } : {}),
+      ...(prompt !== (editingRole.prompt ?? "") ? { prompt } : {}),
+      ...(previousPermissions && PERMISSION_KEYS.some(key => previousPermissions[key] !== roleForm.permissions[key])
+        ? { permissions } : {}),
+    };
+    if (changes && !Object.keys(changes).length) {
+      setRoleFormOpen(false);
+      return;
+    }
+    setPending("save-role");
     const request = editingRole
       ? api.updateRole(projectId, editingRole.id, {
-          name,
-          description: description ? description : null,
-          ...(agentName ? { agent_name: agentName } : {}),
-          model: model ? model : null,
-          prompt,
-          permissions,
+          ...changes,
           expected_revision: editingRole.revision,
         })
       : api.createRole(projectId, {
@@ -515,7 +532,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
 
   const roleKeys = React.useMemo(() => {
     const keys = new Set<string>();
-    for (const role of roles) keys.add(role.key);
+    for (const role of [...roleDirectory, ...roles]) keys.add(role.key);
     if (keys.size === 0) {
       keys.add("orchestrator");
       keys.add("designer");
@@ -524,7 +541,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
       keys.add("qa");
     }
     return [...keys].sort();
-  }, [roles]);
+  }, [roles, roleDirectory]);
 
   const activeCount = agents.filter((agent) => agent.status === "active").length;
   const rolesByKey = React.useMemo(
@@ -677,7 +694,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                 className="grid gap-1 rounded-md border border-subtle bg-panel p-2 text-xs"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-medium text-primary">{role.name}</span>
+                  <span className="font-medium text-primary">{localizedRoleName(t, role.key, role.name)}</span>
                   <span className="font-mono text-xs text-muted">{role.key}</span>
                   <Badge variant={role.team_id ? "info" : "outline"}>
                     {role.team_id
@@ -686,7 +703,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                   </Badge>
                   {role.is_system ? <Badge variant="neutral">{t("roles.system")}</Badge> : null}
                   <Badge variant="outline">
-                    {t("roles.agentCount", { count: role.agent_count })}
+                    {t(role.agent_count === 1 ? "roles.oneAgent" : "roles.agentCount", { count: role.agent_count })}
                   </Badge>
                   {canManage ? (
                     <Button
@@ -713,7 +730,10 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                 </p>
                 <RoleRunSnapshots snapshots={runSnapshots} scope="role" />
                 {role.prompt ? (
-                  <p className="whitespace-pre-wrap break-words text-secondary">{role.prompt}</p>
+                  <details className="text-secondary">
+                    <summary className="cursor-pointer font-medium">{t("roles.prompt")}</summary>
+                    <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{role.prompt}</p>
+                  </details>
                 ) : null}
               </li>
               );
@@ -985,11 +1005,15 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
               {t("roles.model")}
               <Input
                 id="hub-role-model"
+                aria-describedby="hub-role-model-hint"
+                placeholder={t("roles.modelFormat")}
                 value={roleForm.model}
                 onChange={(event) => setRoleForm({ ...roleForm, model: event.target.value })}
               />
             </label>
-            <p className="text-[11px] text-muted">{t("agents.modelInheritHint")}</p>
+            <p id="hub-role-model-hint" className="text-xs text-muted">
+              {t(roleForm.key.trim() === "designer" ? "roles.designerModelHint" : "agents.modelInheritHint")}
+            </p>
             {editingRole ? (
               <p
                 className="text-[11px] text-secondary"

@@ -553,6 +553,36 @@ describe("Studio automatic generation, live updates and human-approved handoff",
     expect(screen.queryByRole("button", { name: "Retry generation" })).toBeNull();
   });
 
+  it.each([
+    ["designer_model_required", "en", "Project settings → Roles & Agents", "Generate again"],
+    ["opencode_config_invalid", "cs", "Nastavení projektu → Role a agenti", "Vygenerovat znovu"],
+  ] as const)("explains %s without blaming the brief or retrying a misconfigured designer", async (code, locale, step, action) => {
+    const user = userEvent.setup();
+    const job = makeGenerationJob({
+      state: "failed", failure_class: "configuration", failure_code: code, retryable: false,
+      failure_message: "Managed sign-in requires an explicit provider/model.",
+    });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generation_failed", status: "failed", generation_state: "failed",
+        generation_job_id: job.id, selected_variant_id: undefined }),
+      generationJobs: [job], variants: [],
+    });
+    render(<StudioModule api={api} locale={locale} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+    const alert = await waitFor(() => {
+      const el = document.querySelector("[data-generation-failure]");
+      expect(el).toBeVisible();
+      return el!;
+    });
+    expect(alert).toHaveTextContent(step);
+    expect(alert).not.toHaveTextContent(/Task-attributable failure|Selhání úkolu/);
+    expect(alert.querySelector("[data-generation-retry]")).toBeNull();
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: action }));
+    await waitFor(() => expect(document.querySelector("[data-generation-state=queued]")).toBeVisible());
+    expect(api.calls.filter(c => c.method === "requestGeneration")).toHaveLength(1);
+  });
+
   it("shows non-retryable failure messaging and starts a fresh 2-variant generation", async () => {
     const user = userEvent.setup();
     const failedJob = makeGenerationJob({

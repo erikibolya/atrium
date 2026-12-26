@@ -73,6 +73,13 @@ export function BudgetStatusBar({ api, projectId, taskId }: BudgetStatusBarProps
   const showTaskTokens =
     taskScope !== undefined &&
     tokenBalanceApplicable(status.task_remaining_tokens, status.task_limit_tokens);
+  // An unrestricted project has no balance to display. Never hide a wait or missing usage.
+  if (status.decision === "allow" && !waits.length && !status.reasons?.length &&
+    !status.unknown_cost_entries && !status.unknown_token_entries &&
+    !showProjectTokens && !showDailyTokens && !showTaskTokens &&
+    status.project_remaining_micros == null && status.project_limit_micros == null &&
+    status.daily_remaining_micros == null && status.daily_limit_micros == null &&
+    status.task_remaining_micros == null && status.task_limit_micros == null) return null;
   return (
     <div
       role="status"

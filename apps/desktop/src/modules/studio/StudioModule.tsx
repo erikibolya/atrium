@@ -9,6 +9,7 @@ import {
   type CustomThemeInput,
 } from "@atrium/ui";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
+import { WorkspaceHeader } from "../WorkspaceHeader";
 import { useStudioI18n, StudioI18nProvider } from "./i18n";
 import { deriveStudioPermissions, principalHasScope } from "./permissions";
 import { StudyDetail } from "./StudyDetail";
@@ -308,15 +309,23 @@ function StudioShell({
         className,
       )}
     >
-      <header className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-3 py-1">
-        <span
-          data-slot="studio-brand-mark"
-          className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm bg-brand text-on-brand"
-        >
-          <PenTool className="size-3" aria-hidden="true" />
-        </span>
-        <h1 className="shrink-0 text-sm font-semibold text-primary">{t("studio.title")}</h1>
-        <div className="flex min-w-0 items-center gap-1.5">
+      <WorkspaceHeader
+        workspace="design"
+        icon={PenTool}
+        heading={t("studio.title")}
+        description={runtime?.projectSelectionInShell ? t("studio.subtitle") : undefined}
+        actions={runtime?.connectionSlot !== undefined ? runtime.connectionSlot : (
+          <span
+            data-connection="online"
+            title={t("studio.connection")}
+            className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-bg px-1.5 py-0.5 text-sm text-success"
+          >
+            <span aria-hidden="true" className="size-1.5 rounded-full bg-success" />
+            {t("studio.connection.online")}
+          </span>
+        )}
+      >
+        {!runtime?.projectSelectionInShell && <div className="flex min-w-0 items-center gap-1.5">
           <FolderGit2 className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
           <label htmlFor="studio-project-switcher" className="sr-only">
             {t("studio.project.label")}
@@ -349,25 +358,13 @@ function StudioShell({
               </option>
             ))}
           </Select>
-          {selectedProject?.status === "archived" ? (
-            <Badge variant="warning" data-project-archived="true">
-              {t("studio.project.archived")}
-            </Badge>
-          ) : null}
-        </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          {runtime?.connectionSlot ?? (
-            <span
-              data-connection="online"
-              title={t("studio.connection")}
-              className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-bg px-1.5 py-0.5 text-sm text-success"
-            >
-              <span aria-hidden="true" className="size-1.5 rounded-full bg-success" />
-              {t("studio.connection.online")}
-            </span>
-          )}
-        </div>
-      </header>
+        </div>}
+        {selectedProject?.status === "archived" ? (
+          <Badge variant="warning" data-project-archived="true">
+            {t("studio.project.archived")}
+          </Badge>
+        ) : null}
+      </WorkspaceHeader>
 
       {notice && notice.studyId === selectedStudyId ? (
         <div
@@ -490,6 +487,7 @@ function StudioShell({
           studyId={selectedStudyId}
           initialVariantId={selectedStudyId === initialStudyId ? initialVariantId : undefined}
           openLinkedBrief={runtime?.openBrief}
+          configureDesigner={runtime?.configureDesigner}
           permissions={permissions}
           locale={locale}
           onBack={() => {

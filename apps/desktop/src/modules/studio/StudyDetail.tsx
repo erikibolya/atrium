@@ -69,6 +69,7 @@ export interface StudyDetailProps {
   studyId: string;
   initialVariantId?: string;
   openLinkedBrief?: (target: StudioBriefNavigationTarget) => void;
+  configureDesigner?: (() => void) | null;
   permissions: StudioPermissions;
   locale: StudioLocale;
   onBack: () => void;
@@ -109,6 +110,7 @@ export function StudyDetail({
   studyId,
   initialVariantId,
   openLinkedBrief,
+  configureDesigner,
   permissions,
   locale,
   onBack,
@@ -937,6 +939,7 @@ export function StudyDetail({
             permissions={permissions}
             onRetryGeneration={retryGeneration}
             onRequestGeneration={requestGeneration}
+            configureDesigner={configureDesigner}
           />
           <VariantStage
             api={api}

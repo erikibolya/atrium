@@ -113,7 +113,8 @@ describe("P9-08 permanent delete confirmation UI", () => {
     await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
     await screen.findByRole("region", { name: "Overview" });
 
-    await user.click(screen.getByRole("button", { name: "Delete permanently" }));
+    await user.click(screen.getByRole("button", { name: "More task actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Delete permanently" }));
     let dialog = await screen.findByRole("dialog", {
       name: "Permanently delete this task?",
     });

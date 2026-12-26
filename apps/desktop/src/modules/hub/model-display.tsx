@@ -74,6 +74,7 @@ export interface RoleRunSnapshot {
 }
 
 const CANONICAL_ROLE_DEFAULT_NAMES: Record<string, string> = {
+  designer: "Designer",
   programmer: "Programmer",
   reviewer: "Reviewer",
   orchestrator: "Orchestrator",
@@ -87,11 +88,14 @@ export function localizedRoleName(
   fallbackName?: string,
 ): string {
   const trimmed = fallbackName?.trim();
-  const defaultName = roleKey ? CANONICAL_ROLE_DEFAULT_NAMES[roleKey] : undefined;
+  const defaultName = roleKey && Object.hasOwn(CANONICAL_ROLE_DEFAULT_NAMES, roleKey)
+    ? CANONICAL_ROLE_DEFAULT_NAMES[roleKey] : undefined;
   if (trimmed && defaultName && trimmed.toLowerCase() !== defaultName.toLowerCase()) {
     return trimmed;
   }
   switch (roleKey) {
+    case "designer":
+      return t("knowledge.role.designer");
     case "programmer":
       return t("knowledge.role.programmer");
     case "reviewer":
