@@ -1326,6 +1326,19 @@ async fn split_http_validation_idempotency_revisions_findings_and_children() {
     assert_eq!(created.body["parent"]["id"], parent_id.to_string());
     assert_eq!(created.body["parent_derived_status"], "backlog");
     assert_eq!(created.body["parent"]["status"], "backlog");
+    // Two open dialogs (or a lost response) cannot apply a second unkeyed split
+    // against the same parent revision, even if its status is still Backlog.
+    let duplicate = send_json(
+        &app,
+        Method::POST,
+        &url,
+        member_session.mutation_headers(),
+        Some(&body),
+    )
+    .await;
+    duplicate.assert_error(StatusCode::CONFLICT, "revision_conflict");
+    assert_eq!(created.body["parent"]["revision"], revision + 1);
+    assert_eq!(task_revision(&pool, parent_id).await, revision + 1);
     let children = created.body["children"].as_array().expect("children");
     assert_eq!(children.len(), 2);
     assert_eq!(children[0]["key"], "a-first");
@@ -1524,6 +1537,9 @@ async fn split_http_validation_idempotency_revisions_findings_and_children() {
         )
         .await
         .expect("history");
-    assert_eq!(history.task_revision, revision);
+    // Exactly one split advanced the parent; the stale request, keyed replay
+    // and subsequent queueing of a child left the parent at that revision.
+    assert_eq!(history.task_revision, revision + 1);
+    assert_eq!(history.unblock_guidance, None);
     db.cleanup().await.expect("cleanup");
 }

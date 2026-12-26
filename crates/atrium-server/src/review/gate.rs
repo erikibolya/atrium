@@ -159,10 +159,10 @@ pub(crate) async fn load_feedback_history_in_tx(
     Ok(history)
 }
 
-/// Count committed recoveries under the task lock. Legacy audit entries already
-/// carry these fields. A grant and a streak reset in one request count only once.
-pub(crate) async fn prior_recovery_unblocks(
-    tx: &mut Transaction<'_, Postgres>,
+/// Count committed recoveries. Mutating callers hold the task lock; the feedback
+/// view uses a read-only projection. A grant and reset in one request count once.
+pub(crate) async fn prior_recovery_unblocks<'e>(
+    executor: impl sqlx::Executor<'e, Database = Postgres>,
     task_id: Uuid,
 ) -> Result<u32, QueueError> {
     let rows = sqlx::query(
@@ -171,7 +171,7 @@ pub(crate) async fn prior_recovery_unblocks(
          FROM audit_events WHERE target_type='task' AND target_id=$1 AND action='task.unblocked'",
     )
     .bind(task_id)
-    .fetch_all(tx.as_mut())
+    .fetch_all(executor)
     .await?;
     let mut count = 0_u32;
     for row in rows {
@@ -249,7 +249,7 @@ pub(crate) async fn apply_rejection_gate_in_tx(
     let distinct_signatures = history.distinct_signature_count(signature.as_deref());
     let independent_blockers = count_independent_blockers(&context.findings);
 
-    let prior_recovery_unblocks = prior_recovery_unblocks(tx, task.id).await?;
+    let prior_recovery_unblocks = prior_recovery_unblocks(tx.as_mut(), task.id).await?;
     let external = context.source == ReviewDecisionSource::ReviewerAgent
         && context
             .policy_snapshot

@@ -22,8 +22,8 @@ use atrium_contracts::domain::{
 use atrium_contracts::feedback::{
     FeedbackDecisionView, FeedbackHistoryQuery, SplitChildDraftRequest, SplitChildEventRef,
     SplitChildView, SplitTaskRequest, SplitTaskResponse, TaskFeedbackUpdatedEventPayload,
-    TaskFeedbackView, TaskSplitEventPayload, TaskUnblockedEventPayload, UnblockRequest,
-    UnblockResponse, UpdateRetryGuidanceRequest,
+    TaskFeedbackView, TaskSplitEventPayload, TaskUnblockedEventPayload, UnblockGuidance,
+    UnblockRequest, UnblockResponse, UpdateRetryGuidanceRequest,
 };
 use atrium_contracts::ids::{AccountId, CommandId, ProjectId, ReviewDecisionId, RunId, TaskId};
 use atrium_contracts::reviews::{
@@ -66,6 +66,31 @@ use crate::queue::{
 pub const MAX_IDEMPOTENCY_KEY_CHARS: usize = 200;
 /// Project `settings` key selecting the reviewer-configuration-failure policy.
 pub const REVIEWER_CONFIG_FAILURE_POLICY_SETTING_KEY: &str = "reviewer_config_failure_policy";
+
+async fn unblock_guidance<'e>(
+    executor: impl sqlx::Executor<'e, Database = Postgres>,
+    task: &TaskRecord,
+) -> Result<Option<UnblockGuidance>, FeedbackError> {
+    let reason = task.needs_attention_reason.as_deref();
+    if ReviewFeedbackPolicy::requires_guidance(reason) {
+        return Ok(Some(if reason == Some("external_dependency") {
+            UnblockGuidance::Evidence
+        } else {
+            UnblockGuidance::RevisedScope
+        }));
+    }
+    if task.status != TaskStatus::Blocked
+        || crate::review::gate::prior_recovery_unblocks(executor, task.id).await?
+            < ReviewFeedbackPolicy::RECOVERY_LIMIT
+    {
+        return Ok(None);
+    }
+    Ok(Some(if ReviewFeedbackPolicy::is_review_block(reason) {
+        UnblockGuidance::RevisedScope
+    } else {
+        UnblockGuidance::ExtraAttempts
+    }))
+}
 
 /// Parsed project policy for reviewer configuration failures (default: block for attention).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +264,7 @@ impl FeedbackService {
             project_id: ProjectId::from_uuid(task.project_id),
             task_status: WireTaskStatus::from(task.status),
             task_revision: task.revision,
+            unblock_guidance: unblock_guidance(&self.pool, &task).await?,
             retry_guidance: redact_optional_bounded(task.retry_guidance.as_deref(), 16_000),
             last_feedback_signature: redact_optional_bounded(
                 task.last_feedback_signature.as_deref(),
@@ -502,14 +528,10 @@ impl FeedbackService {
                 current: task.revision,
             });
         }
-        let reason = task.needs_attention_reason.as_deref();
-        let protected = ReviewFeedbackPolicy::requires_guidance(reason)
-            || (task.status == TaskStatus::Blocked
-                && (request.grant_extra_attempts > 0
-                    || ReviewFeedbackPolicy::is_review_block(reason))
-                && crate::review::gate::prior_recovery_unblocks(tx, task.id).await?
-                    >= ReviewFeedbackPolicy::RECOVERY_LIMIT);
-        let guidance = if protected {
+        let requirement = unblock_guidance(tx.as_mut(), &task).await?.filter(|kind| {
+            *kind != UnblockGuidance::ExtraAttempts || request.grant_extra_attempts > 0
+        });
+        let guidance = if let Some(kind) = requirement {
             let note = request
                 .reason
                 .as_deref()
@@ -522,7 +544,7 @@ impl FeedbackService {
                 || guidance.is_none()
             {
                 return Err(FeedbackError::Conflict(
-                    if reason == Some("external_dependency") {
+                    if kind == UnblockGuidance::Evidence {
                         "External evidence required. Use a reviewer session, current revision and 'Guidance: <supplied evidence>'."
                     } else {
                         "Scope/budget escalation: split remaining reviewer findings into child tasks via /split, or use a reviewer session, current revision and 'Guidance: <revised scope>'."
@@ -870,9 +892,24 @@ impl FeedbackService {
             .await?;
             children.push((child.key.clone(), record));
         }
-        let mut parent = task.clone();
-        if plan.parent_status_after != task.status {
-            parent = transition_task_in_tx(
+        let parent = if plan.parent_status_after == task.status {
+            // A split changes the parent's children even when its status stays the same.
+            // Advance the locked revision so a second dialog cannot repeat the split.
+            // Keyed replays return above, before the optimistic revision check.
+            sqlx::query(
+                "UPDATE tasks SET revision=revision+1, updated_at=$2, \
+                         updated_by=COALESCE($3, updated_by) WHERE id=$1",
+            )
+            .bind(task.id)
+            .bind(now)
+            .bind(actor.account_id())
+            .execute(tx.as_mut())
+            .await?;
+            lock_task_in_tx(tx, task.id)
+                .await?
+                .ok_or(FeedbackError::NotFound)?
+        } else {
+            transition_task_in_tx(
                 tx,
                 &TaskTransitionInput {
                     task_id: task.id,
@@ -885,8 +922,8 @@ impl FeedbackService {
                     now,
                 },
             )
-            .await?;
-        }
+            .await?
+        };
         let child_refs: Vec<SplitChildEventRef> = children
             .iter()
             .map(|(key, record)| SplitChildEventRef {

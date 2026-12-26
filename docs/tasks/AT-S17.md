@@ -41,6 +41,19 @@ real rejection in `GET /api/v1/tasks/{id}/feedback` and submit them as
 permission. For text-only feedback submit `children` drafts instead. The
 children start in Backlog. Closing children cannot approve the blocked parent.
 
+In Hub, **Split task** offers the latest review's findings, skipping administrative
+reset entries. A newer approval supersedes previous findings. Alternatively enter one
+title per line. The limit of 20 includes existing children. Each successful split
+advances the parent revision once, including when its status stays blocked. A second
+dialog based on the previous revision must reload. Replaying the same idempotency
+key and body returns the original result.
+
+The feedback response describes the required input in `unblock_guidance`: `evidence`,
+`revised_scope`, or `extra_attempts` when only a new grant needs revised instructions.
+Hub separates audit text from instructions for the next run and supplies the
+`Guidance:` prefix when appropriate. The server repeats its check under lock. A
+blocked goal awaiting independent acceptance still requires its verifier.
+
 For an indispensable fact only a human can supply, reject with a blocker
 whose message starts with `[requires_human_evidence]`. This category uses
 the existing strict reviewer JSON contract. Ordinary references to evidence,

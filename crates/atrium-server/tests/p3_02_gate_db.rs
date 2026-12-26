@@ -928,6 +928,17 @@ async fn recovery_external_rejections_require_guided_session_before_approval() {
         assert_eq!(snapshot["requires_human_evidence"], true);
         assert_eq!(snapshot["limits"]["max_distinct_attempts"], 12);
         assert_eq!(snapshot["auto_extended_attempts"], 0);
+        let history = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/tasks/{id}/feedback"),
+            session.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(history.status, StatusCode::OK, "{}", history.text);
+        assert_eq!(history.body["unblock_guidance"], "evidence");
+        assert_eq!(history.body["task_revision"], blocked.revision);
         let url = format!("/api/v1/tasks/{id}/unblock");
         clock.set(at(t + 3));
         let guided = json!({
@@ -1345,6 +1356,17 @@ async fn recovery_distinct_across_resets_escalates_and_offers_explicit_split() {
             assert_eq!(snapshot["action"], "split");
             assert_eq!(snapshot["prior_recovery_unblocks"], 2);
             assert_eq!(task.max_attempts, 4);
+            let history = send_json(
+                &app,
+                Method::GET,
+                &format!("/api/v1/tasks/{id}/feedback"),
+                session.read_headers(),
+                None,
+            )
+            .await;
+            assert_eq!(history.status, StatusCode::OK, "{}", history.text);
+            assert_eq!(history.body["unblock_guidance"], "revised_scope");
+            assert_eq!(history.body["task_revision"], task.revision);
             let denied = send_json(
                 &app,
                 Method::POST,
@@ -1378,10 +1400,20 @@ async fn recovery_distinct_across_resets_escalates_and_offers_explicit_split() {
                 Method::POST,
                 &format!("/api/v1/tasks/{id}/split"),
                 session.mutation_headers(),
-                Some(&json!({"findings":findings})),
+                Some(&json!({"findings":findings, "expected_revision":task.revision})),
             )
             .await;
             assert_eq!(split.status, StatusCode::OK, "{}", split.text);
+            assert!(split.body["parent"]["revision"].as_u64().unwrap() > task.revision);
+            let stale = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/tasks/{id}/split"),
+                session.mutation_headers(),
+                Some(&json!({"findings":findings, "expected_revision":task.revision})),
+            )
+            .await;
+            assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.text);
             let children: Vec<(String, String)> =
                 sqlx::query_as("SELECT status,title FROM tasks WHERE parent_id=$1")
                     .bind(id)
