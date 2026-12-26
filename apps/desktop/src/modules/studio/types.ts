@@ -339,6 +339,8 @@ export interface DesignRoundView {
 
 export interface DesignVariantDetailView {
   id: string;
+  /** Rebuilding a preview changes the variant independently of the study. */
+  revision?: number;
   study_id: string;
   round_id: string;
   variant_key: string;
@@ -513,6 +515,7 @@ export interface DesignHandoffView {
 export interface StudioTaskView {
   id: string;
   project_id: string;
+  pending_approver_id?: string | null;
   parent_id?: string;
   title: string;
   description?: string;
@@ -572,6 +575,7 @@ export interface RequestDesignRenderRequest {
 export interface CreateDesignDecisionRequest {
   decision: DesignDecisionKind;
   variant_id?: string;
+  expected_variant_revision?: number;
   feedback?: string;
   expected_revision?: number;
 }
@@ -580,6 +584,7 @@ export type VariantDecisionKind = Exclude<DesignDecisionKind, "approve_brief">;
 
 export interface VariantDecisionRequest {
   decision: VariantDecisionKind;
+  expected_variant_revision?: number;
   feedback?: string;
   expected_revision?: number;
 }

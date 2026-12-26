@@ -1769,6 +1769,7 @@ export interface ReadyWaitView {
   total_ready_count: number;
   long_waiting_count: number;
   primary_task_count: number;
+  design_waiting_count?: number;
   primary_oldest_ready_at?: string;
   primary_oldest_wait_ms?: number;
   oldest_ready_at?: string;
@@ -2162,7 +2163,7 @@ export interface HubApi {
   ): Promise<TaskCancelResponse>;
   unblockTask(taskId: string, input: UnblockRequest): Promise<UnblockResponse>;
   splitTask(taskId: string, input: SplitTaskRequest): Promise<SplitTaskResponse>;
-  submitReview(runId: string, input: ReviewSubmitRequest): Promise<ReviewSubmitResponse>;
+  submitReview(runId: string, input: ReviewSubmitRequest, expectedRevision: number): Promise<ReviewSubmitResponse>;
   cancelRun(runId: string, reason: string | undefined, expectedRevision: number): Promise<RunCancelResponse>;
   listKnowledge(
     projectId: string,

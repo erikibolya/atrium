@@ -247,7 +247,7 @@ export function StudyDetail({
           checked(() => api.listGenerationJobs?.(projectId, studyId) ?? Promise.resolve([])),
           checked(() => api.listComments(projectId, studyId)),
           checked(() => api.listDecisions(projectId, studyId)),
-          checked(() => api.getHandoff(projectId, studyId)),
+          permissions.canReadHandoff ? checked(() => api.getHandoff(projectId, studyId)) : null,
           briefLinkPromise,
         ]);
         if (flight.current !== request) return;
@@ -309,7 +309,7 @@ export function StudyDetail({
         }
       }
     },
-    [api, permissions.designRead, projectId, studyId, resetForStudy],
+    [api, permissions.designRead, permissions.canReadHandoff, projectId, studyId, resetForStudy],
   );
 
   React.useEffect(() => {
@@ -356,10 +356,15 @@ export function StudyDetail({
   React.useEffect(() => {
     if (!subscribeEvents || !permissions.designRead) return undefined;
     return subscribeEvents((event) => {
-      if (!event || typeof event.type !== "string" || !isStudioEvent(event.type)) {
+      if (!event || typeof event.type !== "string") return;
+      if (event.project_id && event.project_id !== projectId) return;
+      if (event.type === "task.status_changed") {
+        if (event.resource?.kind === "task" && event.resource.id === handoff?.implementation_task.id) {
+          void loadAll({ silent: true });
+        }
         return;
       }
-      if (event.project_id && event.project_id !== projectId) return;
+      if (!isStudioEvent(event.type)) return;
       const payloadStudyId =
         typeof event.payload?.study_id === "string" ? event.payload.study_id : undefined;
       const resourceStudyId =
@@ -383,7 +388,7 @@ export function StudyDetail({
       }
       void loadAll({ silent: true });
     });
-  }, [loadAll, permissions.designRead, projectId, studyId, subscribeEvents]);
+  }, [handoff?.implementation_task.id, loadAll, permissions.designRead, projectId, studyId, subscribeEvents]);
 
   const briefLink = storedLink && (storedLink.project_id !== projectId || storedLink.study_id !== studyId || storedLink.broken)
     ? { ...storedLink, target_available: false, revision_changed: false }
@@ -480,7 +485,9 @@ export function StudyDetail({
   const performDecision = React.useCallback(
     async (input: {
       kind: CreateDesignDecisionRequest["decision"];
+      revision: number;
       variantId?: string;
+      variantRevision?: number;
       feedback?: string;
     }): Promise<DesignDecisionResponse> => {
       const current = studyRef.current;
@@ -492,9 +499,10 @@ export function StudyDetail({
             input.variantId,
             {
               decision: input.kind as Exclude<CreateDesignDecisionRequest["decision"], "approve_brief">,
+              expected_variant_revision: input.variantRevision,
               ...(input.feedback !== undefined ? { feedback: input.feedback } : {}),
             },
-            current.revision,
+            input.revision,
           )
         : await api.createDecision(
             projectId,
@@ -503,7 +511,7 @@ export function StudyDetail({
               decision: input.kind,
               ...(input.feedback !== undefined ? { feedback: input.feedback } : {}),
             },
-            current.revision,
+            input.revision,
           );
       if (!acceptMutation(response.study)) return response;
       setDecisions((previous) => [
@@ -543,14 +551,14 @@ export function StudyDetail({
   );
 
   const saveBrief = React.useCallback(
-    async (input: { title: string; brief: string | null }) => {
+    async (input: { title: string; brief: string | null }, revision: number) => {
       const current = studyRef.current;
       if (!current) throw new Error("Study is not loaded.");
       const snapshot = await api.updateBrief(
         projectId,
         studyId,
         { title: input.title, brief: input.brief },
-        current.revision,
+        revision,
       );
       if (!acceptMutation(snapshot.study)) return;
       try {
@@ -569,13 +577,16 @@ export function StudyDetail({
       expectedRevision?: number,
     ): Promise<CreateDesignHandoffResponse> => {
       const current = studyRef.current;
-      if (!current) throw new Error("Study is not loaded.");
+      if (!current || !permissions.canReadHandoff || !permissions.canDecideDesign) {
+        throw new Error("Handoff is unavailable.");
+      }
       const response = await api.createHandoff(
         projectId,
         studyId,
         input,
         expectedRevision ?? current.revision,
       );
+      if (current !== studyRef.current) return response;
       setHandoff(response);
       onHandoffCreated?.(response);
       setNotice({
@@ -583,7 +594,7 @@ export function StudyDetail({
       });
       return response;
     },
-    [api, onHandoffCreated, projectId, studyId],
+    [api, onHandoffCreated, permissions.canReadHandoff, permissions.canDecideDesign, projectId, studyId],
   );
 
   const createComment = React.useCallback(
@@ -675,7 +686,10 @@ export function StudyDetail({
   );
 
   const loadHandoff = React.useCallback(async () => {
+    const current = studyRef.current;
+    if (!current || !permissions.canReadHandoff) throw new Error("Handoff is unavailable.");
     const result = await api.getHandoff(projectId, studyId);
+    if (current !== studyRef.current) return result;
     if (result) {
       setHandoff(result);
       onHandoffCreated?.(result);
@@ -686,7 +700,7 @@ export function StudyDetail({
       });
     }
     return result;
-  }, [api, onHandoffCreated, projectId, studyId]);
+  }, [api, onHandoffCreated, permissions.canReadHandoff, projectId, studyId]);
 
   if (!permissions.designRead) {
     return (
@@ -1044,6 +1058,7 @@ export function StudyDetail({
               <TabsContent value="brief" className="min-h-0 flex-1 overflow-auto p-2">
                 <BriefPanel
                   study={study}
+                  renderActive={Boolean(activeJob)}
                   sourceKind={source?.screenId?.trim() ? "screen" : source ? "document" : undefined}
                   rounds={rounds}
                   selectedRoundId={effectiveRoundId}
@@ -1055,11 +1070,11 @@ export function StudyDetail({
                   renderViewports={renderViewports}
                   onRenderViewportsChange={setRenderViewports}
                   onSaveBrief={saveBrief}
-                  onApproveBrief={async () => {
-                    await performDecision({ kind: "approve_brief" });
+                  onApproveBrief={async (revision) => {
+                    await performDecision({ kind: "approve_brief", revision });
                   }}
-                  onRequestBriefRevision={async (feedback) => {
-                    await performDecision({ kind: "request_revision", feedback });
+                  onRequestBriefRevision={async (feedback, revision) => {
+                    await performDecision({ kind: "request_revision", feedback, revision });
                   }}
                 />
               </TabsContent>
@@ -1106,6 +1121,7 @@ export function StudyDetail({
               <TabsContent value="decision" className="min-h-0 flex-1 overflow-auto p-2">
                 <DecisionPanel
                   study={study}
+                  renderActive={Boolean(activeJob)}
                   variants={variants}
                   decisions={decisions}
                   selectedVariant={effectiveVariant}
@@ -1119,16 +1135,20 @@ export function StudyDetail({
                 />
               </TabsContent>
               <TabsContent value="proof" className="min-h-0 flex-1 overflow-auto p-2">
-                <VisualProofPanel
-                  projectId={projectId}
-                  study={study}
-                  selectedVariant={effectiveVariant}
-                  handoff={handoff}
-                  locale={locale}
-                  {...(visualProofCompare ? { visualProofCompare } : {})}
-                  {...(visualProofSlot !== undefined ? { visualProofSlot } : {})}
-                  {...(onOpenTask ? { onOpenTask } : {})}
-                />
+                {permissions.canReadHandoff ? (
+                  <VisualProofPanel
+                    projectId={projectId}
+                    study={study}
+                    selectedVariant={effectiveVariant}
+                    handoff={handoff}
+                    locale={locale}
+                    {...(visualProofCompare ? { visualProofCompare } : {})}
+                    {...(visualProofSlot !== undefined ? { visualProofSlot } : {})}
+                    {...(onOpenTask ? { onOpenTask } : {})}
+                  />
+                ) : (
+                  <p className="text-sm text-secondary">{t("studio.decision.handoffReadRequired")}</p>
+                )}
               </TabsContent>
             </Tabs>
           </aside>

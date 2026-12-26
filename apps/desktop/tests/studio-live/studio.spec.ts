@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
 
 async function withStudioServer(
-  page: Page, scenario: "1" | "capture", perform: (url: string) => Promise<void>,
+  page: Page, scenario: "1" | "capture" | "handoff" | "backlog" | "review", perform: (url: string) => Promise<void>,
 ) {
   const binary = process.env.ATRIUM_STUDIO_TEST_BINARY;
   if (!binary) throw new Error("Studio fixture was not built");
@@ -42,6 +42,21 @@ async function withStudioServer(
       expect(exit).toBe(0);
     }
   }
+}
+
+async function switchToCzech(page: Page) {
+  const locale = await page.evaluate(async () => {
+    const { csrf_token } = await (await fetch("/api/v1/auth/session")).json();
+    const path = "/api/v1/me/preferences";
+    const { revision, theme_id, density, layout, custom_themes } = await (await fetch(path)).json();
+    const saved = await fetch(path, {
+      method: "PUT", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf_token },
+      body: JSON.stringify({ expected_revision: revision, theme_id, density, layout, custom_themes, locale: "cs" }),
+    });
+    return (await saved.json()).locale;
+  });
+  expect(locale).toBe("cs");
+  await page.reload();
 }
 
 test("Studio recovers a lost creation response, retries generation and reopens both preview rounds", async ({ page }) => {
@@ -210,6 +225,230 @@ test("Studio recovers a lost creation response, retries generation and reopens b
     expect(restored).toMatchObject({ state: "active", revision: held.revision + 1, deadline_at: deadline });
     expect(restored.only_generation_job_id).toBeUndefined();
     expect(restored.only_task_id).toBeUndefined();
+  });
+});
+
+test("A member approves the displayed variant, reopens it and follows its held task into Hub", async ({ page }) => {
+  await withStudioServer(page, "handoff", async url => {
+    await page.goto(url);
+    await page.locator("[data-studies-new]").click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Study title").fill("Member checkout");
+    await dialog.getByLabel("Brief").fill("Compare the shipping summary and guided layouts.");
+    await dialog.getByRole("button", { name: "Create study" }).click();
+    const variants = page.locator("[data-variant-strip] [data-variant-id]");
+    await expect(variants).toHaveCount(3);
+    await variants.nth(1).click();
+    const selected = await variants.nth(1).getAttribute("data-variant-id");
+    expect(selected).toBeTruthy();
+    const preview = page.frameLocator("iframe[data-preview-frame]").locator("h1");
+    await expect(preview).toHaveText("Guided checkout");
+    const decisions = page.locator('[data-tab="decision"]');
+    await decisions.click();
+    await page.locator("[data-decision-approve]").click();
+    await expect(dialog).toContainText("Creates one linked implementation task");
+    await dialog.getByRole("textbox").fill("Keep the guided layout");
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith(`/variants/${selected}/decisions`)),
+      dialog.getByRole("button", { name: "Confirm decision" }).click(),
+    ]);
+    expect(response.status()).toBe(200);
+    const { study, implementation_task_id: task } = await response.json();
+    expect(study.selected_variant_id).toBe(selected);
+    expect(task).toBeTruthy();
+    const handoff = page.locator("[data-handoff-result]");
+    const check = async () => {
+      await expect(handoff.locator("[data-handoff-task-id]")).toHaveText(task);
+      await expect(handoff.locator("[data-handoff-task-status]")).toHaveText("Implementation task status: Backlog");
+      await expect(handoff).toContainText("Waiting for the designated approver");
+      await expect(handoff).toHaveAttribute("data-handoff-pending-rebuild", "false");
+      await expect(page.locator("[data-decision-approve]")).toHaveCount(0);
+    };
+    await check();
+    await page.reload();
+    await page.getByRole("button", { name: "Open study Member checkout" }).click();
+    await expect(preview).toHaveText("Guided checkout");
+    await decisions.click();
+    await check();
+    await handoff.getByRole("button", { name: "Open task" }).click();
+    const detail = page.locator(`[data-task-id="${task}"]`);
+    await expect(detail.locator("[data-task-status]")).toHaveAttribute("data-task-status", "backlog");
+    await expect(detail.getByRole("button", { name: /Approve and queue|Queue task/ })).toHaveCount(0);
+    await page.getByRole("button", { name: "Back to board" }).click();
+    await page.getByRole("tab", { name: "Backlog: 1" }).click();
+    await expect(page.locator(`[data-board-card="${task}"]`)).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Queued: 0" })).toBeVisible();
+  });
+});
+
+test("Hub keeps saved tasks separate across locale changes, filtering and explicit queueing", async ({ page }) => {
+  await withStudioServer(page, "backlog", async url => {
+    const writes: string[] = [];
+    page.on("request", r => {
+      if (r.method() === "POST") writes.push(new URL(r.url()).pathname);
+    });
+    await page.goto(`${url}/?hub`);
+    const save = async (label: string, message: string, action: string) => {
+      await page.getByRole("button", { name: label }).click();
+      await page.getByTestId("hub-new-task-message").fill(message);
+      const saved = page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith("/tasks"));
+      await page.getByRole("button", { name: action }).click();
+      const response = await saved;
+      expect(response.ok()).toBeTruthy();
+      const task = await response.json();
+      expect(task.status).toBe("backlog");
+      await expect(page.locator(`[data-board-card="${task.id}"]`)).toBeVisible();
+      return task;
+    };
+    const first = await save("New task", "Invoice export\nInclude VAT", "Save to backlog");
+    await expect(page.getByRole("tab", { name: "Backlog: 1" })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("tab", { name: "Queued: 0" })).toBeVisible();
+    const project = `/api/v1/projects/${first.project_id}`;
+    expect((await (await page.request.get(`${url}${project}/loop`)).json()).state).toBe("active");
+    await switchToCzech(page);
+    await page.getByRole("tab", { name: "Fronta: 0" }).click();
+    await expect(page.getByText("Invoice export")).toHaveCount(0);
+    const second = await save("Nový úkol", "Upravit rozcestník\nAž po konzultaci", "Uložit bez spuštění");
+    const backlog = page.getByRole("tab", { name: "Backlog: 2" });
+    await expect(backlog).toHaveAttribute("aria-selected", "true");
+    const search = page.getByLabel("Hledat úkoly");
+    await search.fill("Invoice");
+    await expect(page.getByRole("tab", { name: "Backlog: 1" })).toBeVisible();
+    await expect(page.getByText("Upravit rozcestník")).toHaveCount(0);
+    await search.clear();
+    await expect(backlog).toBeVisible();
+    await page.getByRole("button", { name: /Invoice export/ }).click();
+    const queued = page.waitForResponse(r => r.url().endsWith(`/tasks/${first.id}/queue`));
+    await page.getByRole("button", { name: "Zařadit úkol" }).click();
+    expect((await (await queued).json()).task.status).toBe("ready");
+    await page.getByRole("button", { name: "Zpět na tabuli" }).click();
+    await page.reload();
+    await page.getByRole("tab", { name: "Fronta: 1" }).click();
+    await expect(page.locator(`[data-board-card="${first.id}"]`)).toHaveAttribute("data-tab", "queued");
+    await expect(page.locator(`[data-board-card="${second.id}"]`)).toHaveCount(0);
+    await page.getByRole("tab", { name: "Backlog: 1" }).click();
+    await expect(page.locator(`[data-board-card="${second.id}"]`)).toContainText("Upravit rozcestník");
+    await expect(page.locator(`[data-board-card="${first.id}"]`)).toHaveCount(0);
+    expect(writes).toEqual([`${project}/tasks`, `${project}/tasks`, `/api/v1/tasks/${first.id}/queue`]);
+  });
+});
+
+test("Hub separates a stopped run from a failed retry and a pending review until explicit queueing", async ({ page }) => {
+  await withStudioServer(page, "review", async url => {
+    await page.goto(`${url}/?hub`);
+    const dialog = page.getByRole("dialog");
+    const tab = (name: string) => page.getByRole("tab", { name, exact: true });
+    const card = (id: string) => page.locator(`[data-board-card="${id}"]`);
+    const read = async (id: string) => (await page.request.get(`${url}/api/v1/tasks/${id}`)).json();
+    const send = async (title: string) => {
+      await page.getByRole("button", { name: "New task" }).click();
+      await dialog.getByTestId("hub-new-task-message").fill(title);
+      await dialog.getByRole("button", { name: "Advanced" }).click();
+      await dialog.locator("#hub-new-task-role").selectOption("programmer");
+      const [created] = await Promise.all([
+        page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith("/intake")),
+        dialog.getByRole("button", { name: "Create task" }).click(),
+      ]);
+      expect(created.status()).toBe(201);
+      const { task } = await created.json();
+      expect(task).toMatchObject({ title, role_key: "programmer", status: "ready" });
+      await expect(dialog).toHaveCount(0);
+      return task;
+    };
+    const stop = await send("Stop calculation");
+    const retry = await send("Revise calculation");
+    const pending = await send("Await decision");
+    const tasks = [stop, retry, pending];
+    await expect.poll(async () => Promise.all(tasks.map(async t => (await read(t.id)).status)),
+      { timeout: 90_000 }).toEqual(["review", "review", "review"]);
+    await page.reload();
+    await tab("In progress: 3").click();
+    await card(stop.id).getByRole("button").click();
+    await expect(page.locator('[data-verify-result="passed"]')).toBeVisible();
+    const stopRun = page.getByRole("button", { name: "Stop run" });
+    await stopRun.click();
+    await expect(dialog).toContainText("The task will be blocked until you queue it again.");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    expect(await read(stop.id)).toMatchObject({ status: "review", attempts_used: 1 });
+    await stopRun.click();
+    await dialog.getByLabel("Stop reason").fill("Recheck the inputs");
+    const [cancel] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === "POST" && /\/runs\/[^/]+\/cancel$/.test(r.url())),
+      dialog.getByRole("button", { name: "Stop run" }).click(),
+    ]);
+    expect(cancel.status()).toBe(200);
+    expect(await cancel.request().headerValue("if-match")).toMatch(/^W\/"\d+"$/);
+    expect((await cancel.json()).run.status).toBe("cancelled");
+    await expect(page.locator("[data-task-status]")).toHaveText("Blocked");
+    await expect(page.locator("[data-task-attention-next-step]")).toHaveText("Next step: Check the last run before queuing the task again.");
+    await expect(stopRun).toHaveCount(0);
+    const blocked = await read(stop.id);
+    expect(blocked).toMatchObject({ status: "blocked", needs_attention_reason: "run_stopped", attempts_used: 0 });
+    // Keep the worker online. Pause claims through the public loop API so both
+    // a review retry and an operator's later queue action stay observable.
+    const loop = await page.evaluate(async project => {
+      const path = `/api/v1/projects/${project}/loop`;
+      const { csrf_token } = await (await fetch("/api/v1/auth/session")).json();
+      const before = await (await fetch(path)).json();
+      const response = await fetch(`${path}/pause`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf_token },
+        body: JSON.stringify({ expected_revision: before.revision }),
+      });
+      return [before.state, (await response.json()).state];
+    }, stop.project_id);
+    expect(loop).toEqual(["active", "paused"]);
+    const back = page.getByRole("button", { name: "Back to board" });
+    await back.click();
+    await tab("In progress: 2").click();
+    await card(retry.id).getByRole("button").click();
+    await page.getByRole("button", { name: "Request changes" }).click();
+    await dialog.getByLabel("Review feedback").fill("Handle negative values");
+    const [decision] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith("/review")),
+      dialog.getByRole("button", { name: "Submit decision" }).click(),
+    ]);
+    expect(decision.status()).toBe(200);
+    expect(await decision.request().headerValue("if-match")).toMatch(/^W\/"\d+"$/);
+    expect(await decision.json()).toMatchObject({ task_status: "ready", run_status: "failed" });
+    await expect(page.locator("[data-task-status]")).toHaveText("Ready");
+    await back.click();
+    await tab("Blocked: 1").click();
+    await expect(card(stop.id)).toHaveAttribute("data-tab", "failed");
+    await expect(card(stop.id)).toContainText("Run stopped by an operator");
+    await expect(page.locator("[data-board-card]")).toHaveCount(1);
+    const search = page.getByLabel("Search tasks");
+    await search.fill("Revise");
+    await expect(tab("Blocked: 0")).toHaveAttribute("aria-selected", "true");
+    await expect(page.locator("[data-board-card]")).toHaveCount(0);
+    await tab("Queued: 1").click();
+    await expect(card(retry.id)).toContainText("Ready");
+    await search.clear();
+    await tab("In progress: 1").click();
+    await expect(card(pending.id)).toContainText("Review");
+    await tab("Needs attention: 2").click();
+    const attention = page.locator("[data-board-attention-list]");
+    await expect(attention).toContainText(stop.title);
+    await expect(attention).toContainText(pending.title);
+    await expect(attention).not.toContainText(retry.title);
+    await switchToCzech(page);
+    await tab("Blokované: 1").click();
+    await expect(card(stop.id)).toContainText("Běh byl ručně zastaven");
+    await card(stop.id).getByRole("button").click();
+    await expect(page.locator("[data-task-status]")).toHaveText("Blokováno");
+    await expect(page.locator("[data-task-attention-next-step]")).toContainText("zkontrolujte poslední běh");
+    const [queue] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith(`/tasks/${stop.id}/queue`)),
+      page.getByRole("button", { name: "Zařadit úkol" }).click(),
+    ]);
+    expect(queue.request().postDataJSON()).toEqual({ expected_revision: blocked.revision });
+    expect((await queue.json()).task).toMatchObject({ status: "ready", attempts_used: 0 });
+    await expect(page.locator("[data-task-status]")).toHaveText("Připraveno");
+    await page.reload();
+    await tab("Fronta: 2").click();
+    await expect(card(stop.id)).toBeVisible();
+    await expect(card(retry.id)).toBeVisible();
+    await expect(tab("Blokované: 0")).toBeVisible();
+    await expect(tab("Probíhá: 1")).toBeVisible();
   });
 });
 

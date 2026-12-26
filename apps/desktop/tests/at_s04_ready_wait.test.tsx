@@ -154,6 +154,26 @@ describe("AT-S04 Hub Ready-queue notification", () => {
     expect(api.state.readyWait.primary_task_count).toBe(12);
   });
 
+  it.each([
+    ["cs", "Čeká se na podklady z Designu", "Zkontrolujte náhled schválené varianty v Designu."],
+    ["en", "Waiting for Design references", "Check the approved variant’s preview in Design."],
+  ] as const)("identifies a Design dependency and tells the user where to restore it (%s)", async (locale, title, action) => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi({ state: {
+      preferences: makePreferences({ locale, revision: 1 }),
+      readyWait: makeReadyWait({ state: "waiting", cause: "dependencies", alert: false,
+        total_ready_count: 1, primary_task_count: 1, long_waiting_count: 1,
+        design_waiting_count: 1, task_ids: [TASK_ID] }),
+    } });
+    render(<HubModule api={api} />);
+    const summary = await screen.findByText(title);
+    expect(summary.closest("section")).toHaveAttribute("role", "status");
+    await user.click(summary);
+    expect(screen.getByText(action, { exact: false })).toBeVisible();
+    expect(screen.queryByText(/V detailu úkolu otevřete|Open Dependencies/)).not.toBeInTheDocument();
+    expect(api.state.readyWait.task_ids).toEqual([TASK_ID]);
+  });
+
   it("shows the alert explanation and recommendation for an actionable incident", async () => {
     const api = createFakeHubApi({
       state: {

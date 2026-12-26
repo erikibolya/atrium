@@ -268,9 +268,12 @@ function StudioShell({
 
   const selectedProject =
     projectList.find((project) => project.id === selectedProjectId) ?? projectList[0];
+  // An injected token's permissions can change while the account stays the same.
+  // Apply them on this render, before the bootstrap effect updates its snapshot.
+  const activeSession = injectedSession === undefined ? session : injectedSession;
   const permissions = React.useMemo(
-    () => deriveStudioPermissions(session, selectedProject),
-    [session, selectedProject],
+    () => deriveStudioPermissions(activeSession, selectedProject),
+    [activeSession, selectedProject],
   );
   const draftKey = JSON.stringify([session?.account.id, session?.principal.kind, selectedProject?.id]);
   const draft = permissions.canWriteDesign ? drafts.get(draftKey) : undefined;
@@ -481,7 +484,7 @@ function StudioShell({
         </div>
       ) : selectedStudyId ? (
         <StudyDetail
-          key={`${selectedProject.id}:${selectedStudyId}`}
+          key={`${selectedProject.id}:${selectedStudyId}:${permissions.canReadHandoff}`}
           api={api}
           project={selectedProject}
           studyId={selectedStudyId}

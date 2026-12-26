@@ -227,7 +227,10 @@ export function TaskDetail({
     kind: "task" | "run"; id: string; revision: number;
   } | null>(null);
   const [recovery, setRecovery] = React.useState<RecoveryTarget | null>(null);
-  const [reviewDecision, setReviewDecision] = React.useState<ReviewVerdict | null>(null);
+  const [reviewTarget, setReviewTarget] = React.useState<{
+    decision: ReviewVerdict; taskId: string; taskRevision: number; runId: string; runRevision: number;
+  } | null>(null);
+  const reviewDecision = reviewTarget?.decision;
   const [reviewFeedback, setReviewFeedback] = React.useState("");
   const [stopReason, setStopReason] = React.useState("");
   const [editOpen, setEditOpen] = React.useState(false);
@@ -250,6 +253,8 @@ export function TaskDetail({
     setSelectedRunId(undefined);
     setRunEventsByRunId({});
     setCancelTarget(null);
+    setReviewTarget(null);
+    setReviewFeedback("");
     setRecovery(null);
     setStopReason("");
     setNotice(null);
@@ -384,7 +389,11 @@ export function TaskDetail({
   const decisions = feedback?.decisions.items ?? [];
   const activeRun = runDetail?.run;
   const review = runDetail?.evidence.review;
-  const reviewAwaiting = review?.awaiting_human ?? false;
+  const reviewAwaiting = Boolean(review?.awaiting_human && task.status === "review" &&
+    activeRun?.status === "waiting_for_approval" && activeRun.task_id === task.id &&
+    activeRun.project_id === projectId && activeRun.id === selectedRunId && !runDetailQuery.isError &&
+    runs.some(run => run.id === activeRun.id && run.revision <= activeRun.revision));
+  const canReview = permissions.canReviewHuman && !readOnlyNotice && !task.autonomy_session_id && reviewAwaiting;
   const canStopRun =
     !readOnlyNotice &&
     permissions.canStopRun &&
@@ -474,16 +483,36 @@ export function TaskDetail({
     });
   };
 
+  const reviewChanged = reviewTarget !== null && (!canReview ||
+    reviewTarget.taskId !== task.id || reviewTarget.taskRevision !== task.revision ||
+    reviewTarget.runId !== activeRun?.id || reviewTarget.runRevision !== activeRun.revision ||
+    (actionError instanceof HubApiError && actionError.status === 409));
+  const openReview = (decision: ReviewVerdict) => {
+    if (!canReview || !activeRun || working) return;
+    setActionError(null);
+    setReviewFeedback("");
+    setReviewTarget({
+      decision, taskId: task.id, taskRevision: task.revision,
+      runId: activeRun.id, runRevision: activeRun.revision,
+    });
+  };
+  const closeReview = () => {
+    if (working) return;
+    if (reviewChanged) reloadAfterMutation();
+    setReviewTarget(null);
+    setReviewFeedback("");
+    setActionError(null);
+  };
   const handleReviewSubmit = () => {
-    if (!reviewDecision || !activeRun) return;
+    if (!reviewTarget || reviewChanged || working) return;
     const feedbackText = reviewFeedback.trim();
-    if (reviewDecision !== "approve" && !feedbackText) return;
+    if (reviewTarget.decision !== "approve" && !feedbackText) return;
     void runAction("review", async () => {
-      const result = await api.submitReview(activeRun.id, {
-        decision: reviewDecision,
+      const result = await api.submitReview(reviewTarget.runId, {
+        decision: reviewTarget.decision,
         ...(feedbackText ? { feedback: feedbackText } : {}),
-      });
-      setReviewDecision(null);
+      }, reviewTarget.runRevision);
+      setReviewTarget(null);
       setReviewFeedback("");
       setNotice({
         key: "review.done",
@@ -694,7 +723,7 @@ export function TaskDetail({
               {t(notice.key, notice.params)}
             </div>
           ) : null}
-          {actionError && !cancelTarget && !recovery ? (
+          {actionError && !cancelTarget && !recovery && !reviewTarget ? (
             <div
               role="alert"
               data-hub-state={isRevokedError(actionError) ? "revoked" : "error"}
@@ -1208,21 +1237,9 @@ export function TaskDetail({
               autonomyLinked={Boolean(task.autonomy_session_id)}
               reviewAwaiting={reviewAwaiting}
               currentAccountId={currentAccountId}
-              onApprove={() => {
-                setActionError(null);
-                setReviewDecision("approve");
-                setReviewFeedback("");
-              }}
-              onReject={() => {
-                setActionError(null);
-                setReviewDecision("reject");
-                setReviewFeedback("");
-              }}
-              onRequestChanges={() => {
-                setActionError(null);
-                setReviewDecision("request_changes");
-                setReviewFeedback("");
-              }}
+              onApprove={() => openReview("approve")}
+              onReject={() => openReview("reject")}
+              onRequestChanges={() => openReview("request_changes")}
               canStopRun={Boolean(canStopRun)}
               onStopRun={() => {
                 if (!activeRun) return;
@@ -1264,13 +1281,8 @@ export function TaskDetail({
       ) : null}
 
       <Dialog
-        open={reviewDecision !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setReviewDecision(null);
-            setReviewFeedback("");
-          }
-        }}
+        open={reviewTarget !== null && reviewTarget.taskId === task.id}
+        onOpenChange={(open) => { if (!open) closeReview(); }}
       >
         <DialogContent className="max-w-lg">
           <DialogHeader>
@@ -1300,18 +1312,15 @@ export function TaskDetail({
           {reviewDecision !== "approve" && reviewFeedback.trim().length === 0 ? (
             <p className="text-xs text-muted">{t("review.feedbackRequired")}</p>
           ) : null}
-          {actionError ? (
+          {actionError || reviewChanged ? (
             <p role="alert" className="text-xs text-danger">
-              {t("review.actionError")} {localizedError(i18n, actionError)}
+              {actionError ? `${t("review.actionError")} ${localizedError(i18n, actionError)}` : t("review.changed")}
             </p>
           ) : null}
           <DialogFooter>
             <Button
               variant="secondary"
-              onClick={() => {
-                setReviewDecision(null);
-                setReviewFeedback("");
-              }}
+              onClick={closeReview}
               disabled={working}
             >
               {t("common.cancel")}
@@ -1320,7 +1329,7 @@ export function TaskDetail({
               variant={reviewDecision === "approve" ? "primary" : reviewDecision === "reject" ? "danger" : "secondary"}
               onClick={handleReviewSubmit}
               disabled={
-                working ||
+                working || reviewChanged ||
                 (reviewDecision !== "approve" && reviewFeedback.trim().length === 0)
               }
             >

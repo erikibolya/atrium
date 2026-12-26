@@ -478,6 +478,7 @@ export function createStudioApi(
         expected_revision: expectedRevision,
       };
       if (input.variant_id !== undefined) body.variant_id = input.variant_id;
+      if (input.expected_variant_revision !== undefined) body.expected_variant_revision = input.expected_variant_revision;
       if (input.feedback !== undefined) body.feedback = input.feedback;
       const { data } = await send<DesignDecisionResponse>(transport, {
         method: "POST",
@@ -501,6 +502,7 @@ export function createStudioApi(
         decision: input.decision,
         expected_revision: expectedRevision,
       };
+      if (input.expected_variant_revision !== undefined) body.expected_variant_revision = input.expected_variant_revision;
       if (input.feedback !== undefined) body.feedback = input.feedback;
       const { data } = await send<DesignDecisionResponse>(transport, {
         method: "POST",

@@ -5,12 +5,14 @@ import type { ProjectRole, StudioProjectView, StudioSessionView } from "./types"
  * project role. The server remains authoritative; these flags only hide or disable controls the
  * current principal cannot use. Design decisions/handoff are strictly human-only: agent/worker
  * tokens are denied all design reads, and a human PAT needs `design:decide` (non-read-only).
+ * Reading the implementation task also requires `task:read`.
  */
 export interface StudioPermissions {
   authenticated: boolean;
   humanPrincipal: boolean;
   readOnlyProject: boolean;
   designRead: boolean;
+  canReadHandoff: boolean;
   canWriteDesign: boolean;
   canDecideDesign: boolean;
   canComment: boolean;
@@ -39,6 +41,7 @@ const EMPTY_PERMISSIONS: StudioPermissions = {
   humanPrincipal: false,
   readOnlyProject: true,
   designRead: false,
+  canReadHandoff: false,
   canWriteDesign: false,
   canDecideDesign: false,
   canComment: false,
@@ -140,6 +143,7 @@ export function deriveStudioPermissions(
     humanPrincipal: true,
     readOnlyProject: archived,
     designRead,
+    canReadHandoff: designRead && principalHasScope(session, "task:read"),
     canWriteDesign,
     canDecideDesign,
     canComment,

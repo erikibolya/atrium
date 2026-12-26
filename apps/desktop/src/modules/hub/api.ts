@@ -591,10 +591,11 @@ export function createHubApi(transport: HubTransport): HubApi {
       return data;
     },
 
-    async submitReview(runId, input: ReviewSubmitRequest): Promise<ReviewSubmitResponse> {
+    async submitReview(runId, input: ReviewSubmitRequest, expectedRevision): Promise<ReviewSubmitResponse> {
       const { data } = await send<ReviewSubmitResponse>(transport, {
         method: "POST",
         path: `/api/v1/runs/${encodeURIComponent(runId)}/review`,
+        ifMatch: `W/"${expectedRevision}"`,
         body: input,
       });
       return data;

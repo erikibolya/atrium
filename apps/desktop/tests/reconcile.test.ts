@@ -231,6 +231,27 @@ describe("RealtimeQueryBridge cache reconciliation", () => {
     expect(keys).toContainEqual(queryKeys.designActivity(PROJECT_ID));
   });
 
+  it.each(["design.handoff_pending_rebuild", "design.handoff_restored"])(
+    "refreshes the held task, queue and Design together on %s",
+    (type) => {
+      const { queryClient, bridge } = setup();
+      const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+      const event = envelope({
+        seq: 57,
+        type,
+        resource: { kind: "design_handoff", id: "handoff-1" },
+        payload: { study_id: "study-1", implementation_task_id: TASK_ID },
+      });
+      bridge.apply(event);
+      bridge.apply(event);
+      const keys = invalidate.mock.calls.map(([arg]) => arg?.queryKey);
+      for (const key of [queryKeys.design(PROJECT_ID), queryKeys.readyWait(PROJECT_ID),
+        queryKeys.task(TASK_ID), queryKeys.board(PROJECT_ID)]) {
+        expect(keys.filter(value => JSON.stringify(value) === JSON.stringify(key))).toEqual([key]);
+      }
+    },
+  );
+
   it("invalidates design caches on generation/handoff events and task caches after handoff", () => {
     const { queryClient, bridge } = setup();
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");

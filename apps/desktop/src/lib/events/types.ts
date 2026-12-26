@@ -83,6 +83,8 @@ export const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "design.decision_recorded",
   "design.comment_created",
   "design.handoff_created",
+  "design.handoff_pending_rebuild",
+  "design.handoff_restored",
   "design.render.requested",
   "design.render.retried",
   "design.render.completed",

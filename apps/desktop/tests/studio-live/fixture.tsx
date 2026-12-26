@@ -18,6 +18,10 @@ async function openStudio() {
   const options = { headers: () => ({ "X-CSRF-Token": csrf_token }) };
   const root = createRoot(document.getElementById("root")!);
   const studio = createStudioApi(createFetchTransport(options));
+  const hub = createHubApi(hubTransport(options));
+  const openTask = (taskId: string, projectId?: string) => root.render(
+    <HubModule api={hub} initialTaskId={taskId} initialProjectId={projectId} className="h-screen" />,
+  );
   if (location.search === "?capture") {
     const projects = await studio.listProjects();
     const project = projects[0]!;
@@ -56,14 +60,14 @@ async function openStudio() {
       runtime={{ ...owner, authStatus: "authenticated", connection: "online", activeProjectId: project.id, projects }}
       createDesignStudy={request => createCaptureDesignStudy(studio, request)}
       onOpenDesignStudy={({ projectId, studyId }) => root.render(
-        <StudioModule api={studio} initialProjectId={projectId} initialStudyId={studyId} className="h-screen" />,
+        <StudioModule api={studio} initialProjectId={projectId} initialStudyId={studyId} runtime={{ openTask }} className="h-screen" />,
       )} />);
     return;
   }
   root.render(
     location.search === "?hub"
-      ? <HubModule api={createHubApi(hubTransport(options))} className="h-screen" />
-      : <StudioModule api={studio} pollIntervalMs={500} className="h-screen" />,
+      ? <HubModule api={hub} className="h-screen" />
+      : <StudioModule api={studio} runtime={{ openTask }} pollIntervalMs={500} className="h-screen" />,
   );
 }
 

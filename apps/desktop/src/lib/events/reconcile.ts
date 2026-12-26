@@ -138,7 +138,8 @@ export class RealtimeQueryBridge {
         this.invalidate(queryKeys.design(projectId));
         this.invalidate(queryKeys.designActivity(projectId));
       }
-      if (event.type === "design.handoff_created") {
+      if (event.type === "design.handoff_created" || event.type === "design.handoff_pending_rebuild" ||
+          event.type === "design.handoff_restored") {
         if (projectId) {
           this.invalidate(queryKeys.board(projectId));
           this.invalidate(queryKeys.needsAttention(projectId));

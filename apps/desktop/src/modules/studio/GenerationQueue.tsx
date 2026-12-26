@@ -53,6 +53,8 @@ export function GenerationQueue({ study, job, canSelect, onSelect }: Props) {
           : reason === "project_inactive" ? t("studio.generation.inactive")
           : reason === "task_only" ? t("studio.generation.restricted")
           : reason === "generation_only" ? t("studio.generation.otherSelection")
+          : reason === "budget_wait" ? t("studio.generation.budgetWait")
+          : reason === "task_budget_exhausted" ? t("studio.generation.taskBudget")
           : reason === "designer_model_unavailable" ? t("studio.generation.missingModel")
           : job.command_id ? t("studio.generation.claim") : t("studio.generation.dispatch")}
       </p>

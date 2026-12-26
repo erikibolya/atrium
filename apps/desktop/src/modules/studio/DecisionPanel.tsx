@@ -35,11 +35,13 @@ import type {
   DesignVariantDetailView,
 } from "./types";
 
-type DecisionDialog =
-  | { type: "approve_variant"; variantId: string }
-  | { type: "reject_variant"; variantId: string }
-  | { type: "request_revision"; variantId: string }
-  | null;
+interface DecisionDialog {
+  type: "approve_variant" | "reject_variant" | "request_revision";
+  studyId: string;
+  projectId: string;
+  studyRevision: number;
+  variant: DesignVariantDetailView;
+}
 
 export interface DecisionPanelProps {
   study: DesignStudyDetailView;
@@ -48,9 +50,12 @@ export interface DecisionPanelProps {
   selectedVariant?: DesignVariantDetailView;
   handoff: CreateDesignHandoffResponse | null;
   permissions: StudioPermissions;
+  renderActive: boolean;
   onDecide: (input: {
     kind: CreateDesignDecisionRequest["decision"];
-    variantId?: string;
+    revision: number;
+    variantId: string;
+    variantRevision?: number;
     feedback?: string;
   }) => Promise<DesignDecisionResponse>;
   onCreateHandoff: (
@@ -70,6 +75,7 @@ export function DecisionPanel({
   selectedVariant,
   handoff,
   permissions,
+  renderActive,
   onDecide,
   onCreateHandoff,
   onLoadHandoff,
@@ -78,7 +84,7 @@ export function DecisionPanel({
 }: DecisionPanelProps) {
   const i18n = useStudioI18n();
   const { t } = i18n;
-  const [dialog, setDialog] = React.useState<DecisionDialog>(null);
+  const [dialog, setDialog] = React.useState<DecisionDialog | null>(null);
   const [feedback, setFeedback] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [dialogError, setDialogError] = React.useState<unknown>(null);
@@ -92,22 +98,33 @@ export function DecisionPanel({
     [variants],
   );
 
-  const approvedVariant =
-    variants.find((variant) => variant.state === "approved") ??
-    variants.find((variant) => variant.id === study.selected_variant_id);
+  const approvedVariant = variants.find((variant) =>
+    variant.id === study.selected_variant_id && variant.state === "approved" &&
+    variant.round_id === study.active_round_id && variant.study_id === study.id);
 
   const humanOnlyBlocked =
     !permissions.humanPrincipal ||
     permissions.decideDeniedReason === "agent_token" ||
     !permissions.designRead;
-  const decideDisabled = !permissions.canDecideDesign;
+  const decideDisabled = !permissions.canDecideDesign || renderActive;
+  const canDecideVariant = selectedVariant && selectedVariant.study_id === study.id &&
+    selectedVariant.round_id === study.active_round_id &&
+    selectedVariant.state === "ready" && study.state === "variants_ready";
+  const changed = dialog && (
+    !canDecideVariant || dialog.projectId !== study.project_id || dialog.studyId !== study.id ||
+    dialog.studyRevision !== study.revision || dialog.variant.id !== selectedVariant.id ||
+    dialog.variant.round_id !== selectedVariant.round_id ||
+    dialog.variant.revision !== selectedVariant.revision ||
+    dialog.variant.preview_artifact_id !== selectedVariant.preview_artifact_id ||
+    dialog.variant.screenshot_artifact_id !== selectedVariant.screenshot_artifact_id
+  );
 
-  const openDialog = (next: Exclude<DecisionDialog, null>) => {
-    if (humanOnlyBlocked) return;
+  const openDialog = (type: DecisionDialog["type"]) => {
+    if (humanOnlyBlocked || decideDisabled || !canDecideVariant) return;
     setFeedback("");
     setValidationError(null);
     setDialogError(null);
-    setDialog(next);
+    setDialog({ type, studyId: study.id, projectId: study.project_id, studyRevision: study.revision, variant: selectedVariant });
   };
 
   const closeDialog = () => {
@@ -132,7 +149,7 @@ export function DecisionPanel({
 
   const confirmDecision = async () => {
     if (!dialog || busy) return;
-    if (humanOnlyBlocked || !permissions.canDecideDesign) return;
+    if (humanOnlyBlocked || decideDisabled || changed) return;
     const required = dialog.type !== "approve_variant";
     setValidationError(null);
     setDialogError(null);
@@ -141,36 +158,26 @@ export function DecisionPanel({
     const cleanFeedback = validation.value;
     setBusy(true);
     try {
-      const kind =
-        dialog.type === "approve_variant"
-          ? "approve_variant"
-          : dialog.type === "reject_variant"
-            ? "reject_variant"
-            : "request_revision";
       const response = await onDecide({
-        kind,
-        variantId: dialog.variantId,
+        kind: dialog.type,
+        revision: dialog.studyRevision,
+        variantId: dialog.variant.id,
+        variantRevision: dialog.variant.revision,
         ...(cleanFeedback ? { feedback: cleanFeedback } : {}),
       });
-      if (dialog.type === "approve_variant") {
-        // Human variant approval is the only path that creates and queues the linked
-        // Implementation task. The server creates it in the same transaction; load the
-        // authoritative handoff, falling back to the idempotent explicit endpoint.
+      if (dialog.type === "approve_variant" && permissions.canReadHandoff) {
+        // The server creates the linked task in the approval transaction. Its
+        // queue status also depends on evidence and project membership rules.
         try {
           setHandoffError(null);
-          let loaded: CreateDesignHandoffResponse | null = null;
-          if (onLoadHandoff) {
-            loaded = await onLoadHandoff();
-          }
+          const loaded = await onLoadHandoff?.();
           if (!loaded) {
             await onCreateHandoff(
-              { variant_id: dialog.variantId, decision_id: response.decision.id },
+              { variant_id: dialog.variant.id, decision_id: response.decision.id },
               response.study.revision,
             );
-            setApprovedNotice(false);
-          } else {
-            setApprovedNotice(false);
           }
+          setApprovedNotice(false);
         } catch (handoffFailure) {
           setHandoffError(handoffFailure);
           setApprovedNotice(true);
@@ -187,7 +194,7 @@ export function DecisionPanel({
   };
 
   const createStandaloneHandoff = async () => {
-    if (!approvedVariant || handoffBusy || humanOnlyBlocked || !permissions.canDecideDesign) {
+    if (!permissions.canReadHandoff || !approvedVariant || handoffBusy || humanOnlyBlocked || decideDisabled) {
       return;
     }
     setHandoffBusy(true);
@@ -205,14 +212,14 @@ export function DecisionPanel({
   const dialogTitle = dialog
     ? dialog.type === "approve_variant"
       ? t("studio.decision.approveTitle", {
-          name: variantNames.get(dialog.variantId) ?? shortId(dialog.variantId),
+          name: dialog.variant.name,
         })
       : dialog.type === "reject_variant"
         ? t("studio.decision.rejectTitle", {
-            name: variantNames.get(dialog.variantId) ?? shortId(dialog.variantId),
+            name: dialog.variant.name,
           })
         : t("studio.decision.revisionVariantTitle", {
-            name: variantNames.get(dialog.variantId) ?? shortId(dialog.variantId),
+            name: dialog.variant.name,
           })
     : "";
 
@@ -309,7 +316,8 @@ export function DecisionPanel({
             data-decision-gated="true"
             className="rounded-sm border border-subtle bg-panel-raised px-2 py-1 text-xs text-secondary"
           >
-            {decideDeniedMessage(i18n, permissions.decideDeniedReason)}
+            {permissions.canDecideDesign ? t("studio.decision.renderActive")
+              : decideDeniedMessage(i18n, permissions.decideDeniedReason)}
           </p>
         ) : null}
       </section>
@@ -338,13 +346,13 @@ export function DecisionPanel({
                 })}
               </p>
             ) : null}
-            {selectedVariant.state === "ready" && study.state === "variants_ready" ? (
+            {canDecideVariant ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button
                   variant="primary"
                   size="xs"
                   disabled={decideDisabled}
-                  onClick={() => openDialog({ type: "approve_variant", variantId: selectedVariant.id })}
+                  onClick={() => openDialog("approve_variant")}
                   data-decision-approve="true"
                   className="motion-reduce:transition-none"
                 >
@@ -355,7 +363,7 @@ export function DecisionPanel({
                   variant="secondary"
                   size="xs"
                   disabled={decideDisabled}
-                  onClick={() => openDialog({ type: "reject_variant", variantId: selectedVariant.id })}
+                  onClick={() => openDialog("reject_variant")}
                   data-decision-reject="true"
                   className="motion-reduce:transition-none"
                 >
@@ -366,7 +374,7 @@ export function DecisionPanel({
                   variant="ghost"
                   size="xs"
                   disabled={decideDisabled}
-                  onClick={() => openDialog({ type: "request_revision", variantId: selectedVariant.id })}
+                  onClick={() => openDialog("request_revision")}
                   data-decision-revision="true"
                   className="motion-reduce:transition-none"
                 >
@@ -390,7 +398,9 @@ export function DecisionPanel({
         <h4 className="text-xs font-semibold text-secondary">
           {t("studio.decision.handoffSection")}
         </h4>
-        {handoff ? (
+        {!permissions.canReadHandoff ? (
+          <p className="text-sm text-secondary">{t("studio.decision.handoffReadRequired")}</p>
+        ) : handoff ? (
           <div
             data-handoff-result="true"
             data-handoff-pending-rebuild={handoff.handoff.pending_rebuild ? "true" : "false"}
@@ -416,6 +426,11 @@ export function DecisionPanel({
                 count: handoff.handoff.references.length,
               })}
             </span>
+            {handoff.implementation_task.pending_approver_id ? (
+              <span role="status" className="text-sm text-warning">
+                {t("studio.decision.handoffPendingApproval")}
+              </span>
+            ) : null}
             {handoff.handoff.pending_rebuild ? (
               <span
                 role="alert"
@@ -473,7 +488,7 @@ export function DecisionPanel({
         ) : (
           <div className="grid gap-1.5 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5">
             <p className="text-xs leading-relaxed text-secondary">
-              {t("studio.decision.handoffDesc")}
+              {t(study.state === "approved" ? "studio.decision.handoffApprovalCreates" : "studio.decision.handoffDesc")}
             </p>
             {study.state === "approved" && approvedVariant ? (
               <div>
@@ -489,12 +504,10 @@ export function DecisionPanel({
                   {handoffBusy ? t("studio.decision.handoffCreating") : t("studio.decision.handoffCreate")}
                 </Button>
               </div>
-            ) : (
-              <p className="text-xs text-muted">{t("studio.decision.handoffNeedApproval")}</p>
-            )}
+            ) : null}
           </div>
         )}
-        {handoffError ? (
+        {permissions.canReadHandoff && handoffError ? (
           <div
             role="alert"
             data-handoff-error="true"
@@ -559,7 +572,7 @@ export function DecisionPanel({
                     {decision.feedback}
                   </span>
                 ) : null}
-                {decision.implementation_task_id ? (
+                {permissions.canReadHandoff && decision.implementation_task_id ? (
                   <span className="flex items-center gap-1 text-secondary">
                     {t("studio.proof.task", { id: shortId(decision.implementation_task_id, 8) })}
                     {onOpenTask ? (
@@ -633,6 +646,11 @@ export function DecisionPanel({
                 {t("studio.decision.requiresBullet")}
               </p>
             ) : null}
+            {!busy && (renderActive || changed) ? (
+              <p role="alert" className="text-xs text-warning">
+                {renderActive ? t("studio.decision.renderActive") : t("studio.decision.changed")}
+              </p>
+            ) : null}
             {validationError ? (
               <p role="alert" className="text-xs text-danger">
                 {validationError}
@@ -674,7 +692,7 @@ export function DecisionPanel({
             <Button
               variant={dialog?.type === "reject_variant" ? "danger" : "primary"}
               onClick={() => void confirmDecision()}
-              disabled={busy || decideDisabled}
+              disabled={busy || decideDisabled || Boolean(changed)}
               data-decision-confirm="true"
               className="motion-reduce:transition-none"
             >

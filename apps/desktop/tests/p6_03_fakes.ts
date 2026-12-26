@@ -1983,8 +1983,8 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         children,
       });
     },
-    async submitReview(runId, input) {
-      calls.push({ method: "submitReview", args: [runId, clone(input)] });
+    async submitReview(runId, input, expectedRevision) {
+      calls.push({ method: "submitReview", args: [runId, clone(input), expectedRevision] });
       const runStatus =
         input.decision === "approve" ? "succeeded" : input.decision === "reject" ? "failed" : "failed";
       const taskStatus =

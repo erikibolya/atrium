@@ -438,7 +438,7 @@ export function RuntimeShell({
     [],
   );
   const dispatchDesignEvent = React.useCallback((event: EventEnvelope) => {
-    if (!isStudioEvent(event.type)) return;
+    if (!isStudioEvent(event.type) && event.type !== "task.status_changed") return;
     const studioEvent: StudioRealtimeEvent = {
       id: event.id,
       type: event.type,

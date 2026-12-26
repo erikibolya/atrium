@@ -348,9 +348,65 @@ describe("Hub task detail, evidence and human review", () => {
     expect(within(readonly).getByText("Awaiting approval")).toBeVisible();
     expect(within(readonly).queryByRole("button",{name:/Approve and queue|Queue task/})).toBeNull();
   });
+  it.each([
+    ["Approve", "run"], ["Reject", "task"], ["Request changes", "decision"], ["Approve", "run list"],
+  ])("holds %s open with the original feedback when the %s changes", async (label, change) => {
+    const user = userEvent.setup({ delay: null });
+    const task = makeTask({ status: "review" });
+    const api = createFakeHubApi({ state: { task } });
+    const queryClient = new QueryClient();
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await user.click(await screen.findByRole("button", { name: label }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const note = dialog.getByLabelText("Review feedback");
+    const submit = dialog.getByRole("button", { name: "Submit decision" });
+    await user.type(note, "Only for this revision");
+    expect(submit).toBeEnabled();
+    const detail = api.state.runDetail;
+    const newer = { ...detail.run, revision: detail.run.revision + 1 };
+    await act(async () => {
+      if (change === "task") queryClient.setQueryData(queryKeys.task(task.id), { ...task, revision: task.revision + 1 });
+      else if (change === "run list") queryClient.setQueryData(queryKeys.taskRuns(task.id), [newer]);
+      else queryClient.setQueryData(queryKeys.runEvidence(detail.run.id), change === "run" ?
+        { ...detail, run: newer } :
+        { ...detail, evidence: { ...detail.evidence, review: { ...detail.evidence.review, awaiting_human: false } } });
+    });
+    await waitFor(() => expect(submit).toBeDisabled());
+    expect(dialog.getByRole("alert")).toBeVisible();
+    expect(note).toHaveValue("Only for this revision");
+    await user.click(submit);
+    expect(api.calls.some(c => c.method === "submitReview")).toBe(false);
+    expect(api.state.feedback.decisions.items.every(d => d.source !== "human")).toBe(true);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("stops a second submission on a server review conflict and refreshes on close", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeHubApi({ state: { task: makeTask({ status: "review" }) } });
+    api.submitReview = async () => {
+      api.state.runDetail.run.status = "cancelled";
+      api.state.runDetail.run.revision++;
+      throw new HubApiError(409, { code: "revision_conflict" });
+    };
+    await openTask(api, user);
+    await user.click(await screen.findByRole("button", { name: "Approve" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.type(dialog.getByLabelText("Review feedback"), "Check first");
+    const submit = dialog.getByRole("button", { name: "Submit decision" });
+    await user.click(submit);
+    expect(await dialog.findByRole("alert")).toBeVisible();
+    expect(submit).toBeDisabled();
+    expect(dialog.getByLabelText("Review feedback")).toHaveValue("Check first");
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Approve" })).toBeNull());
+    expect(api.calls.filter(c => c.method === "getRunDetail").length).toBeGreaterThan(1);
+  });
+
   it("renders task fields, feedback history, run evidence and records a human approval", async () => {
     const user = userEvent.setup();
-    const api = createFakeHubApi();
+    const api = createFakeHubApi({ state: { task: makeTask({ status: "review" }) } });
     const detail = await openTask(api, user);
 
     expect(detail).toHaveAttribute("data-hub-view", "task");
@@ -415,7 +471,7 @@ describe("Hub task detail, evidence and human review", () => {
       await screen.findByText("Review recorded: run Succeeded, task Done"),
     ).toBeInTheDocument();
     const reviewCall = api.calls.find((call) => call.method === "submitReview");
-    expect(reviewCall?.args[1]).toEqual({ decision: "approve" });
+    expect(reviewCall?.args).toEqual([makeRunDetail().run.id, { decision: "approve" }, 3]);
     await waitFor(() =>
       expect(document.querySelector("[data-task-status]")).toHaveAttribute("data-task-status", "done"),
     );
@@ -429,7 +485,7 @@ describe("Hub task detail, evidence and human review", () => {
 
   it("requires feedback for reject and request-changes decisions", async () => {
     const user = userEvent.setup();
-    const api = createFakeHubApi();
+    const api = createFakeHubApi({ state: { task: makeTask({ status: "review" }) } });
     await openTask(api, user);
     await screen.findAllByText("Awaiting human decision");
 
@@ -453,7 +509,7 @@ describe("Hub task detail, evidence and human review", () => {
 
     // Request changes flow requires feedback too (fresh run awaiting a human decision).
     cleanup();
-    const changesApi = createFakeHubApi();
+    const changesApi = createFakeHubApi({ state: { task: makeTask({ status: "review" }) } });
     await openTask(changesApi, user);
     await screen.findAllByText("Awaiting human decision");
     await user.click(screen.getByRole("button", { name: "Request changes" }));

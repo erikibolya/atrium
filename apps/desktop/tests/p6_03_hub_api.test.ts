@@ -22,6 +22,20 @@ function jsonResponse(body: unknown, init: { status?: number; etag?: string } = 
 }
 
 describe("Hub injectable API client (wire contract alignment)", () => {
+  it("binds a human decision to the displayed run revision", async () => {
+    const api = createHubApi(createFetchTransport({
+      baseUrl: "https://atrium.example.test",
+      fetchImpl: async (url, init) => {
+        expect(String(url)).toBe("https://atrium.example.test/api/v1/runs/run-1/review");
+        expect(new Headers(init?.headers).get("If-Match")).toBe('W/"7"');
+        expect(JSON.parse(String(init?.body))).toEqual({ decision: "request_changes", feedback: "Revise" });
+        return jsonResponse({ error: { code: "revision_conflict" } }, { status: 409 });
+      },
+    }));
+    await expect(api.submitReview("run-1", { decision: "request_changes", feedback: "Revise" }, 7))
+      .rejects.toMatchObject({ status: 409, code: "revision_conflict" });
+  });
+
   it("only stops the run revision shown when the operator opened the dialog", async () => {
     const calls: RequestInit[] = [];
     const api = createHubApi(createFetchTransport({

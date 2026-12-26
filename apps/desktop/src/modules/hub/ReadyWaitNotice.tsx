@@ -37,8 +37,11 @@ export function ReadyWaitNotice({ api, projectId, projectName, canResume }: Read
   if (!view || view.project_id !== projectId || (view.state === "healthy" && !view.hold)) return null;
   const alert = view.state === "alert" && view.alert;
   const hold = alert ? undefined : view.hold;
+  const designWait = view.cause === "dependencies" && (view.design_waiting_count ?? 0) > 0;
+  const onlyDesign = designWait && view.design_waiting_count === view.primary_task_count;
   const heading = hold ? t(`readyWait.hold.${hold.reason}`)
     : view.state === "suppressed" ? t("readyWait.suppressed")
+    : onlyDesign ? t("readyWait.designTitle")
     : t(`readyWait.cause.${view.cause ?? "none"}` as HubMessageKey);
   // Display metrics scoped to the primary cause/disposition so an older legitimate wait never
   // inflates the actionable incident count or age shown for an alert.
@@ -91,9 +94,12 @@ export function ReadyWaitNotice({ api, projectId, projectName, canResume }: Read
               <ResumeProjectQueue api={api} projectId={projectId} projectName={projectName} hold={hold} />
             )}
           </div>
+        ) : onlyDesign ? (
+          <p className="my-1">{t("readyWait.designAction")}</p>
         ) : (
           <>
             {view.cause === "dependencies" && <p className="my-1">{t("readyWait.prerequisites")}</p>}
+            {designWait && <p className="my-1">{t("readyWait.designAction")}</p>}
             <p className="mt-1" data-ready-wait-summary>{view.summary}</p>
             <dl className="my-1 grid gap-1 sm:grid-cols-[7rem_minmax(0,1fr)]">
               <dt className="font-semibold">{t("readyWait.explanationLabel")}</dt>
