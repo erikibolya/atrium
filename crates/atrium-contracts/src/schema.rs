@@ -224,6 +224,10 @@ pub fn export_worker_schema() -> String {
         register_type::<HeartbeatResponse>(&mut generator),
         register_type::<ClaimRequest>(&mut generator),
         register_type::<ClaimResponse>(&mut generator),
+        register_type::<crate::updates::WorkerCheckoutSyncClaimRequest>(&mut generator),
+        register_type::<crate::updates::WorkerCheckoutSyncClaimResponse>(&mut generator),
+        register_type::<crate::updates::WorkerCheckoutSyncResultRequest>(&mut generator),
+        register_type::<crate::updates::WorkerCheckoutSyncResultResponse>(&mut generator),
         register_type::<crate::capture_chat::Claim>(&mut generator),
         register_type::<crate::capture_chat::Job>(&mut generator),
         register_type::<crate::capture_chat::Completion>(&mut generator),
@@ -872,6 +876,57 @@ fn pagination_params() -> Vec<(&'static str, Value)> {
         ),
         ("cursor", json!({"type": "string"})),
     ]
+}
+
+fn checkout_sync_paths(doc: &mut OpenApiDoc) {
+    use crate::updates::{
+        CheckoutSyncJobListResponse, CheckoutSyncReconcileRequest, ProjectCheckoutSyncConfig,
+        ProtectedIntegrationReconcileReport, WorkerCheckoutSyncClaimRequest,
+        WorkerCheckoutSyncClaimResponse, WorkerCheckoutSyncResultRequest,
+        WorkerCheckoutSyncResultResponse,
+    };
+    let _ = doc.schemas.reference::<ProjectCheckoutSyncConfig>();
+    let claim = "/api/v1/worker/checkout-sync/claim";
+    let result = "/api/v1/worker/checkout-sync/{job_id}/result";
+    doc.add_post::<WorkerCheckoutSyncClaimRequest, WorkerCheckoutSyncClaimResponse>(
+        claim,
+        "checkout_sync_claim",
+        "worker",
+        "Claim a checkout sync job; protected phases require explicit worker support",
+        "200",
+    );
+    doc.paths[claim]["post"]["responses"]["204"] = json!({"description":"No eligible job"});
+    doc.add_post::<WorkerCheckoutSyncResultRequest, WorkerCheckoutSyncResultResponse>(
+        result,
+        "checkout_sync_result",
+        "worker",
+        "Submit the leased Git result for the current phase",
+        "200",
+    );
+    for path in [claim, result] {
+        doc.paths[path]["post"]["security"] = json!([{"bearerAgentToken":[]}]);
+    }
+    let list = "/api/v1/ops/updates/checkout-sync";
+    let reconcile = "/api/v1/ops/updates/checkout-sync/reconcile";
+    doc.add_get::<CheckoutSyncJobListResponse>(
+        list,
+        "checkout_sync_list",
+        "ops",
+        "Read recent checkout sync jobs within scope",
+        &[(
+            "limit",
+            json!({"type":"integer","minimum":1,"maximum":200,"default":50}),
+        )],
+    );
+    doc.paths[list]["get"]["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
+    doc.add_post::<CheckoutSyncReconcileRequest, ProtectedIntegrationReconcileReport>(
+        reconcile,
+        "checkout_sync_reconcile",
+        "ops",
+        "Recheck pending protected pull requests as an interactive owner or administrator",
+        "200",
+    );
+    doc.paths[reconcile]["post"]["security"] = json!([{"sessionCookie":[]}]);
 }
 
 fn capture_discussion_paths(doc: &mut OpenApiDoc) {
@@ -1710,5 +1765,6 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "Get a registered worker",
         &[],
     );
+    checkout_sync_paths(doc);
     studio::paths(doc);
 }

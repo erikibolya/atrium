@@ -515,6 +515,19 @@ impl StreamCapture {
         }
     }
 
+    /// Compare a single machine-readable line before redaction without exposing
+    /// the captured bytes. Discarded, incomplete or multi-line output cannot match.
+    pub(crate) fn matches_line(&self, expected: &str) -> bool {
+        let Some(line) = self.raw.strip_suffix(b"\n") else {
+            return false;
+        };
+        !self.raw_truncated
+            && self.raw.len() <= self.budget
+            && self.shared.total_bytes.load(Ordering::Relaxed) == self.raw.len() as u64
+            && !expected.contains(['\n', '\r'])
+            && line.strip_suffix(b"\r").unwrap_or(line) == expected.as_bytes()
+    }
+
     pub(crate) fn finish(mut self) -> BoundedOutput {
         if let Some(callback) = self.callback.clone()
             && !self.stream_truncated
@@ -803,6 +816,35 @@ mod tests {
         assert!(!output.text.contains(SENTINEL));
         assert!(output.text.contains("[REDACTED]"));
         assert_eq!(output.text, "prefix [REDACTED] suffix\n");
+    }
+
+    #[test]
+    fn matching_stdout_keeps_userinfo_redacted_and_rejects_partial_or_multiple_values() {
+        let expected = "ssh://git@host.invalid/owner/repo.git";
+        for (text, cap, matches) in [
+            (format!("{expected}\n"), 1024, true),
+            (format!("{expected}\r\n"), 1024, true),
+            (format!("{expected}\n"), 8, false),
+            (format!("{expected}\n{expected}\n"), 1024, false),
+            (format!("{expected}\nother"), 1024, false),
+            (expected.to_owned(), 1024, false),
+        ] {
+            let (mut output, shared) = StreamCapture::new(
+                OutputStream::Stdout,
+                cap,
+                16,
+                pipeline_with_secret(SENTINEL),
+                None,
+            );
+            shared.record_bytes(text.len());
+            for chunk in text.as_bytes().chunks(4) {
+                output.feed(chunk);
+            }
+            assert_eq!(output.matches_line(expected), matches);
+            assert!(!output.matches_line("ssh://other@host.invalid/owner/repo.git"));
+            let redacted = output.finish();
+            assert!(!redacted.text.contains("git@"));
+        }
     }
 
     #[test]

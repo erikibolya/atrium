@@ -601,7 +601,10 @@ impl WorkerClient {
         &self,
         worker_id: WorkerId,
     ) -> Result<Option<WorkerCheckoutSyncJobDispatch>, ClientError> {
-        let request = WorkerCheckoutSyncClaimRequest { worker_id };
+        let request = WorkerCheckoutSyncClaimRequest {
+            worker_id,
+            protected_integration_v1: true,
+        };
         let body = serde_json::to_vec(&request).map_err(|_| ClientError::Encode)?;
         let response = self
             .send_raw("POST", PATH_CHECKOUT_SYNC_CLAIM, Some(&body))

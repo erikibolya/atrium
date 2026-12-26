@@ -486,6 +486,17 @@ Tasks:
   `at-s16-environments.test.tsx` suites (real PostgreSQL + isolated provider; no live
   deployment).
 
+### Protected delivery
+
+- [ ] **[AT-S16.1](tasks/AT-S16.1.md)** — verify owner-scoped Gitea PR publication,
+  exact reviewed history and remote ancestry through the worker and PostgreSQL.
+- [ ] **AT-S16.2** — observe the existing post-merge push workflow; require
+  publication, an immutable image digest and trusted alpha readiness before
+  changing the current deployment.
+- [ ] **AT-S16.3** — explicit owner authorization, version and permission checks,
+  then prove the first automatic delivery in the approved project. Preserve
+  historical jobs, manual beta promotion and protected production.
+
 ## Local worker integration
 
 - [x] **AT-S14 worker sign-in (local)**: renew a persistent ChatGPT connection, show

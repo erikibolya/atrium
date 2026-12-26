@@ -789,6 +789,9 @@ async fn delete_task(
              SELECT 1 FROM runs \
              WHERE task_id = $1 \
                AND status IN ('starting', 'running', 'waiting_for_approval') \
+         ) OR EXISTS( \
+             SELECT 1 FROM checkout_sync_jobs WHERE task_id=$1 \
+               AND status IN ('queued', 'running', 'awaiting_merge') \
          )",
     )
     .bind(task.id)
@@ -797,7 +800,7 @@ async fn delete_task(
     .map_err(|error| database_error(&error))?;
     if has_active_work {
         return Err(conflict_error(
-            "Tasks with active runs or leases cannot be deleted.",
+            "Tasks with active runs, leases or pending checkout sync cannot be deleted.",
         ));
     }
 

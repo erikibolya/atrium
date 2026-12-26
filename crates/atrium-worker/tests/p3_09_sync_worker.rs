@@ -14,9 +14,10 @@ use std::time::Duration;
 use atrium_contracts::ids::{LeaseId, ProjectId, WorkerId};
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::updates::{
-    CheckoutSyncJobView, CheckoutSyncResultStatus, CheckoutSyncStatus, SyncFailureClass,
-    TrustedUpdateKeys, WorkerCheckoutSyncClaimResponse, WorkerCheckoutSyncJobDispatch,
-    WorkerCheckoutSyncResultRequest, WorkerCheckoutSyncResultResponse,
+    CheckoutSyncJobView, CheckoutSyncMode, CheckoutSyncPhase, CheckoutSyncResultStatus,
+    CheckoutSyncStatus, SyncFailureClass, TrustedUpdateKeys, WorkerCheckoutSyncClaimResponse,
+    WorkerCheckoutSyncJobDispatch, WorkerCheckoutSyncResultRequest,
+    WorkerCheckoutSyncResultResponse,
 };
 use atrium_contracts::worker::{
     HeartbeatResponse, RegisterResponse, WORKER_PROTOCOL_VERSION, WorkerDesiredState,
@@ -65,7 +66,11 @@ fn wire_after(seconds: i64) -> Timestamp {
     Timestamp::from_unix_millis(now.unix_millis() + seconds * 1_000).expect("timestamp")
 }
 
-fn dispatch(job_id: &str, target_commit: &str) -> WorkerCheckoutSyncJobDispatch {
+fn dispatch(
+    job_id: &str,
+    target_commit: &str,
+    origin: &std::path::Path,
+) -> WorkerCheckoutSyncJobDispatch {
     WorkerCheckoutSyncJobDispatch {
         job_id: job_id.to_owned(),
         idempotency_key: format!("checkout_sync:{job_id}:{target_commit}"),
@@ -74,8 +79,18 @@ fn dispatch(job_id: &str, target_commit: &str) -> WorkerCheckoutSyncJobDispatch 
         run_id: None,
         target_branch: "dev".to_owned(),
         target_commit: target_commit.to_owned(),
+        repository_url: p3_09_support::cli_path(origin),
+        sync_mode: CheckoutSyncMode::Direct,
+        sync_phase: CheckoutSyncPhase::Push,
+        integration_branch: None,
+        protected_base_branch: None,
+        local_merge_commit: None,
+        remote_merge_commit: None,
+        reviewed_base_commit: None,
+        reviewed_head_commit: None,
         lease_id: LEASE_ID.to_owned(),
         lease_token: LEASE_TOKEN.to_owned(),
+        lease_issued_at: None,
         lease_expires_at: wire_after(120),
         attempt: 1,
     }
@@ -102,6 +117,9 @@ struct FakeState {
     results: Mutex<Vec<RecordedResult>>,
     result_attempts: AtomicUsize,
     result_failures_remaining: AtomicUsize,
+    result_retry_after_ms: AtomicUsize,
+    failure_sent: tokio::sync::Notify,
+    cancel_on_failure: Mutex<Option<CancelToken>>,
     checkout_claim_calls: AtomicUsize,
     checkout_claim_denied: AtomicBool,
 }
@@ -115,6 +133,9 @@ impl FakeState {
             results: Mutex::new(Vec::new()),
             result_attempts: AtomicUsize::new(0),
             result_failures_remaining: AtomicUsize::new(1),
+            result_retry_after_ms: AtomicUsize::new(10),
+            failure_sent: tokio::sync::Notify::new(),
+            cancel_on_failure: Mutex::new(None),
             checkout_claim_calls: AtomicUsize::new(0),
             checkout_claim_denied: AtomicBool::new(false),
         }
@@ -211,6 +232,9 @@ impl FakeState {
                 })
                 .is_ok()
             {
+                if let Some(token) = self.cancel_on_failure.lock().unwrap().take() {
+                    token.cancel();
+                }
                 return FakeReply::json(
                     503,
                     &json!({
@@ -219,7 +243,7 @@ impl FakeState {
                             "message": "Try again.",
                             "request_id": REQUEST_ID,
                             "retryable": true,
-                            "details": { "retry_after_ms": 10 }
+                            "details": { "retry_after_ms": self.result_retry_after_ms.load(Ordering::SeqCst) }
                         }
                     }),
                 );
@@ -232,6 +256,7 @@ impl FakeState {
             }
             let status = match request.status {
                 CheckoutSyncResultStatus::Succeeded => CheckoutSyncStatus::Succeeded,
+                CheckoutSyncResultStatus::AwaitingMerge => CheckoutSyncStatus::AwaitingMerge,
                 CheckoutSyncResultStatus::Skipped => CheckoutSyncStatus::Skipped,
                 CheckoutSyncResultStatus::Failed
                     if request.classification == Some(SyncFailureClass::NeedsAttention) =>
@@ -245,7 +270,7 @@ impl FakeState {
                 .lock()
                 .ok()
                 .and_then(|jobs| jobs.get(&job_id).cloned())
-                .unwrap_or_else(|| dispatch(&job_id, &"0".repeat(40)));
+                .expect("result for a claimed job");
             let now = wire_after(0);
             let view = CheckoutSyncJobView {
                 job_id: job_id.clone(),
@@ -261,6 +286,19 @@ impl FakeState {
                 next_attempt_at: None,
                 remote_ref: request.remote_ref.clone(),
                 remote_head: request.remote_head.clone(),
+                sync_mode: job.sync_mode,
+                sync_phase: job.sync_phase,
+                integration_branch: job.integration_branch,
+                protected_base_branch: job.protected_base_branch,
+                local_merge_commit: request.local_merge_commit.clone(),
+                remote_merge_commit: request.remote_merge_commit.clone(),
+                reviewed_base_commit: job.reviewed_base_commit,
+                reviewed_head_commit: job.reviewed_head_commit,
+                pull_request_number: None,
+                pull_request_url: None,
+                merge_verified_at: None,
+                auto_merge: false,
+                auto_merge_armed: false,
                 last_error_code: request.error_code.clone(),
                 last_error_message: request.error_message.clone(),
                 created_at: now,
@@ -445,6 +483,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<FakeState>) -> std:
     );
     stream.write_all(response.as_bytes()).await?;
     let _ = stream.flush().await;
+    if reply.status == 503 {
+        state.failure_sent.notify_one();
+    }
     Ok(())
 }
 
@@ -516,7 +557,10 @@ async fn runtime_polls_checkout_sync_pushes_reviewed_commit_and_reports_success(
     let (origin, base, _initial) = env.init_repo_with_origin_for(PROJECT_ID_STR);
     let reviewed = env.commit_file(&base, "reviewed.txt", "reviewed change\n", "reviewed merge");
     let server = FakeWorkerServer::start().await;
-    let job = dispatch(JOB_ID, &reviewed);
+    let mut job = dispatch(JOB_ID, &reviewed, &origin);
+    // Both server timestamps are an hour behind this worker.
+    job.lease_issued_at = Some(wire_after(-3600));
+    job.lease_expires_at = wire_after(-3480);
     server.enqueue_job(job.clone());
     let config = runtime_config(&env, &server.base_url);
     let update_bridge = WorkerUpdateBridge::new(
@@ -602,6 +646,7 @@ async fn runtime_polls_checkout_sync_pushes_reviewed_commit_and_reports_success(
     );
     let claim_body: Value = serde_json::from_str(&claim.body).expect("claim json");
     assert_eq!(claim_body["worker_id"], WORKER_ID_STR);
+    assert_eq!(claim_body["protected_integration_v1"], true);
     assert!(
         requests
             .iter()
@@ -636,7 +681,7 @@ async fn bridge_reports_needs_attention_infrastructure_retry_and_skipped_results
 
     // Needs attention: reviewed commit absent locally.
     let missing_commit = "d".repeat(40);
-    let missing_job = dispatch(JOB_ID, &missing_commit);
+    let missing_job = dispatch(JOB_ID, &missing_commit, &origin);
     server.enqueue_job(missing_job.clone());
     let outcome = bridge
         .claim_and_execute(&client, worker_id(), now, None)
@@ -671,7 +716,7 @@ async fn bridge_reports_needs_attention_infrastructure_retry_and_skipped_results
             &p3_09_support::cli_path(&dead_origin),
         ],
     );
-    let retry_job = dispatch(JOB_ID_2, &reviewed);
+    let retry_job = dispatch(JOB_ID_2, &reviewed, &dead_origin);
     server.enqueue_job(retry_job.clone());
     let outcome = bridge
         .claim_and_execute(&client, worker_id(), now, None)
@@ -702,7 +747,7 @@ async fn bridge_reports_needs_attention_infrastructure_retry_and_skipped_results
 
     // Skipped: no origin remote configured.
     env.fixture_git_ok(&base, &["remote", "remove", "origin"]);
-    let skipped_job = dispatch(JOB_ID_3, &reviewed);
+    let skipped_job = dispatch(JOB_ID_3, &reviewed, &origin);
     server.enqueue_job(skipped_job);
     let outcome = bridge
         .claim_and_execute(&client, worker_id(), now, None)
@@ -727,6 +772,158 @@ async fn bridge_reports_needs_attention_infrastructure_retry_and_skipped_results
 }
 
 #[tokio::test]
+async fn checkout_cannot_publish_after_its_lease_expires_waiting_for_the_repository() {
+    let env = TestEnv::new();
+    let (origin, base, initial) = env.init_repo_with_origin_for(PROJECT_ID_STR);
+    let reviewed = env.commit_file(&base, "delayed.txt", "delayed\n", "delayed");
+    let server = FakeWorkerServer::start().await;
+    let bridge = bridge(&env, local_sync_policy());
+    let client = client(&server);
+    let lock = env
+        .services()
+        .worktree()
+        .lock_paths(PROJECT_ID_STR, "sync", "dev")
+        .unwrap()
+        .repo_lock;
+    std::fs::write(&lock, "busy").unwrap();
+    let mut job = dispatch(JOB_ID, &reviewed, &origin);
+    let now = wire_after(0);
+    job.lease_issued_at = Some(wire_after(3600));
+    job.lease_expires_at =
+        Timestamp::from_unix_millis(job.lease_issued_at.unwrap().unix_millis() + 100).unwrap();
+    server.enqueue_job(job);
+    let (result, ()) = tokio::join!(
+        bridge.claim_and_execute(&client, worker_id(), now, None),
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            std::fs::remove_file(lock).unwrap();
+        },
+    );
+    assert_eq!(
+        result.unwrap(),
+        CheckoutSyncJobOutcome::LeaseExpired {
+            job_id: JOB_ID.to_owned()
+        }
+    );
+    assert!(server.results().is_empty());
+    assert_eq!(
+        env.remote_head(&origin, "dev").as_deref(),
+        Some(initial.as_str())
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_result_delivery_stops_retries_without_a_second_push() {
+    let env = TestEnv::new();
+    let (origin, base, _) = env.init_repo_with_origin_for(PROJECT_ID_STR);
+    let reviewed = env.commit_file(&base, "delivered.txt", "ready\n", "ready");
+    let server = FakeWorkerServer::start().await;
+    let bridge = bridge(&env, local_sync_policy());
+    let client = client(&server);
+    let cancel = CancelToken::new();
+    *server.state.cancel_on_failure.lock().unwrap() = Some(cancel.clone());
+    server.enqueue_job(dispatch(JOB_ID, &reviewed, &origin));
+    let result = bridge
+        .claim_and_execute(&client, worker_id(), wire_after(0), Some(cancel))
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        CheckoutSyncJobOutcome::Cancelled {
+            job_id: JOB_ID.to_owned()
+        }
+    );
+    assert_eq!(server.state.result_attempts.load(Ordering::SeqCst), 1);
+    assert!(server.results().is_empty());
+    assert_eq!(
+        env.remote_head(&origin, "dev").as_deref(),
+        Some(reviewed.as_str())
+    );
+    // Recovery may re-deliver the job. The remote already contains its exact target.
+    server.enqueue_job(dispatch(JOB_ID, &reviewed, &origin));
+    let replay = bridge
+        .claim_and_execute(&client, worker_id(), wire_after(0), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        replay,
+        CheckoutSyncJobOutcome::Submitted {
+            job_status: CheckoutSyncStatus::Succeeded,
+            ..
+        }
+    ));
+    assert_eq!(server.results().len(), 1);
+    assert_eq!(
+        env.remote_head(&origin, "dev").as_deref(),
+        Some(reviewed.as_str())
+    );
+}
+
+#[tokio::test]
+async fn cancellation_from_exec_wakes_runtime_observers_and_stays_cancelled() {
+    let runtime = Cancellation::new();
+    let token = runtime.exec_token();
+    let wait = async {
+        tokio::join!(runtime.cancelled(), runtime.cancelled());
+        runtime.cancelled().await;
+    };
+    let stop = async {
+        tokio::task::yield_now().await;
+        token.cancel();
+    };
+    tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(wait, stop) })
+        .await
+        .expect("exec cancellation should wake all waiting tasks");
+    assert!(runtime.is_cancelled());
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_a_long_retry_after_on_result_delivery() {
+    let env = TestEnv::new();
+    let (origin, base, _) = env.init_repo_with_origin_for(PROJECT_ID_STR);
+    let reviewed = env.commit_file(&base, "delivered.txt", "ready\n", "ready");
+    let server = FakeWorkerServer::start().await;
+    server
+        .state
+        .result_retry_after_ms
+        .store(30_000, Ordering::SeqCst);
+    server.enqueue_job(dispatch(JOB_ID, &reviewed, &origin));
+    let bridge = bridge(&env, local_sync_policy());
+    let client = client(&server);
+    let token = CancelToken::new();
+    let cancel = token.clone();
+    let delivery = tokio::spawn(async move {
+        bridge
+            .claim_and_execute(&client, worker_id(), wire_after(0), Some(token))
+            .await
+    });
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        server.state.failure_sent.notified(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), delivery)
+        .await
+        .expect("shutdown must interrupt Retry-After")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome,
+        CheckoutSyncJobOutcome::Cancelled {
+            job_id: JOB_ID.to_owned()
+        }
+    );
+    assert_eq!(server.state.result_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        env.remote_head(&origin, "dev").as_deref(),
+        Some(reviewed.as_str())
+    );
+}
+
+#[tokio::test]
 async fn bridge_respects_lease_expiry_and_cancellation_without_submitting_results() {
     let env = TestEnv::new();
     let (origin, base, initial) = env.init_repo_with_origin_for(PROJECT_ID_STR);
@@ -737,7 +934,7 @@ async fn bridge_respects_lease_expiry_and_cancellation_without_submitting_result
     let now = wire_after(0);
 
     // Expired lease at claim time: do not execute or submit.
-    let mut expired = dispatch(JOB_ID, &reviewed);
+    let mut expired = dispatch(JOB_ID, &reviewed, &origin);
     expired.lease_expires_at =
         Timestamp::from_unix_millis(now.unix_millis() - 1_000).expect("past timestamp");
     server.enqueue_job(expired);
@@ -754,7 +951,7 @@ async fn bridge_respects_lease_expiry_and_cancellation_without_submitting_result
     assert!(server.results().is_empty());
 
     // Pre-cancelled token: claimed job is abandoned with no result submitted.
-    server.enqueue_job(dispatch(JOB_ID_4, &reviewed));
+    server.enqueue_job(dispatch(JOB_ID_4, &reviewed, &origin));
     let cancel = CancelToken::new();
     cancel.cancel();
     let outcome = bridge

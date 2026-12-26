@@ -3365,7 +3365,7 @@ async fn persisted_task_merge_commit_in_tx(
 /// and whose recorded merge commit equals `commit`.
 ///
 /// Alpha automatic deployments (immediate and deferred) fail closed unless this evidence exists.
-async fn verified_reviewed_merge_in_tx(
+pub(crate) async fn verified_reviewed_merge_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     task_id: Option<Uuid>,

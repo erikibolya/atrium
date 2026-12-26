@@ -70,6 +70,10 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/ops/updates/checkout-sync",
             get(list_checkout_sync_jobs),
         )
+        .route(
+            "/api/v1/ops/updates/checkout-sync/reconcile",
+            post(reconcile_checkout_sync_protected),
+        )
         .route("/api/v1/ops/updates/{job_id}", get(get_update_job))
         .route(
             "/api/v1/worker/update-jobs/claim",
@@ -419,9 +423,47 @@ async fn list_checkout_sync_jobs(
     require_ops_actor(&principal, false)?;
     let limit = parse_limit(&request)?;
     let service = CheckoutSyncService::new(state.pool().clone());
-    let items = service.list_jobs(limit).await.map_err(map_error)?;
+    let projects = (principal.kind == PrincipalKind::Pat).then(|| {
+        if principal.team_ids.is_empty() {
+            principal
+                .project_ids
+                .iter()
+                .map(|id| id.as_uuid())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }
+    });
+    let items = service
+        .list_jobs_for_projects(limit, projects.as_deref())
+        .await
+        .map_err(map_error)?;
     let response = CheckoutSyncJobListResponse { items };
     crate::api::http::json_ok(&response, None)
+}
+
+async fn reconcile_checkout_sync_protected(
+    State(state): State<AppState>,
+    principal: Principal,
+    request: Request,
+) -> ApiResult<Response> {
+    require_ops_actor(&principal, true)?;
+    if principal.kind != PrincipalKind::Session {
+        return Err(forbidden_error());
+    }
+    reject_unknown_query(&parse_query_pairs(request.uri()), &[])?;
+    let _: atrium_contracts::updates::CheckoutSyncReconcileRequest =
+        read_update_json_body(request).await?;
+    let service = CheckoutSyncService::with_gitea_pull_requests(
+        state.pool().clone(),
+        state.environment_providers().clone(),
+        state.gitea_pull_requests().clone(),
+    );
+    let report = service
+        .reconcile_protected_integrations(state.auth().now())
+        .await
+        .map_err(map_error)?;
+    crate::api::http::json_ok(&report, None)
 }
 
 async fn worker_claim_update_job(
@@ -490,12 +532,16 @@ async fn worker_claim_checkout_sync(
         .map(|project_id| project_id.as_uuid())
         .collect();
     let service = CheckoutSyncService::new(state.pool().clone());
+    let issued_at = state.auth().now();
     let claimed = service
-        .claim_next(&ClaimCheckoutSyncRequest {
-            worker_id,
-            allowed_project_ids: allowed_projects,
-            now: state.auth().now(),
-        })
+        .claim_for_worker(
+            &ClaimCheckoutSyncRequest {
+                worker_id,
+                allowed_project_ids: allowed_projects,
+                now: issued_at,
+            },
+            body.protected_integration_v1,
+        )
         .await
         .map_err(map_error)?;
     let Some(claimed) = claimed else {
@@ -513,8 +559,18 @@ async fn worker_claim_checkout_sync(
         run_id: job_view.run_id,
         target_branch: job_view.target_branch.clone(),
         target_commit: job_view.target_commit.clone(),
+        repository_url: claimed.repository_url.clone(),
+        sync_mode: job_view.sync_mode,
+        sync_phase: job_view.sync_phase,
+        integration_branch: job_view.integration_branch.clone(),
+        protected_base_branch: job_view.protected_base_branch.clone(),
+        local_merge_commit: job_view.local_merge_commit.clone(),
+        remote_merge_commit: job_view.remote_merge_commit.clone(),
+        reviewed_base_commit: job_view.reviewed_base_commit.clone(),
+        reviewed_head_commit: job_view.reviewed_head_commit.clone(),
         lease_id: claimed.lease_id.to_string(),
         lease_token: claimed.lease_token,
+        lease_issued_at: Some(crate::api::http::timestamp_from_datetime(issued_at)?),
         lease_expires_at: crate::api::http::timestamp_from_datetime(claimed.lease_expires_at)?,
         attempt: job_view.attempt,
     };
@@ -537,9 +593,10 @@ async fn worker_submit_checkout_sync_result(
     if !principal.team_ids.is_empty() {
         return Err(ApiError::not_found());
     }
-    let service = CheckoutSyncService::with_environment_providers(
+    let service = CheckoutSyncService::with_gitea_pull_requests(
         state.pool().clone(),
         state.environment_providers().clone(),
+        state.gitea_pull_requests().clone(),
     );
     let outcome = service
         .complete_scoped_request(

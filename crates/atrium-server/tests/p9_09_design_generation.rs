@@ -391,6 +391,48 @@ async fn assert_no_secret_anywhere(app: &TestApp, project: Uuid) {
 }
 
 #[tokio::test]
+async fn legacy_signed_repository_url_is_redacted_on_generation_dispatch_and_claim() {
+    let Some(db) = migrated_test_db_or_skip("p909_legacy_url").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member, ..) =
+        p406::seed_design_project(&app).await;
+    let token = create_agent_token(
+        &app.pool,
+        manager,
+        project,
+        &["worker:register", "worker:claim"],
+    )
+    .await;
+    let worker = register_generation_worker(&app, &token).await;
+    let study = create_study(&app, &member, project, "Legacy", Some("Simplify checkout")).await;
+    assert_eq!(study.status, StatusCode::OK);
+    let old = "https://git.example.test/org/repo.git?ticket=PRIVATE_SENTINEL";
+    sqlx::query("UPDATE design_generation_jobs SET payload=jsonb_set(payload,'{repository_url}',to_jsonb($2::text)) WHERE project_id=$1")
+        .bind(project).bind(old).execute(&app.pool).await.unwrap();
+    tick(&app).await;
+    let command: Value = sqlx::query_scalar(
+        "SELECT payload FROM worker_commands WHERE project_id=$1 AND kind='design.generate'",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(!command.to_string().contains("PRIVATE_SENTINEL"));
+    assert_eq!(command["repository_url"], "[REDACTED]");
+    // A server upgraded between dispatch and claim can already have an old
+    // command matching the original plan. It must not reach the worker as-is.
+    sqlx::query("UPDATE worker_commands SET payload=jsonb_set(payload,'{repository_url}',to_jsonb($2::text)) WHERE project_id=$1 AND kind='design.generate'")
+        .bind(project).bind(old).execute(&app.pool).await.unwrap();
+    let (status, body, text) = claim_generation(&app, &token, worker).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!text.contains("PRIVATE_SENTINEL"));
+    assert_eq!(body["command"]["payload"]["repository_url"], "[REDACTED]");
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn new_study_generates_uploads_previews_and_variants_are_selectable() {
     let Some(db) = migrated_test_db_or_skip(
         "new_study_generates_uploads_previews_and_variants_are_selectable",
@@ -419,7 +461,7 @@ async fn new_study_generates_uploads_previews_and_variants_are_selectable() {
     // Project repository URL may contain embedded credentials; generation payloads must redact it.
     sqlx::query("UPDATE projects SET repository_url = $1 WHERE id = $2")
         .bind(format!(
-            "https://deploy:{SECRET_SENTINEL}@git.example.test/atrium/checkout.git"
+            "https://deploy:{SECRET_SENTINEL}@git.example.test/atrium/checkout.git?ticket=PRIVATE_SENTINEL"
         ))
         .bind(project)
         .execute(&app.pool)
@@ -511,6 +553,8 @@ async fn new_study_generates_uploads_previews_and_variants_are_selectable() {
     let stored_repository_url = initial_payload["repository_url"]
         .as_str()
         .expect("repository_url");
+    assert!(!initial_payload.to_string().contains("PRIVATE_SENTINEL"));
+    assert_eq!(stored_repository_url, "[REDACTED]");
     assert!(
         stored_repository_url.contains("[REDACTED]")
             && !stored_repository_url.contains(SECRET_SENTINEL),

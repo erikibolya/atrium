@@ -81,6 +81,65 @@ fn ensure_non_blank(value: &str, path: &str) -> ApiResult<()> {
     Ok(())
 }
 
+async fn validate_checkout_sync_settings(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project_id: Uuid,
+    repository_url: Option<&str>,
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> ApiResult<()> {
+    let Some(config) = atrium_contracts::updates::parse_project_checkout_sync_config(settings)
+        .map_err(body_validation_failed)?
+    else {
+        return Ok(());
+    };
+    if config.mode == atrium_contracts::updates::CheckoutSyncMode::ProtectedIntegration
+        && let Some(gitea) = &config.gitea
+    {
+        let mapping_ok = repository_url
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_some_and(|url| {
+                atrium_contracts::updates::gitea_repository_matches_git_url(
+                    url,
+                    &gitea.base_url,
+                    &gitea.repository,
+                )
+            });
+        if !mapping_ok {
+            return Err(body_validation_failed(vec![ValidationIssue::body(
+                "/settings/checkout_sync/gitea",
+                "repository_mapping_required",
+                "Project repository URL must map to the configured Gitea repository (same host and owner/repo).",
+            )]));
+        }
+        let bindings = crate::updates::gitea_pr::load_active_secret_bindings_in_tx(tx, project_id)
+            .await
+            .map_err(|error| database_error(&error))?;
+        if !crate::updates::gitea_pr::config_has_owner_authorized_binding(
+            project_id, gitea, &bindings,
+        ) {
+            return Err(body_validation_failed(vec![ValidationIssue::body(
+                "/settings/checkout_sync/gitea",
+                "secret_binding_required",
+                "An active owner/admin must authorize the exact Gitea project destination before enabling protected integration sync.",
+            )]));
+        }
+    }
+    Ok(())
+}
+
+fn require_owner_for_checkout_sync(actor: &crate::projects::access::Actor<'_>) -> ApiResult<()> {
+    if actor.principal.kind != atrium_contracts::auth::PrincipalKind::Session
+        || !AccessPolicy::is_global_admin(actor.global_role)
+    {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "Only an active global owner/admin can configure protected integration sync.",
+        ));
+    }
+    Ok(())
+}
+
 async fn create_project(
     State(state): State<AppState>,
     principal: Principal,
@@ -115,6 +174,9 @@ async fn create_project(
     let verify_command = body.verify_command.clone();
     let review_policy = body.review_policy.unwrap_or(MergePolicy::HumanApproval);
     let settings = body.settings.clone().unwrap_or_default();
+    if settings.contains_key(atrium_contracts::updates::PROJECT_CHECKOUT_SYNC_SETTINGS_KEY) {
+        require_owner_for_checkout_sync(&actor)?;
+    }
     let now = state.auth().now();
 
     let mut tx = state
@@ -122,6 +184,8 @@ async fn create_project(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
+    validate_checkout_sync_settings(&mut tx, project_id, repository_url.as_deref(), &settings)
+        .await?;
 
     let insert_project = concat!(
         "INSERT INTO projects (id, name, slug, description, status, archived_at, ",
@@ -327,6 +391,57 @@ async fn require_idle_verification(
     Ok(())
 }
 
+// The caller holds the project row lock. Checkout claims take a matching
+// key-share lock until the running job is committed.
+async fn require_idle_checkout(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    project_id: Uuid,
+) -> ApiResult<()> {
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM checkout_sync_jobs WHERE project_id=$1 AND status='running')",
+    )
+    .bind(project_id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?
+    {
+        return Err(conflict_error(
+            "Wait for the current checkout sync to finish before changing the project or its publication policy.",
+        ));
+    }
+    Ok(())
+}
+
+async fn authorize_checkout_change(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    actor: &crate::projects::access::Actor<'_>,
+    project: &store::ProjectRow,
+    body: &UpdateProjectRequest,
+) -> ApiResult<()> {
+    let key = atrium_contracts::updates::PROJECT_CHECKOUT_SYNC_SETTINGS_KEY;
+    let settings = body.settings.as_ref().unwrap_or(&project.settings);
+    let url = body
+        .repository_url
+        .as_ref()
+        .unwrap_or(&project.repository_url);
+    let branch = body
+        .default_branch
+        .as_ref()
+        .unwrap_or(&project.default_branch);
+    let sync_changed = project.settings.get(key) != settings.get(key);
+    let destination_changed = url != &project.repository_url || branch != &project.default_branch;
+    if sync_changed || (destination_changed && project.settings.contains_key(key)) {
+        require_owner_for_checkout_sync(actor)?;
+    }
+    if sync_changed || destination_changed {
+        require_idle_checkout(tx, project.id).await?;
+    }
+    if settings.contains_key(key) && (destination_changed || body.settings.is_some()) {
+        validate_checkout_sync_settings(tx, project.id, url.as_deref(), settings).await?;
+    }
+    Ok(())
+}
+
 async fn update_project(
     State(state): State<AppState>,
     principal: Principal,
@@ -347,6 +462,7 @@ async fn update_project(
     if let Some(name) = body.name.as_deref() {
         ensure_non_blank(name, "/name")?;
     }
+    authorize_checkout_change(&mut tx, &actor, &project, &body).await?;
 
     let mut changed_fields = Vec::new();
     let UpdateProjectRequest {
@@ -453,6 +569,7 @@ async fn archive_project(
     let if_match = parse_if_match(request.headers())?;
     let body: ArchiveProjectRequest = read_json_body_or_default(request).await?;
     check_expected_revision(body.expected_revision, if_match, BASELINE_REVISION)?;
+    require_idle_checkout(&mut tx, project_id).await?;
     let now = state.auth().now();
     let row = sqlx::query(
         "UPDATE projects SET status = 'archived', archived_at = $2, updated_at = $2 \
@@ -543,6 +660,9 @@ async fn delete_project(
          ) OR EXISTS( \
              SELECT 1 FROM tasks \
              WHERE project_id = $1 AND deleted_at IS NULL AND status IN ('running', 'review') \
+         ) OR EXISTS( \
+             SELECT 1 FROM checkout_sync_jobs WHERE project_id=$1 \
+               AND status IN ('queued', 'running', 'awaiting_merge') \
          )",
     )
     .bind(project_id)

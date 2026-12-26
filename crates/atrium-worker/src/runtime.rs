@@ -45,7 +45,7 @@ use atrium_contracts::worker::{
 };
 use atrium_core::redaction::RedactionConfig;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
@@ -104,7 +104,6 @@ pub enum CommandCancelReason {
 #[derive(Clone)]
 pub struct Cancellation {
     token: CancelToken,
-    sender: Arc<watch::Sender<bool>>,
     reason: Arc<StdMutex<Option<CommandCancelReason>>>,
 }
 
@@ -118,10 +117,8 @@ impl Cancellation {
     /// Creates a fresh, not-yet-cancelled token.
     #[must_use]
     pub fn new() -> Self {
-        let (sender, _receiver) = watch::channel(false);
         Self {
             token: CancelToken::new(),
-            sender: Arc::new(sender),
             reason: Arc::new(StdMutex::new(None)),
         }
     }
@@ -134,7 +131,6 @@ impl Cancellation {
             *slot = Some(reason);
         }
         self.token.cancel();
-        let _ = self.sender.send_replace(true);
     }
 
     /// Returns true once cancellation has been requested.
@@ -151,15 +147,7 @@ impl Cancellation {
 
     /// Waits until cancellation is requested.
     pub async fn cancelled(&self) {
-        let mut receiver = self.sender.subscribe();
-        if self.is_cancelled() {
-            return;
-        }
-        while receiver.changed().await.is_ok() {
-            if *receiver.borrow() {
-                return;
-            }
-        }
+        self.token.cancelled().await;
     }
 
     /// Returns an execution-runner compatible cancellation token.

@@ -333,6 +333,11 @@ impl TestEnv {
         }
         Some(stdout.trim().to_owned())
     }
+
+    pub fn fixture_git_full_refs(&self, git_dir: &Path) -> String {
+        let (success, stdout, _) = self.fixture_git(git_dir, &["show-ref"]);
+        if success { stdout } else { String::new() }
+    }
 }
 
 impl Drop for TestEnv {

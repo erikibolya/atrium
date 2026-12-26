@@ -57,6 +57,18 @@ use axum::Router;
 
 use crate::AppState;
 
+/// Command context is informational. Only the checkout protocol can authorize
+/// the actual Git destination. Do not copy a partial signed URL into a prompt.
+pub(crate) fn command_repository_url(value: Option<&str>) -> Option<String> {
+    use atrium_core::redaction::{REDACTED, redact_text};
+    let url = value.filter(|v| !v.trim().is_empty())?;
+    if atrium_contracts::validation::is_valid_repository_url(url) && redact_text(url) == url {
+        Some(url.to_owned())
+    } else {
+        Some(REDACTED.to_owned())
+    }
+}
+
 /// Normalizes an optional configured model reference to canonical `provider/id#variant` form.
 ///
 /// Only whitespace around the reference and its components is normalized; invalid references are

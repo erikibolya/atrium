@@ -549,8 +549,9 @@ pub(super) fn project_view_from_row(row: &PgRow) -> Result<ProjectView, McpError
             .try_get("default_branch")
             .map_err(|error| row_error(&error, "project branch decode failed"))?,
         repository_url: row
-            .try_get("repository_url")
-            .map_err(|error| row_error(&error, "project repo decode failed"))?,
+            .try_get::<Option<String>, _>("repository_url")
+            .map_err(|error| row_error(&error, "project repo decode failed"))?
+            .filter(|url| atrium_contracts::validation::is_valid_repository_url(url)),
         verify_command: row
             .try_get("verify_command")
             .map_err(|error| row_error(&error, "project verify decode failed"))?,

@@ -327,6 +327,35 @@ fn events_schema_envelope_catalog_and_payloads() {
 }
 
 #[test]
+fn protected_checkout_documents_claim_capability_evidence_and_scoped_operations() {
+    let api = parse(&export_openapi());
+    let worker = parse(&export_worker_schema());
+    for schemas in [&api["components"]["schemas"], &worker["$defs"]] {
+        assert_eq!(
+            schemas["WorkerCheckoutSyncClaimRequest"]["properties"]["protected_integration_v1"]["default"],
+            false
+        );
+        assert!(
+            schemas["WorkerCheckoutSyncResultRequest"]["properties"]["ancestry_verified"]
+                .is_object()
+        );
+        assert!(
+            schemas["WorkerCheckoutSyncJobDispatch"]["properties"]["reviewed_head_commit"]
+                .is_object()
+        );
+    }
+    let claim = &api["paths"]["/api/v1/worker/checkout-sync/claim"]["post"];
+    assert!(claim["responses"]["204"].is_object());
+    assert!(claim["security"][0]["bearerAgentToken"].is_array());
+    let result = &api["paths"]["/api/v1/worker/checkout-sync/{job_id}/result"]["post"];
+    assert!(result["security"][0]["bearerAgentToken"].is_array());
+    let poll = &api["paths"]["/api/v1/ops/updates/checkout-sync/reconcile"]["post"];
+    assert_eq!(poll["security"], serde_json::json!([{"sessionCookie":[]}]));
+    assert!(api["components"]["schemas"]["ProjectCheckoutSyncConfig"].is_object());
+    assert!(api["paths"]["/api/v1/ops/updates/checkout-sync"]["get"].is_object());
+}
+
+#[test]
 fn worker_renderer_and_capture_schemas() {
     let worker = parse(&export_worker_schema());
     assert_eq!(

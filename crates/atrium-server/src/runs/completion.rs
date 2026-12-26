@@ -819,6 +819,41 @@ impl RunsCompletionHook {
     ) -> Result<(), QueueError> {
         let findings_json = serde_json::to_value(&reviewer.findings)
             .map_err(|_| QueueError::Internal("review findings encoding"))?;
+        // Retain the identity of the reviewed change, and the result of the
+        // session comparison without duplicating any builder session data.
+        // A prepared commit has no builder; admission pins the head and
+        // explicitly excludes builder output on this path.
+        let adopted_head = crate::queue::tx::verified_existing_head(tx, run.id).await?;
+        let builder = result
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.session_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !id.contains("[REDACTED]"));
+        let independent = reviewer
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|id| {
+                !id.is_empty()
+                    && !id.contains("[REDACTED]")
+                    && (builder.is_some_and(|builder| builder != id)
+                        || (adopted_head.is_some()
+                            && adopted_head == run.head_commit
+                            && builder.is_none()))
+            });
+        if project.protected_integration && task.kind == TaskKind::Implementation && !independent {
+            return apply_configuration_block_in_tx(
+                tx,
+                run.id,
+                task.id,
+                FailureReason::ReviewerConfigFailed,
+                Some("Protected publication requires a verifiable independent reviewer session."),
+                actor,
+                now,
+            )
+            .await;
+        }
         let decision = insert_review_decision_in_tx(
             tx,
             &InsertReviewDecisionInput {
@@ -832,6 +867,9 @@ impl RunsCompletionHook {
                 findings: findings_json,
                 policy_snapshot: json!({
                     "decision": "reviewer_approve",
+                    "independent_review": independent,
+                    "approved_base": run.base_commit,
+                    "approved_head": run.head_commit,
                     "review_policy": merge_policy_label(project.review_policy),
                     "task_kind": task.kind.as_str(),
                     "verify_exit_code": verify_exit_code,
@@ -857,9 +895,7 @@ impl RunsCompletionHook {
         // full-autonomy review mode. It waits for a human decision on the autonomy review surface.
         let autonomy_linked = task.autonomy_session_id.is_some();
         let auto_merge = !autonomy_linked
-            && crate::queue::tx::verified_existing_head(tx, run.id)
-                .await?
-                .is_none()
+            && adopted_head.is_none()
             && auto_merge_permitted(task.kind, project.review_policy, true, true, false);
         if auto_merge {
             if !merge_target_permitted(&project.default_branch) {

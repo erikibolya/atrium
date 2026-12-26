@@ -478,7 +478,7 @@ async fn check_project_active_work(
 
     let pending_sync: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM checkout_sync_jobs \
-         WHERE project_id = $1 AND status IN ('queued', 'running') \
+         WHERE project_id = $1 AND status IN ('queued', 'running', 'awaiting_merge') \
          ORDER BY created_at ASC, id ASC LIMIT 1 FOR UPDATE",
     )
     .bind(project_id)
@@ -598,7 +598,7 @@ async fn check_task_active_work(
 
     let pending_sync: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM checkout_sync_jobs \
-         WHERE task_id = $1 AND status IN ('queued', 'running') \
+         WHERE task_id = $1 AND status IN ('queued', 'running', 'awaiting_merge') \
          ORDER BY created_at ASC, id ASC LIMIT 1 FOR UPDATE",
     )
     .bind(task.id)

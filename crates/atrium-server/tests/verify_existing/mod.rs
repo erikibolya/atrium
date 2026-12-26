@@ -1429,6 +1429,21 @@ async fn exercise(slug: &str) {
     git(&["merge-base", "--is-ancestor", &sha, "dev"]);
     let actual = fs::read_to_string(repo.join("implementation.txt")).unwrap();
     assert_eq!(actual, "existing\n");
+    let attested: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM review_decisions d JOIN runs r ON r.id=d.run_id
+         WHERE d.task_id=$1 AND d.source='reviewer_agent' AND d.verdict='approve'
+         AND d.policy_snapshot->'independent_review'='true'::jsonb
+         AND d.policy_snapshot->>'approved_head'=r.head_commit
+         AND d.policy_snapshot->>'approved_base'=r.base_commit)",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        attested,
+        "adopted head must retain its separate reviewer approval"
+    );
     accept_checked_merge(&app, project, task, &merged.1, &actual).await;
     if slug == "adopt-resume" {
         SupervisorService::new(pool.clone())

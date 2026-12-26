@@ -1208,6 +1208,89 @@ async fn full_autonomy_success_merge_evidence_and_replay_idempotency() {
 }
 
 #[tokio::test]
+async fn protected_publication_requires_separate_review_sessions_before_local_merge() {
+    let Some(db) = migrated_test_db_or_skip("p206_protected_review_session").await else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let hook = RunsCompletionHook::new();
+    let account = seed_account(&pool, "session-evidence@example.test").await;
+    for (index, (builder, reviewer)) in [
+        (Some("same"), Some(" same ")),
+        (None, Some("review")),
+        (Some("build"), None),
+        (Some("build"), Some("[REDACTED]")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slug = format!("protected-session-{index}");
+        let project = seed_project(
+            &pool,
+            &slug,
+            account,
+            "full_autonomy",
+            Some("verify.sh"),
+            "dev",
+        )
+        .await;
+        sqlx::query("UPDATE projects SET settings = $2 WHERE id=$1")
+            .bind(project)
+            .bind(
+                json!({"checkout_sync":{"mode":"protected_integration","gitea":{
+                    "base_url":"https://git.example.invalid","repository":"org/repo",
+                    "secret_ref":"secret://atrium/test","auto_merge":false
+                }}}),
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        let worker = seed_worker(&pool, &slug).await;
+        let task = create_task(
+            &service,
+            project,
+            account,
+            TaskKind::Implementation,
+            "Isolated review",
+            at(0),
+        )
+        .await;
+        let claim = claim_next(&service, worker, project, at(1), &[CommandKind::RunTask]).await;
+        let mut result = approve_result(&format!("atrium/task-{task}"), "verify.sh");
+        result.base_commit = Some("1".repeat(40));
+        result.head_commit = Some("2".repeat(40));
+        result.agent.as_mut().unwrap().session_id = builder.map(str::to_owned);
+        result.reviewer.as_mut().unwrap().session_id = reviewer.map(str::to_owned);
+        complete_run_task(
+            &service,
+            &hook,
+            &claim,
+            CommandCompletionStatus::Succeeded,
+            Some(result),
+            None,
+            Some(sample_usage()),
+            Vec::new(),
+            at(2),
+        )
+        .await
+        .unwrap();
+        let state: (String, i32, bool, bool) = sqlx::query_as(
+            "SELECT status,attempts_used,
+               EXISTS(SELECT FROM review_decisions WHERE task_id=$1 AND verdict='approve'),
+               EXISTS(SELECT FROM worker_commands WHERE task_id=$1 AND kind='merge_run')
+             FROM tasks WHERE id=$1",
+        )
+        .bind(task)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, ("blocked".to_owned(), 0, false, false), "{slug}");
+    }
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn human_approval_design_study_and_visual_task_wait_for_human_without_auto_merge() {
     let Some(db) = migrated_test_db_or_skip("p206_wait_for_human_no_auto_merge").await else {
         return;

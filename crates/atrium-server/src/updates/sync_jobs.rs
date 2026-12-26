@@ -6,16 +6,19 @@
 //! allowed projects, push the exact reviewed commit to the configured non-protected default branch
 //! without force, and report evidence/typed failures. Infrastructure failures retry on a bounded
 //! budget without touching task attempts; diverged/non-fast-forward/conflict/unsafe-config
-//! failures become `needs_attention` with the remote unchanged; missing remote configuration is
+//! failures become `needs_attention`; missing remote configuration is
 //! recorded as `skipped`/not-applicable.
 
 use atrium_contracts::ids::{ProjectId, RunId, TaskId, WorkerId};
 use atrium_contracts::updates::{
-    CheckoutSyncJobView, CheckoutSyncResultStatus, CheckoutSyncStatus, SyncFailureClass,
+    CheckoutSyncJobView, CheckoutSyncMode, CheckoutSyncPhase, CheckoutSyncResultStatus,
+    CheckoutSyncStatus, GiteaPullRequestConfig, ProjectCheckoutSyncConfig, SyncFailureClass,
     WorkerCheckoutSyncResultRequest, checkout_sync_idempotency_key, classify_sync_failure,
-    is_full_commit_oid, validate_sync_branch,
+    gitea_repository_matches_git_url, is_full_commit_oid, parse_project_checkout_sync_config,
+    protected_integration_branch_name, validate_protected_integration_branches,
+    validate_sync_branch,
 };
-use atrium_contracts::validation::{Validate, ValidationIssue};
+use atrium_contracts::validation::{Validate, ValidationIssue, is_valid_repository_url};
 use serde_json::{Value, json};
 use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -28,18 +31,27 @@ use crate::api::http::timestamp_from_datetime;
 use crate::audit::redact_log_message;
 use crate::auth::{generate_session_token, hash_secret, verify_hashed_secret};
 use crate::environments::EnvironmentProviderRegistry;
+use crate::environments::provider::{ProviderError, ProviderSecretBinding};
 use crate::queue::tx::{NewEvent, append_event_in_tx, record_audit_in_tx};
 use crate::queue::{
     CommandCompletionStatus, CommandKind, CompletionContext, QueueActor, QueueError,
 };
 
 use crate::updates::error::UpdateError;
+use crate::updates::gitea_pr::{
+    GiteaPullRequest, GiteaPullRequestClient, config_has_owner_authorized_binding,
+    load_active_secret_bindings_in_tx,
+};
 
 const SYNC_COLUMNS: &str = concat!(
     "id, project_id, task_id, run_id, target_branch, target_commit, merge_commit, status, ",
     "idempotency_key, attempt, max_attempts, next_attempt_at, worker_id, lease_id, ",
     "lease_token_hash, lease_expires_at, remote_ref, remote_head, last_error_code, ",
-    "last_error_message, result, claimed_at, started_at, finished_at, created_at, updated_at"
+    "last_error_message, result, claimed_at, started_at, finished_at, created_at, updated_at, ",
+    "sync_mode, sync_phase, integration_branch, protected_base_branch, sync_config, ",
+    "pull_request_number, pull_request_url, integration_head, local_merge_commit, ",
+    "remote_merge_commit, auto_merge, auto_merge_armed, merge_verified_at, source_repository_url, ",
+    "reviewed_base_commit, reviewed_head_commit"
 );
 
 /// Default worker lease TTL for checkout sync jobs.
@@ -58,6 +70,14 @@ pub const EVENT_SYNC_SKIPPED: &str = "checkout.sync_skipped";
 pub const EVENT_SYNC_FAILED: &str = "checkout.sync_failed";
 /// Event type emitted when an infrastructure failure is scheduled for bounded retry.
 pub const EVENT_SYNC_RETRY_SCHEDULED: &str = "checkout.sync_retry_scheduled";
+/// Event type emitted when the server created a pull request for a protected integration branch.
+pub const EVENT_PR_CREATED: &str = "checkout.pull_request_created";
+/// Event type emitted when a protected integration job is waiting for its Gitea pull request.
+pub const EVENT_SYNC_AWAITING_MERGE: &str = "checkout.sync_awaiting_merge";
+/// Event type emitted when the server verified the actual Gitea pull request merge.
+pub const EVENT_PR_MERGED: &str = "checkout.pull_request_merged";
+/// Event type emitted when Gitea rejected arming native auto-merge (for example failed required CI).
+pub const EVENT_PR_MERGE_REJECTED: &str = "checkout.pull_request_merge_rejected";
 
 /// Service configuration for checkout sync claims/retries.
 #[derive(Debug, Clone, Copy)]
@@ -105,6 +125,22 @@ struct CheckoutSyncRow {
     finished_at: Option<OffsetDateTime>,
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
+    sync_mode: CheckoutSyncMode,
+    sync_phase: CheckoutSyncPhase,
+    integration_branch: Option<String>,
+    protected_base_branch: Option<String>,
+    sync_config: Option<Value>,
+    pull_request_number: Option<i64>,
+    pull_request_url: Option<String>,
+    integration_head: Option<String>,
+    local_merge_commit: Option<String>,
+    remote_merge_commit: Option<String>,
+    auto_merge: bool,
+    auto_merge_armed: bool,
+    merge_verified_at: Option<OffsetDateTime>,
+    source_repository_url: Option<String>,
+    reviewed_base_commit: Option<String>,
+    reviewed_head_commit: Option<String>,
 }
 
 impl CheckoutSyncRow {
@@ -112,7 +148,14 @@ impl CheckoutSyncRow {
         let status_raw: String = row.try_get("status")?;
         let status =
             CheckoutSyncStatus::parse(&status_raw).ok_or(UpdateError::Internal("sync_status"))?;
+        let sync_mode_raw: String = row.try_get("sync_mode")?;
+        let sync_mode =
+            CheckoutSyncMode::parse(&sync_mode_raw).ok_or(UpdateError::Internal("sync_mode"))?;
+        let sync_phase_raw: String = row.try_get("sync_phase")?;
+        let sync_phase =
+            CheckoutSyncPhase::parse(&sync_phase_raw).ok_or(UpdateError::Internal("sync_phase"))?;
         let result: Option<Json<Value>> = row.try_get("result")?;
+        let sync_config: Option<Json<Value>> = row.try_get("sync_config")?;
         Ok(Self {
             id: row.try_get("id")?,
             project_id: row.try_get("project_id")?,
@@ -139,7 +182,29 @@ impl CheckoutSyncRow {
             finished_at: row.try_get("finished_at")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
+            sync_mode,
+            sync_phase,
+            integration_branch: row.try_get("integration_branch")?,
+            protected_base_branch: row.try_get("protected_base_branch")?,
+            sync_config: sync_config.map(|value| value.0),
+            pull_request_number: row.try_get("pull_request_number")?,
+            pull_request_url: row.try_get("pull_request_url")?,
+            integration_head: row.try_get("integration_head")?,
+            local_merge_commit: row.try_get("local_merge_commit")?,
+            remote_merge_commit: row.try_get("remote_merge_commit")?,
+            auto_merge: row.try_get("auto_merge")?,
+            auto_merge_armed: row.try_get("auto_merge_armed")?,
+            merge_verified_at: row.try_get("merge_verified_at")?,
+            source_repository_url: row.try_get("source_repository_url")?,
+            reviewed_base_commit: row.try_get("reviewed_base_commit")?,
+            reviewed_head_commit: row.try_get("reviewed_head_commit")?,
         })
+    }
+
+    fn protected_config(&self) -> Option<ProjectCheckoutSyncConfig> {
+        self.sync_config
+            .as_ref()
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
     }
 
     fn to_view(&self) -> Result<CheckoutSyncJobView, UpdateError> {
@@ -157,6 +222,24 @@ impl CheckoutSyncRow {
             next_attempt_at: Some(timestamp_from_datetime(self.next_attempt_at)?),
             remote_ref: self.remote_ref.clone(),
             remote_head: self.remote_head.clone(),
+            sync_mode: self.sync_mode,
+            sync_phase: self.sync_phase,
+            integration_branch: self.integration_branch.clone(),
+            protected_base_branch: self.protected_base_branch.clone(),
+            pull_request_number: self
+                .pull_request_number
+                .and_then(|number| u64::try_from(number).ok()),
+            pull_request_url: self.pull_request_url.clone(),
+            local_merge_commit: self.local_merge_commit.clone(),
+            remote_merge_commit: self.remote_merge_commit.clone(),
+            reviewed_base_commit: self.reviewed_base_commit.clone(),
+            reviewed_head_commit: self.reviewed_head_commit.clone(),
+            auto_merge: self.auto_merge,
+            auto_merge_armed: self.auto_merge_armed,
+            merge_verified_at: self
+                .merge_verified_at
+                .map(timestamp_from_datetime)
+                .transpose()?,
             last_error_code: self.last_error_code.clone(),
             last_error_message: self.last_error_message.clone(),
             created_at: timestamp_from_datetime(self.created_at)?,
@@ -186,7 +269,7 @@ async fn checkout_permitted_in_tx(
     project_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM projects WHERE id=$1 AND deleted_at IS NULL \
+        "SELECT EXISTS(SELECT FROM projects WHERE id=$1 AND status='active' AND deleted_at IS NULL \
                         FOR KEY SHARE SKIP LOCKED) \
          AND COALESCE((SELECT only_generation_job_id IS NULL FROM project_loops \
                        WHERE project_id=$1 FOR SHARE SKIP LOCKED), \
@@ -240,47 +323,102 @@ pub async fn record_checkout_sync_in_tx(
             "Merge commit must be a full 40 or 64 hex commit id.",
         ));
     }
-    let project = sqlx::query("SELECT default_branch, repository_url FROM projects WHERE id = $1")
-        .bind(input.project_id)
-        .fetch_optional(tx.as_mut())
-        .await?
-        .ok_or(QueueError::NotFound("project"))?;
+    let project =
+        sqlx::query("SELECT default_branch, repository_url, settings FROM projects WHERE id = $1")
+            .bind(input.project_id)
+            .fetch_optional(tx.as_mut())
+            .await?
+            .ok_or(QueueError::NotFound("project"))?;
     let default_branch: String = project.try_get("default_branch")?;
     let repository_url: Option<String> = project.try_get("repository_url")?;
+    let settings: Json<Value> = project.try_get("settings")?;
     validate_sync_branch(&default_branch, &default_branch).map_err(|_| {
         QueueError::Conflict("Checkout sync target branch is protected or invalid.")
     })?;
+    let protected_config = match &settings.0 {
+        Value::Object(settings_map) => parse_project_checkout_sync_config(settings_map)
+            .map_err(|_| QueueError::Conflict("Checkout sync project settings are invalid."))?,
+        _ => None,
+    };
+    let mut sync_mode = CheckoutSyncMode::Direct;
+    let mut integration_branch: Option<String> = None;
+    let mut protected_base_branch: Option<String> = None;
+    let mut sync_config: Option<Value> = None;
+    let mut auto_merge = false;
+    let mut reviewed_base_commit: Option<String> = None;
+    let mut reviewed_head_commit: Option<String> = None;
+    if let Some(config) = &protected_config
+        && config.mode == CheckoutSyncMode::ProtectedIntegration
+    {
+        let gitea = config.gitea.as_ref().ok_or(QueueError::Conflict(
+            "Protected integration sync requires Gitea pull-request configuration.",
+        ))?;
+        let branch = protected_integration_branch_name(
+            config.integration_branch_prefix.as_deref(),
+            &merge_commit,
+        )
+        .map_err(|(_, message)| QueueError::Conflict(message))?;
+        validate_protected_integration_branches(&default_branch, &branch)
+            .map_err(|(_, message)| QueueError::Conflict(message))?;
+        let encoded = serde_json::to_value(config)
+            .map_err(|_| QueueError::Conflict("Checkout sync project settings are invalid."))?;
+        sync_mode = CheckoutSyncMode::ProtectedIntegration;
+        integration_branch = Some(branch);
+        protected_base_branch = Some(default_branch.clone());
+        sync_config = Some(encoded);
+        auto_merge = gitea.auto_merge;
+        let run_evidence = sqlx::query(
+            "SELECT r.base_commit, r.head_commit FROM runs r JOIN tasks t ON t.id = r.task_id \
+             WHERE r.id = $1 AND t.project_id = $2 AND t.deleted_at IS NULL",
+        )
+        .bind(input.run_id)
+        .bind(input.project_id)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        if let Some(row) = run_evidence {
+            reviewed_base_commit = normalized_oid(row.try_get::<Option<String>, _>("base_commit")?);
+            reviewed_head_commit = normalized_oid(row.try_get::<Option<String>, _>("head_commit")?);
+        }
+    }
     let idempotency_key = checkout_sync_idempotency_key(
         ProjectId::from_uuid(input.project_id),
         RunId::from_uuid(input.run_id),
         &merge_commit,
     );
-    let has_remote = repository_url
+    // Older projects could store credentials in their remote. Do not copy
+    // them into new jobs, responses or audit, even for direct checkout.
+    let configured_url = repository_url
         .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty());
-    let (initial_status, initial_error) = if has_remote {
-        (CheckoutSyncStatus::Queued, None)
-    } else {
-        (
+        .filter(|value| !value.trim().is_empty());
+    let source_repository_url = configured_url.filter(|value| is_valid_repository_url(value));
+    let (initial_status, initial_error) = match configured_url {
+        Some(_) if source_repository_url.is_none() => (
+            CheckoutSyncStatus::NeedsAttention,
+            Some(UNSAFE_REPOSITORY_URL),
+        ),
+        Some(_) => (CheckoutSyncStatus::Queued, None),
+        None => (
             CheckoutSyncStatus::Skipped,
             Some((
                 "no_remote_configured",
                 "No project remote is configured; checkout sync is not applicable.",
             )),
-        )
+        ),
     };
     let job_id = Uuid::now_v7();
     let insert_sql = format!(
         "INSERT INTO checkout_sync_jobs ( \
              id, project_id, task_id, run_id, target_branch, target_commit, merge_commit, \
              status, idempotency_key, attempt, max_attempts, next_attempt_at, \
-             last_error_code, last_error_message, created_at, updated_at, finished_at \
-         ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, 0, $9, $10, $11, $12, $10, $10, $13) \
+             last_error_code, last_error_message, created_at, updated_at, finished_at, \
+             sync_mode, sync_phase, integration_branch, protected_base_branch, sync_config, \
+             auto_merge, source_repository_url, reviewed_base_commit, reviewed_head_commit \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, 0, $9, $10, $11, $12, $10, $10, $13, \
+                   $14, 'push', $15, $16, $17, $18, $19, $20, $21) \
          ON CONFLICT (idempotency_key) DO NOTHING \
          RETURNING {SYNC_COLUMNS}"
     );
-    let finished_at = matches!(initial_status, CheckoutSyncStatus::Skipped).then_some(input.now);
+    let finished_at = initial_status.is_terminal().then_some(input.now);
     let row = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
         .bind(job_id)
         .bind(input.project_id)
@@ -295,6 +433,14 @@ pub async fn record_checkout_sync_in_tx(
         .bind(initial_error.map(|(code, _)| code))
         .bind(initial_error.map(|(_, message)| message))
         .bind(finished_at)
+        .bind(sync_mode.as_str())
+        .bind(integration_branch.as_deref())
+        .bind(protected_base_branch.as_deref())
+        .bind(sync_config.clone().map(Json))
+        .bind(auto_merge)
+        .bind(source_repository_url)
+        .bind(reviewed_base_commit.as_deref())
+        .bind(reviewed_head_commit.as_deref())
         .fetch_optional(tx.as_mut())
         .await?;
     let (job, replayed) = if let Some(row) = row {
@@ -313,10 +459,10 @@ pub async fn record_checkout_sync_in_tx(
         emit_sync_transition_event(
             tx,
             &job,
-            if job.status == CheckoutSyncStatus::Skipped {
-                EVENT_SYNC_SKIPPED
-            } else {
-                EVENT_SYNC_REQUESTED
+            match job.status {
+                CheckoutSyncStatus::Skipped => EVENT_SYNC_SKIPPED,
+                CheckoutSyncStatus::NeedsAttention => EVENT_SYNC_FAILED,
+                _ => EVENT_SYNC_REQUESTED,
             },
             input.actor,
             input.now,
@@ -328,7 +474,12 @@ pub async fn record_checkout_sync_in_tx(
                 "target_branch": job.target_branch,
                 "target_commit": job.target_commit,
                 "merge_commit": job.merge_commit,
+                "sync_mode": job.sync_mode.as_str(),
+                "sync_phase": job.sync_phase.as_str(),
+                "integration_branch": job.integration_branch,
+                "protected_base_branch": job.protected_base_branch,
                 "status": job.status.as_str(),
+                "needs_attention": job.status == CheckoutSyncStatus::NeedsAttention,
                 "error_code": job.last_error_code,
                 "replayed": false,
             }),
@@ -467,6 +618,8 @@ pub struct ClaimedCheckoutSyncJob {
     pub lease_id: Uuid,
     /// Lease expiry.
     pub lease_expires_at: OffsetDateTime,
+    /// Authorized project repository URL bound to the dispatch.
+    pub repository_url: String,
 }
 
 impl std::fmt::Debug for ClaimedCheckoutSyncJob {
@@ -518,12 +671,30 @@ pub struct CompleteCheckoutSyncOutcome {
     pub replayed: bool,
 }
 
+pub use atrium_contracts::updates::ProtectedIntegrationReconcileReport;
+
+enum ProtectedReconcileOutcome {
+    Merged,
+    Rejected,
+    NeedsAttention,
+    Pending,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CheckoutSyncEvidence {
+    integration_branch: Option<String>,
+    local_merge_commit: Option<String>,
+    remote_merge_commit: Option<String>,
+    ancestry_verified: bool,
+}
+
 /// PostgreSQL-backed checkout sync job service.
 #[derive(Debug, Clone)]
 pub struct CheckoutSyncService {
     pool: PgPool,
     config: CheckoutSyncConfig,
     environment_providers: Arc<EnvironmentProviderRegistry>,
+    gitea_pull_requests: Arc<GiteaPullRequestClient>,
 }
 
 impl CheckoutSyncService {
@@ -534,6 +705,7 @@ impl CheckoutSyncService {
             pool,
             config: CheckoutSyncConfig::default(),
             environment_providers: Arc::new(EnvironmentProviderRegistry::default()),
+            gitea_pull_requests: Arc::new(GiteaPullRequestClient::default()),
         }
     }
 
@@ -544,6 +716,7 @@ impl CheckoutSyncService {
             pool,
             config,
             environment_providers: Arc::new(EnvironmentProviderRegistry::default()),
+            gitea_pull_requests: Arc::new(GiteaPullRequestClient::default()),
         }
     }
 
@@ -557,6 +730,22 @@ impl CheckoutSyncService {
             pool,
             config: CheckoutSyncConfig::default(),
             environment_providers: Arc::new(environment_providers),
+            gitea_pull_requests: Arc::new(GiteaPullRequestClient::default()),
+        }
+    }
+
+    /// Creates a service with explicit environment providers and Gitea pull-request client.
+    #[must_use]
+    pub fn with_gitea_pull_requests(
+        pool: PgPool,
+        environment_providers: EnvironmentProviderRegistry,
+        gitea_pull_requests: GiteaPullRequestClient,
+    ) -> Self {
+        Self {
+            pool,
+            config: CheckoutSyncConfig::default(),
+            environment_providers: Arc::new(environment_providers),
+            gitea_pull_requests: Arc::new(gitea_pull_requests),
         }
     }
 
@@ -648,7 +837,7 @@ impl CheckoutSyncService {
     /// Returns [`UpdateError`] on database/event failures.
     pub async fn recover_expired(&self, now: OffsetDateTime) -> Result<Vec<Uuid>, UpdateError> {
         let mut tx = self.pool.begin().await?;
-        let ids = self.recover_expired_in_tx(&mut tx, now).await?;
+        let ids = self.recover_expired_in_tx(&mut tx, now, None).await?;
         tx.commit().await?;
         Ok(ids)
     }
@@ -657,15 +846,18 @@ impl CheckoutSyncService {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         now: OffsetDateTime,
+        allowed_projects: Option<&[Uuid]>,
     ) -> Result<Vec<Uuid>, UpdateError> {
         let sql = format!(
             "SELECT {SYNC_COLUMNS} FROM checkout_sync_jobs \
-             WHERE status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < $1) \
+             WHERE status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= $1) \
+               AND ($2::uuid[] IS NULL OR project_id=ANY($2)) \
              ORDER BY lease_expires_at ASC NULLS FIRST, id ASC \
              LIMIT 100 FOR UPDATE SKIP LOCKED"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(now)
+            .bind(allowed_projects)
             .fetch_all(tx.as_mut())
             .await?;
         let mut recovered = Vec::with_capacity(rows.len());
@@ -691,85 +883,122 @@ impl CheckoutSyncService {
     /// # Errors
     ///
     /// Returns [`UpdateError`] on database/token/event failures.
-    #[allow(clippy::too_many_lines)]
     pub async fn claim_next(
         &self,
         request: &ClaimCheckoutSyncRequest,
+    ) -> Result<Option<ClaimedCheckoutSyncJob>, UpdateError> {
+        self.claim_for_worker(request, false).await
+    }
+
+    // The feature bit must be present on this particular claim. A previous
+    // registration is not enough after a worker downgrade.
+    #[allow(clippy::too_many_lines)]
+    pub(super) async fn claim_for_worker(
+        &self,
+        request: &ClaimCheckoutSyncRequest,
+        supports_protected: bool,
     ) -> Result<Option<ClaimedCheckoutSyncJob>, UpdateError> {
         if request.allowed_project_ids.is_empty() {
             return Ok(None);
         }
         let mut tx = self.pool.begin().await?;
-        let _ = self.recover_expired_in_tx(&mut tx, request.now).await?;
+        self.recover_expired_in_tx(&mut tx, request.now, Some(&request.allowed_project_ids))
+            .await?;
+        // A second reviewed task can be based on a local merge that is still
+        // waiting for its own PR. The worker must refuse to publish that base
+        // until it is on the remote. Wait here without taking a lease, while
+        // leaving independent jobs and the parent's verification eligible.
         let select_sql = format!(
             "SELECT {SYNC_COLUMNS} FROM checkout_sync_jobs \
               WHERE status = 'queued' AND next_attempt_at <= $1 \
                 AND project_id = ANY($2) \
+                AND ($3 OR sync_mode = 'direct') \
+                AND NOT EXISTS (SELECT FROM checkout_sync_jobs parent \
+                    WHERE checkout_sync_jobs.sync_mode='protected_integration' \
+                      AND checkout_sync_jobs.sync_phase='push' \
+                      AND parent.project_id=checkout_sync_jobs.project_id \
+                      AND parent.target_branch=checkout_sync_jobs.target_branch \
+                      AND parent.target_commit=checkout_sync_jobs.reviewed_base_commit \
+                      AND parent.id<>checkout_sync_jobs.id \
+                      AND parent.status IN ('queued','running','awaiting_merge')) \
+                AND EXISTS (SELECT FROM projects p WHERE p.id=checkout_sync_jobs.project_id \
+                    AND p.status='active' AND p.deleted_at IS NULL) \
                 AND NOT EXISTS (SELECT FROM project_loops pl \
                     WHERE pl.project_id=checkout_sync_jobs.project_id \
                     AND pl.only_generation_job_id IS NOT NULL) \
               ORDER BY created_at ASC, id ASC \
              LIMIT 1 FOR UPDATE SKIP LOCKED"
         );
-        let row = sqlx::query(sqlx::AssertSqlSafe(select_sql))
-            .bind(request.now)
-            .bind(request.allowed_project_ids.clone())
-            .fetch_optional(tx.as_mut())
-            .await?;
-        let Some(row) = row else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-        let job = CheckoutSyncRow::from_row(&row)?;
-        // A checkout lease can publish an earlier merge outside the command
-        // queue. Serialize it with preview selection, including the first
-        // transition of a project that does not yet have a loop row.
-        if !checkout_permitted_in_tx(&mut tx, job.project_id).await? {
-            tx.commit().await?;
-            return Ok(None);
-        }
-        let lease_id = Uuid::now_v7();
-        let lease_token = generate_session_token().map_err(|error| {
-            tracing::error!(
-                error = %redact_log_message(&error.to_string()),
-                "failed to generate sync lease token"
+        loop {
+            let row = sqlx::query(sqlx::AssertSqlSafe(select_sql.clone()))
+                .bind(request.now)
+                .bind(request.allowed_project_ids.clone())
+                .bind(supports_protected)
+                .fetch_optional(tx.as_mut())
+                .await?;
+            let Some(row) = row else {
+                tx.commit().await?;
+                return Ok(None);
+            };
+            let job = CheckoutSyncRow::from_row(&row)?;
+            // A checkout lease can publish an earlier merge outside the command
+            // queue. Serialize it with preview selection and owner policy changes.
+            if !checkout_permitted_in_tx(&mut tx, job.project_id).await? {
+                tx.commit().await?;
+                return Ok(None);
+            }
+            let repository_url = match validate_claimable_sync_job_in_tx(&mut tx, &job).await? {
+                Ok(repository_url) => repository_url,
+                Err((code, message)) => {
+                    mark_job_needs_attention_in_tx(&mut tx, &job, code, message, request.now)
+                        .await?;
+                    continue;
+                }
+            };
+            let lease_id = Uuid::now_v7();
+            let lease_token = generate_session_token().map_err(|error| {
+                tracing::error!(
+                    error = %redact_log_message(&error.to_string()),
+                    "failed to generate sync lease token"
+                );
+                UpdateError::Internal("sync_lease_token")
+            })?;
+            let lease_token_hash = hash_secret(&lease_token);
+            let lease_expires_at = request.now + self.config.lease_ttl;
+            let update_sql = format!(
+                "UPDATE checkout_sync_jobs SET \
+                     status = 'running', worker_id = $2, lease_id = $3, lease_token_hash = $4, \
+                     lease_expires_at = $5, attempt = attempt + 1, \
+                     claimed_at = COALESCE(claimed_at, $6), \
+                     started_at = COALESCE(started_at, $6), \
+                     updated_at = $6 \
+                 WHERE id = $1 AND status = 'queued' \
+                 RETURNING {SYNC_COLUMNS}"
             );
-            UpdateError::Internal("sync_lease_token")
-        })?;
-        let lease_token_hash = hash_secret(&lease_token);
-        let lease_expires_at = request.now + self.config.lease_ttl;
-        let update_sql = format!(
-            "UPDATE checkout_sync_jobs SET \
-                 status = 'running', worker_id = $2, lease_id = $3, lease_token_hash = $4, \
-                 lease_expires_at = $5, attempt = attempt + 1, \
-                 claimed_at = COALESCE(claimed_at, $6), \
-                 started_at = COALESCE(started_at, $6), \
-                 updated_at = $6 \
-             WHERE id = $1 AND status = 'queued' \
-             RETURNING {SYNC_COLUMNS}"
-        );
-        let updated = sqlx::query(sqlx::AssertSqlSafe(update_sql))
-            .bind(job.id)
-            .bind(request.worker_id)
-            .bind(lease_id)
-            .bind(&lease_token_hash)
-            .bind(lease_expires_at)
-            .bind(request.now)
-            .fetch_optional(tx.as_mut())
-            .await?
-            .ok_or(UpdateError::Conflict(
-                "Checkout sync job was claimed concurrently.",
-            ))?;
-        let claimed = CheckoutSyncRow::from_row(&updated)?;
-        let view = claimed.to_view()?;
-        tx.commit().await?;
-        Ok(Some(ClaimedCheckoutSyncJob {
-            job: view,
-            job_id: claimed.id,
-            lease_token,
-            lease_id,
-            lease_expires_at,
-        }))
+            let updated = sqlx::query(sqlx::AssertSqlSafe(update_sql))
+                .bind(job.id)
+                .bind(request.worker_id)
+                .bind(lease_id)
+                .bind(&lease_token_hash)
+                .bind(lease_expires_at)
+                .bind(request.now)
+                .fetch_optional(tx.as_mut())
+                .await?
+                .ok_or(UpdateError::Conflict(
+                    "Checkout sync job was claimed concurrently.",
+                ))?;
+            let claimed = CheckoutSyncRow::from_row(&updated)?;
+            let view = claimed.to_view()?;
+            tx.commit().await?;
+            return Ok(Some(ClaimedCheckoutSyncJob {
+                job: view,
+                job_id: claimed.id,
+                lease_token,
+                lease_id,
+                lease_expires_at,
+                repository_url,
+            }));
+        }
     }
 
     /// Completes a claimed job with an idempotent worker result.
@@ -781,7 +1010,7 @@ impl CheckoutSyncService {
         &self,
         input: &CompleteCheckoutSyncInput,
     ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
-        self.complete_scoped(input, None).await
+        Box::pin(self.complete_scoped(input, None, &CheckoutSyncEvidence::default())).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -789,6 +1018,7 @@ impl CheckoutSyncService {
         &self,
         input: &CompleteCheckoutSyncInput,
         projects: Option<&[ProjectId]>,
+        evidence: &CheckoutSyncEvidence,
     ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
         let mut tx = self.pool.begin().await?;
         let job = load_job_in_tx(&mut tx, input.job_id)
@@ -803,8 +1033,16 @@ impl CheckoutSyncService {
                 .lease_token_hash
                 .as_deref()
                 .is_some_and(|stored| verify_hashed_secret(&input.lease_token, stored));
-        let fingerprint = result_fingerprint(input);
-        if job.status.is_terminal() {
+        if job.sync_mode == CheckoutSyncMode::Direct && *evidence != CheckoutSyncEvidence::default()
+        {
+            return Err(UpdateError::Validation(vec![ValidationIssue::body(
+                "/integration_branch",
+                "invalid_value",
+                "Direct sync cannot report pull request evidence.",
+            )]));
+        }
+        let fingerprint = result_fingerprint(input, evidence);
+        if job.status.is_terminal() || job.status == CheckoutSyncStatus::AwaitingMerge {
             if !lease_matches {
                 return Err(UpdateError::LeaseLost);
             }
@@ -826,13 +1064,14 @@ impl CheckoutSyncService {
         }
         if job
             .lease_expires_at
-            .is_none_or(|expires| expires < input.now)
+            .is_none_or(|expires| expires <= input.now)
         {
             return Err(UpdateError::LeaseLost);
         }
-        let result_json = json!({
+        let mut result_json = json!({
             "status": match input.status {
                 CheckoutSyncResultStatus::Succeeded => "succeeded",
+                CheckoutSyncResultStatus::AwaitingMerge => "awaiting_merge",
                 CheckoutSyncResultStatus::Failed => "failed",
                 CheckoutSyncResultStatus::Skipped => "skipped",
             },
@@ -876,20 +1115,82 @@ impl CheckoutSyncService {
                         "Remote ref must equal the target branch ref.",
                     )]));
                 }
+                if job.sync_mode == CheckoutSyncMode::ProtectedIntegration {
+                    if job.sync_phase != CheckoutSyncPhase::VerifyMerge {
+                        return Err(UpdateError::Validation(vec![ValidationIssue::body(
+                            "/status",
+                            "invalid_value",
+                            "Protected integration sync cannot succeed before Gitea PR merge verification.",
+                        )]));
+                    }
+                    let stored_remote_merge = job
+                        .remote_merge_commit
+                        .as_deref()
+                        .filter(|value| is_full_commit_oid(value))
+                        .ok_or_else(|| {
+                            UpdateError::Conflict(
+                                "Protected integration merge commit is not recorded.",
+                            )
+                        })?;
+                    let evidence_remote_merge = evidence
+                        .remote_merge_commit
+                        .as_deref()
+                        .map(|value| value.trim().to_ascii_lowercase());
+                    let evidence_local_merge = evidence
+                        .local_merge_commit
+                        .as_deref()
+                        .map(|value| value.trim().to_ascii_lowercase());
+                    if !evidence.ancestry_verified
+                        || evidence_remote_merge.as_deref() != Some(stored_remote_merge)
+                        || evidence_local_merge.as_deref() != Some(job.target_commit.as_str())
+                        || job.local_merge_commit.as_deref() != Some(job.target_commit.as_str())
+                        || evidence.integration_branch != job.integration_branch
+                        || input.remote_ref.is_none()
+                        || job.pull_request_number.is_none()
+                        || job.integration_head.as_ref() != Some(&job.target_commit)
+                    {
+                        return Err(UpdateError::Validation(vec![ValidationIssue::body(
+                            "/ancestry_verified",
+                            "invalid_value",
+                            "Protected integration sync requires fetch/ancestry verification of the exact approved and remote merge commits.",
+                        )]));
+                    }
+                    if let Err((code, message)) =
+                        authorize_protected_sync_in_tx(&mut tx, &job).await?
+                    {
+                        let updated =
+                            mark_job_needs_attention_in_tx(&mut tx, &job, code, message, input.now)
+                                .await?;
+                        tx.commit().await?;
+                        return Ok(CompleteCheckoutSyncOutcome {
+                            job: updated.to_view()?,
+                            replayed: false,
+                        });
+                    }
+                    result_json["local_merge_commit"] = json!(job.target_commit);
+                    result_json["remote_merge_commit"] = json!(stored_remote_merge);
+                    result_json["pull_request_number"] =
+                        json!(job.pull_request_number.and_then(|n| u64::try_from(n).ok()));
+                    result_json["pull_request_url"] = json!(job.pull_request_url);
+                    result_json["ancestry_verified"] = json!(true);
+                }
                 let update_sql = format!(
                     "UPDATE checkout_sync_jobs SET \
                          status = 'succeeded', remote_ref = $2, remote_head = $3, result = $4, \
+                         merge_verified_at = CASE WHEN $6 THEN $5 ELSE merge_verified_at END, \
                          last_error_code = NULL, last_error_message = NULL, \
                          finished_at = $5, updated_at = $5 \
                      WHERE id = $1 AND status = 'running' \
                      RETURNING {SYNC_COLUMNS}"
                 );
+                let protected = job.sync_mode == CheckoutSyncMode::ProtectedIntegration;
                 let row = sqlx::query(sqlx::AssertSqlSafe(update_sql))
                     .bind(job.id)
                     .bind(&remote_ref)
                     .bind(&remote_head)
                     .bind(Json(result_json))
                     .bind(input.now)
+                    .bind(protected)
                     .fetch_optional(tx.as_mut())
                     .await?
                     .ok_or(UpdateError::LeaseLost)?;
@@ -909,6 +1210,10 @@ impl CheckoutSyncService {
                         "target_commit": updated.target_commit,
                         "remote_ref": updated.remote_ref,
                         "remote_head": updated.remote_head,
+                        "local_merge_commit": updated.local_merge_commit,
+                        "remote_merge_commit": updated.remote_merge_commit,
+                        "pull_request_number": updated.pull_request_number,
+                        "pull_request_url": updated.pull_request_url,
                         "attempt": updated.attempt,
                         "status": updated.status.as_str(),
                     }),
@@ -918,10 +1223,11 @@ impl CheckoutSyncService {
                 // default branch idempotently triggers alpha auto-deployments. Failures here
                 // never undo the confirmed sync; they are logged and remain visible through the
                 // environment deployment/provider state.
-                if updated
-                    .merge_commit
-                    .as_deref()
-                    .is_some_and(|commit| commit.eq_ignore_ascii_case(&remote_head))
+                if updated.sync_mode == CheckoutSyncMode::Direct
+                    && updated
+                        .merge_commit
+                        .as_deref()
+                        .is_some_and(|commit| commit.eq_ignore_ascii_case(&remote_head))
                 {
                     sqlx::query("SAVEPOINT atrium_alpha_auto_deploy")
                         .execute(tx.as_mut())
@@ -965,6 +1271,85 @@ impl CheckoutSyncService {
                     job: updated.to_view()?,
                     replayed: false,
                 })
+            }
+            CheckoutSyncResultStatus::AwaitingMerge => {
+                if job.sync_mode != CheckoutSyncMode::ProtectedIntegration {
+                    return Err(UpdateError::Validation(vec![ValidationIssue::body(
+                        "/status",
+                        "invalid_value",
+                        "Awaiting-merge results require protected integration sync mode.",
+                    )]));
+                }
+                if job.sync_phase != CheckoutSyncPhase::Push {
+                    return Err(UpdateError::Validation(vec![ValidationIssue::body(
+                        "/status",
+                        "invalid_value",
+                        "Awaiting-merge results are only valid in the push phase.",
+                    )]));
+                }
+                let integration_branch = job.integration_branch.clone().ok_or_else(|| {
+                    UpdateError::Conflict("Protected integration branch is not recorded.")
+                })?;
+                let expected_ref = format!("refs/heads/{integration_branch}");
+                if input.remote_ref.as_deref() != Some(expected_ref.as_str()) {
+                    return Err(UpdateError::Validation(vec![ValidationIssue::body(
+                        "/remote_ref",
+                        "invalid_value",
+                        "Protected integration push must report the deterministic integration branch ref.",
+                    )]));
+                }
+                let remote_head = input
+                    .remote_head
+                    .as_deref()
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| is_full_commit_oid(value))
+                    .ok_or_else(|| {
+                        UpdateError::Validation(vec![ValidationIssue::body(
+                            "/remote_head",
+                            "required",
+                            "Awaiting-merge sync results require a full integration head commit.",
+                        )])
+                    })?;
+                if remote_head != job.target_commit {
+                    return Err(UpdateError::Validation(vec![ValidationIssue::body(
+                        "/remote_head",
+                        "invalid_value",
+                        "Integration branch head must equal the exact approved commit.",
+                    )]));
+                }
+                if evidence.integration_branch.as_deref() != Some(integration_branch.as_str())
+                    || evidence.remote_merge_commit.is_some()
+                    || evidence.ancestry_verified
+                {
+                    return Err(UpdateError::Validation(vec![ValidationIssue::body(
+                        "/integration_branch",
+                        "invalid_value",
+                        "Integration branch evidence does not match the job.",
+                    )]));
+                }
+                if evidence
+                    .local_merge_commit
+                    .as_deref()
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .is_none_or(|commit| commit != job.target_commit)
+                {
+                    return Err(UpdateError::Validation(vec![ValidationIssue::body(
+                        "/local_merge_commit",
+                        "invalid_value",
+                        "Local merge commit evidence must equal the approved commit.",
+                    )]));
+                }
+                let outcome = self
+                    .complete_protected_push_in_tx(
+                        &mut tx,
+                        &job,
+                        input.worker_id,
+                        result_json,
+                        input.now,
+                    )
+                    .await?;
+                tx.commit().await?;
+                Ok(outcome)
             }
             CheckoutSyncResultStatus::Skipped => {
                 let error_code = input
@@ -1159,7 +1544,7 @@ impl CheckoutSyncService {
                         "needs_attention": updated.status == CheckoutSyncStatus::NeedsAttention,
                         "error_code": error_code,
                         "failure_class": classification.as_str(),
-                        "remote_unchanged": true,
+                        "remote_unchanged": null,
                     }),
                 )
                 .await?;
@@ -1195,7 +1580,7 @@ impl CheckoutSyncService {
         projects: Option<&[ProjectId]>,
     ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
         request.validate().map_err(UpdateError::Validation)?;
-        self.complete_scoped(
+        Box::pin(self.complete_scoped(
             &CompleteCheckoutSyncInput {
                 job_id,
                 worker_id: request.worker_id.as_uuid(),
@@ -1211,8 +1596,725 @@ impl CheckoutSyncService {
                 now,
             },
             projects,
-        )
+            &CheckoutSyncEvidence {
+                integration_branch: request.integration_branch.clone(),
+                local_merge_commit: request.local_merge_commit.clone(),
+                remote_merge_commit: request.remote_merge_commit.clone(),
+                ancestry_verified: request.ancestry_verified,
+            },
+        ))
         .await
+    }
+
+    /// Completes the protected-mode push phase: validates target/config/review/binding, then
+    /// idempotently creates or re-finds the Gitea pull request and optionally arms native
+    /// auto-merge. The job stays `awaiting_merge` until the actual PR merge is verified.
+    #[allow(clippy::too_many_lines)]
+    async fn complete_protected_push_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        job: &CheckoutSyncRow,
+        worker_id: Uuid,
+        mut result_json: Value,
+        now: OffsetDateTime,
+    ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
+        let ProtectedTarget {
+            gitea, bindings, ..
+        } = match authorize_protected_sync_in_tx(tx, job).await? {
+            Ok(target) => target,
+            Err((code, message)) => {
+                let updated = mark_job_needs_attention_in_tx(tx, job, code, message, now).await?;
+                return Ok(CompleteCheckoutSyncOutcome {
+                    job: updated.to_view()?,
+                    replayed: false,
+                });
+            }
+        };
+        let integration_branch = job
+            .integration_branch
+            .clone()
+            .ok_or_else(|| UpdateError::Internal("protected_integration_branch_missing"))?;
+        let base_branch = job
+            .protected_base_branch
+            .clone()
+            .ok_or_else(|| UpdateError::Internal("protected_base_branch_missing"))?;
+        let existing = match self
+            .gitea_pull_requests
+            .find_matching_pull_requests(
+                job.project_id,
+                &gitea,
+                &bindings,
+                &integration_branch,
+                &base_branch,
+            )
+            .await
+        {
+            Ok(pulls) => pulls,
+            Err(error) => {
+                return self
+                    .handle_protected_provider_error_in_tx(tx, job, &error, now, "list")
+                    .await;
+            }
+        };
+        if existing.len() > 1 {
+            let updated = mark_job_needs_attention_in_tx(
+                tx,
+                job,
+                "pull_request_conflict",
+                "Multiple Gitea pull requests exist for the integration branch and base.",
+                now,
+            )
+            .await?;
+            return Ok(CompleteCheckoutSyncOutcome {
+                job: updated.to_view()?,
+                replayed: false,
+            });
+        }
+        let (mut pull, created) = if let Some(existing) = existing.into_iter().next() {
+            (existing, false)
+        } else {
+            let short = &job.target_commit[..job.target_commit.len().min(12)];
+            let title = format!("atrium: sync approved commit {short}");
+            let body = format!(
+                "Approved revision `{}` pushed to deterministic integration branch `{}` for protected base `{}`.\n\nLocal merge commit: `{}`",
+                job.target_commit, integration_branch, base_branch, job.target_commit
+            );
+            let mut created = true;
+            let pull = match self
+                .gitea_pull_requests
+                .create_pull_request(
+                    job.project_id,
+                    &gitea,
+                    &bindings,
+                    &integration_branch,
+                    &base_branch,
+                    &title,
+                    &body,
+                )
+                .await
+            {
+                Ok(pull) => pull,
+                Err(error)
+                    if matches!(
+                        &error,
+                        ProviderError::Rejected(code)
+                            if matches!(code.as_str(), "http_status_409" | "http_status_422")
+                    ) =>
+                {
+                    // Concurrency: another request/worker created the PR between list and create.
+                    // Re-find the exact matching PR; ambiguous/missing re-find fails closed.
+                    let mut raced = match self
+                        .gitea_pull_requests
+                        .find_matching_pull_requests(
+                            job.project_id,
+                            &gitea,
+                            &bindings,
+                            &integration_branch,
+                            &base_branch,
+                        )
+                        .await
+                    {
+                        Ok(pulls) => pulls,
+                        Err(list_error) => {
+                            return self
+                                .handle_protected_provider_error_in_tx(
+                                    tx,
+                                    job,
+                                    &list_error,
+                                    now,
+                                    "list",
+                                )
+                                .await;
+                        }
+                    };
+                    if raced.len() != 1 {
+                        return self
+                            .handle_protected_provider_error_in_tx(tx, job, &error, now, "create")
+                            .await;
+                    }
+                    created = false;
+                    raced.remove(0)
+                }
+                Err(error) => {
+                    return self
+                        .handle_protected_provider_error_in_tx(tx, job, &error, now, "create")
+                        .await;
+                }
+            };
+            (pull, created)
+        };
+        // A newly created PR may omit a head SHA. A contradictory SHA is
+        // never treated as missing and must not be retried as a success.
+        if created && pull.head_sha.is_none() {
+            pull = match self
+                .gitea_pull_requests
+                .get_pull_request(job.project_id, &gitea, &bindings, pull.number)
+                .await
+            {
+                Ok(fetched) => fetched,
+                Err(error) => {
+                    return self
+                        .handle_protected_provider_error_in_tx(tx, job, &error, now, "poll")
+                        .await;
+                }
+            };
+        }
+        if pull.head_ref != integration_branch
+            || pull.base_ref != base_branch
+            || !pull.matches_repository(&gitea.repository)
+            || pull
+                .head_sha
+                .as_deref()
+                .is_none_or(|sha| sha != job.target_commit)
+        {
+            let updated = mark_job_needs_attention_in_tx(
+                tx,
+                job,
+                "pull_request_target_mismatch",
+                "Gitea pull request head/base does not match the approved commit and target branch.",
+                now,
+            )
+            .await?;
+            return Ok(CompleteCheckoutSyncOutcome {
+                job: updated.to_view()?,
+                replayed: false,
+            });
+        }
+        if pull.merged {
+            return self
+                .record_verified_pull_request_merge_in_tx(tx, job, &pull, now)
+                .await;
+        }
+        if pull.state == "closed" {
+            let updated = mark_job_needs_attention_in_tx(
+                tx,
+                job,
+                "pull_request_closed_unmerged",
+                "Gitea pull request was closed without merging.",
+                now,
+            )
+            .await?;
+            return Ok(CompleteCheckoutSyncOutcome {
+                job: updated.to_view()?,
+                replayed: false,
+            });
+        }
+        let mut auto_merge = job.auto_merge;
+        let mut auto_merge_armed = job.auto_merge_armed;
+        let mut last_error_code: Option<String> = None;
+        let mut last_error_message: Option<String> = None;
+        if gitea.auto_merge && !auto_merge_armed {
+            match self
+                .gitea_pull_requests
+                .arm_native_auto_merge(
+                    job.project_id,
+                    &gitea,
+                    &bindings,
+                    pull.number,
+                    &job.target_commit,
+                )
+                .await
+            {
+                Ok(_) => {
+                    auto_merge = true;
+                    auto_merge_armed = true;
+                }
+                Err(error) if error.is_transient_observation_failure() => {
+                    last_error_code = Some("pull_request_provider_unavailable".to_owned());
+                    last_error_message =
+                        Some("Gitea pull request API is temporarily unavailable.".to_owned());
+                }
+                Err(error) => {
+                    let (code, message) = protected_provider_error_code(&error, "merge");
+                    last_error_code = Some(code.to_owned());
+                    last_error_message = Some(message.to_owned());
+                }
+            }
+        } else if gitea.auto_merge {
+            auto_merge = true;
+        }
+        let integration_ref = format!("refs/heads/{integration_branch}");
+        result_json["remote_ref"] = json!(integration_ref);
+        result_json["remote_head"] = json!(job.target_commit);
+        result_json["pull_request_number"] = json!(pull.number);
+        result_json["pull_request_url"] = json!(pull.url);
+        result_json["integration_branch"] = json!(integration_branch);
+        result_json["local_merge_commit"] = json!(job.target_commit);
+        result_json["pull_request_created"] = json!(created);
+        result_json["auto_merge"] = json!(auto_merge);
+        result_json["auto_merge_armed"] = json!(auto_merge_armed);
+        result_json["last_error_code"] = json!(last_error_code);
+        let update_sql = format!(
+            "UPDATE checkout_sync_jobs SET \
+                 status = 'awaiting_merge', remote_ref = $11, remote_head = $4, \
+                 pull_request_number = $2, pull_request_url = $3, \
+                 integration_head = $4, local_merge_commit = $4, auto_merge = $5, \
+                 auto_merge_armed = $6, last_error_code = $7, last_error_message = $8, \
+                 result = $9, updated_at = $10 \
+             WHERE id = $1 AND status = 'running' \
+             RETURNING {SYNC_COLUMNS}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(update_sql))
+            .bind(job.id)
+            .bind(i64::try_from(pull.number).map_err(|_| UpdateError::Internal("pr_number"))?)
+            .bind(pull.url.as_deref())
+            .bind(&job.target_commit)
+            .bind(auto_merge)
+            .bind(auto_merge_armed)
+            .bind(last_error_code.as_deref())
+            .bind(last_error_message.as_deref())
+            .bind(Json(result_json))
+            .bind(now)
+            .bind(&integration_ref)
+            .fetch_optional(tx.as_mut())
+            .await?
+            .ok_or(UpdateError::LeaseLost)?;
+        let updated = CheckoutSyncRow::from_row(&row)?;
+        emit_sync_transition_event(
+            tx,
+            &updated,
+            if created {
+                EVENT_PR_CREATED
+            } else {
+                EVENT_SYNC_AWAITING_MERGE
+            },
+            QueueActor::Worker(worker_id),
+            now,
+            json!({
+                "job_id": updated.id,
+                "project_id": updated.project_id,
+                "task_id": updated.task_id,
+                "run_id": updated.run_id,
+                "target_branch": updated.target_branch,
+                "target_commit": updated.target_commit,
+                "integration_branch": updated.integration_branch,
+                "local_merge_commit": updated.local_merge_commit,
+                "pull_request_number": updated.pull_request_number,
+                "pull_request_url": updated.pull_request_url,
+                "auto_merge": updated.auto_merge,
+                "auto_merge_armed": updated.auto_merge_armed,
+                "pull_request_created": created,
+                "status": updated.status.as_str(),
+            }),
+        )
+        .await?;
+        if let Some(code) = updated.last_error_code.as_deref() {
+            emit_sync_transition_event(
+                tx,
+                &updated,
+                EVENT_PR_MERGE_REJECTED,
+                QueueActor::System,
+                now,
+                json!({
+                    "job_id": updated.id,
+                    "project_id": updated.project_id,
+                    "pull_request_number": updated.pull_request_number,
+                    "pull_request_url": updated.pull_request_url,
+                    "local_merge_commit": updated.local_merge_commit,
+                    "error_code": code,
+                }),
+            )
+            .await?;
+        }
+        Ok(CompleteCheckoutSyncOutcome {
+            job: updated.to_view()?,
+            replayed: false,
+        })
+    }
+
+    async fn handle_protected_provider_error_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        job: &CheckoutSyncRow,
+        error: &ProviderError,
+        now: OffsetDateTime,
+        stage: &'static str,
+    ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
+        if error.is_transient_observation_failure() {
+            let code = "pull_request_provider_unavailable";
+            let message = "Gitea pull request API is temporarily unavailable.";
+            if job.attempt < job.max_attempts {
+                let next_attempt_at = now + self.config.retry_backoff;
+                let result_json = json!({
+                    "status": "failed",
+                    "error_code": code,
+                    "error_message": message,
+                    "classification": "infrastructure",
+                    "retryable": true,
+                    "fingerprint": json!({
+                        "status": "failed",
+                        "remote_ref": null,
+                        "remote_head": null,
+                        "error_code": code,
+                    }),
+                });
+                let update_sql = format!(
+                    "UPDATE checkout_sync_jobs SET \
+                         status = 'queued', next_attempt_at = $2, worker_id = NULL, lease_id = NULL, \
+                         lease_token_hash = NULL, lease_expires_at = NULL, \
+                         last_error_code = $3, last_error_message = $4, result = $5, updated_at = $6 \
+                     WHERE id = $1 AND status = 'running' \
+                     RETURNING {SYNC_COLUMNS}"
+                );
+                let row = sqlx::query(sqlx::AssertSqlSafe(update_sql))
+                    .bind(job.id)
+                    .bind(next_attempt_at)
+                    .bind(code)
+                    .bind(message)
+                    .bind(Json(result_json))
+                    .bind(now)
+                    .fetch_optional(tx.as_mut())
+                    .await?
+                    .ok_or(UpdateError::LeaseLost)?;
+                let updated = CheckoutSyncRow::from_row(&row)?;
+                emit_sync_transition_event(
+                    tx,
+                    &updated,
+                    EVENT_SYNC_RETRY_SCHEDULED,
+                    job.worker_id.map_or(QueueActor::System, QueueActor::Worker),
+                    now,
+                    json!({
+                        "job_id": updated.id,
+                        "project_id": updated.project_id,
+                        "attempt": updated.attempt,
+                        "max_attempts": updated.max_attempts,
+                        "error_code": code,
+                        "failure_class": "infrastructure",
+                        "stage": stage,
+                    }),
+                )
+                .await?;
+                return Ok(CompleteCheckoutSyncOutcome {
+                    job: updated.to_view()?,
+                    replayed: false,
+                });
+            }
+            let updated = mark_job_needs_attention_in_tx(tx, job, code, message, now).await?;
+            return Ok(CompleteCheckoutSyncOutcome {
+                job: updated.to_view()?,
+                replayed: false,
+            });
+        }
+        let (code, message) = protected_provider_error_code(error, stage);
+        let updated = mark_job_needs_attention_in_tx(tx, job, code, message, now).await?;
+        Ok(CompleteCheckoutSyncOutcome {
+            job: updated.to_view()?,
+            replayed: false,
+        })
+    }
+
+    async fn record_verified_pull_request_merge_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        job: &CheckoutSyncRow,
+        pull: &GiteaPullRequest,
+        now: OffsetDateTime,
+    ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
+        let Some(merge_commit_sha) = pull
+            .merge_commit_sha
+            .as_deref()
+            .filter(|value| is_full_commit_oid(value))
+        else {
+            let updated = mark_job_needs_attention_in_tx(
+                tx,
+                job,
+                "pull_request_merge_unverified",
+                "Gitea reported the pull request merged without a valid merge commit SHA.",
+                now,
+            )
+            .await?;
+            return Ok(CompleteCheckoutSyncOutcome {
+                job: updated.to_view()?,
+                replayed: false,
+            });
+        };
+        let result_json = json!({
+            "status": "merge_detected",
+            "sync_phase": "verify_merge",
+            "pull_request_number": pull.number,
+            "pull_request_url": pull.url,
+            "local_merge_commit": job.target_commit,
+            "remote_merge_commit": merge_commit_sha,
+            "merge_commit_sha": merge_commit_sha,
+        });
+        let update_sql = format!(
+            "UPDATE checkout_sync_jobs SET \
+                 status = 'queued', sync_phase = 'verify_merge', \
+                 pull_request_number = $2, pull_request_url = $3, integration_head = $4, \
+                 local_merge_commit = $4, remote_merge_commit = $5, \
+                 last_error_code = NULL, last_error_message = NULL, \
+                 worker_id = NULL, lease_id = NULL, lease_token_hash = NULL, \
+                 lease_expires_at = NULL, next_attempt_at = $6, result = $7, updated_at = $6 \
+             WHERE id = $1 \
+             RETURNING {SYNC_COLUMNS}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(update_sql))
+            .bind(job.id)
+            .bind(i64::try_from(pull.number).map_err(|_| UpdateError::Internal("pr_number"))?)
+            .bind(pull.url.as_deref())
+            .bind(&job.target_commit)
+            .bind(merge_commit_sha)
+            .bind(now)
+            .bind(Json(result_json))
+            .fetch_one(tx.as_mut())
+            .await?;
+        let updated = CheckoutSyncRow::from_row(&row)?;
+        emit_sync_transition_event(
+            tx,
+            &updated,
+            EVENT_PR_MERGED,
+            QueueActor::System,
+            now,
+            json!({
+                "job_id": updated.id,
+                "project_id": updated.project_id,
+                "task_id": updated.task_id,
+                "run_id": updated.run_id,
+                "pull_request_number": updated.pull_request_number,
+                "pull_request_url": updated.pull_request_url,
+                "integration_branch": updated.integration_branch,
+                "local_merge_commit": updated.local_merge_commit,
+                "remote_merge_commit": updated.remote_merge_commit,
+                "status": updated.status.as_str(),
+                "sync_phase": updated.sync_phase.as_str(),
+            }),
+        )
+        .await?;
+        Ok(CompleteCheckoutSyncOutcome {
+            job: updated.to_view()?,
+            replayed: false,
+        })
+    }
+
+    /// Reconciles `awaiting_merge` protected jobs: verifies the PR head/base and actual merge
+    /// through Gitea, arms native auto-merge only when explicitly configured, and requeues the
+    /// worker verify-merge phase only after a verified merge commit exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpdateError`] on database/event/audit persistence failures.
+    pub async fn reconcile_protected_integrations(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<ProtectedIntegrationReconcileReport, UpdateError> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM checkout_sync_jobs WHERE status = 'awaiting_merge' \
+             AND sync_mode='protected_integration' \
+             AND EXISTS (SELECT FROM projects p WHERE p.id=checkout_sync_jobs.project_id \
+                 AND p.status='active' AND p.deleted_at IS NULL) \
+             AND NOT EXISTS (SELECT FROM project_loops pl \
+                 WHERE pl.project_id=checkout_sync_jobs.project_id \
+                 AND pl.only_generation_job_id IS NOT NULL) \
+             ORDER BY updated_at ASC, id ASC LIMIT 100",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut report = ProtectedIntegrationReconcileReport::default();
+        for id in ids {
+            let mut tx = self.pool.begin().await?;
+            let sql = format!(
+                "SELECT {SYNC_COLUMNS} FROM checkout_sync_jobs \
+                 WHERE id = $1 AND status = 'awaiting_merge' FOR UPDATE SKIP LOCKED"
+            );
+            let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(id)
+                .fetch_optional(tx.as_mut())
+                .await?
+            else {
+                tx.rollback().await?;
+                continue;
+            };
+            let job = CheckoutSyncRow::from_row(&row)?;
+            // The first pass is an unlocked shortlist. Recheck before any
+            // provider I/O and retain the selection lock through commit.
+            if !checkout_permitted_in_tx(&mut tx, job.project_id).await? {
+                tx.rollback().await?;
+                continue;
+            }
+            report.polled_jobs += 1;
+            if let Some(outcome) = self
+                .reconcile_protected_job_in_tx(&mut tx, &job, now)
+                .await?
+            {
+                match outcome {
+                    ProtectedReconcileOutcome::Merged => report.merged_jobs += 1,
+                    ProtectedReconcileOutcome::Rejected => report.rejected_jobs += 1,
+                    ProtectedReconcileOutcome::NeedsAttention => report.needs_attention_jobs += 1,
+                    ProtectedReconcileOutcome::Pending => {}
+                }
+            }
+            tx.commit().await?;
+        }
+        Ok(report)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_protected_job_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        job: &CheckoutSyncRow,
+        now: OffsetDateTime,
+    ) -> Result<Option<ProtectedReconcileOutcome>, UpdateError> {
+        let ProtectedTarget {
+            gitea, bindings, ..
+        } = match authorize_protected_sync_in_tx(tx, job).await? {
+            Ok(target) => target,
+            Err((code, message)) => {
+                mark_job_needs_attention_in_tx(tx, job, code, message, now).await?;
+                return Ok(Some(ProtectedReconcileOutcome::NeedsAttention));
+            }
+        };
+        let Some(number) = job
+            .pull_request_number
+            .and_then(|number| u64::try_from(number).ok())
+        else {
+            mark_job_needs_attention_in_tx(
+                tx,
+                job,
+                "pull_request_missing",
+                "Protected integration job has no Gitea pull request number.",
+                now,
+            )
+            .await?;
+            return Ok(Some(ProtectedReconcileOutcome::NeedsAttention));
+        };
+        let pull = match self
+            .gitea_pull_requests
+            .get_pull_request(job.project_id, &gitea, &bindings, number)
+            .await
+        {
+            Ok(pull) => pull,
+            Err(error) if error.is_transient_observation_failure() => {
+                record_protected_merge_error_in_tx(
+                    tx,
+                    job,
+                    "pull_request_provider_unavailable",
+                    "Gitea pull request API is temporarily unavailable.",
+                    now,
+                )
+                .await?;
+                return Ok(Some(ProtectedReconcileOutcome::Pending));
+            }
+            Err(error) => {
+                let (code, message) = protected_provider_error_code(&error, "poll");
+                mark_job_needs_attention_in_tx(tx, job, code, message, now).await?;
+                return Ok(Some(ProtectedReconcileOutcome::NeedsAttention));
+            }
+        };
+        let expected_integration = job.integration_branch.as_deref().unwrap_or_default();
+        let expected_base = job.protected_base_branch.as_deref().unwrap_or_default();
+        if pull.head_ref != expected_integration
+            || pull.base_ref != expected_base
+            || !pull.matches_repository(&gitea.repository)
+            || pull
+                .head_sha
+                .as_deref()
+                .is_none_or(|sha| sha != job.target_commit)
+        {
+            mark_job_needs_attention_in_tx(
+                tx,
+                job,
+                "pull_request_target_mismatch",
+                "Gitea pull request head/base no longer matches the approved commit and target branch.",
+                now,
+            )
+            .await?;
+            return Ok(Some(ProtectedReconcileOutcome::NeedsAttention));
+        }
+        if pull.merged {
+            let result = self
+                .record_verified_pull_request_merge_in_tx(tx, job, &pull, now)
+                .await?;
+            return Ok(Some(if result.job.status == CheckoutSyncStatus::Queued {
+                ProtectedReconcileOutcome::Merged
+            } else {
+                ProtectedReconcileOutcome::NeedsAttention
+            }));
+        }
+        if pull.state == "closed" {
+            mark_job_needs_attention_in_tx(
+                tx,
+                job,
+                "pull_request_closed_unmerged",
+                "Gitea pull request was closed without merging.",
+                now,
+            )
+            .await?;
+            return Ok(Some(ProtectedReconcileOutcome::NeedsAttention));
+        }
+        if gitea.auto_merge && !job.auto_merge_armed {
+            match self
+                .gitea_pull_requests
+                .arm_native_auto_merge(
+                    job.project_id,
+                    &gitea,
+                    &bindings,
+                    pull.number,
+                    &job.target_commit,
+                )
+                .await
+            {
+                Ok(_) => {
+                    sqlx::query(
+                        "UPDATE checkout_sync_jobs SET auto_merge = true, auto_merge_armed = true, \
+                         last_error_code = NULL, last_error_message = NULL, updated_at = $2 \
+                         WHERE id = $1",
+                    )
+                    .bind(job.id)
+                    .bind(now)
+                    .execute(tx.as_mut())
+                    .await?;
+                    return Ok(Some(ProtectedReconcileOutcome::Pending));
+                }
+                Err(error) if error.is_transient_observation_failure() => {
+                    record_protected_merge_error_in_tx(
+                        tx,
+                        job,
+                        "pull_request_provider_unavailable",
+                        "Gitea pull request API is temporarily unavailable.",
+                        now,
+                    )
+                    .await?;
+                    return Ok(Some(ProtectedReconcileOutcome::Pending));
+                }
+                Err(error) => {
+                    let (code, message) = protected_provider_error_code(&error, "merge");
+                    record_protected_merge_error_in_tx(tx, job, code, message, now).await?;
+                    if job.last_error_code.as_deref() == Some(code) {
+                        return Ok(Some(ProtectedReconcileOutcome::Rejected));
+                    }
+                    let mut rejected = job.clone();
+                    rejected.last_error_code = Some(code.to_owned());
+                    rejected.last_error_message = Some(message.to_owned());
+                    emit_sync_transition_event(
+                        tx,
+                        &rejected,
+                        EVENT_PR_MERGE_REJECTED,
+                        QueueActor::System,
+                        now,
+                        json!({
+                            "job_id": job.id,
+                            "project_id": job.project_id,
+                            "pull_request_number": job.pull_request_number,
+                            "pull_request_url": job.pull_request_url,
+                            "local_merge_commit": job.local_merge_commit,
+                            "error_code": code,
+                        }),
+                    )
+                    .await?;
+                    return Ok(Some(ProtectedReconcileOutcome::Rejected));
+                }
+            }
+        }
+        sqlx::query(
+            "UPDATE checkout_sync_jobs SET updated_at = $2, \
+                     last_error_code = NULL, last_error_message = NULL WHERE id = $1",
+        )
+        .bind(job.id)
+        .bind(now)
+        .execute(tx.as_mut())
+        .await?;
+        Ok(Some(ProtectedReconcileOutcome::Pending))
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1322,7 +2424,8 @@ impl CheckoutSyncService {
                         "needs_attention": updated.status == CheckoutSyncStatus::NeedsAttention,
                         "error_code": error_code,
                         "failure_class": classification.as_str(),
-                        "remote_unchanged": true,
+                        // A worker can lose its lease after Git accepted a write.
+                        "remote_unchanged": null,
                     }),
                 )
                 .await?;
@@ -1355,13 +2458,23 @@ impl CheckoutSyncService {
     ///
     /// Returns [`UpdateError`] on database/timestamp failures.
     pub async fn list_jobs(&self, limit: u32) -> Result<Vec<CheckoutSyncJobView>, UpdateError> {
+        self.list_jobs_for_projects(limit, None).await
+    }
+
+    pub(super) async fn list_jobs_for_projects(
+        &self,
+        limit: u32,
+        projects: Option<&[Uuid]>,
+    ) -> Result<Vec<CheckoutSyncJobView>, UpdateError> {
         let limit = i64::from(limit.clamp(1, 200));
         let sql = format!(
             "SELECT {SYNC_COLUMNS} FROM checkout_sync_jobs \
+             WHERE $2::uuid[] IS NULL OR project_id=ANY($2) \
              ORDER BY created_at DESC, id DESC LIMIT $1"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(limit)
+            .bind(projects)
             .fetch_all(&self.pool)
             .await?;
         let mut views = Vec::with_capacity(rows.len());
@@ -1406,18 +2519,424 @@ async fn load_job_in_tx(
     row.as_ref().map(CheckoutSyncRow::from_row).transpose()
 }
 
-fn result_fingerprint(input: &CompleteCheckoutSyncInput) -> Value {
+fn result_fingerprint(input: &CompleteCheckoutSyncInput, evidence: &CheckoutSyncEvidence) -> Value {
     let status = match input.status {
         CheckoutSyncResultStatus::Succeeded => "succeeded",
+        CheckoutSyncResultStatus::AwaitingMerge => "awaiting_merge",
         CheckoutSyncResultStatus::Failed => "failed",
         CheckoutSyncResultStatus::Skipped => "skipped",
     };
-    json!({
+    // Preserve the wire identity used before protected sync was introduced.
+    let mut fingerprint = json!({
         "status": status,
         "remote_ref": input.remote_ref,
         "remote_head": input.remote_head,
         "error_code": input.error_code,
-    })
+    });
+    if *evidence != CheckoutSyncEvidence::default() {
+        fingerprint["integration_branch"] = json!(evidence.integration_branch);
+        fingerprint["local_merge_commit"] = json!(evidence.local_merge_commit);
+        fingerprint["remote_merge_commit"] = json!(evidence.remote_merge_commit);
+        fingerprint["ancestry_verified"] = json!(evidence.ancestry_verified);
+    }
+    fingerprint
+}
+
+/// Authorizes a queued checkout sync job before any worker dispatch side effect is possible.
+///
+/// Protected jobs require current owner configuration matching the job snapshot, an active
+/// owner-authorized Gitea binding, and persisted verify + independent approve evidence for the
+/// exact reviewed merge commit. Direct jobs remain compatible unless the project has since
+/// switched to protected integration mode (stale direct jobs fail closed).
+async fn validate_claimable_sync_job_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &CheckoutSyncRow,
+) -> Result<Result<String, SyncDenial>, UpdateError> {
+    if job.sync_mode == CheckoutSyncMode::ProtectedIntegration {
+        return Ok(authorize_protected_sync_in_tx(tx, job)
+            .await?
+            .map(|target| target.repository_url));
+    }
+    let row = sqlx::query(
+        "SELECT default_branch, repository_url, settings FROM projects \
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(job.project_id)
+    .fetch_optional(tx.as_mut())
+    .await?;
+    let Some(row) = row else {
+        return Ok(Err((
+            "sync_target_changed",
+            "Project is missing or deleted.",
+        )));
+    };
+    let default_branch: String = row.try_get("default_branch")?;
+    let repository_url: Option<String> = row.try_get("repository_url")?;
+    let settings: Json<Value> = row.try_get("settings")?;
+    let current = match &settings.0 {
+        Value::Object(settings_map) => match parse_project_checkout_sync_config(settings_map) {
+            Ok(config) => config,
+            Err(_) => {
+                return Ok(Err((
+                    "sync_config_invalid",
+                    "Project checkout-sync configuration is invalid.",
+                )));
+            }
+        },
+        _ => {
+            return Ok(Err((
+                "sync_config_invalid",
+                "Project checkout-sync configuration is invalid.",
+            )));
+        }
+    };
+    let Some(repository_url) = repository_url.filter(|value| !value.trim().is_empty()) else {
+        return Ok(Err((
+            "sync_target_changed",
+            "Project repository URL is missing or invalid.",
+        )));
+    };
+    if !is_valid_repository_url(&repository_url) {
+        return Ok(Err(UNSAFE_REPOSITORY_URL));
+    }
+    if job
+        .source_repository_url
+        .as_deref()
+        .is_some_and(|snapshot| snapshot != repository_url)
+    {
+        return Ok(Err((
+            "sync_target_changed",
+            "Project repository changed since the sync job was recorded.",
+        )));
+    }
+    if current
+        .as_ref()
+        .is_some_and(|config| config.mode == CheckoutSyncMode::ProtectedIntegration)
+    {
+        return Ok(Err((
+            "sync_mode_stale",
+            "Project switched to protected integration sync; direct job is stale.",
+        )));
+    }
+    if job.sync_phase != CheckoutSyncPhase::Push {
+        return Ok(Err((
+            "sync_config_invalid",
+            "Direct checkout sync cannot run the protected verify-merge phase.",
+        )));
+    }
+    // Unconfigured direct jobs use their recorded target; the worker
+    // independently checks it against its configured default branch.
+    let expected = if current.is_some() {
+        &default_branch
+    } else {
+        &job.target_branch
+    };
+    if let Err(error) = validate_sync_branch(&job.target_branch, expected) {
+        return Ok(Err((error.code(), error.message())));
+    }
+    Ok(Ok(repository_url))
+}
+
+type SyncDenial = (&'static str, &'static str);
+
+const UNSAFE_REPOSITORY_URL: SyncDenial = (
+    "unsafe_repository_url",
+    "Use a repository URL without credentials, query parameters or fragments.",
+);
+
+struct ProtectedTarget {
+    repository_url: String,
+    gitea: GiteaPullRequestConfig,
+    bindings: Vec<ProviderSecretBinding>,
+}
+
+/// Reauthorize the frozen destination, approval and credential in the same
+/// transaction as each claim, PR operation and final proof of ancestry.
+async fn authorize_protected_sync_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &CheckoutSyncRow,
+) -> Result<Result<ProtectedTarget, SyncDenial>, UpdateError> {
+    const CHANGED: SyncDenial = (
+        "sync_target_changed",
+        "Project checkout-sync configuration, repository or target branch changed.",
+    );
+    let row = sqlx::query(
+        "SELECT default_branch, repository_url, settings FROM projects \
+         WHERE id = $1 AND status='active' AND deleted_at IS NULL FOR SHARE",
+    )
+    .bind(job.project_id)
+    .fetch_optional(tx.as_mut())
+    .await?;
+    let Some(row) = row else {
+        return Ok(Err(CHANGED));
+    };
+    let default_branch: String = row.try_get("default_branch")?;
+    let repository_url: Option<String> = row.try_get("repository_url")?;
+    let settings: Json<Value> = row.try_get("settings")?;
+    let current = settings
+        .as_object()
+        .and_then(|map| parse_project_checkout_sync_config(map).ok().flatten());
+    let (Some(repository_url), Some(current)) = (repository_url.as_deref(), current) else {
+        return Ok(Err(CHANGED));
+    };
+    if !is_valid_repository_url(repository_url) {
+        return Ok(Err(UNSAFE_REPOSITORY_URL));
+    }
+    if job.sync_mode != CheckoutSyncMode::ProtectedIntegration
+        || job.source_repository_url.as_deref() != Some(repository_url)
+        || current.mode != CheckoutSyncMode::ProtectedIntegration
+        || job.protected_config().as_ref() != Some(&current)
+    {
+        return Ok(Err(CHANGED));
+    }
+    let Some(gitea) = current.gitea else {
+        return Ok(Err(CHANGED));
+    };
+    let Ok(derived_branch) = protected_integration_branch_name(
+        current.integration_branch_prefix.as_deref(),
+        &job.target_commit,
+    ) else {
+        return Ok(Err(CHANGED));
+    };
+    if Some(default_branch.as_str()) != job.protected_base_branch.as_deref()
+        || default_branch != job.target_branch
+        || Some(derived_branch.as_str()) != job.integration_branch.as_deref()
+        || validate_protected_integration_branches(&default_branch, &derived_branch).is_err()
+        || gitea.auto_merge != job.auto_merge
+    {
+        return Ok(Err(CHANGED));
+    }
+    if !gitea_repository_matches_git_url(repository_url, &gitea.base_url, &gitea.repository) {
+        return Ok(Err((
+            "repository_mapping_mismatch",
+            "Project repository URL does not map to the authorized Gitea repository.",
+        )));
+    }
+    if !verified_reviewed_commit_evidence_in_tx(tx, job).await? {
+        return Ok(Err((
+            "review_evidence_missing",
+            "Verified reviewed merge evidence is missing for the synced commit.",
+        )));
+    }
+    let bindings = load_active_secret_bindings_in_tx(tx, job.project_id).await?;
+    if !config_has_owner_authorized_binding(job.project_id, &gitea, &bindings) {
+        return Ok(Err((
+            "secret_binding_denied",
+            "Owner-authorized Gitea secret binding is missing or revoked.",
+        )));
+    }
+    Ok(Ok(ProtectedTarget {
+        repository_url: repository_url.to_owned(),
+        gitea,
+        bindings,
+    }))
+}
+
+/// True only when the job's immutable reviewed base/head snapshot matches the persisted run
+/// evidence and the existing verify/review/merge-commit authorization still holds.
+async fn verified_reviewed_commit_evidence_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &CheckoutSyncRow,
+) -> Result<bool, UpdateError> {
+    if !crate::environments::service::verified_reviewed_merge_in_tx(
+        tx,
+        job.project_id,
+        job.task_id,
+        job.run_id,
+        &job.target_commit,
+    )
+    .await
+    .map_err(|_| UpdateError::Internal("sync_review_evidence"))?
+    {
+        return Ok(false);
+    }
+    let (Some(base), Some(head)) = (
+        job.reviewed_base_commit.as_deref(),
+        job.reviewed_head_commit.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+    if !is_full_commit_oid(base) || !is_full_commit_oid(head) {
+        return Ok(false);
+    }
+    let (Some(task_id), Some(run_id)) = (job.task_id, job.run_id) else {
+        return Ok(false);
+    };
+    // A later human sign-off is allowed, but cannot replace the independent
+    // approval, its two exact Git parents or a successful, clean verify.
+    let row = sqlx::query(
+        "SELECT r.base_commit, r.head_commit FROM runs r JOIN tasks t ON t.id = r.task_id
+         JOIN LATERAL (
+            SELECT d.verdict, d.policy_snapshot FROM review_decisions d
+            WHERE d.task_id=t.id AND d.run_id=r.id AND d.source='reviewer_agent'
+            ORDER BY d.created_at DESC,d.id DESC LIMIT 1
+         ) review ON TRUE
+         WHERE r.id = $1 AND r.task_id = $2 AND t.project_id = $3 AND t.deleted_at IS NULL
+         AND t.kind='implementation' AND NULLIF(btrim(r.verify_command),'') IS NOT NULL
+         AND review.verdict='approve'
+         AND review.policy_snapshot @> '{\"decision\":\"reviewer_approve\",\"independent_review\":true,
+             \"verify_exit_code\":0,\"dirty_tree\":false}'::jsonb
+         AND review.policy_snapshot->>'approved_head'=r.head_commit
+         AND review.policy_snapshot->>'approved_base'=r.base_commit
+         AND (SELECT d.source FROM review_decisions d WHERE d.task_id=t.id AND d.run_id=r.id
+              ORDER BY d.created_at DESC,d.id DESC LIMIT 1) IN ('reviewer_agent','human')
+         FOR SHARE OF r,t",
+    )
+    .bind(run_id)
+    .bind(task_id)
+    .bind(job.project_id)
+    .fetch_optional(tx.as_mut())
+    .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let run_base = normalized_oid(row.try_get::<Option<String>, _>("base_commit")?);
+    let run_head = normalized_oid(row.try_get::<Option<String>, _>("head_commit")?);
+    Ok(run_base.as_deref() == Some(base) && run_head.as_deref() == Some(head))
+}
+
+fn normalized_oid(raw: Option<String>) -> Option<String> {
+    raw.map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| is_full_commit_oid(value))
+}
+
+fn protected_provider_error_code(
+    error: &ProviderError,
+    stage: &'static str,
+) -> (&'static str, &'static str) {
+    match error {
+        ProviderError::InvalidConfig("secret_binding_denied" | "secret_unavailable") => (
+            "secret_binding_denied",
+            "Owner-authorized Gitea secret binding is missing, revoked or unavailable.",
+        ),
+        ProviderError::InvalidConfig(_) => (
+            "pull_request_config_invalid",
+            "Gitea pull request configuration is invalid.",
+        ),
+        ProviderError::Rejected(code) if code == "http_status_401" || code == "http_status_403" => {
+            (
+                "pull_request_auth_failed",
+                "Gitea rejected the owner-authorized pull request credential.",
+            )
+        }
+        ProviderError::Rejected(code) if code == "http_status_404" => (
+            "pull_request_not_found",
+            "Gitea repository or pull request was not found.",
+        ),
+        ProviderError::Rejected(code) if code == "pull_request_discovery_incomplete" => (
+            "pull_request_discovery_incomplete",
+            "Gitea pull request discovery was incomplete; refusing to create a duplicate.",
+        ),
+        ProviderError::Rejected(code) if code == "pull_request_number_mismatch" => (
+            "pull_request_number_mismatch",
+            "Gitea returned a different pull request number. Verify the saved pull request.",
+        ),
+        ProviderError::Rejected(code)
+            if stage == "merge"
+                && matches!(
+                    code.as_str(),
+                    "http_status_405" | "http_status_409" | "http_status_422"
+                ) =>
+        {
+            (
+                "pull_request_merge_rejected",
+                "Gitea rejected native auto-merge (branch protection or required CI).",
+            )
+        }
+        ProviderError::Rejected(_) => (
+            "pull_request_rejected",
+            "Gitea rejected the pull request operation.",
+        ),
+        ProviderError::Unavailable => (
+            "pull_request_provider_unavailable",
+            "Gitea pull request API is temporarily unavailable.",
+        ),
+    }
+}
+
+async fn mark_job_needs_attention_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &CheckoutSyncRow,
+    error_code: &'static str,
+    message: &'static str,
+    now: OffsetDateTime,
+) -> Result<CheckoutSyncRow, UpdateError> {
+    let result_json = json!({
+        "status": "failed",
+        "error_code": error_code,
+        "error_message": message,
+        "classification": "needs_attention",
+        "retryable": false,
+        "fingerprint": json!({
+            "status": "failed",
+            "remote_ref": null,
+            "remote_head": null,
+            "error_code": error_code,
+        }),
+    });
+    let update_sql = format!(
+        "UPDATE checkout_sync_jobs SET \
+             status = 'needs_attention', result = $2, last_error_code = $3, \
+             last_error_message = $4, finished_at = $5, updated_at = $5 \
+         WHERE id = $1 AND status IN ('queued', 'running', 'awaiting_merge') \
+         RETURNING {SYNC_COLUMNS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(update_sql))
+        .bind(job.id)
+        .bind(Json(result_json))
+        .bind(error_code)
+        .bind(message)
+        .bind(now)
+        .fetch_optional(tx.as_mut())
+        .await?
+        .ok_or(UpdateError::LeaseLost)?;
+    let updated = CheckoutSyncRow::from_row(&row)?;
+    emit_sync_transition_event(
+        tx,
+        &updated,
+        EVENT_SYNC_FAILED,
+        QueueActor::System,
+        now,
+        json!({
+            "job_id": updated.id,
+            "project_id": updated.project_id,
+            "task_id": updated.task_id,
+            "run_id": updated.run_id,
+            "target_branch": updated.target_branch,
+            "target_commit": updated.target_commit,
+            "attempt": updated.attempt,
+            "max_attempts": updated.max_attempts,
+            "status": updated.status.as_str(),
+            "needs_attention": true,
+            "error_code": error_code,
+            "failure_class": "needs_attention",
+            "remote_unchanged": (job.attempt == 0).then_some(true),
+        }),
+    )
+    .await?;
+    Ok(updated)
+}
+
+/// Records a reconcile-time auto-merge/provider error on an `awaiting_merge` job without marking
+/// it synced or terminal; the next reconcile retries once CI/protection permits.
+async fn record_protected_merge_error_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &CheckoutSyncRow,
+    error_code: &'static str,
+    message: &'static str,
+    now: OffsetDateTime,
+) -> Result<(), UpdateError> {
+    sqlx::query(
+        "UPDATE checkout_sync_jobs SET last_error_code = $2, last_error_message = $3, \
+         updated_at = $4 WHERE id = $1 AND status = 'awaiting_merge'",
+    )
+    .bind(job.id)
+    .bind(error_code)
+    .bind(message)
+    .bind(now)
+    .execute(tx.as_mut())
+    .await?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1451,6 +2970,17 @@ async fn emit_sync_transition_event(
             "attempt": job.attempt,
             "remote_ref": job.remote_ref,
             "remote_head": job.remote_head,
+            "sync_mode": job.sync_mode.as_str(),
+            "sync_phase": job.sync_phase.as_str(),
+            "integration_branch": job.integration_branch,
+            "protected_base_branch": job.protected_base_branch,
+            "pull_request_number": job.pull_request_number,
+            "pull_request_url": job.pull_request_url,
+            "integration_head": job.integration_head,
+            "local_merge_commit": job.local_merge_commit,
+            "remote_merge_commit": job.remote_merge_commit,
+            "auto_merge": job.auto_merge,
+            "auto_merge_armed": job.auto_merge_armed,
             "error_code": job.last_error_code,
             "error_message": job.last_error_message,
         }),

@@ -35,6 +35,7 @@ pub(crate) struct ProjectReviewSettings {
     pub default_branch: String,
     pub verify_command: Option<String>,
     pub review_policy: MergePolicy,
+    pub protected_integration: bool,
 }
 
 /// Loads the project review settings inside an existing transaction.
@@ -48,7 +49,9 @@ pub(crate) async fn load_project_review_settings_in_tx(
     project_id: Uuid,
 ) -> Result<ProjectReviewSettings, QueueError> {
     let row = sqlx::query(
-        "SELECT status, default_branch, verify_command, review_policy FROM projects WHERE id = $1",
+        "SELECT status, default_branch, verify_command, review_policy,
+             COALESCE(settings->'checkout_sync'->>'mode'='protected_integration',false) AS protected_integration
+         FROM projects WHERE id = $1",
     )
     .bind(project_id)
     .fetch_optional(tx.as_mut())
@@ -70,6 +73,7 @@ pub(crate) async fn load_project_review_settings_in_tx(
             .map(|command| command.trim().to_owned())
             .filter(|command| !command.is_empty()),
         review_policy,
+        protected_integration: row.try_get("protected_integration")?,
     })
 }
 

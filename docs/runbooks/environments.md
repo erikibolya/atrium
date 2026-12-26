@@ -126,6 +126,82 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
    explicit `approval` policy with `protected = true` (relaxing to `manual`/`auto` or
    `protected = false` is rejected), and `approval` policy is rejected on alpha/beta/custom lanes.
 
+## Protected Gitea checkout
+
+Use this only after the owner has approved the project and automation scope.
+Keep `dev` protected on the forge with the actual required CI checks, no force
+push, no direct writes and no admin exemption for the integration account.
+Set the repository to keep the integration branch through verification. Use
+a merge commit or fast-forward that preserves the reviewed SHA. Squash and
+rebase cannot provide the required ancestry.
+
+1. Upgrade the server first (migrations 0090 and 0091), then the designated
+   worker. Drain previous leases first. Check the same project, `dev` default
+   and exact fetch and push `origin` on the worker. Use Git 2.38+ for changes
+   with a moving base. The worker needs Git read and write to the integration
+   prefix only. Limit its agent token to the project, without a team filter.
+   Legacy workers remain eligible for direct jobs only.
+2. Use a separate server credential with repository PR read/create permission
+   and merge permission only when approved. A signed-in owner/admin registers
+   an environment secret binding as above for `gitea_actions` and the exact
+   destination `https://git.example.invalid/org/repo`. Keep credential values
+   out of Git URLs, project settings, the worker and audit records.
+3. With the same role and session CSRF, read the current project. Preserve
+   unrelated settings when patching `/api/v1/projects/{project_id}`. Example
+   `settings.checkout_sync` value for **manual merge**:
+
+   ```json
+   {
+     "mode": "protected_integration",
+     "integration_branch_prefix": "atrium/integration",
+     "gitea": {
+       "base_url": "https://git.example.invalid",
+       "repository": "org/repo",
+       "secret_ref": "secret://atrium/example-pr",
+       "auto_merge": false
+     }
+   }
+   ```
+
+   The project repository can use HTTPS or a matching SSH URL such as
+   `ssh://git@git.example.invalid:2222/org/repo.git`. Both Git targets must
+   equal that project URL exactly. Changing `auto_merge` to `true` authorizes
+   Gitea's `merge_when_checks_succeed` for the pinned head. Confirm the
+   installed forge supports this option and requires the intended CI checks.
+4. Inspect `GET /api/v1/ops/updates/checkout-sync`. `awaiting_merge` means
+   the server is waiting for the recorded PR. `queued` with `verify_merge`
+   requires a capable worker. `succeeded` has the observed base head and
+   the verified local/remote SHA pair; deployment requires separate evidence.
+   A queued push based on another outstanding local merge waits until its
+   predecessor finishes. This wait consumes no delivery attempts.
+   The background sweep runs every 15 seconds by default. An owner/admin
+   session can also `POST {}` to `/api/v1/ops/updates/checkout-sync/reconcile`
+   with CSRF. This acts across eligible projects and may arm pending merges.
+5. For `needs_attention`, check the exact repository and PR number, binding,
+   latest review, branch tips and ancestry before taking action. Keep failed
+   CI visible. Never force a ref, regenerate a PR blindly or change DB status
+   to recover. A preview-only selection holds new checkout work and PR polling.
+   Archiving also pauses those operations. Neither can cancel an already
+    submitted operation at the forge.
+
+If a worker goes offline after a push, first check both the integration ref
+and the matching PR. A lost result leaves the remote state unknown. At the
+lease deadline (default 120 seconds), the server sweep can reschedule the
+job with a 30-second backoff. The next worker verifies the existing ref
+before any further write. The default cap is three checkout claims. Task
+attempts are separate. A pending delivery also prevents deleting the task
+or its project. Wait for leases to end before changing the destination,
+policy or archive status.
+
+**Stopping publication:** stop admitting work, wait for current leases, revoke
+the integration credential and worker write access, and explicitly disarm any
+native merge already scheduled in Gitea. Inspect outstanding PRs and retain
+their audit history. Revoking the server binding prevents further authorized
+PR operations. Removing `checkout_sync` would restore direct mode for future
+work. Keep forge protections enabled. Setting
+`ATRIUM_CHECKOUT_SYNC_RECONCILE_INTERVAL_MS=0` disables the periodic sweep
+globally; claim/result processing and explicit reconciliation are separate.
+
 ## Alpha automatic deployment (ORCHID-like Gitea Actions + Watchtower)
 
 1. A reviewed merge completes on the default branch (for example `dev`) and creates a durable

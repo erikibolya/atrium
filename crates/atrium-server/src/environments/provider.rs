@@ -1356,6 +1356,22 @@ pub fn provider_secret_bindings_cover(
     })
 }
 
+/// Resolves a non-secret `secret_ref` only after every requirement derived from `config` is
+/// covered by an active owner-authorized project/destination binding.
+///
+/// # Errors
+///
+/// Returns [`ProviderError::InvalidConfig`] with `secret_ref`, `secret_binding_denied` or
+/// `secret_unavailable` when the reference/config/binding/resolver fails closed.
+pub fn resolve_bound_provider_secret(
+    project_id: uuid::Uuid,
+    config: &Value,
+    secret_bindings: &[ProviderSecretBinding],
+    resolver: Option<&dyn ProviderSecretResolver>,
+) -> Result<String, ProviderError> {
+    resolve_required_secret_for_config(project_id, config, secret_bindings, resolver)
+}
+
 fn resolve_required_secret_for_config(
     project_id: uuid::Uuid,
     config: &Value,

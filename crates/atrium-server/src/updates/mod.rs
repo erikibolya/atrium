@@ -12,6 +12,8 @@
 //! - `POST /api/v1/ops/updates/stale-builds/refresh` — evaluate registered workers, persist
 //!   typed status and emit `worker.stale_build` event/audit transitions (ops:admin).
 //! - `GET /api/v1/ops/updates/checkout-sync` — list checkout-sync jobs and remote evidence.
+//! - `POST /api/v1/ops/updates/checkout-sync/reconcile` — reconcile pending PRs
+//!   (owner/admin session and CSRF).
 //!
 //! Worker protocol-compatible routes under `/api/v1/worker/*` (bound agent token; PAT/session
 //! rejected by the global worker-path policy):
@@ -45,6 +47,7 @@
 //!   `docs/CONTRACTS.md` change control.
 
 pub mod error;
+pub mod gitea_pr;
 pub mod hook;
 mod http;
 pub mod stale;
@@ -56,6 +59,7 @@ use axum::Router;
 use crate::AppState;
 
 pub use error::UpdateError;
+pub use gitea_pr::{GiteaPullRequest, GiteaPullRequestClient};
 pub use hook::{UpdatesCompletionHook, record_checkout_sync_after_merge};
 pub use stale::{
     EXPECTED_COMMIT_ENV, EXPECTED_RENDERERS_ENV, EXPECTED_VERSION_ENV, ExpectedConfigError,
@@ -65,9 +69,80 @@ pub use stale::{
 pub use sync_jobs::{
     CheckoutSyncConfig, CheckoutSyncRecordOutcome, CheckoutSyncService, ClaimCheckoutSyncRequest,
     ClaimedCheckoutSyncJob, CompleteCheckoutSyncInput, CompleteCheckoutSyncOutcome,
-    EnqueueCheckoutSyncRequest, record_checkout_sync_after_merge_completion,
-    record_checkout_sync_in_tx,
+    EnqueueCheckoutSyncRequest, ProtectedIntegrationReconcileReport,
+    record_checkout_sync_after_merge_completion, record_checkout_sync_in_tx,
 };
+
+/// Environment variable configuring the protected integration reconciliation interval in
+/// milliseconds (`0` disables the background sweep).
+pub const CHECKOUT_SYNC_RECONCILE_INTERVAL_ENV: &str = "ATRIUM_CHECKOUT_SYNC_RECONCILE_INTERVAL_MS";
+/// Default protected integration reconciliation interval (15 seconds).
+pub const DEFAULT_CHECKOUT_SYNC_RECONCILE_INTERVAL_MS: u64 = 15_000;
+
+/// Runs one protected integration reconciliation sweep using the shared server state.
+///
+/// # Errors
+///
+/// Returns [`UpdateError`] when the sweep cannot read jobs or persist transitions.
+pub async fn reconcile_protected_checkout_sync_once(
+    state: &AppState,
+) -> Result<ProtectedIntegrationReconcileReport, UpdateError> {
+    let service = CheckoutSyncService::with_gitea_pull_requests(
+        state.pool().clone(),
+        state.environment_providers().clone(),
+        state.gitea_pull_requests().clone(),
+    );
+    // An offline worker cannot make another claim to release its own lease.
+    // Only the server performs project-wide recovery without a worker grant.
+    let now = state.auth().now();
+    service.recover_expired(now).await?;
+    service.reconcile_protected_integrations(now).await
+}
+
+/// Spawns the background protected integration reconciliation loop unless disabled.
+#[must_use]
+pub fn spawn_checkout_sync_reconcile_loop(state: AppState) -> Option<tokio::task::JoinHandle<()>> {
+    let interval = match std::env::var(CHECKOUT_SYNC_RECONCILE_INTERVAL_ENV)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .as_deref()
+    {
+        None | Some("") => {
+            std::time::Duration::from_millis(DEFAULT_CHECKOUT_SYNC_RECONCILE_INTERVAL_MS)
+        }
+        Some("0") => return None,
+        Some(raw) => std::time::Duration::from_millis(raw.parse::<u64>().ok()?.max(1)),
+    };
+    Some(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval.max(std::time::Duration::from_millis(1)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            match reconcile_protected_checkout_sync_once(&state).await {
+                Ok(report)
+                    if report.merged_jobs > 0
+                        || report.rejected_jobs > 0
+                        || report.needs_attention_jobs > 0 =>
+                {
+                    tracing::debug!(
+                        polled = report.polled_jobs,
+                        merged = report.merged_jobs,
+                        rejected = report.rejected_jobs,
+                        needs_attention = report.needs_attention_jobs,
+                        "protected checkout sync reconciliation sweep completed"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = %crate::audit::redact_log_message(&format!("{error:?}")),
+                        "protected checkout sync reconciliation sweep failed"
+                    );
+                }
+            }
+        }
+    }))
+}
 pub use update_jobs::{
     EVENT_UPDATE_DRAINING, EVENT_UPDATE_FAILED, EVENT_UPDATE_INSTALLED, EVENT_UPDATE_REQUESTED,
     EVENT_UPDATE_RESTARTED, EVENT_UPDATE_VERIFIED, HeartbeatStateDecision, ScheduleUpdateOutcome,

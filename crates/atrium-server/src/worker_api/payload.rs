@@ -71,13 +71,6 @@ fn parse_review_policy(raw: &str) -> ApiResult<WireMergePolicy> {
     }
 }
 
-fn redact_optional_url(value: Option<String>) -> Option<String> {
-    let redactor = RedactionConfig::default();
-    value
-        .map(|url| redactor.redact_text(url.trim()))
-        .filter(|url| !url.is_empty())
-}
-
 fn bounded_settings(value: &Value) -> Metadata {
     let redacted = RedactionConfig::default().redact_json_value(value);
     if let Value::Object(map) = redacted {
@@ -127,7 +120,7 @@ async fn load_project_context(state: &AppState, project_id: Uuid) -> ApiResult<P
     Ok(ProjectContext {
         name,
         default_branch,
-        repository_url: redact_optional_url(repository_url),
+        repository_url: crate::projects::command_repository_url(repository_url.as_deref()),
         verify_command: verify_command
             .map(|command| command.trim().to_owned())
             .filter(|command| !command.is_empty()),

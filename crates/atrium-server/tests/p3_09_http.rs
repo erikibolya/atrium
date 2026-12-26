@@ -699,6 +699,7 @@ async fn checkout_sync_worker_endpoints_and_ops_listing() {
     let role_headers = with_header(bearer_headers(&token), "x-atrium-protocol", "1");
     let claim_body = serde_json::to_value(WorkerCheckoutSyncClaimRequest {
         worker_id: p3_09_support::worker_id(worker),
+        protected_integration_v1: false,
     })
     .expect("claim");
     let restrict = || async {
@@ -786,6 +787,10 @@ async fn checkout_sync_worker_endpoints_and_ops_listing() {
         status: atrium_contracts::updates::CheckoutSyncResultStatus::Succeeded,
         remote_ref: Some("refs/heads/dev".to_owned()),
         remote_head: Some(merge_commit.clone()),
+        integration_branch: None,
+        local_merge_commit: None,
+        remote_merge_commit: None,
+        ancestry_verified: false,
         error_code: None,
         error_message: None,
         classification: None,

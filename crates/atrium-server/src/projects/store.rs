@@ -106,7 +106,11 @@ impl ProjectRow {
             status: self.status,
             archived_at,
             default_branch: self.default_branch.clone(),
-            repository_url: self.repository_url.clone(),
+            repository_url: self
+                .repository_url
+                .as_deref()
+                .filter(|url| atrium_contracts::validation::is_valid_repository_url(url))
+                .map(str::to_owned),
             verify_command: self.verify_command.clone(),
             review_policy: self.review_policy,
             settings: self.settings.clone(),

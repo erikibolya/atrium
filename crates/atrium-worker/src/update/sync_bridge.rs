@@ -9,24 +9,24 @@
 //! lease expiry never submits a stale result.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atrium_contracts::ids::{LeaseId, WorkerId};
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::updates::{
-    CheckoutSyncResultStatus, CheckoutSyncStatus, SyncFailureClass, WorkerCheckoutSyncJobDispatch,
-    WorkerCheckoutSyncResultRequest,
+    CheckoutSyncMode, CheckoutSyncPhase, CheckoutSyncResultStatus, CheckoutSyncStatus,
+    SyncFailureClass, WorkerCheckoutSyncJobDispatch, WorkerCheckoutSyncResultRequest,
 };
 use tracing::warn;
 
 use crate::client::{ClientError, WorkerClient};
 use crate::exec::CancelToken;
-use crate::protocol::timestamp_now;
 use crate::runtime::WorkerServices;
 
 use super::policy::WorkerUpdateConfig;
 use super::sync::{
-    CheckoutSyncOutcome, CheckoutSyncPolicy, CheckoutSyncRequest, CheckoutSyncService, SyncError,
+    CheckoutSyncPolicy, CheckoutSyncRequest, CheckoutSyncService, ProtectedIntegrationSyncRequest,
+    ProtectedIntegrationVerifyRequest, SyncError,
 };
 
 const MAX_RESULT_RETRIES: usize = 5;
@@ -49,13 +49,12 @@ pub enum CheckoutSyncJobOutcome {
         /// True when the server replayed an idempotent result.
         replayed: bool,
     },
-    /// Shutdown/cancellation interrupted execution; no result was submitted (lease recovery owns
-    /// reconciliation).
+    /// Shutdown interrupted the operation. A previous submission may have reached the server.
     Cancelled {
         /// Server job id.
         job_id: String,
     },
-    /// The claimed lease had already expired; no result was submitted.
+    /// The lease expired before execution or delivery could be confirmed.
     LeaseExpired {
         /// Server job id.
         job_id: String,
@@ -122,6 +121,7 @@ impl WorkerCheckoutSyncBridge {
         now: Timestamp,
         cancel: Option<CancelToken>,
     ) -> Result<CheckoutSyncJobOutcome, ClientError> {
+        let started = Instant::now();
         let Some(job) = client.claim_checkout_sync(worker_id).await? else {
             return Ok(CheckoutSyncJobOutcome::NoJob);
         };
@@ -129,21 +129,24 @@ impl WorkerCheckoutSyncBridge {
         if is_cancelled(cancel.as_ref()) {
             return Ok(CheckoutSyncJobOutcome::Cancelled { job_id });
         }
-        if now.unix_millis() > job.lease_expires_at.unix_millis() {
+        // Account for time spent waiting for the HTTP response and for the
+        // repository lock. A clock adjustment cannot extend a granted lease.
+        let issued = job.lease_issued_at.unwrap_or(now).unix_millis();
+        let ttl = job.lease_expires_at.unix_millis().saturating_sub(issued);
+        let Some(deadline) = u64::try_from(ttl)
+            .ok()
+            .and_then(|ms| started.checked_add(Duration::from_millis(ms)))
+            .filter(|deadline| *deadline > Instant::now())
+        else {
             return Ok(CheckoutSyncJobOutcome::LeaseExpired { job_id });
+        };
+        let dispatch = job.clone();
+        let mut service = self.service.clone().with_lease_deadline(deadline);
+        if let Some(token) = cancel.as_ref() {
+            service = service.with_cancel_token(token.clone());
         }
-        let request = CheckoutSyncRequest {
-            project_id: job.project_id.as_uuid().to_string(),
-            target_branch: job.target_branch.clone(),
-            target_commit: job.target_commit.clone(),
-        };
-        let service = match cancel.as_ref() {
-            Some(token) => self.service.clone().with_cancel_token(token.clone()),
-            None => self.service.clone(),
-        };
         let sync_result =
-            match tokio::task::spawn_blocking(move || service.sync_reviewed_commit(&request)).await
-            {
+            match tokio::task::spawn_blocking(move || execute(&service, &dispatch)).await {
                 Ok(result) => result,
                 Err(_) => Err(SyncError::infrastructure(
                     "sync_failed",
@@ -154,11 +157,18 @@ impl WorkerCheckoutSyncBridge {
         if is_cancelled(cancel.as_ref()) {
             return Ok(CheckoutSyncJobOutcome::Cancelled { job_id });
         }
-        if timestamp_now().unix_millis() > job.lease_expires_at.unix_millis() {
+        if Instant::now() >= deadline {
             return Ok(CheckoutSyncJobOutcome::LeaseExpired { job_id });
         }
         let result_request = build_result_request(worker_id, &job, sync_result)?;
-        let response = submit_result_with_retry(client, &job_id, &result_request).await?;
+        let token = cancel.unwrap_or_default();
+        let response = tokio::select! {
+            biased;
+            () = token.cancelled() => return Ok(CheckoutSyncJobOutcome::Cancelled { job_id }),
+            () = tokio::time::sleep_until(deadline.into()) =>
+                return Ok(CheckoutSyncJobOutcome::LeaseExpired { job_id }),
+            response = submit_result_with_retry(client, &job_id, &result_request) => response?,
+        };
         Ok(CheckoutSyncJobOutcome::Submitted {
             job_id,
             result_status: result_request.status,
@@ -172,10 +182,104 @@ fn is_cancelled(cancel: Option<&CancelToken>) -> bool {
     cancel.is_some_and(CancelToken::is_cancelled)
 }
 
+struct GitEvidence {
+    remote_ref: String,
+    remote_head: String,
+    local_merge: Option<String>,
+    remote_merge: Option<String>,
+}
+
+fn execute(
+    service: &CheckoutSyncService,
+    job: &WorkerCheckoutSyncJobDispatch,
+) -> Result<GitEvidence, SyncError> {
+    let invalid = || {
+        SyncError::needs_attention(
+            "sync_config_invalid",
+            "Checkout sync dispatch is inconsistent with the requested mode.",
+        )
+    };
+    let project_id = job.project_id.to_string();
+    let target_commit = job.target_commit.clone();
+    let authorized_repository_url = job.repository_url.clone();
+    if job.sync_mode == CheckoutSyncMode::Direct {
+        if job.sync_phase != CheckoutSyncPhase::Push
+            || job.integration_branch.is_some()
+            || job.protected_base_branch.is_some()
+            || job.remote_merge_commit.is_some()
+            || job.local_merge_commit.is_some()
+            || job.reviewed_base_commit.is_some()
+            || job.reviewed_head_commit.is_some()
+        {
+            return Err(invalid());
+        }
+        let result = service.sync_reviewed_commit(&CheckoutSyncRequest {
+            project_id,
+            target_branch: job.target_branch.clone(),
+            target_commit,
+            authorized_repository_url,
+        })?;
+        return Ok(GitEvidence {
+            remote_ref: result.remote_ref,
+            remote_head: result.remote_head.ok_or_else(invalid)?,
+            local_merge: None,
+            remote_merge: None,
+        });
+    }
+    let base_branch = job.protected_base_branch.clone().ok_or_else(invalid)?;
+    let integration_branch = job.integration_branch.clone().ok_or_else(invalid)?;
+    if base_branch != job.target_branch || base_branch != service.default_branch() {
+        return Err(invalid());
+    }
+    match job.sync_phase {
+        CheckoutSyncPhase::Push => {
+            if job.remote_merge_commit.is_some() {
+                return Err(invalid());
+            }
+            let result =
+                service.sync_protected_integration_branch(&ProtectedIntegrationSyncRequest {
+                    project_id,
+                    base_branch,
+                    target_commit,
+                    integration_branch,
+                    authorized_repository_url,
+                    reviewed_base_commit: job.reviewed_base_commit.clone().ok_or_else(invalid)?,
+                    reviewed_head_commit: job.reviewed_head_commit.clone().ok_or_else(invalid)?,
+                })?;
+            Ok(GitEvidence {
+                remote_ref: result.integration_ref,
+                remote_head: result.integration_head.ok_or_else(invalid)?,
+                local_merge: Some(result.target_commit),
+                remote_merge: None,
+            })
+        }
+        CheckoutSyncPhase::VerifyMerge => {
+            if job.local_merge_commit.as_ref() != Some(&target_commit) {
+                return Err(invalid());
+            }
+            let result =
+                service.verify_protected_integration_merge(&ProtectedIntegrationVerifyRequest {
+                    project_id,
+                    base_branch,
+                    target_commit,
+                    integration_branch,
+                    authorized_repository_url,
+                    remote_merge_commit: job.remote_merge_commit.clone().ok_or_else(invalid)?,
+                })?;
+            Ok(GitEvidence {
+                remote_ref: result.base_ref,
+                remote_head: result.fetched_base_head,
+                local_merge: Some(result.target_commit),
+                remote_merge: Some(result.remote_merge_commit),
+            })
+        }
+    }
+}
+
 fn build_result_request(
     worker_id: WorkerId,
     job: &WorkerCheckoutSyncJobDispatch,
-    sync_result: Result<CheckoutSyncOutcome, SyncError>,
+    sync_result: Result<GitEvidence, SyncError>,
 ) -> Result<WorkerCheckoutSyncResultRequest, ClientError> {
     let lease_id = LeaseId::parse(&job.lease_id).map_err(|_| ClientError::Decode)?;
     match sync_result {
@@ -183,11 +287,17 @@ fn build_result_request(
             worker_id,
             lease_id,
             lease_token: job.lease_token.clone(),
-            status: CheckoutSyncResultStatus::Succeeded,
+            status: if outcome.local_merge.is_some() && outcome.remote_merge.is_none() {
+                CheckoutSyncResultStatus::AwaitingMerge
+            } else {
+                CheckoutSyncResultStatus::Succeeded
+            },
             remote_ref: Some(outcome.remote_ref),
-            remote_head: outcome
-                .remote_head
-                .or_else(|| Some(outcome.target_commit.clone())),
+            remote_head: Some(outcome.remote_head),
+            integration_branch: job.integration_branch.clone(),
+            local_merge_commit: outcome.local_merge,
+            ancestry_verified: outcome.remote_merge.is_some(),
+            remote_merge_commit: outcome.remote_merge,
             error_code: None,
             error_message: None,
             classification: None,
@@ -218,6 +328,10 @@ fn build_result_request(
                 status,
                 remote_ref: None,
                 remote_head: None,
+                integration_branch: None,
+                local_merge_commit: None,
+                remote_merge_commit: None,
+                ancestry_verified: false,
                 error_code: Some(error.code().to_owned()),
                 error_message: Some(error.safe_message().to_owned()),
                 classification: Some(classification),

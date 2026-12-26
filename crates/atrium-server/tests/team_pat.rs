@@ -14,6 +14,137 @@ use support::db::{TestDatabase, migrated_test_db_or_skip};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+#[tokio::test]
+async fn project_responses_hide_legacy_credentials_and_retain_safe_ssh_logins() {
+    let Some(db) = migrated_test_db_or_skip("team_pat_legacy_url").await else {
+        return;
+    };
+    let f = Fixture::new(&db).await;
+    for (url, expected, tool_output) in [
+        (
+            "https://user:PRIVATE_SENTINEL@host.example.test/org/repo.git",
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            "https://host.example.test/org/repo.git?ticket=PRIVATE_SENTINEL",
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            "ssh://git@host.example.test:2222/org/repo.git",
+            json!("ssh://git@host.example.test:2222/org/repo.git"),
+            json!("ssh://[REDACTED]@host.example.test:2222/org/repo.git"),
+        ),
+    ] {
+        sqlx::query("UPDATE projects SET repository_url=$2 WHERE id=$1")
+            .bind(f.project)
+            .bind(url)
+            .execute(&f.app.pool)
+            .await
+            .unwrap();
+        let rest = f.get(&format!("/api/v1/projects/{}", f.project)).await;
+        let projects = f.get("/api/v1/projects").await;
+        let mcp = f
+            .data("atrium_project_get", json!({"project_id":f.project}))
+            .await;
+        let mcp_list = f.data("atrium_project_list", json!({})).await;
+        let resource = async |uri: String| {
+            let res = f
+                .request(
+                    Method::POST,
+                    "/mcp",
+                    Some(json!({
+                        "jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":uri}
+                    })),
+                )
+                .await;
+            assert_eq!(res.status, 200);
+            assert!(!res.text.contains("PRIVATE_SENTINEL"));
+            serde_json::from_str::<Value>(
+                res.body["result"]["contents"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap()
+        };
+        let one = resource(format!("atrium://projects/{}", f.project)).await;
+        let list = resource("atrium://projects".to_owned()).await;
+        for project in [&rest, &projects["items"][0], &one, &list[0]] {
+            assert_eq!(project["id"], f.project.to_string());
+            assert!(!project.to_string().contains("PRIVATE_SENTINEL"));
+            assert_eq!(project["repository_url"], expected);
+        }
+        // MCP tools also apply the general text sanitizer to every string.
+        // Keep that protection for SSH usernames, including ordinary `git`.
+        for project in [&mcp, &mcp_list["items"][0]] {
+            assert_eq!(project["id"], f.project.to_string());
+            assert!(!project.to_string().contains("PRIVATE_SENTINEL"));
+            assert_eq!(project["repository_url"], tool_output);
+        }
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_delivery_history_requires_project_scope_even_for_a_team_owner() {
+    let Some(db) = migrated_test_db_or_skip("team_pat_delivery").await else {
+        return;
+    };
+    let f = Fixture::new(&db).await;
+    let local = format!("/api/v1/tasks/{}/deployments", f.child);
+    let other = format!("/api/v1/tasks/{}/deployments", f.hidden_child);
+    let project = format!("/api/v1/projects/{}", f.project);
+    sqlx::query("UPDATE personal_access_tokens SET scopes=scopes || ARRAY['environment:read','environment:manage'] WHERE id=$1")
+        .bind(f.token_id).execute(&f.app.pool).await.unwrap();
+    // Deployments are project-wide, including the summary for an allowed task.
+    f.denied(Method::GET, &local, None).await;
+    f.denied(Method::GET, &other, None).await;
+    for path in [
+        "environments",
+        "environment-secret-bindings",
+        "environment-candidates",
+    ] {
+        f.denied(Method::GET, &format!("{project}/{path}"), None)
+            .await;
+    }
+    let environment = json!({
+        "kind":"alpha","slug":"rolling","name":"Rolling",
+        "target_branch":"dev","deploy_policy":"auto",
+        "provider_config":{"provider":"gitea_actions","base_url":"https://git.example.test","repository":"org/repo"}
+    });
+    f.denied(
+        Method::POST,
+        &format!("{project}/environments"),
+        Some(environment),
+    )
+    .await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM environments WHERE project_id=$1")
+        .bind(f.project)
+        .fetch_one(&f.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    sqlx::query("UPDATE tasks SET team_id=$2 WHERE id=$1")
+        .bind(f.child)
+        .bind(f.foreign)
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    f.denied(Method::GET, &local, None).await;
+    sqlx::query("DELETE FROM personal_access_token_teams WHERE token_id=$1")
+        .bind(f.token_id)
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    let granted = f.request(Method::GET, &local, None).await;
+    assert_eq!(granted.status, StatusCode::OK);
+    assert_eq!(granted.body["task_id"], f.child.to_string());
+    assert_eq!(
+        f.get(&format!("{project}/environments")).await["items"],
+        json!([])
+    );
+    db.cleanup().await.unwrap();
+}
+
 struct Fixture {
     app: TestApp,
     project: Uuid,

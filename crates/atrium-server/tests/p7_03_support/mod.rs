@@ -50,6 +50,21 @@ impl TestApp {
         now: OffsetDateTime,
         providers: EnvironmentProviderRegistry,
     ) -> Self {
+        Self::new_with_providers_and_gitea(
+            db,
+            now,
+            providers,
+            atrium_server::updates::GiteaPullRequestClient::default(),
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_providers_and_gitea(
+        db: &TestDatabase,
+        now: OffsetDateTime,
+        providers: EnvironmentProviderRegistry,
+        gitea_pull_requests: atrium_server::updates::GiteaPullRequestClient,
+    ) -> Self {
         let pool = db.pool().clone();
         let config = ServerConfig::from_lookup(|name| {
             (name == DATABASE_URL_ENV).then(|| db.url().to_owned())
@@ -64,7 +79,9 @@ impl TestApp {
             AppState::with_auth(pool.clone(), config, auth_config, dyn_clock).with_artifact_store(
                 ArtifactStore::new(ArtifactConfig::new(artifact_root.clone(), 1024 * 1024)),
             );
-        let state = state.with_environment_providers(providers);
+        let state = state
+            .with_environment_providers(providers)
+            .with_gitea_pull_requests(gitea_pull_requests);
         let router = build_router(state.clone());
         Self {
             router,

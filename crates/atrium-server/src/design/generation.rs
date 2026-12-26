@@ -1052,9 +1052,7 @@ pub(crate) async fn create_generation_job_in_tx(
         source_commit: None,
         default_branch,
         project_description: description.map(|value| sanitize_design_text(&value, 4000)),
-        repository_url: repository_url
-            .map(|value| bound_text(&RedactionConfig::default().redact_text(value.trim()), 2048))
-            .filter(|value| !value.is_empty()),
+        repository_url: crate::projects::command_repository_url(repository_url.as_deref()),
     };
     if let Err(issues) = payload.validate() {
         return Err(body_validation_failed(issues));
@@ -1367,6 +1365,8 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
         let command_id = Uuid::now_v7();
         let command_key = format!("design.generate:{}:attempt:{next_attempt}", job.id);
         let mut command_payload = job.payload.clone();
+        command_payload.repository_url =
+            crate::projects::command_repository_url(job.payload.repository_url.as_deref());
         command_payload.model = selection.full_reference();
         if command_payload.model.is_none()
             && super::availability::requires_explicit_model(
@@ -1893,6 +1893,15 @@ pub(crate) async fn claim_design_generate_if_next(
     // The generation plan is immutable. Its dispatched command carries the
     // model snapshot separately so an old reservation cannot switch models.
     let pin = payload.model.take();
+    // Older plans and already dispatched commands may contain a signed URL.
+    // Accept only the exact stored field or its safe projection. Compare the
+    // rest of the immutable plan unchanged and return only the projection.
+    let safe_url = crate::projects::command_repository_url(job.payload.repository_url.as_deref());
+    if payload.repository_url == safe_url {
+        payload
+            .repository_url
+            .clone_from(&job.payload.repository_url);
+    }
     let selection = designer_model(&mut tx, job.project_id, job.task_id).await?;
     let changed = selection.is_none_or(|model| model.full_reference() != pin);
     if row.project_id != job.project_id
@@ -1928,6 +1937,7 @@ pub(crate) async fn claim_design_generate_if_next(
         return Ok(None);
     }
     payload.model = pin;
+    payload.repository_url = safe_url;
     let lease_id = Uuid::now_v7();
     let lease_token = generate_session_token()?;
     let lease_token_hash = hash_secret(&lease_token);

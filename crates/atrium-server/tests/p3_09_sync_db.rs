@@ -300,6 +300,78 @@ async fn merge_completion_records_idempotent_sync_job_and_skips_without_remote()
 }
 
 #[tokio::test]
+async fn credential_bearing_legacy_remote_never_enters_a_job_or_reaches_a_worker() {
+    let Some(db) = migrated_test_db_or_skip("p309_credential_remote").await else {
+        return;
+    };
+    let pool = db.pool();
+    let owner = seed_account(pool, "p309-old-url@example.test", "owner").await;
+    let old = "https://git:PRIVATE_SENTINEL@git.example.invalid/org/repo.git";
+    let project = seed_project(pool, "p309-old-url", owner, Some(old), "dev").await;
+    let (task, run) = seed_task_run(
+        pool,
+        project,
+        "Legacy",
+        "done",
+        Some("succeeded"),
+        Some(MERGE_A),
+        1,
+    )
+    .await;
+    let service = CheckoutSyncService::new(pool.clone());
+    let request = EnqueueCheckoutSyncRequest {
+        project_id: project,
+        task_id: Some(task),
+        run_id: run.unwrap(),
+        merge_commit: MERGE_A.to_owned(),
+        actor: QueueActor::User(owner),
+        now: at(0),
+    };
+    let job = service.enqueue(&request).await.unwrap().job;
+    assert!(service.enqueue(&request).await.unwrap().replayed);
+    let unsafe_rows: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM checkout_sync_jobs j WHERE j.project_id=$1 AND to_jsonb(j)::text LIKE '%PRIVATE_SENTINEL%') \
+            OR EXISTS(SELECT FROM events e WHERE e.project_id=$1 AND to_jsonb(e)::text LIKE '%PRIVATE_SENTINEL%') \
+            OR EXISTS(SELECT FROM audit_events a WHERE a.project_id=$1 AND to_jsonb(a)::text LIKE '%PRIVATE_SENTINEL%')",
+    ).bind(project).fetch_one(pool).await.unwrap();
+    assert!(
+        !unsafe_rows,
+        "unsafe project URL entered the checkout history"
+    );
+    assert_eq!(job.status, CheckoutSyncStatus::NeedsAttention);
+    assert_eq!(
+        job.last_error_code.as_deref(),
+        Some("unsafe_repository_url")
+    );
+    assert_eq!(job.attempt, 0);
+    assert!(job.finished_at.is_some());
+    assert_eq!(audit_count(pool, project, EVENT_SYNC_FAILED).await, 1);
+    assert_eq!(event_count(pool, project, EVENT_SYNC_FAILED).await, 1);
+    // Simulate a queued direct job from a pre-snapshot server.
+    sqlx::query("UPDATE checkout_sync_jobs SET status='queued', finished_at=NULL, last_error_code=NULL, last_error_message=NULL WHERE project_id=$1")
+        .bind(project).execute(pool).await.unwrap();
+    let worker_id = seed_worker(pool, "p309-safe-worker").await;
+    let claim = service
+        .claim_next(&ClaimCheckoutSyncRequest {
+            worker_id,
+            allowed_project_ids: vec![project],
+            now: at(1),
+        })
+        .await
+        .unwrap();
+    assert!(claim.is_none());
+    let status: (String, i32, Option<String>) = sqlx::query_as(
+        "SELECT status,attempt,source_repository_url FROM checkout_sync_jobs WHERE project_id=$1",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(status, ("needs_attention".to_owned(), 0, None));
+    assert_eq!(task_attempts(pool, task).await, (1, 0));
+}
+
+#[tokio::test]
 async fn checkout_sync_claim_concurrency_allowlist_success_and_replay() {
     let Some(db) = migrated_test_db_or_skip("p309_sync_claim_concurrency").await else {
         return;
@@ -452,6 +524,24 @@ async fn checkout_sync_claim_concurrency_allowlist_success_and_replay() {
     // Identical replay returns stored outcome with no duplicate events; different payload conflicts.
     let replay = service.complete(&success).await.expect("replay");
     assert!(replay.replayed);
+    // A direct result acknowledged by the previous server has no protected
+    // evidence in its fingerprint. Retrying it after upgrade must be harmless.
+    sqlx::query(
+        "UPDATE checkout_sync_jobs SET result=jsonb_set(result,'{fingerprint}',
+         (result->'fingerprint') - ARRAY['integration_branch','local_merge_commit',
+          'remote_merge_commit','ancestry_verified']) WHERE id=$1",
+    )
+    .bind(job_uuid)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(
+        service
+            .complete(&success)
+            .await
+            .expect("pre-upgrade replay")
+            .replayed
+    );
     assert_eq!(event_count(pool, project, EVENT_SYNC_COMPLETED).await, 1);
     let mut conflict = success.clone();
     conflict.remote_head = Some(MERGE_B.to_owned());
@@ -653,8 +743,39 @@ async fn checkout_sync_failures_classify_retry_bounded_and_never_consume_attempt
         .expect("claim")
         .expect("job");
     assert_eq!(claimed.job_id, exp_id);
+    let another = seed_project(
+        pool,
+        "scope-expiry",
+        owner,
+        Some("https://git.example.test/org/other.git"),
+        "dev",
+    )
+    .await;
+    assert!(
+        service
+            .claim_next(&ClaimCheckoutSyncRequest {
+                worker_id: worker,
+                allowed_project_ids: vec![another],
+                now: claimed.lease_expires_at + Duration::seconds(1),
+            })
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        service.get_job(exp_id).await.unwrap().unwrap().status,
+        CheckoutSyncStatus::Running,
+        "a claim for another project may not consume the retry budget"
+    );
+    assert_eq!(
+        service
+            .recover_expired(claimed.lease_expires_at - Duration::milliseconds(1))
+            .await
+            .unwrap(),
+        Vec::<Uuid>::new()
+    );
     let expired = service
-        .recover_expired(at(1001) + Duration::seconds(121))
+        .recover_expired(claimed.lease_expires_at)
         .await
         .expect("recover");
     assert_eq!(expired, vec![exp_id]);

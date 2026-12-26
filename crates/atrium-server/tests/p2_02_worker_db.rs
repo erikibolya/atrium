@@ -1067,6 +1067,14 @@ async fn claim_respects_allowlist_capacity_loop_kinds_and_builds_run_merge_paylo
     )
     .await;
     let token = seed_agent_token(&app.pool, account, &[project_a], ALL_WORKER_SCOPES, None).await;
+    // Older project records could include arbitrary signed links. The query
+    // name need not be known to the free-text log redactor.
+    sqlx::query("UPDATE projects SET repository_url=$2 WHERE id=$1")
+        .bind(project_a)
+        .bind("https://git.example.test/org/repo.git?ticket=PRIVATE_SENTINEL")
+        .execute(&app.pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE roles SET model = CASE key WHEN 'reviewer' THEN 'review/strong#high' ELSE 'build/standard' END WHERE project_id = $1")
         .bind(project_a)
         .execute(&app.pool)
@@ -1155,6 +1163,11 @@ async fn claim_respects_allowlist_capacity_loop_kinds_and_builds_run_merge_paylo
     };
     assert_eq!(payload.task.title, "Fix checkout footer");
     let wire = serde_json::to_value(&payload).expect("serialize run_task");
+    assert!(!wire.to_string().contains("PRIVATE_SENTINEL"));
+    assert_eq!(
+        payload.project.repository_url.as_deref(),
+        Some("[REDACTED]")
+    );
     assert_eq!(wire["model"], "build/override#low");
     assert_eq!(wire["reviewer_model"], "review/strong#high");
     let dispatched: Option<String> =
