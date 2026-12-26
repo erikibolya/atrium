@@ -29,8 +29,9 @@ reservation. Resuming all tasks also permits unrelated work in that project.
 3. Check the resulting variants in Design. One authorization covers one claim,
    even after an infrastructure failure. The supervisor pauses again when this
    attempt ends or the job disappears. A retry requires a fresh decision.
-   The start deadline does not cancel a running lease. Selection of a variant
-   and any later handoff remain separate human actions.
+   The start deadline does not cancel a running lease. Human approval of a
+   variant creates a separate implementation task. The preview authorization
+   cannot start that task.
 4. Leave the project on hold unless the owner wants the other work to proceed.
    The Hub notice shows how many Ready tasks are waiting. **Resume project queue…**
    asks for a new duration of 1–60 minutes. This permits all eligible project
@@ -46,7 +47,11 @@ a PAT or a scheduled session cannot broaden the selection. Working hours may
 lift a pause they imposed within the original time limit. Scheduling, claims,
 checkout publication and Capture chat all respect the restriction. Use a new
 interactive `resume_all_tasks: true` request with the current revision and a
-deadline within an hour to remove it.
+future deadline within an hour to remove it. Every explicit whole-queue resume
+uses the same rules, including after a single-task run. The server checks that
+the start window and the original sign-in are still valid after writing the
+selection and its audit. A failed check leaves the previous loop revision,
+deadline and selection intact.
 
 ### Older studies linked through a task
 
@@ -126,7 +131,11 @@ usage during cleanup. The loop's own deadline and worker lease still apply.
   lease and content cannot apply the charge twice. A successful worker reply
   still requires the referenced artifacts. Missing evidence fails the command
   and preserves the original reply for reconciliation.
-
+- Each generation or manual render retry uses a new command. A rebuild gets
+  its own render job; the rebuild count and that job's render attempt are
+  separate. The server checks the job, command, attempt number and key at
+  claim, renewal, event delivery and upload. A mismatch on a running job
+  returns `lease_lost`. Refresh the job before deciding how to proceed.
 - Inspect the current job via `GET …/design/studies/{study_id}/generations`.
   `metadata.availability` is a read-time snapshot for queued and failed jobs. It uses
   recent workers with valid project claim grants and exposes no worker names or sessions.
@@ -152,13 +161,31 @@ usage during cleanup. The loop's own deadline and worker lease still apply.
   When attempts are exhausted, a writer can request a fresh generation for the failed study.
   Never edit leases, retry counters or study state directly.
 
+## Approve a variant
+
+1. Open a variant in the latest ready round and check the approved brief,
+   preview and any screenshot or supporting files. The dialog keeps the
+   study, round and variant revisions you opened. If any of them change or
+   a rebuild starts, close the dialog and review the current selection.
+   You can still copy unsaved feedback.
+2. Approval records an immutable decision and creates one linked implementation
+   task. For projects requiring owner approval of member submissions, the task
+   stays in Backlog until the designated approver queues it. A missing reference
+   also keeps a new task in Backlog. Resolving one condition leaves the other
+   in force. A paused queue stays paused.
+3. Use **Hub** to inspect the linked task. Reading it requires access to both
+   the study and the task. Approval on its own authorizes neither a merge nor
+   final acceptance. The implementation follows the project's usual verification
+   and review policy and needs an independent acceptance report.
+
 ## Recover a missing preview
 
 1. Recheck the artifact. For a current ready or approved variant, a manager
    can choose **Request rebuild**. Recovery requires the successful original
    render plan, matching manifest, current round and a compatible renderer.
-   A generated preview without a reproducible render plan requires a separate
-   human decision. Check the original brief before generating new variants.
+   A generated preview without a reproducible render plan can resume from
+   an exact restore of the original files. Creating a replacement study and
+   choosing a different variant requires a separate human decision.
 2. Only one render or rebuild can occupy a study. A competing variant receives
    409. Wait for the active render, then request the next variant. A recovery
    scan reports missing variants separately from the jobs it could admit.
@@ -170,6 +197,42 @@ usage during cleanup. The loop's own deadline and worker lease still apply.
    and body. A completed rebuild changes the variant; a failed rebuild may
    leave both revisions unchanged. Studio refreshes the artifact descriptors
    on either event.
+5. A new request can reuse an earlier successful rebuild only while every
+   published file and its current link still match the worker receipt.
+   Missing links can be recovered from the complete publication. If a file
+   expires during acknowledgement the server returns 409 and discards the
+   new receipt. Refresh and retry after checking the source.
+
+### What happens to an existing implementation
+
+- **Missing files.** Restore the original objects and metadata, including the
+  source Capture where required. The server checks the files against the
+  original publication, current links and recorded hashes. A Ready task can
+  keep its queued command and verification pin while it waits. It releases
+  its unused estimate. A finished builder releases its assignment for other
+  work while the original run retains its agent and team history.
+- **Identical recovery.** An active supervisor pass rechecks the original
+  files. A complete rebuild can also replace storage IDs. A review remains
+  valid only when the server can prove that its run saw the same selection,
+  preview, screenshot and every asset. A file missing at approval has no
+  verified link to resume; use a complete rebuild or a new human selection.
+- **Changed content.** The server keeps past decisions and repairs the task's
+  current references. It cancels an unclaimed merge and requires fresh
+  verification and review. A superseded attempt is refunded as an artifact
+  infrastructure failure. Check the existing infrastructure and attempt
+  limits; restoration cannot grant extra attempts.
+- **Merge already started.** Resolve the Git result before changing the
+  preview, including after a lost lease. Once Git has merged the change,
+  the recorded commit is retained. Recover the evidence and obtain a fresh
+  observation for the current acceptance request before marking the task Done.
+- **Budget changes.** A completed render keeps its receipt. A failed rebuild
+  can resume the previous implementation only if the original files still
+  pass verification. A concurrent cancellation or budget update defers
+  admission to a later supervisor pass. A project or daily limit can leave
+  the task Ready with a budget wait. A task limit can leave it Blocked.
+  Neither result spends an attempt. A merge conflict retains its failed
+  run, affected paths and retry guidance even when the next attempt cannot
+  be funded. The next admitted builder receives that guidance.
 
 ## Concurrent changes
 
@@ -181,6 +244,14 @@ and can dispatch other jobs. After waiting for a study, the server reads its
 current round again and rechecks the writer's project access, including manager
 access for rebuilds. A newer round invalidates the old claim even if the study
 revision stayed the same.
+
+Each human write carries the original session or PAT through its last database
+write. Loss of access, logout, expiration or rotation can invalidate the request
+while it waits. A required source or selected file that expires during the write
+also rolls back the operation. Recheck the study before retrying. A file already
+missing when an approved variant is handed off leaves the implementation waiting
+for rebuild. A recovery scan commits each admitted job separately and verifies
+the caller's manager access again before returning the report.
 
 ## Preview boundary
 

@@ -39,11 +39,11 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::api::access::{map_queue_error, record_audit_in_tx};
 use crate::api::http::{body_validation_failed, database_error, timestamp_from_datetime};
-use crate::artifacts::ArtifactService;
 use crate::audit::{AuditActor, AuditRecord};
 use crate::auth::RequestContext;
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::queue::{NewEvent, QueueActor, QueueService, RunRecord, append_event_in_tx};
+use crate::queue::delivery::{CommandLeaseRow, Kind};
+use crate::queue::{NewEvent, QueueActor, QueueError, QueueService, RunRecord, append_event_in_tx};
 use crate::visual::repo;
 use crate::visual::{ProofRoundArtifactInput, ProofRoundInput, create_proof_round_in_tx};
 
@@ -214,12 +214,24 @@ pub async fn load_task_visual_evidence(
         .acquire()
         .await
         .map_err(|error| database_error(&error))?;
-    let rounds = repo::load_rounds_for_task(&mut connection, task_id).await?;
+    task_visual_evidence_in(state, &mut connection, project_id, task_id, limits)
+        .await
+        .map_err(Into::into)
+}
+
+async fn task_visual_evidence_in(
+    state: &AppState,
+    connection: &mut PgConnection,
+    project_id: Uuid,
+    task_id: Uuid,
+    limits: &core_evidence::VisualEvidenceLimits,
+) -> Result<Vec<core_evidence::VisualEvidenceCapture>, QueueError> {
+    let rounds = repo::load_rounds_for_task(connection, task_id).await?;
     let redaction = RedactionConfig::default();
     let mut captures = Vec::new();
     let mut seen_captures = BTreeSet::new();
     for round in rounds {
-        if round.kind == RoundKind::Proof {
+        if round.project_id != project_id || round.kind == RoundKind::Proof {
             continue;
         }
         if !seen_captures.insert(round.capture_id) {
@@ -228,31 +240,38 @@ pub async fn load_task_visual_evidence(
         if captures.len() >= limits.max_captures {
             break;
         }
-        let Some(row) = repo::load_capture_row(&mut connection, round.capture_id).await? else {
+        let Some(row) = repo::load_capture_row(connection, round.capture_id).await? else {
             continue;
         };
         if row.project_id != project_id {
             continue;
         }
-        let capture_view = repo::capture_view_from_row(&mut connection, &row).await?;
-        let mut annotations = Vec::with_capacity(capture_view.capture.annotations.len());
-        for annotation in &capture_view.capture.annotations {
-            annotations.push(annotation_to_evidence(annotation)?);
-        }
+        // The worker needs the notes, not the derived file list in the HTTP
+        // view. Preserve any lock error so a shared worker can move on.
+        let notes = repo::load_annotations_for_capture(connection, row.id).await?;
+        let annotations = annotations_to_evidence(&notes)
+            .map_err(|_| QueueError::CorruptRow("visual evidence annotation"))?;
         let trace_artifact_id = row.trace_artifact_id.or_else(|| {
             (row.kind == CaptureKind::Trace && row.media_mime == "application/json")
                 .then_some(row.media_artifact_id)
         });
-        let trace_entries = load_trace_excerpts(state, trace_artifact_id, limits, &redaction)
-            .await
-            .unwrap_or_default();
+        let trace_entries = load_trace_excerpts(
+            state,
+            connection,
+            project_id,
+            trace_artifact_id,
+            limits,
+            &redaction,
+        )
+        .await?
+        .unwrap_or_default();
         captures.push(core_evidence::VisualEvidenceCapture {
             capture_id: row.id.to_string(),
             round_id: Some(round.id.to_string()),
             kind: capture_kind_label(row.kind).to_owned(),
-            url: capture_view.capture.url.clone(),
-            page_title: capture_view.capture.page_title.clone(),
-            summary: capture_view.capture.summary.clone(),
+            url: row.url,
+            page_title: row.page_title,
+            summary: row.summary,
             viewport: None,
             media_width: Some(row.media_width),
             media_height: Some(row.media_height),
@@ -266,22 +285,43 @@ pub async fn load_task_visual_evidence(
 
 async fn load_trace_excerpts(
     state: &AppState,
+    conn: &mut PgConnection,
+    project: Uuid,
     artifact_id: Option<Uuid>,
     limits: &core_evidence::VisualEvidenceLimits,
     redaction: &RedactionConfig,
-) -> Option<Vec<core_evidence::VisualEvidenceTraceEntry>> {
-    let artifact_id = artifact_id?;
-    let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
-    let record = service.get_artifact(artifact_id).await.ok().flatten()?;
-    if record.is_deleted() || record.mime != "application/json" {
-        return None;
-    }
-    let bytes = state
+) -> Result<Option<Vec<core_evidence::VisualEvidenceTraceEntry>>, QueueError> {
+    let Some(artifact_id) = artifact_id else {
+        return Ok(None);
+    };
+    let trace: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT storage_key,sha256,size_bytes FROM artifacts WHERE id=$1 AND project_id=$2
+            AND deleted_at IS NULL AND purged_at IS NULL AND mime='application/json'
+            AND (retention_until IS NULL OR retention_until>$3)",
+    )
+    .bind(artifact_id)
+    .bind(project)
+    .bind(state.auth().now())
+    .fetch_optional(conn)
+    .await?;
+    let Some((key, hash, size)) = trace else {
+        return Ok(None);
+    };
+    let Ok(size) = u64::try_from(size) else {
+        return Ok(None);
+    };
+    let Ok(bytes) = state
         .artifact_store()
-        .read_blob_verified(&record.storage_key, &record.sha256, Some(record.size_bytes))
-        .ok()?;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    Some(core_evidence::select_trace_excerpts(&value, limits, redaction).entries)
+        .read_blob_verified(&key, &hash, Some(size))
+    else {
+        return Ok(None);
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        core_evidence::select_trace_excerpts(&value, limits, redaction).entries,
+    ))
 }
 
 /// Builds the prompt evidence model, prompt renderer contexts and standalone delimited block.
@@ -315,8 +355,26 @@ pub async fn load_prompt_visual_context(
     task_id: Uuid,
     caps: &PromptCaps,
 ) -> ApiResult<Vec<VisualContext>> {
+    let project = task_project_id(state, task_id).await?;
+    let mut conn = state
+        .pool()
+        .acquire()
+        .await
+        .map_err(|error| database_error(&error))?;
+    prompt_visual_context_in(state, &mut conn, project, task_id, caps)
+        .await
+        .map_err(Into::into)
+}
+
+pub(crate) async fn prompt_visual_context_in(
+    state: &AppState,
+    conn: &mut PgConnection,
+    project: Uuid,
+    task_id: Uuid,
+    caps: &PromptCaps,
+) -> Result<Vec<VisualContext>, QueueError> {
     let limits = core_evidence::VisualEvidenceLimits::from_prompt_caps(caps);
-    let captures = load_task_visual_evidence(state, task_id, &limits).await?;
+    let captures = task_visual_evidence_in(state, conn, project, task_id, &limits).await?;
     Ok(core_evidence::to_prompt_visual_context(
         &captures,
         &limits,
@@ -958,16 +1016,11 @@ pub async fn load_project_visual_proof(
     })
 }
 
-#[allow(clippy::struct_field_names)]
-#[derive(Debug, Clone, Copy)]
 pub(crate) struct LeaseScope {
-    pub(crate) project_id: Uuid,
+    pub(crate) command: CommandLeaseRow,
     pub(crate) task_id: Uuid,
-    run_id: Uuid,
-    worker_id: Uuid,
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn load_and_validate_lease(
     connection: &mut PgConnection,
     worker_id: Uuid,
@@ -977,118 +1030,32 @@ pub(crate) async fn load_and_validate_lease(
     run_id: Uuid,
     now: OffsetDateTime,
 ) -> ApiResult<LeaseScope> {
-    let row = sqlx::query(
-        "SELECT project_id, task_id, run_id, worker_id, lease_id, lease_token_hash, \
-                command_lease_deadline(lease_expires_at, lease_renewed_at, $2) AS lease_expires_at, status, kind \
-         FROM worker_commands WHERE id = $1 FOR UPDATE",
-    )
-    .bind(command_id)
-    .bind(crate::queue::DEFAULT_LEASE_TTL)
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(|error| database_error(&error))?;
-    let Some(row) = row else {
-        return Err(ApiError::new(
-            ErrorCode::LeaseLost,
-            "Lease is no longer active.",
-        ));
-    };
-    let project_id: Uuid = row
-        .try_get("project_id")
-        .map_err(|_| ApiError::internal_error())?;
-    let task_id: Uuid = row
-        .try_get("task_id")
-        .map_err(|_| ApiError::internal_error())?;
-    let command_run: Option<Uuid> = row
-        .try_get("run_id")
-        .map_err(|_| ApiError::internal_error())?;
-    let command_worker: Option<Uuid> = row
-        .try_get("worker_id")
-        .map_err(|_| ApiError::internal_error())?;
-    let command_lease: Option<Uuid> = row
-        .try_get("lease_id")
-        .map_err(|_| ApiError::internal_error())?;
-    let lease_hash: Option<String> = row
-        .try_get("lease_token_hash")
-        .map_err(|_| ApiError::internal_error())?;
-    let lease_expires: Option<OffsetDateTime> = row
-        .try_get("lease_expires_at")
-        .map_err(|_| ApiError::internal_error())?;
-    let status: String = row
-        .try_get("status")
-        .map_err(|_| ApiError::internal_error())?;
-    let kind: String = row
-        .try_get("kind")
-        .map_err(|_| ApiError::internal_error())?;
-    let lease_valid = command_worker == Some(worker_id)
-        && command_lease == Some(lease_id)
-        && command_run == Some(run_id)
-        && matches!(status.as_str(), "claimed" | "running")
-        && lease_expires.is_some_and(|expires| expires > now)
-        && lease_hash
-            .as_deref()
-            .is_some_and(|hash| crate::auth::verify_hashed_secret(lease_token, hash));
-    if !lease_valid {
-        return Err(ApiError::new(
-            ErrorCode::LeaseLost,
-            "Lease is no longer active.",
-        ));
+    let command =
+        CommandLeaseRow::lock(connection, command_id, crate::queue::DEFAULT_LEASE_TTL).await?;
+    command.prove(worker_id, lease_id, lease_token)?;
+    if command.run_id != Some(run_id) || !command.active(now) {
+        return Err(crate::worker_api::http::lease_lost_error());
     }
-    if kind != "run_task" {
+    if command.kind != Kind::Task(crate::queue::CommandKind::RunTask) {
         return Err(ApiError::new(
             ErrorCode::Conflict,
             "An active run_task command is required.",
         ));
     }
-    let worker_row = sqlx::query("SELECT revoked_at FROM workers WHERE id = $1")
-        .bind(worker_id)
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(|error| database_error(&error))?;
-    let Some(worker_row) = worker_row else {
-        return Err(ApiError::new(
-            ErrorCode::LeaseLost,
-            "Lease is no longer active.",
-        ));
-    };
-    let revoked_at: Option<OffsetDateTime> = worker_row
-        .try_get("revoked_at")
-        .map_err(|_| ApiError::internal_error())?;
-    if revoked_at.is_some() {
-        return Err(ApiError::new(
-            ErrorCode::Forbidden,
-            "Worker registration is revoked.",
-        ));
-    }
-    let run_row = sqlx::query(
+    command.check_registration(connection).await?;
+    let (task_id, project_id): (Uuid, Uuid) = sqlx::query_as(
         "SELECT r.task_id, t.project_id FROM runs r JOIN tasks t ON t.id = r.task_id \
          WHERE r.id = $1",
     )
     .bind(run_id)
     .fetch_optional(&mut *connection)
     .await
-    .map_err(|error| database_error(&error))?;
-    let Some(run_row) = run_row else {
-        return Err(ApiError::not_found());
-    };
-    let run_task: Uuid = run_row
-        .try_get("task_id")
-        .map_err(|_| ApiError::internal_error())?;
-    let run_project: Uuid = run_row
-        .try_get("project_id")
-        .map_err(|_| ApiError::internal_error())?;
-    if run_task != task_id || run_project != project_id {
-        return Err(ApiError::new(
-            ErrorCode::LeaseLost,
-            "Lease is no longer active.",
-        ));
+    .map_err(|error| database_error(&error))?
+    .ok_or_else(ApiError::not_found)?;
+    if command.task_id != Some(task_id) || command.project_id != project_id {
+        return Err(crate::worker_api::http::lease_lost_error());
     }
-    Ok(LeaseScope {
-        project_id,
-        task_id,
-        run_id,
-        worker_id,
-    })
+    Ok(LeaseScope { command, task_id })
 }
 
 async fn capture_linked_to_task(
@@ -1163,6 +1130,9 @@ pub async fn validate_worker_proof_upload_context(
         now,
     )
     .await?;
+    if scope.command.project_id != command_project {
+        return Err(ApiError::not_found());
+    }
     let (capture_id, capture_kind, capture_duration_ms) = if let Some(capture_id) = capture_id {
         let capture_uuid = capture_id.as_uuid();
         let row =
@@ -1177,7 +1147,7 @@ pub async fn validate_worker_proof_upload_context(
         let capture_project: Uuid = row
             .try_get("project_id")
             .map_err(|_| ApiError::internal_error())?;
-        if capture_project != scope.project_id {
+        if capture_project != command_project {
             return Err(ApiError::not_found());
         }
         if !capture_linked_to_task(&mut connection, capture_uuid, scope.task_id).await? {
@@ -1215,7 +1185,7 @@ pub async fn validate_worker_proof_upload_context(
              ORDER BY r.round_number ASC, r.created_at ASC LIMIT 1",
         )
         .bind(scope.task_id)
-        .bind(scope.project_id)
+        .bind(command_project)
         .fetch_optional(&mut *connection)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1250,10 +1220,10 @@ pub async fn validate_worker_proof_upload_context(
         )
     };
     Ok(WorkerProofContext {
-        project_id: scope.project_id,
+        project_id: command_project,
         task_id: scope.task_id,
-        run_id: scope.run_id,
-        worker_id: scope.worker_id,
+        run_id,
+        worker_id,
         command_id,
         lease_id,
         capture_id,
@@ -1285,10 +1255,7 @@ pub async fn create_worker_proof_round_in_tx(
         input.now,
     )
     .await?;
-    if scope.project_id != input.project_id
-        || scope.task_id != input.task_id
-        || scope.run_id != input.run_id
-    {
+    if scope.command.project_id != input.project_id || scope.task_id != input.task_id {
         return Err(ApiError::new(
             ErrorCode::LeaseLost,
             "Lease is no longer active.",

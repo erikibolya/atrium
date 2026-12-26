@@ -123,13 +123,40 @@ impl ActiveKnowledgeProvider {
         role_key: Option<&str>,
         team_id: Option<Uuid>,
     ) -> Result<ActiveKnowledgeSlice, KnowledgeServiceError> {
+        let snapshots =
+            load_active_snapshots(&mut *self.pool.acquire().await?, project_id, team_id).await?;
+        Self::slice(snapshots, project_id, role_key)
+    }
+
+    /// The two prompts are part of the same claim. Select both audiences
+    /// from a single read so an approval cannot appear in only one prompt.
+    pub(crate) async fn claim_slices(
+        conn: &mut sqlx::PgConnection,
+        project_id: Uuid,
+        team_id: Option<Uuid>,
+        role_key: &str,
+    ) -> Result<(ActiveKnowledgeSlice, ActiveKnowledgeSlice), KnowledgeServiceError> {
+        let snapshots = load_active_snapshots(conn, project_id, team_id).await?;
+        Ok((
+            Self::slice(snapshots.clone(), project_id, Some(role_key))?,
+            Self::slice(
+                snapshots,
+                project_id,
+                Some(atrium_core::roles::REVIEWER_ROLE_KEY),
+            )?,
+        ))
+    }
+
+    fn slice(
+        snapshots: Vec<KnowledgeDocumentSnapshot>,
+        project_id: Uuid,
+        role_key: Option<&str>,
+    ) -> Result<ActiveKnowledgeSlice, KnowledgeServiceError> {
         // A busy project can exhaust the ordinary 8 KiB slice with run notes alone.
         // Reserve an independent bounded slice for human-approved planning rules.
-        let (rules, snapshots): (Vec<_>, Vec<_>) =
-            load_active_snapshots(&mut *self.pool.acquire().await?, project_id, team_id)
-                .await?
-                .into_iter()
-                .partition(|d| d.stable_key.as_deref().is_some_and(is_goal_rule_key));
+        let (rules, snapshots): (Vec<_>, Vec<_>) = snapshots
+            .into_iter()
+            .partition(|d| d.stable_key.as_deref().is_some_and(is_goal_rule_key));
         let project_id_string = project_id.to_string();
         let extra = rule_slice(&rules, &project_id_string, role_key)?;
         let (guidelines, snapshots): (Vec<_>, Vec<_>) = snapshots.into_iter().partition(|d| {

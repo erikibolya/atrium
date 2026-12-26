@@ -19,7 +19,7 @@ pub(crate) const TASK_COLUMNS: &str = concat!(
     "acceptance_criteria, retry_guidance, attempts_used, max_attempts, infra_attempts, ",
     "max_infra_attempts, last_feedback_signature, same_signature_streak, ",
     "needs_attention_reason, branch_name, autonomy_session_id, autonomy_proposal_id, ",
-    "autonomy_scope, queue_epoch, revision, created_by, pending_approver_id, updated_by, ",
+    "autonomy_scope, queue_epoch, revision, created_by, pending_approver_id, design_handoff_id, updated_by, ",
     "created_at, updated_at"
 );
 
@@ -143,6 +143,7 @@ pub(crate) fn map_task_row(row: &PgRow) -> Result<TaskRecord, QueueError> {
         revision: parse_revision(row.try_get("revision")?, "task revision")?,
         created_by: row.try_get("created_by")?,
         pending_approver_id: row.try_get("pending_approver_id")?,
+        design_handoff_id: row.try_get("design_handoff_id")?,
         updated_by: row.try_get("updated_by")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,

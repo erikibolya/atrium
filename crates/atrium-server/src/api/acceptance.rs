@@ -1,7 +1,6 @@
 //! A project-scoped, pull-based interface for independent verifiers. No task text is executed.
 use super::access::{
-    authorize_project, load_task_authorized, lock_and_authorize_project, map_queue_error,
-    require_actor,
+    MutationCredential, authorize_project, lock_task_authorized, map_queue_error, require_actor,
 };
 use super::http::{
     conflict_error, database_error, forbidden_error, json_ok, parse_path_uuid, read_json_body,
@@ -120,10 +119,12 @@ async fn report(
     Path(task): Path<String>,
     req: Request,
 ) -> ApiResult<Response> {
+    let credential = MutationCredential::new(&principal, req.headers())?;
     let input: ObservationReport = read_json_body(req).await?;
     apply(
         &state,
         &principal,
+        &credential,
         parse_path_uuid(&task)?,
         input.expected_revision,
         Some(&input),
@@ -137,10 +138,12 @@ async fn recheck(
     Path(task): Path<String>,
     req: Request,
 ) -> ApiResult<Response> {
+    let credential = MutationCredential::new(&principal, req.headers())?;
     let input: RepeatAcceptance = read_json_body(req).await?;
     apply(
         &state,
         &principal,
+        &credential,
         parse_path_uuid(&task)?,
         input.expected_revision,
         None,
@@ -165,6 +168,7 @@ fn require_verifier(principal: &Principal, role: GlobalRole, project: Uuid) -> A
 async fn apply(
     state: &AppState,
     principal: &Principal,
+    credential: &MutationCredential<'_>,
     id: Uuid,
     expected: u64,
     input: Option<&ObservationReport>,
@@ -175,26 +179,12 @@ async fn apply(
     } else {
         "task:review"
     };
-    let (read, _) =
-        load_task_authorized(state, &actor, id, Capability::TaskReview, &[scope]).await?;
-    let project = read.project_id;
+    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
+    let task = lock_task_authorized(&mut tx, &actor, id, Capability::TaskReview, &[scope]).await?;
+    let project = task.project_id;
     if input.is_some() {
         require_verifier(principal, actor.global_role, project)?;
     }
-    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
-    let task = lock_task_in_tx(&mut tx, id)
-        .await
-        .map_err(map_queue_error)?
-        .filter(|t| t.project_id == project && actor.allows_team(t.team_id))
-        .ok_or_else(ApiError::not_found)?;
-    lock_and_authorize_project(
-        tx.as_mut(),
-        &actor,
-        project,
-        Capability::TaskReview,
-        &[scope],
-    )
-    .await?;
     if task.revision != expected {
         return Err(revision_conflict_error(task.revision));
     }
@@ -207,14 +197,45 @@ async fn apply(
         return Err(conflict_error("Task is not awaiting acceptance."));
     }
     let now = state.auth().now();
-    let reason = if let Some(report) = input {
+    let evidence =
+        crate::design::handoff::check(&mut tx, Some(state.artifact_store()), &task, None, now)
+            .await
+            .map_err(map_queue_error)?;
+    if let Some(reason) = evidence.reason() {
+        credential
+            .check(state, tx.as_mut(), project, Capability::TaskReview)
+            .await?;
+        tx.commit().await.map_err(|e| database_error(&e))?;
+        return Err(conflict_error(reason));
+    }
+    // A verifier can be the first observer of an exact restore while the
+    // supervisor is paused. Commit the new request independently of its stale
+    // report, or every retry would roll the restore back again.
+    let task = if evidence.restored() {
+        let current = lock_task_in_tx(&mut tx, id)
+            .await
+            .map_err(map_queue_error)?
+            .ok_or_else(ApiError::not_found)?;
+        if input.is_some() {
+            let checked = credential
+                .check(state, tx.as_mut(), project, Capability::TaskReview)
+                .await?;
+            evidence.ensure_current(checked).map_err(map_queue_error)?;
+            tx.commit().await.map_err(|e| database_error(&e))?;
+            return Err(revision_conflict_error(current.revision));
+        }
+        current
+    } else {
+        task
+    };
+    let (reason, deployments) = if let Some(report) = input {
         let token = principal.token_id.ok_or_else(forbidden_error)?.as_uuid();
         observe(&mut tx, &task, token, report, now).await?
     } else {
         let reason = crate::acceptance::request(&mut tx, &task, now)
             .await
             .map_err(map_queue_error)?;
-        Some(reason)
+        (Some(reason), vec![])
     };
     let status = if reason.is_none() { "done" } else { "blocked" };
     let revision: i64 = sqlx::query_scalar(
@@ -230,14 +251,44 @@ async fn apply(
     .await
     .map_err(|e| database_error(&e))?;
     record_decision(&mut tx, &task, &actor, input, status, reason, now).await?;
-    if reason.is_none() {
+    let accepted = if let Some(report) = input.filter(|_| reason.is_none()) {
         accept_parent(&mut tx, &task, actor.queue_actor(), now).await?;
-    }
+        let version = report.version.as_uuid();
+        lock_reporters(&mut tx, version).await?;
+        Some(evaluate_plan(&mut tx, version, now, &deployments).await?)
+    } else {
+        None
+    };
+    let checked = credential
+        .check(state, tx.as_mut(), project, Capability::TaskReview)
+        .await?;
+    evidence.ensure_current(checked).map_err(map_queue_error)?;
+    ensure_fresh(input, accepted.as_ref(), checked)?;
     tx.commit().await.map_err(|e| database_error(&e))?;
     json_ok(
         &json!({"status":status,"revision":revision,"reason":reason}),
         Some(task.revision + 1),
     )
+}
+
+fn ensure_fresh(
+    input: Option<&ObservationReport>,
+    accepted: Option<&PlanState>,
+    checked: OffsetDateTime,
+) -> ApiResult<()> {
+    let earliest = millis(checked) - FRESH_MS;
+    if input.is_some_and(|report| report.observed_at_ms < earliest)
+        || accepted.is_some_and(|plan| {
+            plan.reason.is_some()
+                || plan.oldest_ms.is_none_or(|t| t < earliest)
+                || plan.expires_at.is_some_and(|end| end <= checked)
+        })
+    {
+        return Err(conflict_error(
+            "Acceptance evidence changed or expired. Refresh the checks.",
+        ));
+    }
+    Ok(())
 }
 
 async fn record_decision(
@@ -350,7 +401,7 @@ async fn observe(
     token: Uuid,
     input: &ObservationReport,
     now: OffsetDateTime,
-) -> ApiResult<Option<&'static str>> {
+) -> ApiResult<(Option<&'static str>, Vec<Uuid>)> {
     let version = input.version.as_uuid();
     let deployments = acceptance_deployments(tx, task.project_id, Some(version))
         .await
@@ -418,7 +469,43 @@ async fn observe(
     .execute(tx.as_mut())
     .await
     .map_err(|e| database_error(&e))?;
-    evaluate_plan(tx, version, earliest, now, &deployments).await
+    let plan = evaluate_plan(tx, version, now, &deployments).await?;
+    if plan.reason.is_none() {
+        sqlx::query("UPDATE goal_acceptance_plans SET accepted_at=$2 WHERE version=$1")
+            .bind(version)
+            .bind(now)
+            .execute(tx.as_mut())
+            .await
+            .map_err(|e| database_error(&e))?;
+    }
+    Ok((plan.reason, deployments))
+}
+
+/// The task lock serializes reports. Lock the authors of all latest checks,
+/// including older passes, after the audit and before the final evaluation.
+/// A separate statement sees grant edits committed before those locks.
+async fn lock_reporters(tx: &mut Transaction<'_, Postgres>, version: Uuid) -> ApiResult<()> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT p.id FROM personal_access_tokens p JOIN accounts a ON a.id=p.account_id
+         WHERE p.id IN (SELECT DISTINCT ON (check_key) token_id FROM goal_acceptance_reports
+                        WHERE version=$1 ORDER BY check_key,id DESC)
+         ORDER BY p.id FOR UPDATE OF p NOWAIT FOR SHARE OF a NOWAIT",
+    )
+    .bind(version)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(|e| super::http::lock_error(&e))?;
+    sqlx::query(
+        "SELECT ARRAY(SELECT project_id FROM personal_access_token_projects WHERE token_id=ANY($1) FOR SHARE NOWAIT),
+                ARRAY(SELECT team_id FROM personal_access_token_teams WHERE token_id=ANY($1) FOR SHARE NOWAIT)"
+    ).bind(ids).execute(tx.as_mut()).await.map_err(|e|super::http::lock_error(&e))?;
+    Ok(())
+}
+
+struct PlanState {
+    reason: Option<&'static str>,
+    oldest_ms: Option<i64>,
+    expires_at: Option<OffsetDateTime>,
 }
 
 /// Re-evaluate the latest observation of every check after inserting this report.
@@ -426,43 +513,46 @@ async fn observe(
 async fn evaluate_plan(
     tx: &mut Transaction<'_, Postgres>,
     version: Uuid,
-    earliest: i64,
     now: OffsetDateTime,
     deployments: &[Uuid],
-) -> ApiResult<Option<&'static str>> {
-    let (passed, external, failed): (bool, bool, bool) = sqlx::query_as(
-        "WITH checks AS (
-           SELECT definition ? 'service' AS external, outcome, applicable AND observed_at_ms >= $2
+) -> ApiResult<PlanState> {
+    let (passed, external, failed,oldest_ms,expires_at): (bool, bool, bool,Option<i64>,Option<OffsetDateTime>) = sqlx::query_as(
+        "WITH cutoff AS (
+           SELECT GREATEST($2,floor(extract(epoch FROM requested_at)*1000)::bigint) AS earliest
+           FROM goal_acceptance_plans WHERE version=$1
+         ), checks AS (
+           SELECT definition ? 'service' AS external, outcome, observed_at_ms,data_at_ms,expires_at,
+             applicable AND observed_at_ms >= earliest
              AND (expires_at IS NULL OR expires_at>$3)
              AND (NOT (definition ? 'service') OR COALESCE(deployment_id=ANY($4),false)) AS valid,
-             COALESCE(data_at_ms >= $2,false) AS fresh
-           FROM goal_check_state WHERE version=$1)
+             COALESCE(data_at_ms >= earliest,false) AS fresh
+           FROM goal_check_state CROSS JOIN cutoff WHERE version=$1)
          SELECT bool_and(COALESCE(valid AND outcome='passed' AND (NOT external OR fresh),false)),
            bool_or(COALESCE(outcome IN ('offline','denied','stale','unconfirmed_build'),external)
                    OR (external AND (NOT valid OR (outcome='passed' AND NOT fresh)))),
-           bool_or(COALESCE(valid AND outcome='failed',false))
+            bool_or(COALESCE(valid AND outcome='failed',false)),
+            min(CASE WHEN external THEN LEAST(observed_at_ms,data_at_ms) ELSE observed_at_ms END),min(expires_at)
          FROM checks",
     )
     .bind(version)
-    .bind(earliest)
+    .bind(millis(now)-FRESH_MS)
     .bind(now)
     .bind(deployments)
     .fetch_one(tx.as_mut())
     .await
     .map_err(|e| database_error(&e))?;
-    if passed {
-        sqlx::query("UPDATE goal_acceptance_plans SET accepted_at=$2 WHERE version=$1")
-            .bind(version)
-            .bind(now)
-            .execute(tx.as_mut())
-            .await
-            .map_err(|e| database_error(&e))?;
-        Ok(None)
+    let reason = if passed {
+        None
     } else if failed {
-        Ok(Some(FAILED))
+        Some(FAILED)
     } else if external {
-        Ok(Some(EXTERNAL))
+        Some(EXTERNAL)
     } else {
-        Ok(Some(MISSING))
-    }
+        Some(MISSING)
+    };
+    Ok(PlanState {
+        reason,
+        oldest_ms,
+        expires_at,
+    })
 }

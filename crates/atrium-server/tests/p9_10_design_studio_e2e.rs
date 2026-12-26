@@ -411,6 +411,7 @@ async fn claim_generation(app: &TestApp, token: &str, worker_id: Uuid) -> Value 
 
 async fn tick(app: &TestApp) {
     SupervisorService::new(app.pool.clone())
+        .with_artifact_store(app.state.artifact_store())
         .tick(OffsetDateTime::now_utc())
         .await
         .expect("supervisor tick");
@@ -1817,6 +1818,7 @@ async fn capture_to_handoff_full_workflow_tracks_activity_live_and_never_merges(
         project,
         study,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::ApproveVariant,
             variant_id: Some(
                 atrium_contracts::ids::DesignVariantId::parse(&first_variant_id).expect("id"),
@@ -1928,6 +1930,103 @@ async fn capture_to_handoff_full_workflow_tracks_activity_live_and_never_merges(
     assert_eq!(approved_entry["approved_variants"], 1);
     assert_eq!(approved_entry["new_variants_ready"], 0);
     assert_eq!(approved_entry["variant_count"], 3);
+
+    // Both the generated publication and its original Capture are required.
+    // Neither has a manual render plan. Returning the exact files should
+    // restore the same admission without a fresh model or a new decision.
+    let preview = Uuid::parse_str(items[0]["preview_artifact_id"].as_str().unwrap()).unwrap();
+    let admission: Uuid =
+        sqlx::query_scalar("SELECT id FROM worker_commands WHERE task_id=$1 AND kind='run_task'")
+            .bind(implementation_task_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    for (index, artifact) in [preview, media_artifact_id].into_iter().enumerate() {
+        let key: String = sqlx::query_scalar("SELECT storage_key FROM artifacts WHERE id=$1")
+            .bind(artifact)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+        let path = app.artifact_root.join(key);
+        let original = std::fs::read(&path).unwrap();
+        let mut damaged = original.clone();
+        damaged[0] ^= 1;
+        std::fs::remove_file(&path).unwrap();
+        for (contents, pending) in [
+            (None, true),
+            (Some(&damaged), true),
+            (Some(&original), false),
+        ] {
+            if let Some(contents) = contents {
+                std::fs::write(&path, contents).unwrap();
+            }
+            tick(app).await;
+            let response = send_json(
+                app,
+                Method::GET,
+                &study_child_url(project, study, "/decision-handoff"),
+                member_session.read_headers(),
+                None,
+            )
+            .await;
+            assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+            assert_eq!(response.body["handoff"]["pending_rebuild"], pending);
+            let intact:bool=sqlx::query_scalar(
+                "SELECT h.pending_rebuild=$3 AND t.status='ready' AND t.attempts_used=0 AND t.infra_attempts=0 AND
+                  (t.design_review_refs->>'pending_rebuild')::bool=$3 AND t.design_review_refs->'artifact_refs'=$4 AND
+                  (SELECT count(*) FROM budget_reservations WHERE task_id=t.id AND status='active')=CASE WHEN $3 THEN 0 ELSE 1 END AND
+                  EXISTS(SELECT FROM worker_commands WHERE id=$2 AND task_id=t.id AND status='queued') AND
+                  (SELECT count(*) FROM worker_commands WHERE task_id=t.id)=1 AND
+                  (SELECT count(*) FROM design_decisions WHERE study_id=h.study_id AND decision='approve_variant')=1 AND
+                  NOT EXISTS(SELECT FROM preview_rebuild_jobs WHERE study_id=h.study_id)
+                 FROM design_handoffs h JOIN tasks t ON t.id=h.implementation_task_id WHERE t.id=$1")
+                .bind(implementation_task_id).bind(admission).bind(pending).bind(&review_refs["artifact_refs"])
+                .fetch_one(&app.pool).await.unwrap();
+            assert!(intact, "artifact {index}, pending={pending}");
+        }
+    }
+    for event_type in ["design.handoff_pending_rebuild", "design.handoff_restored"] {
+        let frames = stream
+            .wait_for_event(event_type, Duration::from_secs(5))
+            .await;
+        assert_sse_order_and_redaction(&frames, &stream.buffer, project);
+        let frame = frames
+            .iter()
+            .find(|frame| frame.event == event_type)
+            .unwrap();
+        let envelope: Value = serde_json::from_str(&frame.data).unwrap();
+        let payload: atrium_contracts::design::DesignHandoffEventPayload =
+            serde_json::from_value(envelope["payload"].clone()).unwrap();
+        assert_eq!(payload.study_id.as_uuid(), study);
+        assert_eq!(payload.variant_id.to_string(), first_variant_id);
+        assert_eq!(
+            payload.implementation_task_id.as_uuid(),
+            implementation_task_id
+        );
+        assert_eq!(
+            payload.handoff_id.to_string(),
+            review_refs["design_handoff_id"]
+        );
+        assert_eq!(
+            payload.decision_id.to_string(),
+            review_refs["design_decision_id"]
+        );
+        assert_eq!(
+            payload.pending_rebuild,
+            event_type == "design.handoff_pending_rebuild"
+        );
+        let events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE task_id=$1 AND type=$2 AND payload->>'study_id'=$3
+             AND payload->>'implementation_task_id'=$1::uuid::text",
+        )
+        .bind(implementation_task_id)
+        .bind(event_type)
+        .bind(study.to_string())
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        assert_eq!(events, 2);
+    }
 
     // 6) Project isolation: another project path cannot see/read the study or activity.
     let isolated_study = send_json(
@@ -2240,6 +2339,7 @@ async fn capture_study_infra_failure_retry_redaction_and_isolation_preserve_atte
         project,
         study,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::ApproveVariant,
             variant_id: Some(
                 atrium_contracts::ids::DesignVariantId::parse(&variant_id).expect("variant id"),

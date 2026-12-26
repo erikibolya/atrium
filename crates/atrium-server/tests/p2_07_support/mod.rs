@@ -363,13 +363,20 @@ pub async fn create_pat(
 }
 
 pub async fn seed_worker(pool: &PgPool, key: &str) -> Uuid {
+    seed_worker_at(pool, key, OffsetDateTime::now_utc()).await
+}
+
+/// Service-level tests can use a fixed clock. Register the worker on the
+/// same timeline as its claims so the offline sweep sees its real age.
+pub async fn seed_worker_at(pool: &PgPool, key: &str, now: OffsetDateTime) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO workers (id, worker_key, name, version, platform, status, last_heartbeat_at) \
-         VALUES ($1, $2, 'P207 Test Worker', '0.1.0', 'linux', 'idle', now())",
+        "INSERT INTO workers (id, worker_key, name, version, platform, status, registered_at, last_heartbeat_at) \
+         VALUES ($1, $2, 'P207 Test Worker', '0.1.0', 'linux', 'idle', $3, $3)",
     )
     .bind(id)
     .bind(key)
+    .bind(now)
     .execute(pool)
     .await
     .expect("insert worker");

@@ -11,8 +11,8 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::access::{
-    Actor, apply_policy, check_pat_project, lock_project_access, map_queue_error,
-    record_audit_in_tx, require_actor,
+    Actor, MutationCredential, apply_policy, check_pat_project, lock_project_access,
+    map_queue_error, record_audit_in_tx, require_actor,
 };
 use super::http::{
     check_expected_revision, conflict_error, database_error, forbidden_error, json_ok, lock_error,
@@ -22,10 +22,11 @@ use crate::AppState;
 use crate::audit::AuditRecord;
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
+use crate::design::artifacts::Inspection;
 use crate::error::{ApiError, ApiResult};
+use crate::queue::tx::enqueue_admitted_run_task_in_tx;
 use crate::queue::{
-    EnqueueRunTaskRequest, TaskRecord, TaskTransitionInput, enqueue_run_task_in_tx,
-    load_task_in_tx, transition_task_in_tx,
+    EnqueueRunTaskRequest, TaskRecord, TaskTransitionInput, load_task_in_tx, transition_task_in_tx,
 };
 
 /// Authorize before touching the queue. A concurrent claim or supervisor tick
@@ -93,13 +94,31 @@ pub(super) async fn verify_existing(
     let actor = require_actor(&principal)?;
     let task_id = parse_path_uuid(&task_id)?;
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: VerifyExistingRequest = read_json_body(request).await?;
     let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
     let task = lock_target(&mut tx, &actor, task_id, None).await?;
     let now = state.auth().now();
-    let (result, revision) = admit(&mut tx, &actor, &context, task, &body, if_match, now).await?;
+    let project = task.project_id;
+    let mut inspection = Inspection::locked(Some(state.artifact_store()));
+    let admission = admit(
+        &mut tx,
+        &actor,
+        &context,
+        task,
+        &body,
+        if_match,
+        &mut inspection,
+        now,
+    )
+    .await?;
+    let checked = credential
+        .check(&state, tx.as_mut(), project, Capability::ProjectUpdate)
+        .await?;
+    inspection.ensure_current(checked)?;
+    admission.check_window(&mut tx, checked).await?;
     tx.commit().await.map_err(|e| database_error(&e))?;
-    json_ok(&result, Some(revision))
+    json_ok(&admission.response, Some(admission.revision))
 }
 
 // Even replay must respect current project configuration, prerequisites,
@@ -130,9 +149,6 @@ async fn eligible_settings(
     if !crate::queue::tx::loop_permits_claim_in_tx(tx, task.project_id, Some(task_id), now)
         .await
         .map_err(map_queue_error)?
-        || crate::schedule::schedule_closed_at(tx.as_mut(), task.project_id, now)
-            .await
-            .map_err(|_| ApiError::internal_error())?
     {
         return Err(conflict_error(
             "Loop or schedule does not allow this verification.",
@@ -146,8 +162,9 @@ async fn queued_replay(
     task: &TaskRecord,
     body: &VerifyExistingRequest,
     settings: &str,
+    if_match: Option<u64>,
 ) -> ApiResult<Option<Uuid>> {
-    sqlx::query_scalar(
+    let id = sqlx::query_scalar(
         "SELECT id FROM worker_commands WHERE task_id=$1 AND kind='run_task' AND status='queued'
          AND payload->>'verify_existing_sha'=$2 AND payload->>'evidence_ref'=$3
          AND payload->>'requested_revision'=$4 AND payload->>'ready_revision'=$5
@@ -161,11 +178,75 @@ async fn queued_replay(
     .bind(settings)
     .fetch_optional(tx.as_mut())
     .await
-    .map_err(|e| database_error(&e))
+    .map_err(|e| database_error(&e))?;
+    if id.is_some() {
+        check_expected_revision(None, if_match, body.expected_revision)?;
+    }
+    Ok(id)
+}
+
+/// Both callers must recheck the original hold after their final authorization.
+#[must_use]
+pub(super) struct Admission {
+    response: VerifyExistingResponse,
+    revision: u64,
+    project: Uuid,
+    task: Uuid,
+    started: time::OffsetDateTime,
+    expires_at: Option<time::OffsetDateTime>,
+}
+
+impl Admission {
+    fn new(
+        task: &TaskRecord,
+        command: Uuid,
+        replayed: bool,
+        started: time::OffsetDateTime,
+        hold: Option<crate::budgets::ai::ClaimHold>,
+    ) -> ApiResult<Self> {
+        let hold = hold
+            .filter(|_| task.status == TaskStatus::Ready)
+            .ok_or_else(missing_reservation)?;
+        Ok(Self {
+            response: VerifyExistingResponse {
+                command_id: command.into(),
+                replayed,
+            },
+            revision: task.revision,
+            project: task.project_id,
+            task: task.id,
+            started,
+            expires_at: hold.expires_at,
+        })
+    }
+
+    pub(super) async fn check_window(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        now: time::OffsetDateTime,
+    ) -> ApiResult<()> {
+        if now.date() != self.started.date() || self.expires_at.is_some_and(|end| end <= now) {
+            return Err(missing_reservation());
+        }
+        if !crate::queue::tx::loop_permits_claim_in_tx(tx, self.project, Some(self.task), now)
+            .await
+            .map_err(map_queue_error)?
+        {
+            return Err(conflict_error(
+                "Loop or schedule does not allow this verification.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn missing_reservation() -> ApiError {
+    conflict_error("The queued verification requires a current budget reservation.")
 }
 
 /// Both HTTP paths use this transaction, including approval checks, the model
 /// budget, the active loop selection and the single durable audit event.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn admit(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor<'_>,
@@ -173,20 +254,25 @@ pub(super) async fn admit(
     task: TaskRecord,
     body: &VerifyExistingRequest,
     if_match: Option<u64>,
+    inspection: &mut Inspection<'_>,
     now: time::OffsetDateTime,
-) -> ApiResult<(VerifyExistingResponse, u64)> {
+) -> ApiResult<Admission> {
     validate_body(body)?;
     let task_id = task.id;
     let settings = eligible_settings(tx, &task, now).await?;
-    if let Some(id) = queued_replay(tx, &task, body, &settings).await? {
-        check_expected_revision(None, if_match, body.expected_revision)?;
-        return Ok((
-            VerifyExistingResponse {
-                command_id: id.into(),
-                replayed: true,
-            },
-            task.revision,
-        ));
+    let evidence =
+        crate::design::handoff::check(tx, Some(inspection.require_store()?), &task, None, now)
+            .await
+            .map_err(map_queue_error)?;
+    if let Some(reason) = evidence.reason() {
+        return Err(conflict_error(reason));
+    }
+    inspection.include_deadline(evidence.expires_at());
+    if let Some(id) = queued_replay(tx, &task, body, &settings, if_match).await? {
+        let hold = crate::queue::tx::recheck_run_admission_in_tx(tx, &task, now)
+            .await
+            .map_err(map_queue_error)?;
+        return Admission::new(&task, id, true, now, hold);
     }
     check_expected_revision(Some(body.expected_revision), if_match, task.revision)?;
     let ready = if task.status == TaskStatus::Backlog {
@@ -211,7 +297,7 @@ pub(super) async fn admit(
     let pin = json!({"verify_existing_sha":body.commit_sha,"evidence_ref":body.evidence_ref,
         "verification_settings":settings,
         "requested_revision":body.expected_revision,"ready_revision":ready.revision});
-    let outcome = enqueue_run_task_in_tx(
+    let outcome = enqueue_admitted_run_task_in_tx(
         tx,
         &EnqueueRunTaskRequest {
             task_id,
@@ -253,11 +339,9 @@ pub(super) async fn admit(
         .with_target_ref("task", task_id)
         .with_metadata(json!({"command_id":id,"replaced":outcome.replayed,"request":pin}));
     record_audit_in_tx(tx, context, audit).await?;
-    Ok((
-        VerifyExistingResponse {
-            command_id: id.into(),
-            replayed: false,
-        },
-        ready.revision,
-    ))
+    let hold = crate::budgets::ai::run_claim_hold_in_tx(tx, ready.project_id, task_id, now)
+        .await
+        .map_err(crate::queue::QueueError::from)
+        .map_err(map_queue_error)?;
+    Admission::new(&ready, id, false, now, hold)
 }

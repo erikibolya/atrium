@@ -188,6 +188,22 @@ fn event_catalog_covers_every_known_event_type() {
 }
 
 #[test]
+fn design_handoff_changes_share_the_typed_project_event() {
+    for event in [
+        "design.handoff_created",
+        "design.handoff_pending_rebuild",
+        "design.handoff_restored",
+    ] {
+        let entry = EVENT_CATALOG
+            .iter()
+            .find(|row| row.event_type.as_str() == event)
+            .unwrap_or_else(|| panic!("missing catalog entry for {event}"));
+        assert_eq!(entry.version, 1);
+        assert_eq!(entry.payload_schema, "DesignHandoffEventPayload");
+    }
+}
+
+#[test]
 fn stream_reset_and_payload_families_roundtrip() {
     roundtrip(&StreamResetPayload {
         reason: StreamResetReason::CursorExpired,

@@ -302,6 +302,16 @@ Mitigations:
   + reviewer policy + server checks (branch, base, commit, dirty-tree, no force-push, never
   `main` without human release approval); review feedback/signature logic lives in `atrium-core`.
   Design Studio is human-only; visual proof never bypasses gates.
+- A Design decision binds the account, credential, current round, approved brief and
+  variant revision. Returning a full handoff requires both Design and task read access.
+  Every linked task and artifact must belong to the same project. An ambiguous legacy
+  link prevents dispatch until repaired.
+- The server checks Design files using the artifact store and the original worker
+  receipt, manifest, lease identity and artifact metadata. A missing store or source
+  prevents dispatch and review. The run records the content fingerprint at claim.
+  An older run without this fingerprint cannot inherit current evidence. A changed
+  preview requires new verification and review before an unstarted merge. After
+  a merge, keep the commit and require a fresh independent acceptance observation.
 - Agent/reviewer instructions and tool results from untrusted sources are delimited and
   redacted; MCP tool results/tool descriptions cannot elevate scopes or activate knowledge.
 - Budgets, timeouts, max attempts and loop stop gates bound runaway agents; suspicious

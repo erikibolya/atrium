@@ -36,9 +36,46 @@ existing infrastructure budget.
 The server caps each extension at the configured lease TTL (default 120 s).
 The periodic sweep recovers each command after its expiry or one TTL without
 its own renewal, whichever comes first. The worker's separate offline threshold
-(default 300 s) only controls presence. The supervisor uses the same sliding
-deadline for Design render and generation. Their dedicated recovery handlers
+(default 300 s) controls presence and eligibility for new assignments. The worker
+becomes ineligible at `last_heartbeat_at + ATRIUM_WORKER_OFFLINE_AFTER_MS`.
+Claims check this deadline again before commit, including after a wait to store a
+prompt or fund a private Capture turn. A returning worker must send a heartbeat.
+The supervisor uses the same sliding lease deadline for Design render and generation.
+Their dedicated recovery handlers
 reconcile study rounds and budget reservations without waiting for another claim.
+
+## Delivery under contention
+
+The server checks a worker's registration, the original bearer credential and
+its current scopes and project grants again before committing a claim or result.
+A team-restricted worker must still cover the task and the original builder and
+reviewer assignments. Design and Capture need project-wide credentials.
+Registration, heartbeat, event delivery, renewal and uploads check the grants
+for their own operation. Rotating a secret invalidates a request still carrying
+the previous secret, even when the token ID stays the same.
+
+- **Claim:** a busy command, project or budget can defer one candidate while a
+  shared worker looks for work elsewhere. The same transaction builds the
+  assignment, records both prompts, validates the selected evidence, checks the
+  original reservation and rechecks the loop, work schedule and deploy drain.
+  Failure to store a required prompt rolls back the claim.
+- **Recovery:** the sweep uses a fixed time and advances by effective deadline
+  and command ID, including across a full page of busy jobs. Each candidate
+  has its own savepoint. A lock conflict defers that candidate until another
+  pass; a database constraint error is surfaced. A lost task lease refunds
+  the attempt. A private Capture turn always requires a new user request.
+- **Publication:** if a lease expires while saving a result, the server undoes
+  the provisional state, review and follow-up commands. An authenticated
+  late delivery can settle observed usage against its original command once.
+  Loss of project access or `worker:result` also prevents settlement. A
+  terminal replay must match the receipt and cannot run completion hooks again.
+- **Verification:** event and upload requests require a live lease. Artifact
+  metadata, proof rounds, events, audit and idempotency records share the
+  transaction. Staged bytes are checked before promotion and the lease is
+  checked again after storage I/O.
+
+Run the PostgreSQL tests listed under [Queue admission and recovery](../TESTING.md#queue-admission-and-recovery)
+to exercise these cases with real competing writers.
 
 ### Follow-up to `663f3a1`: one lost command on a live worker
 

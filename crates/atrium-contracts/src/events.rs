@@ -334,6 +334,15 @@ pub enum KnownEventType {
     /// Human design decision recorded.
     #[serde(rename = "design.decision_recorded")]
     DesignDecisionRecorded,
+    /// A human selection created a linked implementation task.
+    #[serde(rename = "design.handoff_created")]
+    DesignHandoffCreated,
+    /// Required references for a linked implementation became unavailable.
+    #[serde(rename = "design.handoff_pending_rebuild")]
+    DesignHandoffPendingRebuild,
+    /// The approved references are available again.
+    #[serde(rename = "design.handoff_restored")]
+    DesignHandoffRestored,
     /// Knowledge document proposed.
     #[serde(rename = "knowledge.proposed")]
     KnowledgeProposed,
@@ -519,6 +528,9 @@ impl KnownEventType {
         Self::DesignGenerationCancelled,
         Self::DesignVariantReady,
         Self::DesignDecisionRecorded,
+        Self::DesignHandoffCreated,
+        Self::DesignHandoffPendingRebuild,
+        Self::DesignHandoffRestored,
         Self::KnowledgeProposed,
         Self::KnowledgeActivated,
         Self::KnowledgeSuperseded,
@@ -609,6 +621,9 @@ impl KnownEventType {
             Self::DesignGenerationCancelled => "design.generation_cancelled",
             Self::DesignVariantReady => "design.variant_ready",
             Self::DesignDecisionRecorded => "design.decision_recorded",
+            Self::DesignHandoffCreated => "design.handoff_created",
+            Self::DesignHandoffPendingRebuild => "design.handoff_pending_rebuild",
+            Self::DesignHandoffRestored => "design.handoff_restored",
             Self::KnowledgeProposed => "knowledge.proposed",
             Self::KnowledgeActivated => "knowledge.activated",
             Self::KnowledgeSuperseded => "knowledge.superseded",
@@ -1569,6 +1584,21 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         event_type: KnownEventType::DesignDecisionRecorded,
         version: 1,
         payload_schema: "DesignDecisionEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::DesignHandoffCreated,
+        version: 1,
+        payload_schema: "DesignHandoffEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::DesignHandoffPendingRebuild,
+        version: 1,
+        payload_schema: "DesignHandoffEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::DesignHandoffRestored,
+        version: 1,
+        payload_schema: "DesignHandoffEventPayload",
     },
     EventCatalogEntry {
         event_type: KnownEventType::KnowledgeProposed,

@@ -51,8 +51,12 @@
   sixteen annotations and a verified PNG/JPEG/WebP up to
   2 MiB. Queued work times out after three minutes. The worker uses
   `/api/v1/worker/capture-chat/{claim,result}`. Project pause, deploy drain, closed working
-  hours and the single-task restriction prevent dispatch. The server checks the loop again
-  after locking a command, before reading the image or reserving any budget.
+  hours and a selection limited to one task or one Design preview prevent dispatch.
+  The server checks the loop again after locking a command, before reading the image
+  or reserving any budget. It rechecks the active uploader, project membership, required
+  permissions and worker grant. The media must belong to this capture and project.
+  Size and digest are checked on the actual bytes prepared for the worker. A stale
+  worker build cannot receive the image.
 - `POST /api/v1/captures/{capture}/task` accepts optional `approved_draft` with `turn_id`,
   `documentation` (10,000 characters) and `acceptance_criteria` (4,000). Combined task description
   limit: 16,000 characters. Shorten rejected content or remove secrets; the server does not silently
@@ -78,8 +82,12 @@
   The history marks the question as cancelled. Future prompts exclude it. Closing the panel
   leaves the turn running. Cancellation does
   not guarantee the provider stops billing. Recovery releases expired holds without retrying the
-  prompt. Authenticated late delivery can record usage without publishing an answer. If no result
-  arrives, the server has no measured usage to record. A worker retries transient delivery once.
+  prompt. If the author loses access or the worker loses execution permission, a worker
+  that still has the original lease proof, current project grant and `worker:result` may
+  report usage only. The same rule applies if the lease expires while the answer is being
+  saved. Receipt replay remains possible after removal of the private transcript. A
+  revoked or rotated credential cannot settle a pending request. If no result arrives,
+  the server has no measured usage to record. A worker retries transient delivery once.
 
 ## Combined worker check
 

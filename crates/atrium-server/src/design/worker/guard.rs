@@ -62,11 +62,9 @@ async fn rebuild_current(
         || job.study_id != study.id
         || job.task_id != study.task_id
         || job.study_revision != study.revision
-        || study.active_round_id != Some(job.round_id)
-        || !matches!(
-            study.state,
-            DesignStudyState::VariantsReady | DesignStudyState::Approved
-        )
+        || study.brief_approved_by.is_none()
+        || study.brief_approved_at.is_none()
+        || !crate::design::service::ready_round_matches(tx, study, job.round_id).await?
         || rebuild.project_id != job.project_id
         || rebuild.study_id != job.study_id
         || rebuild.round_id != Some(job.round_id)
@@ -91,17 +89,50 @@ async fn rebuild_current(
     Ok(eligible == Some(true))
 }
 
-fn matches_command(
+pub(super) fn matches_command(
     row: &CommandLeaseRow,
-    text: &str,
     job: &RenderJobRecord,
     rebuild: Option<&PreviewRebuildRecord>,
 ) -> bool {
     let Some(plan) = checked_render_plan(job) else {
         return false;
     };
+    // A manual retry advances the existing render job. Each rebuild
+    // attempt instead creates its own render job, starting at zero.
+    let next = job
+        .infrastructure_attempts
+        .saturating_add(job.task_attempts)
+        .saturating_add(1);
+    let queued = row.status == CommandStatus::Queued;
+    let expected_state = if queued {
+        DesignRenderJobState::Queued
+    } else {
+        DesignRenderJobState::Running
+    };
+    let expected_attempt = if queued && next == 1 { 0 } else { next };
+    if job.auto_generated
+        || job.command_id != Some(row.id)
+        || job.state != expected_state
+        || job.attempt != expected_attempt
+        || !row.matches_design_attempt(job.attempt)
+    {
+        return false;
+    }
     let expected_key = if let Some(rebuild) = rebuild {
-        if rebuild.source_ref != job.source_ref
+        let expected = if queued {
+            PreviewRebuildState::Queued
+        } else {
+            PreviewRebuildState::Running
+        };
+        if next != 1
+            || rebuild.attempt == 0
+            || rebuild.state != expected
+            || rebuild.command_id != job.command_id
+            || rebuild.project_id != job.project_id
+            || rebuild.study_id != job.study_id
+            || rebuild.round_id != Some(job.round_id)
+            || job.idempotency_key != row.idempotency_key
+            || rebuild.source_ref != job.source_ref
             || rebuild.source_commit != job.source_commit
             || rebuild.adapter != job.adapter
             || plan.variants.len() != 1
@@ -110,26 +141,22 @@ fn matches_command(
         }
         format!("preview.rebuild:{}:attempt:{}", rebuild.id, rebuild.attempt)
     } else {
-        let next = job
-            .infrastructure_attempts
-            .saturating_add(job.task_attempts)
-            .saturating_add(1);
         format!("design.render:{}:attempt:{next}", job.id)
     };
     row.project_id == job.project_id
         && row.task_id == job.task_id
         && row.idempotency_key == expected_key
-        && text.len() <= crate::queue::model::MAX_PAYLOAD_BYTES
-        && serde_json::from_str::<DesignRenderCommandPayload>(text)
+        && row.payload_text.len() <= crate::queue::model::MAX_PAYLOAD_BYTES
+        && serde_json::from_str::<DesignRenderCommandPayload>(&row.payload_text)
             .is_ok_and(|payload| &payload == plan)
 }
 
 pub(super) async fn validate(
     tx: &mut Transaction<'_, Postgres>,
     row: &CommandLeaseRow,
-    text: &str,
     job: &RenderJobRecord,
     study: &StudyRecord,
+    inspection: &mut crate::design::artifacts::Inspection<'_>,
     now: OffsetDateTime,
 ) -> Result<Target, QueueError> {
     if job.command_id != Some(row.id)
@@ -147,9 +174,20 @@ pub(super) async fn validate(
         manual_current(tx, job, study).await?
     };
     let valid = current
-        && (row.status == "queued") == (job.state == DesignRenderJobState::Queued)
-        && matches_command(row, text, job, rebuild.as_ref());
-    if valid && crate::design::generation::capture_available(tx, study, now).await? {
+        && matches_command(row, job, rebuild.as_ref())
+        && if let Some(rebuild) = &rebuild {
+            crate::design::artifacts::PublishedVariant::load(
+                tx.as_mut(),
+                job.project_id,
+                rebuild.variant_id,
+                true,
+            )
+            .await?
+            .is_some_and(|publication| publication.matches_originals(&rebuild.original_artifacts))
+        } else {
+            true
+        };
+    if valid && crate::design::generation::capture_available(tx, study, inspection, now).await? {
         return Ok(rebuild.map_or(Target::Manual, |job| Target::Rebuild(Box::new(job))));
     }
     let (code, message, status, failure) = if valid {
@@ -177,6 +215,7 @@ pub(super) async fn validate(
     if let Some(rebuild) = rebuild {
         record_rebuild_failure_in_tx(
             tx,
+            inspection.store,
             job,
             &rebuild,
             code,

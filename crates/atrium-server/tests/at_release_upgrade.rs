@@ -75,6 +75,77 @@ async fn upgrade_rejects_modified_sql_even_for_legacy_windows_versions() {
 }
 
 #[tokio::test]
+async fn upgrade_from_0088_preserves_an_unproven_review_and_its_assignment() {
+    let Some(db) = empty_test_db_or_skip("upgrade_design_review_0088").await else {
+        return;
+    };
+    let pool = db.pool();
+    let legacy = Migrator::with_migrations(
+        MIGRATOR
+            .iter()
+            .filter(|m| m.version <= 88)
+            .map(with_released_line_endings)
+            .collect::<Vec<_>>(),
+    );
+    legacy.run(pool).await.unwrap();
+    let owner = Uuid::now_v7();
+    let project = Uuid::now_v7();
+    let task = Uuid::now_v7();
+    let review = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts (id,email,display_name) VALUES ($1,'review@example.test','Reviewer')",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO projects (id,created_by,name,slug) VALUES ($1,$2,'Review','review')")
+        .bind(project)
+        .bind(owner)
+        .execute(pool)
+        .await
+        .unwrap();
+    let agent:Uuid=sqlx::query_scalar("SELECT id FROM agent_instances WHERE project_id=$1 AND role_key='designer' ORDER BY id LIMIT 1")
+        .bind(project).fetch_one(pool).await.unwrap();
+    // Older backups may contain an incomplete reverse link. The upgrade
+    // cannot reconstruct which bytes were actually sent to the reviewer.
+    sqlx::query("INSERT INTO tasks (id,project_id,kind,title,status,attempts_used,created_by,design_handoff_id)
+        VALUES ($1,$2,'implementation','Review existing design','review',1,$3,$4)")
+        .bind(task).bind(project).bind(owner).bind(Uuid::now_v7()).execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO runs (id,task_id,agent_id,status,attempt_number,head_commit,verify_exit_code)
+        VALUES ($1,$2,$3,'waiting_for_approval',1,repeat('a',40),0)",
+    )
+    .bind(review)
+    .bind(task)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .unwrap();
+    run(pool).await.unwrap();
+    run(pool).await.unwrap();
+    let retained:bool=sqlx::query_scalar(
+        "SELECT r.design_review_sha256 IS NULL AND r.design_agent_released_at IS NULL
+           AND r.agent_id=$2 AND r.status='waiting_for_approval' AND r.verify_exit_code=0
+           AND r.head_commit=repeat('a',40) AND t.status='review' AND t.attempts_used=1 AND h.broken_link
+         FROM runs r JOIN tasks t ON t.id=r.task_id JOIN design_implementation_holds h ON h.task_id=t.id
+         WHERE r.id=$1")
+        .bind(review).bind(agent).fetch_one(pool).await.unwrap();
+    assert!(retained);
+    let installed:Vec<(i64,Vec<u8>)>=sqlx::query_as(
+        "SELECT version,checksum FROM _sqlx_migrations WHERE version<=88 AND success ORDER BY version")
+        .fetch_all(pool).await.unwrap();
+    assert_eq!(
+        installed,
+        legacy
+            .iter()
+            .map(|m| (m.version, m.checksum.to_vec()))
+            .collect::<Vec<_>>()
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn upgrade_from_0045_preserves_custom_models_roster_and_legacy_study() {
     let Some(db) = empty_test_db_or_skip("upgrade_from_0045").await else {
         return;

@@ -23,7 +23,7 @@ use axum::routing::{get, post};
 
 use crate::AppState;
 use crate::api::access::{
-    load_task_authorized, lock_and_authorize_project, map_queue_error, require_actor,
+    MutationCredential, load_task_authorized, lock_task_authorized, map_queue_error, require_actor,
 };
 use crate::api::http::{
     database_error, json_ok, parse_if_match, parse_path_uuid, parse_query_pairs, parse_query_u32,
@@ -32,13 +32,12 @@ use crate::api::http::{
 };
 use crate::auth::Principal;
 use crate::authz::Capability;
-use crate::error::{ApiError, ApiResult};
+use crate::error::ApiResult;
 use crate::feedback::error::FeedbackError;
 use crate::feedback::service::{
     FeedbackService, split_response_from_outcome, task_view_from_record,
     unblock_response_from_outcome, validate_idempotency_key,
 };
-use crate::queue::lock_task_in_tx;
 
 const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 const IDEMPOTENT_REPLAY_HEADER: &str = "x-atrium-idempotent-replay";
@@ -141,18 +140,15 @@ async fn update_retry_guidance(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let task = lock_task_in_tx(&mut tx, task_id)
-        .await
-        .map_err(map_queue_error)?
-        .ok_or_else(ApiError::not_found)?;
-    lock_and_authorize_project(
-        tx.as_mut(),
+    let task = lock_task_authorized(
+        &mut tx,
         &actor,
-        task.project_id,
+        task_id,
         Capability::TaskWrite,
         &["task:write"],
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: UpdateRetryGuidanceRequest = read_json_body(request).await?;
     validate_body(&body)?;
     check_revision_inputs(body.expected_revision, if_match, task.revision)?;
@@ -168,6 +164,9 @@ async fn update_retry_guidance(
     )
     .await
     .map_err(FeedbackError::into_api_error)?;
+    credential
+        .check(&state, tx.as_mut(), task.project_id, Capability::TaskWrite)
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     let response = RetryGuidanceResponse {
         task: task_view_from_record(&outcome.task).map_err(FeedbackError::into_api_error)?,
@@ -190,36 +189,37 @@ async fn unblock_task(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let task = lock_task_in_tx(&mut tx, task_id)
-        .await
-        .map_err(map_queue_error)?
-        .ok_or_else(ApiError::not_found)?;
-    lock_and_authorize_project(
-        tx.as_mut(),
+    let task = lock_task_authorized(
+        &mut tx,
         &actor,
-        task.project_id,
+        task_id,
         Capability::TaskReview,
         &["task:write", "task:review"],
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: UnblockRequest = read_json_body_or_default(request).await?;
     validate_body(&body)?;
     check_revision_inputs(body.expected_revision, if_match, task.revision)?;
     let expected_revision = body.expected_revision.or(if_match);
     let now = state.auth().now();
-    let outcome = FeedbackService::unblock_authenticated_in_tx(
+    let write = FeedbackService::unblock_authenticated_in_tx(
         &mut tx,
         task_id,
         &body,
         actor.queue_actor(),
         principal.kind == atrium_contracts::auth::PrincipalKind::Session,
+        Some(state.artifact_store()),
         expected_revision,
         idempotency_key.as_deref(),
         now,
     )
     .await
     .map_err(FeedbackError::into_api_error)?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    let checked = credential
+        .check(&state, tx.as_mut(), task.project_id, Capability::TaskReview)
+        .await?;
+    let outcome = write.commit(tx, checked).await.map_err(map_queue_error)?;
     let response =
         unblock_response_from_outcome(&outcome).map_err(FeedbackError::into_api_error)?;
     let revision = outcome.task.revision;
@@ -242,18 +242,15 @@ async fn split_task(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let task = lock_task_in_tx(&mut tx, task_id)
-        .await
-        .map_err(map_queue_error)?
-        .ok_or_else(ApiError::not_found)?;
-    lock_and_authorize_project(
-        tx.as_mut(),
+    let task = lock_task_authorized(
+        &mut tx,
         &actor,
-        task.project_id,
+        task_id,
         Capability::TaskWrite,
         &["task:write"],
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: SplitTaskRequest = read_json_body(request).await?;
     validate_body(&body)?;
     check_revision_inputs(body.expected_revision, if_match, task.revision)?;
@@ -270,6 +267,9 @@ async fn split_task(
     )
     .await
     .map_err(FeedbackError::into_api_error)?;
+    credential
+        .check(&state, tx.as_mut(), task.project_id, Capability::TaskWrite)
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     let revision = outcome.parent.revision;
     let response = split_response_from_outcome(&outcome).map_err(FeedbackError::into_api_error)?;

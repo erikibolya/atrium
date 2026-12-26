@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::api::http::{database_error, timestamp_from_datetime};
 use crate::error::{ApiError, ApiResult};
+use crate::queue::QueueError;
 
 const CAPTURE_COLUMNS: &str = concat!(
     "c.id, c.project_id, COALESCE(c.task_id, link.task_id) AS task_id, ",
@@ -369,14 +370,16 @@ fn round_artifact_kind_str(kind: RoundArtifactKind) -> &'static str {
 pub async fn load_capture_row(
     connection: &mut PgConnection,
     capture_id: Uuid,
-) -> ApiResult<Option<CaptureRow>> {
+) -> Result<Option<CaptureRow>, QueueError> {
     let sql = format!("SELECT {CAPTURE_COLUMNS}{CAPTURE_FROM} WHERE c.id = $1");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(capture_id)
         .fetch_optional(&mut *connection)
-        .await
-        .map_err(|error| database_error(&error))?;
-    row.as_ref().map(map_capture_row).transpose()
+        .await?;
+    row.as_ref()
+        .map(map_capture_row)
+        .transpose()
+        .map_err(|_| QueueError::CorruptRow("capture"))
 }
 
 fn map_round_row(row: &PgRow) -> ApiResult<RoundRow> {
@@ -514,7 +517,7 @@ fn map_annotation_row(row: &PgRow) -> ApiResult<Annotation> {
 pub async fn load_annotations_for_capture(
     connection: &mut PgConnection,
     capture_id: Uuid,
-) -> ApiResult<Vec<Annotation>> {
+) -> Result<Vec<Annotation>, QueueError> {
     let rows = sqlx::query(
         "SELECT id, shape_type, geometry, style, time_at_ms, time_start_ms, time_end_ms, note, \
          author_kind, author_id, created_at FROM visual_annotations \
@@ -522,9 +525,12 @@ pub async fn load_annotations_for_capture(
     )
     .bind(capture_id)
     .fetch_all(&mut *connection)
-    .await
-    .map_err(|error| database_error(&error))?;
-    rows.iter().map(map_annotation_row).collect()
+    .await?;
+    rows.iter()
+        .map(|row| {
+            map_annotation_row(row).map_err(|_| QueueError::CorruptRow("capture annotation"))
+        })
+        .collect()
 }
 
 fn parse_derived_kind(raw: &str) -> ApiResult<DerivedArtifactKind> {
@@ -1970,7 +1976,7 @@ pub async fn insert_notification_in_tx(
     payload: &Value,
     dedupe_key: Option<&str>,
     created_at: OffsetDateTime,
-) -> ApiResult<Option<NotificationView>> {
+) -> Result<Option<NotificationView>, QueueError> {
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO notifications (id, account_id, project_id, task_id, run_id, round_id, \
          capture_id, kind, title, summary, payload, dedupe_key, created_at) \
@@ -1991,8 +1997,7 @@ pub async fn insert_notification_in_tx(
     .bind(dedupe_key)
     .bind(created_at)
     .fetch_optional(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
+    .await?;
     if inserted.is_none() {
         return Ok(None);
     }
@@ -2008,7 +2013,8 @@ pub async fn insert_notification_in_tx(
         title: title.to_owned(),
         summary: summary.to_owned(),
         read_at: None,
-        created_at: timestamp_from_datetime(created_at)?,
+        created_at: timestamp_from_datetime(created_at)
+            .map_err(|_| QueueError::Internal("notification timestamp"))?,
     }))
 }
 
@@ -2210,7 +2216,7 @@ pub async fn mark_all_notifications_read(
 pub async fn load_rounds_for_task(
     connection: &mut PgConnection,
     task_id: Uuid,
-) -> ApiResult<Vec<RoundRow>> {
+) -> Result<Vec<RoundRow>, QueueError> {
     let sql = format!(
         "SELECT {ROUND_COLUMNS} FROM visual_rounds WHERE task_id = $1 \
          ORDER BY round_number ASC, created_at ASC, id ASC"
@@ -2218,9 +2224,10 @@ pub async fn load_rounds_for_task(
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(task_id)
         .fetch_all(&mut *connection)
-        .await
-        .map_err(|error| database_error(&error))?;
-    rows.iter().map(map_round_row).collect()
+        .await?;
+    rows.iter()
+        .map(|row| map_round_row(row).map_err(|_| QueueError::CorruptRow("visual round")))
+        .collect()
 }
 
 /// Returns the latest round number and id for a task (if any), locking the task row first when

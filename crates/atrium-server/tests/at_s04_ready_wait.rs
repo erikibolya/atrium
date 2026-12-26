@@ -1933,6 +1933,104 @@ async fn backlog_pause_and_legitimate_waits_do_not_raise_false_alarms() {
 }
 
 #[tokio::test]
+async fn ready_diagnostics_planning_and_drain_share_the_heartbeat_deadline() {
+    let Some(db) = migrated_test_db_or_skip("ats04_heartbeat_boundary").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project) = seed_account_project(pool, "ats04-boundary").await;
+    seed_worker(pool, "boundary", 1, 0, &[project]).await;
+    let task = seed_task(pool, project, "Ready", "ready", None, 0).await;
+    let service = SupervisorService::with_config(
+        pool.clone(),
+        SupervisorConfig {
+            worker_offline_after: Duration::from_secs(30),
+            ..config_with_threshold(10)
+        },
+    );
+    let active = service
+        .project_ready_wait(project, fixed(29))
+        .await
+        .unwrap();
+    assert!(
+        active.explanation.contains("free slots: 1"),
+        "{}",
+        active.explanation
+    );
+    assert_eq!(
+        service
+            .deploy_drain_status(fixed(29))
+            .await
+            .unwrap()
+            .active_workers,
+        1
+    );
+    // A row locked by some other transaction can still say 'idle' after
+    // recovery. Every capacity calculation must apply the time cutoff itself.
+    let expired = service
+        .project_ready_wait(project, fixed(30))
+        .await
+        .unwrap();
+    assert_eq!(expired.cause, Some(WireCause::WorkerUnavailable));
+    assert_eq!(
+        service
+            .deploy_drain_status(fixed(30))
+            .await
+            .unwrap()
+            .active_workers,
+        0
+    );
+    let tick = service.tick(fixed(30)).await.unwrap();
+    assert_eq!(tick.deploy_drain.active_workers, 0);
+    let pending: bool = sqlx::query_scalar(
+        "SELECT status='ready' AND attempts_used=0 AND NOT EXISTS
+         (SELECT FROM worker_commands WHERE task_id=$1) FROM tasks WHERE id=$1",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(pending);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capacity_override_matches_the_claim_limit_in_ready_diagnostics() {
+    let Some(db) = migrated_test_db_or_skip("ats04_override").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project) = seed_account_project(pool, "ats04-override").await;
+    let worker = seed_worker(pool, "ats04-override-worker", 3, 0, &[project]).await;
+    seed_task(pool, project, "Ready", "ready", None, 0).await;
+    let service = SupervisorService::with_config(pool.clone(), config_with_threshold(60));
+    for (limit, expected) in [(1, 1), (4, 3)] {
+        sqlx::query("UPDATE workers SET capacity_override=$1 WHERE id=$2")
+            .bind(limit)
+            .bind(worker)
+            .execute(pool)
+            .await
+            .unwrap();
+        let view = service
+            .project_ready_wait(project, fixed(61))
+            .await
+            .unwrap();
+        assert!(
+            view.explanation
+                .contains(&format!("free slots: {expected}")),
+            "{}",
+            view.explanation
+        );
+        assert!(
+            view.explanation
+                .contains(&format!("project in flight: 0/{expected}"))
+        );
+    }
+    assert_eq!(incident_count(pool).await, 0);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn saturated_capacity_opens_capacity_incident_without_enqueuing() {
     let Some(db) = migrated_test_db_or_skip("saturated_capacity_opens_capacity_incident").await
     else {

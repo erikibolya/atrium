@@ -10,7 +10,7 @@ use support::db::{empty_test_db_or_skip, migrated_test_db_or_skip};
 
 const DEV_MIGRATION_COUNT: usize = 55;
 const ENVIRONMENT_MIGRATION_VERSIONS: std::ops::RangeInclusive<i64> = 57..=66;
-const TOTAL_MIGRATION_COUNT: usize = 92;
+const TOTAL_MIGRATION_COUNT: usize = 95;
 
 async fn applied_migrations(pool: &PgPool) -> Vec<(i64, Vec<u8>, bool)> {
     sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version ASC")
@@ -28,7 +28,7 @@ async fn applied_migrations(pool: &PgPool) -> Vec<(i64, Vec<u8>, bool)> {
         .collect()
 }
 
-async fn assert_environment_schema(pool: &PgPool) {
+async fn assert_acceptance_and_design_schema(pool: &PgPool) {
     let acceptance: bool = sqlx::query_scalar(
         "SELECT to_regclass('goal_acceptance_plans') IS NOT NULL
             AND to_regclass('goal_acceptance_reports') IS NOT NULL
@@ -50,6 +50,47 @@ async fn assert_environment_schema(pool: &PgPool) {
     .await
     .expect("design request receipt columns");
     assert_eq!(action_receipts, 6);
+    let evidence: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.design_implementation_holds') IS NOT NULL
+            AND (SELECT count(*) FROM information_schema.columns WHERE table_schema='public'
+                AND table_name='runs' AND is_nullable='YES'
+                AND column_name IN ('design_review_sha256','design_agent_released_at'))=2
+            AND (SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND tablename='runs'
+                AND indexname IN ('runs_agent_active_unique_idx','runs_temporary_agent_active_unique_idx')
+                AND indexdef LIKE 'CREATE UNIQUE INDEX%design_agent_released_at IS NULL%')=2",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        evidence,
+        "missing Design evidence or active assignment guards"
+    );
+    let dispatch: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.design_dispatch_cursors') IS NOT NULL
+            AND to_regclass('public.design_generation_jobs_dispatch_idx') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        dispatch,
+        "missing Design dispatch position or ordering index"
+    );
+    let dependencies: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.open_task_dependencies') IS NOT NULL AND EXISTS(
+            SELECT FROM information_schema.columns WHERE table_schema='public'
+            AND table_name='worker_commands' AND column_name='dependency_deferred_at'
+            AND is_nullable='YES')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(dependencies, "missing dependency admission state");
+}
+
+async fn assert_environment_schema(pool: &PgPool) {
+    assert_acceptance_and_design_schema(pool).await;
     for table in [
         "environments",
         "environment_candidates",

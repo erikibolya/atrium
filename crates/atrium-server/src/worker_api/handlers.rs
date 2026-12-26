@@ -23,27 +23,25 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::http::{datetime_from_timestamp, parse_path_uuid, timestamp_from_datetime};
-use crate::audit::redact_log_message;
 use crate::auth::{Principal, RequestContext};
 use crate::design::worker as design_worker;
 use crate::error::{ApiError, ApiResult, ErrorCode};
+use crate::queue::delivery::{Delivery, Kind};
 use crate::queue::error::QueueError;
 use crate::queue::tx::{NewEvent, append_event_in_tx, record_audit_in_tx};
 use crate::queue::{
     AppendWorkerEventsRequest, CommandCompletionStatus, CommandKind as QueueCommandKind,
-    CompleteCommandRequest, MAX_PAYLOAD_BYTES, QueueActor, QueueService, ReleaseLeaseRequest,
-    RenewLeaseRequest, WorkerEventInput, WorkerStatus,
+    CompleteCommandRequest, MAX_PAYLOAD_BYTES, QueueActor, QueueService, RenewLeaseRequest,
+    WorkerEventInput, WorkerStatus,
 };
 use crate::worker_api::http::{
     MAX_WORKER_CONTROL_BODY_BYTES, MAX_WORKER_LARGE_BODY_BYTES, check_command_teams,
-    ensure_bound_worker, forbidden_error, internal_error, json_ok_response, json_response,
-    lease_lost_error, protocol_unsupported_error, read_json_body, require_agent_principal,
-    require_bound_worker, require_protocol_header, validate_contract, validation_failed_error,
+    check_control_scope, ensure_bound_worker, forbidden_error, internal_error, json_ok_response,
+    json_response, lease_lost_error, protocol_unsupported_error, read_json_body,
+    require_agent_principal, require_bound_worker, require_protocol_header, validate_contract,
+    validation_failed_error,
 };
-use crate::worker_api::payload::{
-    build_command_envelope, build_design_generate_envelope, build_design_render_envelope,
-    build_is_stale, worker_event_payload,
-};
+use crate::worker_api::payload::{WorkerEnvelope, build_is_stale, worker_event_payload};
 use crate::worker_api::{DEFAULT_CLAIM_WAIT_MAX_MS, DEFAULT_HEARTBEAT_INTERVAL_MS, lease_ttl_ms};
 
 const WORKER_SELECT_COLUMNS: &str = concat!(
@@ -391,12 +389,12 @@ pub(crate) async fn register(
 ) -> ApiResult<Response> {
     let agent_token_id = require_agent_principal(&principal)?;
     require_protocol_header(request.headers())?;
+    let digest = crate::auth::bearer_digest(request.headers())?;
     let body: RegisterRequest = read_json_body(request, MAX_WORKER_CONTROL_BODY_BYTES).await?;
     if body.protocol_version != WORKER_PROTOCOL_VERSION {
         return Err(protocol_unsupported_error());
     }
     validate_contract(&body)?;
-    let now = state.auth().now();
     let capabilities_value = serde_json::to_value(&body.capabilities)
         .map_err(|error| internal_error("worker capability encoding failed", &error))?;
     let capabilities = sanitize_json_value(&capabilities_value, MAX_PAYLOAD_BYTES)?;
@@ -412,18 +410,23 @@ pub(crate) async fn register(
         .begin()
         .await
         .map_err(|error| internal_error("worker registration transaction failed", &error))?;
-    let token_binding_row: Option<Option<Uuid>> =
-        sqlx::query_scalar("SELECT worker_id FROM agent_tokens WHERE id = $1 FOR UPDATE")
+    // Serialize first registrations of a token without taking its row lock
+    // before the worker. Revocation locks the worker, then its tokens.
+    if principal.worker_id.is_none() {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('worker.register:' || $1::uuid::text,0))")
+            .bind(agent_token_id.as_uuid())
+            .execute(tx.as_mut())
+            .await
+            .map_err(|error| internal_error("worker registration lock failed", &error))?;
+    }
+    let token_bound_worker: Option<Uuid> =
+        sqlx::query_scalar("SELECT worker_id FROM agent_tokens WHERE id = $1")
             .bind(agent_token_id.as_uuid())
             .fetch_optional(tx.as_mut())
             .await
-            .map_err(|error| internal_error("agent token binding lookup failed", &error))?;
-    let Some(token_bound_worker) = token_binding_row else {
-        return Err(ApiError::new(
-            ErrorCode::InvalidToken,
-            "Invalid or expired token.",
-        ));
-    };
+            .map_err(|error| internal_error("agent token binding lookup failed", &error))?
+            .ok_or_else(crate::auth::invalid_token_error)?;
+    let now = state.auth().now();
 
     let (worker, previous_status, previous_stale) = if let Some(bound_id) = token_bound_worker {
         if let Some(requested) = body.worker_id
@@ -677,6 +680,14 @@ pub(crate) async fn register(
     let deploy_draining = crate::supervisor::deploy_draining_in_tx(&mut tx)
         .await
         .map_err(|error| internal_error("worker deploy drain lookup failed", &error))?;
+    let credential = crate::tokens::grant::Credential::new(
+        worker.id,
+        agent_token_id.as_uuid(),
+        digest,
+        principal.allowed_team_ids().unwrap_or_default(),
+        state.auth().clock().clone(),
+    );
+    check_control_scope(tx.as_mut(), &credential, "worker:register").await?;
     tx.commit()
         .await
         .map_err(|error| internal_error("worker registration commit failed", &error))?;
@@ -723,11 +734,11 @@ pub(crate) async fn heartbeat(
 ) -> ApiResult<Response> {
     let bound_worker = require_bound_worker(&principal)?;
     require_protocol_header(request.headers())?;
+    let credential = super::http::worker_credential(&state, &principal, request.headers())?;
     let body: HeartbeatRequest = read_json_body(request, MAX_WORKER_CONTROL_BODY_BYTES).await?;
     validate_contract(&body)?;
     ensure_bound_worker(bound_worker, body.worker_id)?;
     let worker_id = bound_worker.as_uuid();
-    let now = state.auth().now();
     let expected_commit = state.config().expected_commit().map(str::to_owned);
     let stale_build = build_is_stale(&body.build_commit, expected_commit.as_deref());
     let new_status = runtime_status(body.status);
@@ -740,6 +751,7 @@ pub(crate) async fn heartbeat(
     let worker = load_worker_for_update(&mut tx, worker_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
+    let now = state.auth().now();
     if worker.revoked_at.is_some() {
         let active_command_ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM worker_commands WHERE worker_id = $1 \
@@ -749,6 +761,7 @@ pub(crate) async fn heartbeat(
         .fetch_all(tx.as_mut())
         .await
         .map_err(|error| internal_error("worker active lease lookup failed", &error))?;
+        check_control_scope(tx.as_mut(), &credential, "worker:heartbeat").await?;
         tx.commit()
             .await
             .map_err(|error| internal_error("worker heartbeat rollback failed", &error))?;
@@ -919,8 +932,8 @@ pub(crate) async fn heartbeat(
     let projects: Vec<_> = principal.project_ids.iter().map(|p| p.as_uuid()).collect();
     let teams = principal.allowed_team_ids();
     for lease in &body.active_leases {
-        let active: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM worker_commands c
+        let current: Option<(String,Uuid)> = sqlx::query_as(
+            "SELECT c.kind,c.project_id FROM worker_commands c
              WHERE c.id=$1 AND c.worker_id=$2 AND c.lease_id=$3 AND c.status IN ('claimed','running')
                AND command_lease_deadline(c.lease_expires_at,c.lease_renewed_at,$7) > $4
                AND c.project_id=ANY($6)
@@ -928,19 +941,37 @@ pub(crate) async fn heartbeat(
                    SELECT 1 FROM tasks t JOIN runs r ON r.task_id=t.id AND r.id=c.run_id
                    WHERE t.id=c.task_id AND t.project_id=c.project_id AND t.deleted_at IS NULL
                      AND t.team_id=ANY($5) AND array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $5)))
-               AND (c.kind <> 'capture.chat' OR $8))",
+               AND (c.kind <> 'capture.chat' OR $8)",
         )
         .bind(lease.command_id.as_uuid())
         .bind(worker_id)
         .bind(lease.lease_id.as_uuid())
-        .bind(now)
+        .bind(state.auth().now())
         .bind(teams.as_deref())
         .bind(&projects)
         .bind(crate::queue::DEFAULT_LEASE_TTL)
-        .bind(super::conversation::may_execute(&principal))
-        .fetch_one(tx.as_mut())
+        .bind(crate::tokens::grant::capture_execution(&principal.scopes))
+        .fetch_optional(tx.as_mut())
         .await
         .map_err(|error| internal_error("worker lease lookup failed", &error))?;
+        let active = match current {
+            Some((kind, project)) if kind == "capture.chat" => {
+                super::conversation::still_permitted(
+                    tx.as_mut(),
+                    project,
+                    lease.command_id.as_uuid(),
+                    &credential,
+                )
+                .await?
+            }
+            Some((_, project)) => {
+                let scopes = credential
+                    .scopes(tx.as_mut(), project, crate::tokens::grant::Check::Observe)
+                    .await?;
+                crate::tokens::scopes_satisfy(&scopes, "worker:heartbeat")
+            }
+            None => false,
+        };
         if !active {
             cancel_requested.push(lease.command_id);
         }
@@ -948,6 +979,7 @@ pub(crate) async fn heartbeat(
     let deploy_draining = crate::supervisor::deploy_draining_in_tx(&mut tx)
         .await
         .map_err(|error| internal_error("worker deploy drain lookup failed", &error))?;
+    check_control_scope(tx.as_mut(), &credential, "worker:heartbeat").await?;
     tx.commit()
         .await
         .map_err(|error| internal_error("worker heartbeat commit failed", &error))?;
@@ -992,6 +1024,7 @@ pub(crate) async fn claim(
 ) -> ApiResult<Response> {
     let bound_worker = require_bound_worker(&principal)?;
     require_protocol_header(request.headers())?;
+    let credential = super::http::worker_credential(&state, &principal, request.headers())?;
     let body: ClaimRequest = read_json_body(request, MAX_WORKER_CONTROL_BODY_BYTES).await?;
     validate_contract(&body)?;
     ensure_bound_worker(bound_worker, body.worker_id)?;
@@ -1070,7 +1103,7 @@ pub(crate) async fn claim(
         state.pool().clone(),
         crate::queue::QueueConfig {
             recover_expired_before_claim: false,
-            ..Default::default()
+            ..crate::queue::QueueConfig::for_server(&state)
         },
     );
     service
@@ -1082,22 +1115,17 @@ pub(crate) async fn claim(
     if generate_supported && !allowed_project_ids.is_empty() {
         match crate::design::generation::claim_design_generate_if_next(
             &state,
-            worker_id,
+            &credential,
             &allowed_project_ids,
-            allowed_team_ids.as_deref(),
             &kind_whitelist,
             body.available_slots,
             now,
         )
         .await
         {
-            Ok(Some(claimed)) => {
+            Ok(Some(command)) => {
                 crate::supervisor::wake(crate::supervisor::WakeReason::WorkerCapacity);
-                let envelope = build_design_generate_envelope(&claimed)?;
-                return Ok(json_response(
-                    StatusCode::OK,
-                    &ClaimResponse { command: envelope },
-                ));
+                return Ok(json_response(StatusCode::OK, &ClaimResponse { command }));
             }
             Ok(None) => {}
             Err(error) => return Err(worker_error_response(error)),
@@ -1106,7 +1134,7 @@ pub(crate) async fn claim(
     if design_supported && !allowed_project_ids.is_empty() {
         match design_worker::claim_design_render_if_next(
             &state,
-            worker_id,
+            &credential,
             &allowed_project_ids,
             &kind_whitelist,
             body.available_slots,
@@ -1114,13 +1142,9 @@ pub(crate) async fn claim(
         )
         .await
         {
-            Ok(Some(claimed)) => {
+            Ok(Some(command)) => {
                 crate::supervisor::wake(crate::supervisor::WakeReason::WorkerCapacity);
-                let envelope = build_design_render_envelope(&claimed)?;
-                return Ok(json_response(
-                    StatusCode::OK,
-                    &ClaimResponse { command: envelope },
-                ));
+                return Ok(json_response(StatusCode::OK, &ClaimResponse { command }));
             }
             Ok(None) => {}
             Err(error) => return Err(worker_error_response(error)),
@@ -1129,8 +1153,8 @@ pub(crate) async fn claim(
     if supported_kinds.is_empty() {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    let claimed = match service
-        .claim_next_with_team_allowlist(
+    let envelope = service
+        .claim_prepared(
             &crate::queue::ClaimContext {
                 worker_id,
                 allowed_project_ids,
@@ -1139,40 +1163,15 @@ pub(crate) async fn claim(
                 now,
             },
             allowed_team_ids.as_deref(),
+            Some(&credential),
+            &WorkerEnvelope(&state),
         )
-        .await
-    {
-        Ok(Some(claimed)) => claimed,
-        Ok(None) => return Ok(StatusCode::NO_CONTENT.into_response()),
-        Err(error) => {
-            let mapped = worker_error_response(error);
-            return Err(mapped);
-        }
+        .await?;
+    let Some(command) = envelope else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
     };
     crate::supervisor::wake(crate::supervisor::WakeReason::WorkerCapacity);
-    match build_command_envelope(&state, &service, &claimed, allowed_team_ids.as_deref(), now).await
-    {
-        Ok(envelope) => {
-            let response = ClaimResponse { command: envelope };
-            Ok(json_response(StatusCode::OK, &response))
-        }
-        Err(error) => {
-            let release = ReleaseLeaseRequest {
-                command_id: claimed.command.id,
-                worker_id,
-                lease_id: claimed.lease_id,
-                lease_token: claimed.lease_token.clone(),
-                now,
-            };
-            if let Err(release_error) = service.release_lease(&release).await {
-                tracing::warn!(
-                    error = %redact_log_message(&release_error.to_string()),
-                    "failed to release lease after worker payload build error"
-                );
-            }
-            Err(error)
-        }
-    }
+    Ok(json_response(StatusCode::OK, &ClaimResponse { command }))
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1191,6 +1190,7 @@ pub(crate) async fn lease_heartbeat(
     let bound_worker = require_bound_worker(&principal)?;
     require_protocol_header(request.headers())?;
     let lease_id = parse_path_uuid(&lease_id_raw)?;
+    let credential = super::http::worker_credential(&state, &principal, request.headers())?;
     let body: LeaseExtendRequest = read_json_body(request, MAX_WORKER_CONTROL_BODY_BYTES).await?;
     validate_contract(&body)?;
     if let Some(phase) = query.phase.as_deref()
@@ -1217,46 +1217,10 @@ pub(crate) async fn lease_heartbeat(
     .ok_or_else(lease_lost_error)?;
     check_command_scope(&principal, &command_kind, project)?;
     check_command_teams(state.pool(), &principal, command_id).await?;
-    let service = QueueService::new(state.pool().clone());
+    let service = QueueService::for_server(&state);
     let now = state.auth().now();
-    if command_kind == "design.render" {
-        let renewal = design_worker::renew_design_render_lease(
-            &state,
-            command_id,
-            worker_id,
-            lease_id,
-            &body.lease_token,
-            Some(body.extend_ms),
-            now,
-        )
-        .await
-        .map_err(worker_error_response)?;
-        let response = LeaseExtendResponse {
-            lease_id: LeaseId::from_uuid(renewal.lease_id),
-            expires_at: timestamp_from_datetime(renewal.expires_at)?,
-        };
-        return Ok(json_response(StatusCode::OK, &response));
-    }
-    if command_kind == "design.generate" {
-        let renewal = crate::design::generation::renew_design_generation_lease(
-            &state,
-            command_id,
-            worker_id,
-            lease_id,
-            &body.lease_token,
-            Some(body.extend_ms),
-            now,
-        )
-        .await
-        .map_err(worker_error_response)?;
-        let response = LeaseExtendResponse {
-            lease_id: LeaseId::from_uuid(renewal.lease_id),
-            expires_at: timestamp_from_datetime(renewal.expires_at)?,
-        };
-        return Ok(json_response(StatusCode::OK, &response));
-    }
     let renewal = service
-        .renew_lease_with_phase(
+        .renew_delivery(
             &RenewLeaseRequest {
                 command_id,
                 worker_id,
@@ -1266,6 +1230,7 @@ pub(crate) async fn lease_heartbeat(
                 now,
             },
             query.phase.as_deref(),
+            Delivery::Worker(&credential, Kind::parse(&command_kind)?),
         )
         .await
         .map_err(worker_error_response)?;
@@ -1297,7 +1262,7 @@ async fn scoped_command_kind(
     state: &AppState,
     principal: &Principal,
     id: Uuid,
-) -> ApiResult<Option<String>> {
+) -> ApiResult<Option<Kind>> {
     let row: Option<(String, Uuid)> =
         sqlx::query_as("SELECT kind, project_id FROM worker_commands WHERE id=$1")
             .bind(id)
@@ -1307,7 +1272,7 @@ async fn scoped_command_kind(
     if let Some((kind, project)) = row {
         check_command_scope(principal, &kind, project)?;
         check_command_teams(state.pool(), principal, id).await?;
-        return Ok(Some(kind));
+        return Ok(Some(Kind::parse(&kind)?));
     }
     Ok(None)
 }
@@ -1321,6 +1286,7 @@ pub(crate) async fn command_events(
     let bound_worker = require_bound_worker(&principal)?;
     require_protocol_header(request.headers())?;
     let command_id = parse_path_uuid(&command_id_raw)?;
+    let credential = super::http::worker_credential(&state, &principal, request.headers())?;
     let body: WorkerEventBatchRequest =
         read_json_body(request, MAX_WORKER_LARGE_BODY_BYTES).await?;
     validate_contract(&body)?;
@@ -1336,7 +1302,9 @@ pub(crate) async fn command_events(
             payload: event.payload.clone(),
         });
     }
-    let command_kind = scoped_command_kind(&state, &principal, command_id).await?;
+    let command_kind = scoped_command_kind(&state, &principal, command_id)
+        .await?
+        .ok_or_else(lease_lost_error)?;
     let service = QueueService::new(state.pool().clone());
     let now = state.auth().now();
     let request = AppendWorkerEventsRequest {
@@ -1347,20 +1315,9 @@ pub(crate) async fn command_events(
         events,
         now,
     };
-    let ack = if command_kind.as_deref() == Some("design.render") {
-        design_worker::append_design_render_events(&state, &request)
-            .await
-            .map_err(worker_error_response)?
-    } else if command_kind.as_deref() == Some("design.generate") {
-        crate::design::generation::append_design_generation_events(&state, &request)
-            .await
-            .map_err(worker_error_response)?
-    } else {
-        service
-            .append_worker_events(&request)
-            .await
-            .map_err(worker_error_response)?
-    };
+    let ack = service
+        .append_delivery(&request, Delivery::Worker(&credential, command_kind))
+        .await?;
     let response = WorkerEventBatchResponse {
         accepted_up_to: ack.accepted_up_to,
     };
@@ -1375,23 +1332,18 @@ fn result_status_wire(status: CommandCompletionStatus) -> CommandResultStatus {
     }
 }
 
-fn result_matches_command_kind(kind: QueueCommandKind, result: &CommandResultPayload) -> bool {
+fn result_matches_command_kind(kind: Kind, result: &CommandResultPayload) -> bool {
     matches!(
         (kind, result),
-        (QueueCommandKind::RunTask, CommandResultPayload::RunTask(_))
-            | (
-                QueueCommandKind::MergeRun,
-                CommandResultPayload::MergeRun(_)
-            )
+        (
+            Kind::Task(QueueCommandKind::RunTask),
+            CommandResultPayload::RunTask(_)
+        ) | (
+            Kind::Task(QueueCommandKind::MergeRun),
+            CommandResultPayload::MergeRun(_)
+        ) | (Kind::Render, CommandResultPayload::DesignRender(_))
+            | (Kind::Generation, CommandResultPayload::DesignGenerate(_))
     )
-}
-
-fn design_result_matches_kind(result: &CommandResultPayload) -> bool {
-    matches!(result, CommandResultPayload::DesignRender(_))
-}
-
-fn design_generate_result_matches_kind(result: &CommandResultPayload) -> bool {
-    matches!(result, CommandResultPayload::DesignGenerate(_))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1404,6 +1356,7 @@ pub(crate) async fn command_result(
     let bound_worker = require_bound_worker(&principal)?;
     require_protocol_header(request.headers())?;
     let command_id = parse_path_uuid(&command_id_raw)?;
+    let credential = super::http::worker_credential(&state, &principal, request.headers())?;
     let body: CommandResultRequest = read_json_body(request, MAX_WORKER_LARGE_BODY_BYTES).await?;
     validate_contract(&body)?;
     ensure_bound_worker(bound_worker, body.worker_id)?;
@@ -1413,6 +1366,15 @@ pub(crate) async fn command_result(
     let Some(command_kind) = command_kind else {
         return Err(ApiError::not_found());
     };
+    if let Some(result) = &body.result
+        && !result_matches_command_kind(command_kind, result)
+    {
+        return Err(validation_failed_error(vec![ValidationIssue::body(
+            "/result",
+            "invalid_value",
+            "Result payload does not match the command kind.",
+        )]));
+    }
     let result_json = body
         .result
         .as_ref()
@@ -1459,59 +1421,13 @@ pub(crate) async fn command_result(
         finished_at: Some(datetime_from_timestamp(body.finished_at)?),
         now,
     };
-    let outcome = if command_kind == "design.render" {
-        if let Some(result) = &body.result
-            && !design_result_matches_kind(result)
-        {
-            return Err(validation_failed_error(vec![ValidationIssue::body(
-                "/result",
-                "invalid_value",
-                "Result payload does not match the command kind.",
-            )]));
-        }
-        design_worker::complete_design_render_command(&state, &completion_request)
-            .await
-            .map_err(worker_error_response)?
-    } else if command_kind == "design.generate" {
-        if let Some(result) = &body.result
-            && !design_generate_result_matches_kind(result)
-        {
-            return Err(validation_failed_error(vec![ValidationIssue::body(
-                "/result",
-                "invalid_value",
-                "Result payload does not match the command kind.",
-            )]));
-        }
-        crate::design::generation::complete_design_generate_command(&state, &completion_request)
-            .await
-            .map_err(worker_error_response)?
-    } else {
-        let service = QueueService::new(state.pool().clone());
-        let Some(command) = service
-            .get_command(command_id)
-            .await
-            .map_err(worker_error_response)?
-        else {
-            return Err(ApiError::not_found());
-        };
-        if command.worker_id != Some(worker_id) || command.lease_id != Some(body.lease_id.as_uuid())
-        {
-            return Err(lease_lost_error());
-        }
-        if let Some(result) = &body.result
-            && !result_matches_command_kind(command.kind, result)
-        {
-            return Err(validation_failed_error(vec![ValidationIssue::body(
-                "/result",
-                "invalid_value",
-                "Result payload does not match the command kind.",
-            )]));
-        }
-        service
-            .complete_command(&completion_request, state.worker_completion_hook())
-            .await
-            .map_err(worker_error_response)?
-    };
+    let outcome = QueueService::for_server(&state)
+        .complete_delivery(
+            &completion_request,
+            state.worker_completion_hook(),
+            Delivery::Worker(&credential, command_kind),
+        )
+        .await?;
     crate::supervisor::wake(crate::supervisor::WakeReason::CommandCompleted);
     let response = CommandResultResponse {
         command_id: CommandId::from_uuid(outcome.command_id),

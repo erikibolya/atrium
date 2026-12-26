@@ -4,14 +4,16 @@ use atrium_contracts::design::{
     DesignGenerationJobState, DesignGenerationJobView, DesignRenderAvailability,
 };
 use atrium_contracts::renderer::RENDERER_PROTOCOL_VERSION;
+use atrium_core::budget::{BudgetGateDecision, UnknownCostPolicy};
 use serde_json::json;
 use sqlx::types::Json;
 use sqlx::{Postgres, Transaction};
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::http::database_error;
+use crate::budgets::{BudgetError, estimate_design_generation_in_tx, gate::compute_gate_in_tx};
 use crate::error::ApiResult;
 use crate::queue::error::QueueError;
 
@@ -22,7 +24,7 @@ const ELIGIBLE_WORKERS: &str = r"
            NULLIF(w.capabilities->'command_kinds', '[]'::jsonb) AS kinds
     FROM workers w
     WHERE w.revoked_at IS NULL AND NOT w.stale_build AND w.status IN ('idle','busy','degraded')
-      AND w.last_heartbeat_at >= $3
+      AND w.last_heartbeat_at > $3
       AND EXISTS (
           SELECT 1 FROM agent_tokens t
           JOIN agent_token_projects tp ON tp.token_id = t.id
@@ -33,8 +35,7 @@ const ELIGIBLE_WORKERS: &str = r"
       )";
 
 fn heartbeat_threshold(state: &AppState, now: OffsetDateTime) -> OffsetDateTime {
-    let offline_ms = i64::try_from(state.config().worker_offline_after_ms()).unwrap_or(i64::MAX);
-    now.saturating_sub(Duration::milliseconds(offline_ms))
+    now.saturating_sub(state.config().worker_offline_after())
 }
 
 // Keep the project-wide restrictions in step with loop_permits_work_in_tx.
@@ -124,6 +125,53 @@ type Availability = (
     Vec<Uuid>,
 );
 
+/// One study can have at most one undispatched generation. Check the same
+/// estimate and limits as dispatch without reserving, sweeping, or changing
+/// task waits. A concurrent dispatch already counted its reservation.
+async fn pending_budget(
+    state: &AppState,
+    project: Uuid,
+    job: Uuid,
+    now: OffsetDateTime,
+) -> Result<Option<&'static str>, BudgetError> {
+    let mut tx = state.pool().begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(tx.as_mut())
+        .await?;
+    let pending: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT coalesce(j.task_id,s.task_id) FROM design_generation_jobs j
+         JOIN design_studies s ON s.id=j.study_id AND s.project_id=j.project_id
+         WHERE j.project_id=$1 AND j.id=$2 AND j.state='queued' AND j.command_id IS NULL
+           AND (coalesce(j.task_id,s.task_id) IS NULL OR EXISTS(
+               SELECT FROM tasks t WHERE t.id=coalesce(j.task_id,s.task_id)
+                 AND t.project_id=j.project_id AND t.deleted_at IS NULL))",
+    )
+    .bind(project)
+    .bind(job)
+    .fetch_optional(tx.as_mut())
+    .await?;
+    let Some(task) = pending else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+    let estimate = estimate_design_generation_in_tx(&mut tx, project).await?;
+    let result = compute_gate_in_tx(
+        &mut tx,
+        project,
+        task,
+        now,
+        estimate.reservation_amount(),
+        UnknownCostPolicy::default(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(match result.evaluation.decision {
+        BudgetGateDecision::Wait => Some("budget_wait"),
+        BudgetGateDecision::Block => Some("task_budget_exhausted"),
+        BudgetGateDecision::Allow => None,
+    })
+}
+
 pub(super) async fn annotate(
     state: &AppState,
     project_id: Uuid,
@@ -190,13 +238,17 @@ pub(super) async fn annotate(
                 && job
                     .command_id
                     .is_some_and(|id| missing.contains(&id.as_uuid()));
-            gate.as_deref()
-                .filter(|_| !is_selected)
-                .unwrap_or(if unavailable {
-                    "designer_model_unavailable"
-                } else {
-                    &generation
-                })
+            if let Some(reason) = gate.as_deref().filter(|_| !is_selected) {
+                reason
+            } else if job.command_id.is_none() {
+                pending_budget(state, project_id, job.id.as_uuid(), now)
+                    .await?
+                    .unwrap_or(&generation)
+            } else if unavailable {
+                "designer_model_unavailable"
+            } else {
+                &generation
+            }
         } else {
             &generation
         };

@@ -19,6 +19,9 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::{QueueActor, QueueError, QueueService, RunRecord, TaskRecord};
 use crate::tokens::principal_has_any_scope;
 
+mod credential;
+pub(crate) use credential::MutationCredential;
+
 /// Authenticated account-backed actor with its global role.
 pub(crate) struct Actor<'a> {
     /// Authenticated principal.
@@ -307,6 +310,30 @@ pub(crate) async fn lock_and_authorize_project(
     )?;
     apply_policy(actor, role, status, capability)?;
     Ok(status)
+}
+
+/// Serialize with project edits before taking the task lock. Use a fresh
+/// statement for the membership: the one that waited may have an old snapshot.
+pub(crate) async fn lock_task_authorized(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &Actor<'_>,
+    task_id: Uuid,
+    capability: Capability,
+    required_scopes: &[&str],
+) -> ApiResult<TaskRecord> {
+    let task =
+        crate::queue::tx::lock_admission_task(tx, task_id, actor.allowed_team_ids().as_deref())
+            .await
+            .map_err(map_queue_error)?;
+    authorize_project_conn(
+        tx.as_mut(),
+        actor,
+        task.project_id,
+        capability,
+        required_scopes,
+    )
+    .await?;
+    Ok(task)
 }
 
 /// Loads a task and authorizes a capability on its project.

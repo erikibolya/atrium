@@ -323,6 +323,12 @@ impl ServerConfig {
         self.worker_offline_after_ms
     }
 
+    pub(crate) fn worker_offline_after(&self) -> time::Duration {
+        time::Duration::milliseconds(
+            i64::try_from(self.worker_offline_after_ms).unwrap_or(i64::MAX),
+        )
+    }
+
     /// Default agent/OpenCode wall timeout in milliseconds.
     #[must_use]
     pub const fn agent_timeout_ms(&self) -> u64 {

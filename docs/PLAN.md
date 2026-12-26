@@ -29,6 +29,19 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
 - [x] **Render and rebuild recovery (local)**: admit compatible workers, isolate
   invalid plans, verify the current source, round and command, replay the original
   request safely and refresh the preview after a rebuild.
+- [x] **[Design approval and implementation](tasks/Design-previews.md#approve-a-variant) (local)**:
+  recheck both revisions and the active round before approval. Preserve the
+  original decision and member approval gate. Bind the run to the verified
+  publication, suspend on missing files and require fresh review after a change.
+- [x] **[Run admission](tasks/AT-S02.md#admission-contention-and-recovery) (local)**:
+  recheck prices, limits and authorization under lock. Settle the original
+  receipt once and retain reviewed plans when only some children fit. Release
+  idle estimates for prerequisites and readmit the original command. Invalidate
+  the single-use escalation when its retry loses funding.
+- [x] **[Worker presence](tasks/lease-delivery.md#operational-limits) (local)**:
+  use the configured heartbeat threshold for scheduling, claims and diagnostics.
+  Verify all five command kinds at the cutoff and require a fresh heartbeat
+  after a prolonged outage.
 - [ ] **Deployment verification**: check namespace isolation on the intended
   renderer host and verify a preview with the configured Designer provider.
 - [x] **[One Design preview](tasks/Design-previews.md) (local)**: recover the
@@ -515,8 +528,13 @@ Tasks:
 
 ### Protected delivery
 
+- [x] **Local integration for AT-S16.1 and AT-S16.2**: exercise the worker,
+  local Git and SSH, loopback HTTP and real PostgreSQL. Verify the merged
+  history, push workflow, publish job, signed digests and independent
+  readiness with disposable fixtures. No live project was enabled.
 - [ ] **[AT-S16.1](tasks/AT-S16.1.md)** — verify owner-scoped Gitea PR publication,
-  exact reviewed history and remote ancestry through the worker and PostgreSQL.
+  exact reviewed history and remote ancestry in independent review. Resolve
+  the outstanding escalation through the owner's normal approval process.
 - [ ] **[AT-S16.2](tasks/AT-S16.2.md)** — observe the existing post-merge push workflow;
   require the exact publication, signed registry and runtime digests, and independent
   alpha readiness. Verify Git ancestry through service acceptance. Local fixtures

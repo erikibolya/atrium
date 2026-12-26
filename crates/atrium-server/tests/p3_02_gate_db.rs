@@ -50,7 +50,7 @@ use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use p2_07_support::{TestApp, bearer_headers, seed_account, seed_project, seed_worker, send_json};
+use p2_07_support::{TestApp, bearer_headers, seed_account, seed_project, send_json};
 use support::db::migrated_test_db_or_skip;
 
 const BASE_UNIX: i64 = 1_800_000_000;
@@ -65,6 +65,10 @@ const ALL_WORKER_SCOPES: &[&str] = &[
 
 fn at(seconds: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(BASE_UNIX + seconds).expect("fixed timestamp")
+}
+
+async fn seed_worker(pool: &PgPool, key: &str) -> Uuid {
+    p2_07_support::seed_worker_at(pool, key, at(0)).await
 }
 
 fn new_id() -> Uuid {
@@ -1078,7 +1082,11 @@ async fn recovery_last_attempt_external_block_preserves_grant_requirement() {
     let Some(db) = migrated_test_db_or_skip("recovery_last_attempt").await else {
         return;
     };
-    let app = TestApp::new(&db, 4096);
+    let app = TestApp::with_clock(
+        &db,
+        4096,
+        std::sync::Arc::new(atrium_server::auth::ManualClock::new(at(3))),
+    );
     let pool = &app.pool;
     let pg: String = sqlx::query_scalar("SHOW server_version")
         .fetch_one(pool)
@@ -1253,7 +1261,11 @@ async fn recovery_distinct_across_resets_escalates_and_offers_explicit_split() {
     let Some(db) = migrated_test_db_or_skip("recovery_distinct").await else {
         return;
     };
-    let app = TestApp::new(&db, 4096);
+    let app = TestApp::with_clock(
+        &db,
+        4096,
+        std::sync::Arc::new(atrium_server::auth::ManualClock::new(at(42))),
+    );
     let pool = &app.pool;
     let email = "scope@example.test";
     let owner = seed_account(pool, email, "owner").await;
@@ -1468,7 +1480,11 @@ async fn progressing_rejection_returns_ready_and_carries_feedback_into_next_prom
     else {
         return;
     };
-    let app = TestApp::new(&db, 4096);
+    let app = TestApp::with_clock(
+        &db,
+        4096,
+        std::sync::Arc::new(atrium_server::auth::ManualClock::new(at(4))),
+    );
     let pool = app.pool.clone();
     let owner = seed_account(&pool, "p302-flow-owner@example.test", "owner").await;
     let project = seed_project(&pool, "p302-flow", owner).await;
@@ -2008,17 +2024,21 @@ async fn repeated_signature_blocks_and_unblock_resets_streak_and_grants_attempts
         reason: Some("Human reviewed the same-signature block".to_owned()),
         expected_revision: None,
     };
-    let unblocked = feedback_service
-        .unblock_task(
+    let unblocked = support::db::with_project_reader(
+        &pool,
+        project,
+        task_id,
+        Box::pin(feedback_service.unblock_task(
             task_id,
             &unblock_request,
             QueueActor::User(owner),
             Some(blocked.revision),
             None,
             at(6),
-        )
-        .await
-        .expect("unblock");
+        )),
+    )
+    .await
+    .expect("unblock");
     assert!(!unblocked.replayed);
     assert!(unblocked.reset_signature_streak);
     assert_eq!(unblocked.granted_extra_attempts, 2);
@@ -2371,8 +2391,11 @@ async fn feedback_gate_wrapper_delegates_to_existing_gate_and_failure_helpers() 
     let claimed = claim_next(&service, worker, project, at(1)).await;
     mark_command_completed(&pool, &claimed, at(1)).await;
     let run_id = claimed.run.as_ref().expect("run").id;
-    let outcome = gate_service
-        .apply(FeedbackGateApplyContext {
+    let outcome = support::db::with_project_reader(
+        &pool,
+        project,
+        task_id,
+        Box::pin(gate_service.apply(FeedbackGateApplyContext {
             task_id,
             run_id,
             source: ReviewDecisionSource::ReviewerAgent,
@@ -2398,9 +2421,10 @@ async fn feedback_gate_wrapper_delegates_to_existing_gate_and_failure_helpers() 
             limits: ReviewFeedbackLimits::DEFAULT,
             actor: QueueActor::Worker(worker),
             now: at(2),
-        })
-        .await
-        .expect("apply wrapper rejection");
+        })),
+    )
+    .await
+    .expect("apply wrapper rejection");
     assert_eq!(outcome.action, ReviewFeedbackAction::Retry);
     assert_eq!(outcome.reason, Some(ReviewFeedbackReason::NewFeedback));
     assert_eq!(outcome.next_status, TaskStatus::Ready);

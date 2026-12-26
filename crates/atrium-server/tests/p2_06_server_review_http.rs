@@ -334,6 +334,200 @@ async fn assert_no_secret(pool: &PgPool, secret: &str) {
 }
 
 #[tokio::test]
+async fn review_rechecks_membership_after_a_project_edit() {
+    assert_action_rechecks_membership("review").await;
+}
+
+#[tokio::test]
+async fn run_cancel_requires_an_active_session_at_the_audit_write() {
+    delayed_stop("run_cancel").await;
+}
+
+#[tokio::test]
+async fn task_cancel_requires_the_original_token_at_the_audit_write() {
+    delayed_stop("task_cancel").await;
+}
+
+#[tokio::test]
+async fn visual_stop_requires_current_membership_at_the_audit_write() {
+    delayed_stop("stop").await;
+}
+
+async fn delayed_stop(action: &str) {
+    let Some(db) = migrated_test_db_or_skip("delayed_stop").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "owner@example.test", "owner").await;
+    let manager = seed_account(pool, "manager@example.test", "member").await;
+    let project = seed_project(pool, "delayed-stop", owner).await;
+    configure_project(pool, project, "human_approval", "verify.sh").await;
+    add_membership(pool, project, manager, "manager", owner).await;
+    let (task, run, _) = prepare_awaiting_review_run(
+        &app,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Recheck stop",
+    )
+    .await;
+    let (url, headers, change, expected) = match action {
+        "task_cancel" => (
+            format!("/api/v1/tasks/{task}/cancel"),
+            bearer_headers(
+                &create_pat(pool, manager, &[project], &["task:queue"], false, "cancel").await,
+            ),
+            "UPDATE personal_access_tokens SET token_hash=repeat('a',64) WHERE account_id=$1",
+            StatusCode::UNAUTHORIZED,
+        ),
+        "run_cancel" => (
+            format!("/api/v1/runs/{run}/cancel"),
+            login(&app, "manager@example.test").await.mutation_headers(),
+            "UPDATE sessions SET revoked_at=now() WHERE account_id=$1",
+            StatusCode::UNAUTHORIZED,
+        ),
+        _ => (
+            format!("/api/v1/tasks/{task}/stop"),
+            login(&app, "manager@example.test").await.mutation_headers(),
+            "DELETE FROM project_memberships WHERE account_id=$1",
+            StatusCode::NOT_FOUND,
+        ),
+    };
+    let persisted = async || {
+        sqlx::query_as::<_, (i64, i64, String, String, i32, i64, i64, i64)>(
+            "SELECT t.revision,r.revision,t.status,r.status,t.attempts_used,
+              (SELECT count(*) FROM spend_ledger WHERE run_id=r.id),
+              (SELECT count(*) FROM events WHERE task_id=t.id),
+              (SELECT count(*) FROM audit_events WHERE target_id IN (t.id,r.id))
+              FROM tasks t JOIN runs r ON r.task_id=t.id WHERE t.id=$1 AND r.id=$2",
+        )
+        .bind(task)
+        .bind(run)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let before = persisted().await;
+    assert_eq!(before.2, "review");
+    assert_eq!(before.3, "waiting_for_approval");
+    let body = json!({"reason":"Stop this run"});
+    let response = support::db::during_write(
+        pool,
+        "audit_events",
+        send_json(&app, Method::POST, &url, headers, Some(&body)),
+        async {
+            assert_eq!(
+                sqlx::query(change)
+                    .bind(manager)
+                    .execute(pool)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            );
+        },
+    )
+    .await;
+    assert_eq!(response.status, expected, "{action}");
+    assert_eq!(persisted().await, before);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn run_cancel_rechecks_membership_after_a_project_edit() {
+    assert_action_rechecks_membership("cancel").await;
+}
+
+#[tokio::test]
+async fn task_cancel_rechecks_membership_after_a_project_edit() {
+    assert_action_rechecks_membership("task_cancel").await;
+}
+
+#[tokio::test]
+async fn stop_rechecks_membership_after_a_project_edit() {
+    assert_action_rechecks_membership("stop").await;
+}
+
+async fn assert_action_rechecks_membership(action: &str) {
+    let Some(db) = migrated_test_db_or_skip("p206_review_membership").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let member = seed_account(&app.pool, "member@example.test", "member").await;
+    let project = seed_project(&app.pool, "review-revoke", owner).await;
+    configure_project(&app.pool, project, "human_approval", "verify.sh").await;
+    add_membership(
+        &app.pool,
+        project,
+        member,
+        if action == "review" {
+            "member"
+        } else {
+            "manager"
+        },
+        owner,
+    )
+    .await;
+    let session = login(&app, "member@example.test").await;
+    let (task, run, _) = prepare_awaiting_review_run(
+        &app,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Revoke review",
+    )
+    .await;
+    let mut edit = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM projects WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(project)
+        .fetch_one(edit.as_mut())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM project_memberships WHERE project_id=$1 AND account_id=$2")
+        .bind(project)
+        .bind(member)
+        .execute(edit.as_mut())
+        .await
+        .unwrap();
+    let path = match action {
+        "task_cancel" => format!("/api/v1/tasks/{task}/cancel"),
+        "stop" => format!("/api/v1/tasks/{task}/stop"),
+        _ => format!("/api/v1/runs/{run}/{action}"),
+    };
+    let body = if action == "review" {
+        json!({"decision":"reject","feedback":"Retry only with current permission."})
+    } else {
+        json!({"reason":"Stop only with current permission."})
+    };
+    let review = send_json(
+        &app,
+        Method::POST,
+        &path,
+        session.mutation_headers(),
+        Some(&body),
+    );
+    tokio::pin!(review);
+    tokio::select! {
+        early = &mut review => panic!("{action} skipped project lock: {}",early.status),
+        () = support::db::wait_for_lock_wait(&app.pool,"projects",Some(false),"membership edit") => {}
+    }
+    edit.commit().await.unwrap();
+    let response = review.await;
+    response.assert_error(StatusCode::NOT_FOUND, "not_found");
+    let untouched:bool=sqlx::query_scalar(
+        "SELECT t.status='review' AND r.status='waiting_for_approval'
+         AND NOT EXISTS(SELECT FROM review_decisions WHERE run_id=r.id AND source='human')
+         AND NOT EXISTS(SELECT FROM worker_commands WHERE task_id=t.id AND status='queued')
+         AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=t.id AND run_id IS NULL AND status='active')
+         FROM tasks t JOIN runs r ON r.task_id=t.id WHERE t.id=$1 AND r.id=$2"
+    ).bind(task).bind(run).fetch_one(&app.pool).await.unwrap();
+    assert!(untouched);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn human_review_auth_reject_feedback_retry_and_same_signature_block() {
     let Some(db) = migrated_test_db_or_skip("p206_human_review_auth_reject_feedback_gate").await
     else {
@@ -507,12 +701,17 @@ async fn human_review_auth_reject_feedback_retry_and_same_signature_block() {
     stale_if_match.assert_error(StatusCode::CONFLICT, "revision_conflict");
 
     // Member rejects with new feedback: task Ready + next run_task command; feedback carried.
-    let rejected = send_json(
-        &app,
-        Method::POST,
-        &review_url,
-        member_session.mutation_headers(),
-        Some(&reject_body),
+    let rejected = support::db::with_project_reader(
+        &app.pool,
+        project,
+        task_id,
+        send_json(
+            &app,
+            Method::POST,
+            &review_url,
+            member_session.mutation_headers(),
+            Some(&reject_body),
+        ),
     )
     .await;
     assert_eq!(rejected.status, StatusCode::OK, "{}", rejected.text);

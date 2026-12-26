@@ -465,17 +465,24 @@ pub async fn create_agent_token(
 }
 
 pub async fn seed_worker(pool: &PgPool, key: &str) -> Uuid {
+    seed_worker_at(pool, key, OffsetDateTime::now_utc(), &["run_task"]).await
+}
+
+pub async fn seed_worker_at(pool: &PgPool, key: &str, now: OffsetDateTime, kinds: &[&str]) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO workers (id, worker_key, name, version, platform, status, \
-         capabilities, capacity_slots, last_heartbeat_at) \
-         VALUES ($1, $2, $3, '0.1.0', 'linux', 'idle', \
-                 '{\"command_kinds\":[\"run_task\"],\"sandboxes\":[\"process\"],\"toolchains\":[],\"renderers\":[],\"opencode\":{\"version\":\"0.1.0\"}}'::jsonb, \
-                 2, now())",
+         capabilities, capacity_slots, registered_at, last_heartbeat_at) \
+         VALUES ($1, $2, $3, '0.1.0', 'linux', 'idle', $4, 2, $5, $5)",
     )
     .bind(id)
     .bind(key)
     .bind(format!("Worker {key}"))
+    .bind(
+        serde_json::json!({"command_kinds":kinds,"sandboxes":["process"],"toolchains":[],
+        "renderers":[],"opencode":{"version":"0.1.0"}}),
+    )
+    .bind(now)
     .execute(pool)
     .await
     .expect("insert worker");

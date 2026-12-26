@@ -63,6 +63,7 @@ impl CreationKey {
         tx: &mut Transaction<'_, Postgres>,
         actor: &Actor<'_>,
         project_id: Uuid,
+        inspection: &mut super::Inspection<'_>,
         now: OffsetDateTime,
     ) -> ApiResult<Option<StudyOutcome>> {
         let body = match begin_idempotency_in_tx(
@@ -104,7 +105,7 @@ impl CreationKey {
             )
             .await?;
         }
-        crate::design::generation::check_capture_available(tx, &study, now).await?;
+        crate::design::generation::check_capture_available(tx, &study, inspection, now).await?;
         Ok(Some(StudyOutcome {
             study: study_view(&study)?,
             revision: study.revision,

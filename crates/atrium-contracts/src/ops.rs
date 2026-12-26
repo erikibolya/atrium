@@ -224,8 +224,8 @@ pub struct LoopActionRequest {
     )]
     #[schemars(with = "crate::tasks::VerifyExistingRequest")]
     pub verify_existing: Option<crate::tasks::VerifyExistingRequest>,
-    /// Explicitly clear a prior restriction when resuming the project. After a preview
-    /// this requires an interactive manager and a new deadline within one hour.
+    /// Explicitly resume all work. Requires an interactive manager, the current
+    /// revision and a new deadline within one hour, including after a task selection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_all_tasks: bool,
     /// Expected current revision (alternative to `If-Match`).

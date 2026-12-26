@@ -21,13 +21,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::queue::model::{
-    EnqueueRunTaskRequest, InsertReviewDecisionInput, QueueActor, ReviewDecisionRecord,
-    ReviewDecisionSource, ReviewDecisionVerdict, RunRecord, RunTransitionInput, TaskRecord,
-    TaskReviewStateInput, TaskTransitionInput,
+    InsertReviewDecisionInput, QueueActor, ReviewDecisionRecord, ReviewDecisionSource,
+    ReviewDecisionVerdict, RunRecord, RunTransitionInput, TaskRecord, TaskReviewStateInput,
+    TaskTransitionInput,
 };
 use crate::queue::rows::{TASK_COLUMNS, map_task_row};
 use crate::queue::tx::{
-    append_event_in_tx, enqueue_run_task_in_tx, insert_review_decision_in_tx, lock_run_in_tx,
+    append_event_in_tx, enqueue_retry_in_tx, insert_review_decision_in_tx, lock_run_in_tx,
     lock_task_in_tx, record_audit_in_tx, transition_run_in_tx, transition_task_in_tx,
     update_task_review_state_in_tx,
 };
@@ -474,29 +474,8 @@ pub(crate) async fn apply_rejection_gate_in_tx(
 
     let mut next_command_id = None;
     if updated_task.status == TaskStatus::Ready {
-        match enqueue_run_task_in_tx(
-            tx,
-            &EnqueueRunTaskRequest {
-                task_id: updated_task.id,
-                idempotency_key: None,
-                payload: json!({}),
-                priority: None,
-                actor: context.actor,
-                now: context.now,
-            },
-        )
-        .await
-        {
-            Ok(enqueue) => next_command_id = Some(enqueue.command.id),
-            Err(QueueError::BudgetUnavailable(_)) => {
-                // The shared budget gate already recorded the wait/block state in this
-                // transaction; leave the task Ready/Blocked without an unreserved command.
-                if let Some(refreshed) = lock_task_in_tx(tx, updated_task.id).await? {
-                    updated_task = refreshed;
-                }
-            }
-            Err(error) => return Err(error),
-        }
+        next_command_id =
+            enqueue_retry_in_tx(tx, &mut updated_task, context.actor, context.now).await?;
     }
 
     let event = NewEvent::new(

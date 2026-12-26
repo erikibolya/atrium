@@ -29,6 +29,7 @@ use crate::autonomy::proposals::{
 };
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::rows::TASK_COLUMNS;
+use crate::queue::service::TaskWrite;
 use crate::queue::tx::insert_review_decision_in_tx;
 use crate::queue::tx::{NewEvent, append_event_in_tx, create_task_in_tx, record_audit_in_tx};
 use crate::queue::{CreateTaskInput, ProjectLoopState, QueueActor};
@@ -2418,7 +2419,7 @@ pub async fn list_features_in_conn(
 /// decision and blocks the task while keeping its branch/worktree. Every decision is also
 /// persisted as an `autonomy_decisions` row with audit and event evidence.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub async fn decide_feature_in_tx(
+pub(crate) async fn decide_feature_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     review_service: &ReviewService,
     project_id: Uuid,
@@ -2428,7 +2429,7 @@ pub async fn decide_feature_in_tx(
     request: &FeatureDecisionRequest,
     review_context: crate::review::HumanReviewContext,
     now: OffsetDateTime,
-) -> ApiResult<FeatureDecisionResponse> {
+) -> ApiResult<TaskWrite<FeatureDecisionResponse>> {
     let session_row = sqlx::query(
         "SELECT schedule_id, state FROM autonomy_sessions \
          WHERE project_id = $1 AND id = $2 FOR UPDATE",
@@ -2526,30 +2527,33 @@ pub async fn decide_feature_in_tx(
             .fetch_optional(tx.as_mut())
             .await
             .map_err(|error| database_error(&error))?;
-            return Ok(FeatureDecisionResponse {
-                session_id,
-                task_id,
-                run_id: latest_run_id,
-                decision: request.decision,
-                note: existing
-                    .try_get("feedback")
-                    .map_err(|_| ApiError::internal_error())?,
-                review_decision_id: Some(
-                    existing
-                        .try_get("id")
+            return Ok(TaskWrite::Recorded(
+                Box::new(FeatureDecisionResponse {
+                    session_id,
+                    task_id,
+                    run_id: latest_run_id,
+                    decision: request.decision,
+                    note: existing
+                        .try_get("feedback")
                         .map_err(|_| ApiError::internal_error())?,
-                ),
-                task_status: feature.status.clone(),
-                run_status: feature
-                    .run_status
-                    .clone()
-                    .unwrap_or_else(|| "failed".to_owned()),
-                merged: merge_command_id.is_some(),
-                merge_command_id,
-                next_run_command_id: None,
-                replayed: true,
-                feature,
-            });
+                    review_decision_id: Some(
+                        existing
+                            .try_get("id")
+                            .map_err(|_| ApiError::internal_error())?,
+                    ),
+                    task_status: feature.status.clone(),
+                    run_status: feature
+                        .run_status
+                        .clone()
+                        .unwrap_or_else(|| "failed".to_owned()),
+                    merged: merge_command_id.is_some(),
+                    merge_command_id,
+                    next_run_command_id: None,
+                    replayed: true,
+                    feature,
+                }),
+                None,
+            ));
         }
         return Err(conflict_error("Run already has a human review decision."));
     }
@@ -2592,6 +2596,7 @@ pub async fn decide_feature_in_tx(
 
     let actor = QueueActor::User(account_id);
     let review_decision_view_row;
+    let expires_at;
     let (task_status_after, run_status_after, merge_command_id, next_run_command_id) =
         match request.decision {
             FeatureDecision::Approve | FeatureDecision::RequestChanges => {
@@ -2600,7 +2605,7 @@ pub async fn decide_feature_in_tx(
                 } else {
                     WireReviewDecisionVerdict::RequestChanges
                 };
-                let outcome = review_service
+                let write = review_service
                     .submit_autonomy_review_in_tx(
                         tx,
                         crate::review::HumanReviewRequest {
@@ -2618,7 +2623,14 @@ pub async fn decide_feature_in_tx(
                     )
                     .await
                     .map_err(ApiError::from)?;
-                review_decision_view_row = outcome.decision.clone();
+                let outcome = match write {
+                    TaskWrite::Recorded(outcome, deadline) => {
+                        expires_at = deadline;
+                        outcome
+                    }
+                    TaskWrite::Reconciled(error) => return Ok(TaskWrite::Reconciled(error)),
+                };
+                review_decision_view_row = outcome.decision;
                 (
                     outcome.task.status.as_str().to_owned(),
                     outcome.run.status.as_str().to_owned(),
@@ -2627,6 +2639,7 @@ pub async fn decide_feature_in_tx(
                 )
             }
             FeatureDecision::Reject => {
+                expires_at = None;
                 let note_text = note.clone().unwrap_or_default();
                 let decision = insert_review_decision_in_tx(
                     tx,
@@ -2802,21 +2815,24 @@ pub async fn decide_feature_in_tx(
         .into_iter()
         .find(|feature| feature.task_id == task_id)
         .ok_or_else(ApiError::internal_error)?;
-    Ok(FeatureDecisionResponse {
-        session_id,
-        task_id,
-        run_id: latest_run_id,
-        decision: request.decision,
-        note,
-        review_decision_id: Some(review_decision_id),
-        task_status: task_status_after,
-        run_status: run_status_after,
-        merged: merge_command_id.is_some(),
-        merge_command_id,
-        next_run_command_id,
-        replayed: false,
-        feature,
-    })
+    Ok(TaskWrite::Recorded(
+        Box::new(FeatureDecisionResponse {
+            session_id,
+            task_id,
+            run_id: latest_run_id,
+            decision: request.decision,
+            note,
+            review_decision_id: Some(review_decision_id),
+            task_status: task_status_after,
+            run_status: run_status_after,
+            merged: merge_command_id.is_some(),
+            merge_command_id,
+            next_run_command_id,
+            replayed: false,
+            feature,
+        }),
+        expires_at,
+    ))
 }
 
 /// Snapshot of the D-2 proposal gate evaluated before the deterministic proposal pass.

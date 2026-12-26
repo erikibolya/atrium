@@ -102,11 +102,27 @@ pub(super) fn checked(job: &GenerationJobRecord) -> Result<&DesignGenerateComman
 /// may already be safely projected, or still match the original exactly.
 pub(super) fn command(
     job: &GenerationJobRecord,
-    text: &str,
+    row: &super::CommandLeaseRow,
 ) -> Result<DesignGenerateCommandPayload, Problem> {
     let plan = checked(job)?;
+    let attempt = match (job.state, row.status) {
+        (super::CoreJobState::Queued, super::CommandStatus::Queued) => {
+            job.attempt.checked_add(1).ok_or(Problem::Invalid)?
+        }
+        (super::CoreJobState::Running, status) if status.is_active() => job.attempt,
+        _ => return Err(Problem::Invalid),
+    };
+    if job.command_id != Some(row.id)
+        || row.project_id != job.project_id
+        || row.task_id != job.task_id
+        || !row.matches_design_attempt(attempt)
+        || row.idempotency_key != super::generation_key(job.id, attempt)
+        || row.payload_text.len() > crate::queue::model::MAX_PAYLOAD_BYTES
+    {
+        return Err(Problem::Invalid);
+    }
     let mut payload: DesignGenerateCommandPayload =
-        serde_json::from_str(text).map_err(|_| Problem::Invalid)?;
+        serde_json::from_str(&row.payload_text).map_err(|_| Problem::Invalid)?;
     let pin = payload.model.take();
     let safe_url = crate::projects::command_repository_url(plan.repository_url.as_deref());
     if payload.repository_url == safe_url {

@@ -325,6 +325,160 @@ async fn verify_existing_rejects_another_selected_task_and_elapsed_deadline() {
 }
 
 #[tokio::test]
+async fn verify_existing_replay_must_still_be_funded_when_the_loop_resumes() {
+    let Some(db) = migrated_test_db_or_skip("adopt-delay").await else {
+        return;
+    };
+    let clock = Arc::new(atrium_server::auth::ManualClock::new(
+        OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(&db, clock.clone());
+    let pool = db.pool();
+    let (session, project, task, _, mut body) = paused_admission(&app, "adopt-delay").await;
+    let api = async |action: &str, data: &serde_json::Value| {
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/projects/{project}/loop/{action}"),
+            session.mutation_headers(),
+            Some(data),
+        )
+        .await
+    };
+    let first = api("resume", &body).await;
+    assert_eq!(first.status, 200, "{}", first.text);
+    let pause = api("pause", &json!({"expected_revision":3})).await;
+    assert_eq!(pause.status, 200, "{}", pause.text);
+    body["expected_revision"] = json!(4);
+    let expires = clock.current() + time::Duration::seconds(10);
+    let hold:Uuid = sqlx::query_scalar("UPDATE budget_reservations SET expires_at=$2 WHERE task_id=$1 AND status='active' RETURNING id")
+        .bind(task).bind(expires).fetch_one(pool).await.unwrap();
+    let mut editing = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM budget_reservations WHERE id=$1 FOR UPDATE")
+        .bind(hold)
+        .fetch_one(editing.as_mut())
+        .await
+        .unwrap();
+    let resume = api("resume", &body);
+    tokio::pin!(resume);
+    tokio::select! {
+        reply=&mut resume => panic!("missing reservation check: {}",reply.status),
+        ()=support::db::wait_for_lock_wait(pool,"FROM budget_reservations",Some(false),"replayed verification") => {}
+    }
+    clock.set(expires + time::Duration::seconds(1));
+    editing.rollback().await.unwrap();
+    let denied = resume.await;
+    assert_eq!(
+        denied.status, 409,
+        "verification restarted after its funding expired"
+    );
+    let preserved:bool = sqlx::query_scalar(
+        "SELECT l.state='paused' AND l.revision=4 AND l.only_task_id=$2
+          AND (SELECT count(*) FROM budget_reservations WHERE task_id=$2)=1
+          AND EXISTS(SELECT FROM budget_reservations WHERE id=$3 AND expires_at=$4)
+          AND (SELECT count(*) FROM audit_events WHERE project_id=$1 AND action='task.verify_existing')=1
+          AND (SELECT count(*) FROM worker_commands WHERE project_id=$1 AND status='queued' AND attempt=0)=2
+         FROM project_loops l WHERE l.project_id=$1"
+    ).bind(project).bind(task).bind(hold).bind(expires).fetch_one(pool).await.unwrap();
+    assert!(preserved);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn verify_existing_replay_cannot_resume_after_a_budget_change() {
+    let Some(db) = migrated_test_db_or_skip("adopt-reprice").await else {
+        return;
+    };
+    let app = TestApp::new(&db);
+    let pool = db.pool();
+    let (session, project, task, _, mut body) = paused_admission(&app, "adopt-reprice").await;
+    let api = async |url: String, data: &serde_json::Value| {
+        send_json(
+            &app,
+            Method::POST,
+            &url,
+            session.mutation_headers(),
+            Some(data),
+        )
+        .await
+    };
+    let resume = format!("/api/v1/projects/{project}/loop/resume");
+    let verify = format!("/api/v1/tasks/{task}/verify-existing");
+    let first = api(resume.clone(), &body).await;
+    assert_eq!(first.status, 200, "{}", first.text);
+    let receipt = api(verify.clone(), &body["verify_existing"]).await;
+    assert_eq!(receipt.status, 200, "{}", receipt.text);
+    assert_eq!(receipt.body["replayed"], true);
+    let limit = async |micros| {
+        BudgetLimitService::new(pool.clone())
+            .replace_limits(
+                project,
+                &ReplaceBudgetLimitsInput {
+                    project_limit: BudgetLimit::new(Some(micros), None),
+                    daily_limit: BudgetLimit::default(),
+                    task_limits: vec![],
+                    expected_revision: None,
+                    if_match: None,
+                },
+                OffsetDateTime::now_utc(),
+                None,
+                &BudgetActor::system(),
+            )
+            .await
+            .unwrap();
+    };
+    limit(179).await;
+    let denied = api(verify, &body["verify_existing"]).await;
+    assert_eq!(denied.status, 409, "{}", denied.text);
+    let pause = api(
+        format!("/api/v1/projects/{project}/loop/pause"),
+        &json!({"expected_revision":3}),
+    )
+    .await;
+    assert_eq!(pause.status, 200, "{}", pause.text);
+    body["expected_revision"] = json!(4);
+    let denied = api(resume.clone(), &body).await;
+    assert_eq!(denied.status, 409, "{}", denied.text);
+    let untouched:bool=sqlx::query_scalar(
+        "SELECT pl.state='paused' AND pl.revision=4 AND pl.only_task_id=$2
+          AND (SELECT count(*) FROM budget_reservations WHERE project_id=$1 AND status='active')=2
+          AND (SELECT count(*) FROM audit_events WHERE project_id=$1 AND action='task.verify_existing')=1
+          AND (SELECT count(*) FROM worker_commands WHERE project_id=$1 AND status='queued' AND attempt=0)=2
+          AND EXISTS(SELECT FROM worker_commands WHERE id=$3 AND task_id=$2 AND payload->>'verify_existing_sha'=$4)
+         FROM project_loops pl WHERE project_id=$1",
+    ).bind(project).bind(task).bind(Uuid::parse_str(receipt.body["command_id"].as_str().unwrap()).unwrap())
+        .bind("a".repeat(40)).fetch_one(pool).await.unwrap();
+    assert!(
+        untouched,
+        "a denied resume must preserve the pin, audit and loop"
+    );
+    limit(180).await;
+    let allowed = api(resume, &body).await;
+    assert_eq!(allowed.status, 200, "{}", allowed.text);
+    sqlx::query(
+        "UPDATE budget_reservations SET expires_at=now() WHERE task_id=$1 AND status='active'",
+    )
+    .bind(task)
+    .execute(pool)
+    .await
+    .unwrap();
+    let expired = api(
+        format!("/api/v1/tasks/{task}/verify-existing"),
+        &body["verify_existing"],
+    )
+    .await;
+    assert_eq!(expired.status, 409, "{}", expired.text);
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM budget_reservations WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1, "an old pin cannot replace an expired admission");
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn verify_existing_atomic_resume_rolls_back_invalid_stale_and_contended_pins() {
     let Some(db) = migrated_test_db_or_skip("adopt-atomic").await else {
         return;
@@ -1348,11 +1502,13 @@ async fn exercise(slug: &str) {
             assert_eq!(first.command.payload["verification_settings"], saved.2);
             let now = claim.now + time::Duration::minutes(10);
             queue.recover_expired(now).await.unwrap();
-            let retry = queue
-                .claim_next(&atrium_server::queue::ClaimContext { now, ..claim })
-                .await
-                .unwrap()
-                .unwrap();
+            let takeover = atrium_server::queue::ClaimContext { now, ..claim };
+            assert!(
+                queue.claim_next(&takeover).await.unwrap().is_none(),
+                "recovery must not revive an offline worker"
+            );
+            support::idle_heartbeat(&queue, worker_id, now).await;
+            let retry = queue.claim_next(&takeover).await.unwrap().unwrap();
             assert_ne!(retry.command.id, first.command.id);
             assert_eq!(retry.command.run_id, Some(run));
             assert_eq!(retry.command.payload, first.command.payload);

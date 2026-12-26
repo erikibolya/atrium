@@ -1006,12 +1006,27 @@ Shape types:
   Design Studio activity projection are additive for decoupled studies: creation auto-approves the
   brief and requests deterministic generation with zero task rows; legacy `DesignStudy` tasks are
   hidden from board/task/review/needs-attention projections and preserved; only human variant
-  approval creates and queues one linked Implementation handoff (idempotent, never automerge).
+  approval creates one linked Implementation handoff. An outstanding submission approval or
+  missing proof keeps it in Backlog. Design approval never merges a branch.
   Cancelled/superseded automatic generation jobs (for example after a brief edit or revision
   request) are not reported or counted as failed in the activity projection; only a failed latest
   render job or a human-rejected study counts as failed. `CreateDesignStudyRequest` requires a
   non-null `brief`; reusing a handoff `Idempotency-Key` with a different payload (including a key
   first used to replay the auto-created handoff) returns `409 idempotency_conflict`.
+- **Design decisions:** `DesignVariantDetailView.revision` tracks preview replacement
+  independently of the study. Send `expected_variant_revision` for a variant decision
+  on either route; omission selects revision 1. `expected_revision` and `If-Match`
+  refer to the study. Replay of a human approval requires the same credential, feedback
+  and original preconditions. A changed round, brief or preview requires a fresh read.
+  `GET .../design/studies/{study_id}/decision-handoff` requires both `design:read`
+  and `task:read`; `POST` also requires `design:decide`. A decision can return a linked
+  task ID without the task body. Missing or foreign tasks do not appear in decision links.
+- **Handoff events:** `design.handoff_created`, `design.handoff_pending_rebuild` and
+  `design.handoff_restored` use version 1 `DesignHandoffEventPayload` with `handoff_id`,
+  `study_id`, `variant_id`, `decision_id`, `implementation_task_id` and `pending_rebuild`.
+  Only a change to the stored hold emits a pending/restored event. A read can detect
+  missing files or an active rebuild immediately, before the next write. Ready diagnostics
+  expose `design_waiting_count` for work waiting on Design in the primary dependency group.
 - **MCP:** protocol version pinned to `2025-06-18`; bearer PAT only, no cookies, agent tokens
   denied; the 25 tools in `schemas/mcp-tools.json` (project/task/run/knowledge/audit reads,
   board/queue/metrics/loop/agent/transition reads; writes: task create, knowledge propose,

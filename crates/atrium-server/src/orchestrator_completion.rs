@@ -32,6 +32,10 @@ use crate::runs::result::parse_stored_result;
 
 /// Completion hook wrapper implementing Aria goal planning.
 pub struct OrchestratorCompletionHook {
+    chain: Arc<dyn CommandCompletionHook>,
+}
+
+struct ValidatePlan {
     inner: Arc<dyn CommandCompletionHook>,
 }
 
@@ -42,20 +46,27 @@ impl std::fmt::Debug for OrchestratorCompletionHook {
 }
 
 impl OrchestratorCompletionHook {
-    /// Creates the production chain: orchestrator planning in front of audit validation/updates.
+    /// Settle once before plan or audit validation can consume the receipt.
+    /// Publish the checkout sync job only after a successful merge transition.
     #[must_use]
     pub fn new() -> Self {
+        let runs = Arc::new(crate::runs::RunsCompletionHook::new());
+        let audit = AuditReportCompletionHook::with_inner(runs);
+        let planning = ValidatePlan {
+            inner: Arc::new(audit),
+        };
+        let settled = crate::budgets::BudgetSpendCompletionHook::wrapping(planning);
         Self {
-            inner: Arc::new(AuditReportCompletionHook::with_inner(Arc::new(
-                crate::updates::UpdatesCompletionHook::new(),
-            ))),
+            chain: Arc::new(crate::updates::UpdatesCompletionHook::wrapping(settled)),
         }
     }
 
-    /// Wraps an explicit inner completion hook.
+    /// Wraps an explicit inner completion hook. The caller owns settlement.
     #[must_use]
     pub fn with_inner(inner: Arc<dyn CommandCompletionHook>) -> Self {
-        Self { inner }
+        Self {
+            chain: Arc::new(ValidatePlan { inner }),
+        }
     }
 }
 
@@ -104,6 +115,16 @@ async fn resolve_role_key(
 }
 
 impl CommandCompletionHook for OrchestratorCompletionHook {
+    fn on_completed<'a>(
+        &'a self,
+        context: &'a CompletionContext,
+        tx: &'a mut Transaction<'_, Postgres>,
+    ) -> CompletionHookFuture<'a> {
+        self.chain.on_completed(context, tx)
+    }
+}
+
+impl CommandCompletionHook for ValidatePlan {
     #[allow(clippy::too_many_lines)]
     fn on_completed<'a>(
         &'a self,
@@ -440,7 +461,7 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                             },
                         )
                         .await?;
-                        enqueue_run_task_in_tx(
+                        let admission = enqueue_run_task_in_tx(
                             tx,
                             &EnqueueRunTaskRequest {
                                 task_id: child.id,
@@ -451,7 +472,14 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                                 now,
                             },
                         )
-                        .await?;
+                        .await;
+                        // The reviewed plan and its dependency edges must survive
+                        // a full budget. The gate already recorded a wait or block
+                        // on this child, without creating an unfunded command.
+                        match admission {
+                            Ok(_) | Err(QueueError::BudgetUnavailable(_)) => {}
+                            Err(error) => return Err(error),
+                        }
                         child_ids.push(Value::String(child.id.to_string()));
                     }
                     crate::acceptance::save_plan(

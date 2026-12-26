@@ -51,15 +51,16 @@ use crate::api::http::{
 };
 use crate::feedback::error::{FeedbackError, validation_issue, validation_issues};
 use crate::queue::rows::{REVIEW_COLUMNS, TASK_COLUMNS, map_review_row, map_task_row};
+use crate::queue::service::TaskWrite;
 use crate::queue::tx::{
-    NewEvent, append_event_in_tx, create_task_in_tx, enqueue_run_task_in_tx,
+    NewEvent, append_event_in_tx, create_task_in_tx, enqueue_retry_in_tx,
     insert_review_decision_in_tx, lock_task_in_tx, record_audit_in_tx, transition_task_in_tx,
     update_task_in_tx, update_task_review_state_in_tx,
 };
 use crate::queue::{
-    CreateTaskInput, EnqueueRunTaskRequest, InsertReviewDecisionInput, QueueActor,
-    ReviewDecisionRecord, ReviewDecisionSource, ReviewDecisionVerdict, TaskRecord,
-    TaskReviewStateInput, TaskTransitionInput, UpdateTaskInput, parse_task_status,
+    CreateTaskInput, InsertReviewDecisionInput, QueueActor, ReviewDecisionRecord,
+    ReviewDecisionSource, ReviewDecisionVerdict, TaskRecord, TaskReviewStateInput,
+    TaskTransitionInput, UpdateTaskInput, parse_task_status,
 };
 
 /// Maximum length of an `Idempotency-Key` header value accepted by feedback routes.
@@ -336,9 +337,7 @@ impl FeedbackService {
         };
         let validated = validate_retry_guidance(guidance_slot.as_deref())
             .map_err(|error| map_split_error(&error, "children"))?;
-        let task = lock_task_in_tx(tx, task_id)
-            .await?
-            .ok_or(FeedbackError::NotFound)?;
+        let task = crate::queue::tx::lock_admission_task(tx, task_id, None).await?;
         ensure_project_active_in_tx(tx, task.project_id).await?;
         if let Some(expected) = expected_revision
             && expected != task.revision
@@ -452,17 +451,23 @@ impl FeedbackService {
         now: OffsetDateTime,
     ) -> Result<UnblockOutcome, FeedbackError> {
         // A queue actor alone cannot prove session authentication (PATs are users too).
-        Self::unblock_authenticated_in_tx(
+        // Without an artifact store only ordinary tasks can be admitted.
+        match Self::unblock_authenticated_in_tx(
             tx,
             task_id,
             request,
             actor,
             false,
+            None,
             expected_revision,
             idempotency_key,
             now,
         )
-        .await
+        .await?
+        {
+            TaskWrite::Recorded(outcome, _) => Ok(*outcome),
+            TaskWrite::Reconciled(error) => Err(error.into()),
+        }
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -472,19 +477,18 @@ impl FeedbackService {
         request: &UnblockRequest,
         actor: QueueActor,
         session: bool,
+        store: Option<&crate::artifacts::ArtifactStore>,
         expected_revision: Option<u64>,
         idempotency_key: Option<&str>,
         now: OffsetDateTime,
-    ) -> Result<UnblockOutcome, FeedbackError> {
+    ) -> Result<TaskWrite<UnblockOutcome>, FeedbackError> {
         let issues = request.validation_issues();
         if !issues.is_empty() {
             return Err(validation_issues(issues));
         }
         let idempotency_key = validate_idempotency_key(idempotency_key)?;
         let expected_revision = expected_revision.or(request.expected_revision);
-        let task = lock_task_in_tx(tx, task_id)
-            .await?
-            .ok_or(FeedbackError::NotFound)?;
+        let task = crate::queue::tx::lock_admission_task(tx, task_id, None).await?;
         ensure_project_active_in_tx(tx, task.project_id).await?;
         let fingerprint_value = json!({
             "reset_signature_streak": request.reset_signature_streak,
@@ -513,13 +517,16 @@ impl FeedbackService {
                 .get("next_command_id")
                 .and_then(Value::as_str)
                 .and_then(|raw| raw.parse::<Uuid>().ok());
-            return Ok(UnblockOutcome {
-                task,
-                reset_signature_streak: request.reset_signature_streak,
-                granted_extra_attempts: request.grant_extra_attempts,
-                next_command_id,
-                replayed: true,
-            });
+            return Ok(TaskWrite::Recorded(
+                Box::new(UnblockOutcome {
+                    task,
+                    reset_signature_streak: request.reset_signature_streak,
+                    granted_extra_attempts: request.grant_extra_attempts,
+                    next_command_id,
+                    replayed: true,
+                }),
+                None,
+            ));
         }
         if let Some(expected) = expected_revision
             && expected != task.revision
@@ -527,6 +534,12 @@ impl FeedbackService {
             return Err(FeedbackError::RevisionConflict {
                 current: task.revision,
             });
+        }
+        let evidence = crate::design::handoff::check(tx, store, &task, None, now).await?;
+        if let Some(reason) = evidence.reason() {
+            return Ok(TaskWrite::Reconciled(crate::queue::QueueError::Conflict(
+                reason,
+            )));
         }
         let requirement = unblock_guidance(tx.as_mut(), &task).await?.filter(|kind| {
             *kind != UnblockGuidance::ExtraAttempts || request.grant_extra_attempts > 0
@@ -648,28 +661,7 @@ impl FeedbackService {
             },
         )
         .await?;
-        let next_command_id = match enqueue_run_task_in_tx(
-            tx,
-            &EnqueueRunTaskRequest {
-                task_id,
-                idempotency_key: None,
-                payload: json!({}),
-                priority: None,
-                actor,
-                now,
-            },
-        )
-        .await
-        {
-            Ok(enqueue) => Some(enqueue.command.id),
-            Err(crate::queue::QueueError::BudgetUnavailable(_)) => {
-                if let Some(refreshed) = lock_task_in_tx(tx, task_id).await? {
-                    updated = refreshed;
-                }
-                None
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let next_command_id = enqueue_retry_in_tx(tx, &mut updated, actor, now).await?;
         let mut payload_value = serde_json::to_value(TaskUnblockedEventPayload {
             task_id: TaskId::from_uuid(updated.id),
             from_status: WireTaskStatus::from(TaskStatus::Blocked),
@@ -719,13 +711,16 @@ impl FeedbackService {
             }),
         )
         .await?;
-        Ok(UnblockOutcome {
-            task: updated,
-            reset_signature_streak: request.reset_signature_streak,
-            granted_extra_attempts: request.grant_extra_attempts,
-            next_command_id,
-            replayed: false,
-        })
+        Ok(TaskWrite::Recorded(
+            Box::new(UnblockOutcome {
+                task: updated,
+                reset_signature_streak: request.reset_signature_streak,
+                granted_extra_attempts: request.grant_extra_attempts,
+                next_command_id,
+                replayed: false,
+            }),
+            evidence.expires_at(),
+        ))
     }
 
     /// Creates a split goal and child Backlog tasks in its own transaction.
@@ -778,9 +773,7 @@ impl FeedbackService {
         }
         let idempotency_key = validate_idempotency_key(idempotency_key)?;
         let expected_revision = expected_revision.or(request.expected_revision);
-        let task = lock_task_in_tx(tx, task_id)
-            .await?
-            .ok_or(FeedbackError::NotFound)?;
+        let task = crate::queue::tx::lock_admission_task(tx, task_id, None).await?;
         ensure_project_active_in_tx(tx, task.project_id).await?;
         let fingerprint = request_fingerprint(&json!({
             "request": request,

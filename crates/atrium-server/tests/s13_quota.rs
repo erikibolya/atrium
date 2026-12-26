@@ -52,6 +52,89 @@ async fn create_bound_worker_token(
     generated.token
 }
 
+#[tokio::test]
+async fn delayed_quota_reading_requires_the_current_grant_and_lease() {
+    let Some(db) = migrated_test_db_or_skip("delayed-quota").await else {
+        return;
+    };
+    let clock = std::sync::Arc::new(atrium_server::auth::ManualClock::new(
+        time::OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(&db, 10000, clock.clone());
+    let pool = &app.pool;
+    let owner = seed_account(pool, "quota@example.test", "owner").await;
+    let project = seed_project(pool, "quota", owner).await;
+    let task = create_task(
+        pool,
+        project,
+        owner,
+        atrium_core::TaskKind::Implementation,
+        "Quota report",
+    )
+    .await;
+    queue_task(pool, task, owner).await;
+    let worker = seed_worker(pool, "quota-worker").await;
+    let claim = claim_task(pool, project, worker).await;
+    let run = claim.run.as_ref().unwrap().id;
+    let token =
+        create_bound_worker_token(pool, owner, &[project], Some(worker), &["worker:event"]).await;
+    let url = format!("/api/v1/worker/commands/{}/quota", claim.command.id);
+    let request = json!({"lease_id":claim.lease_id,"lease_token":claim.lease_token,
+        "run_id":run,"edge":"before","boundary":{"at_ms":clock.current().unix_timestamp()*1000,
+        "status":"unsupported_provider","readings":[]}});
+    for remove in [true, false] {
+        let mut editing = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE subscription_quota IN SHARE MODE")
+            .execute(editing.as_mut())
+            .await
+            .unwrap();
+        let reply = send_json(
+            &app,
+            Method::POST,
+            &url,
+            bearer_headers(&token),
+            Some(&request),
+        );
+        tokio::pin!(reply);
+        tokio::select! {
+            done=&mut reply => panic!("missing telemetry insert: {}",done.status),
+            ()=support::db::wait_for_lock_wait(pool,"INSERT INTO subscription_quota",Some(false),"quota lease") => {}
+        }
+        if remove {
+            sqlx::query(
+                "UPDATE agent_tokens SET scopes=ARRAY['worker:register'] WHERE worker_id=$1",
+            )
+            .bind(worker)
+            .execute(editing.as_mut())
+            .await
+            .unwrap();
+        } else {
+            clock.advance(time::Duration::minutes(3));
+        }
+        editing.commit().await.unwrap();
+        let response = reply.await;
+        assert_eq!(
+            response.status,
+            StatusCode::CONFLICT,
+            "stale worker recorded telemetry"
+        );
+        assert_eq!(response.body["error"]["code"], "lease_lost");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM subscription_quota WHERE run_id=$1")
+                .bind(run)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0);
+        sqlx::query("UPDATE agent_tokens SET scopes=ARRAY['worker:*'] WHERE worker_id=$1")
+            .bind(worker)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    db.cleanup().await.unwrap();
+}
+
 #[allow(clippy::needless_pass_by_value)]
 #[tokio::test]
 async fn subscription_http() {

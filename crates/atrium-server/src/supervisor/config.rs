@@ -11,7 +11,7 @@ pub const DEFAULT_WAKE_FALLBACK_MS: u64 = 5_000;
 /// Default bounded deploy drain timeout (60 seconds).
 pub const DEFAULT_DEPLOY_DRAIN_TIMEOUT_MS: u32 = 60_000;
 /// Default worker offline threshold used for capacity snapshots (5 minutes).
-pub const DEFAULT_WORKER_OFFLINE_AFTER_MS: u64 = 300_000;
+pub const DEFAULT_WORKER_OFFLINE_AFTER_MS: u64 = crate::config::DEFAULT_WORKER_OFFLINE_AFTER_MS;
 /// Default Ready long-wait incident threshold (5 minutes).
 pub const DEFAULT_READY_WAIT_THRESHOLD_MS: u64 = 300_000;
 /// Maximum deploy drain timeout accepted from configuration (24 hours).
@@ -62,6 +62,12 @@ impl Default for SupervisorConfig {
 }
 
 impl SupervisorConfig {
+    /// A heartbeat at this cutoff is already offline, just as in lease recovery.
+    pub(super) fn heartbeat_threshold(&self, now: time::OffsetDateTime) -> time::OffsetDateTime {
+        let ms = i64::try_from(self.worker_offline_after.as_millis()).unwrap_or(i64::MAX);
+        now.saturating_sub(time::Duration::milliseconds(ms))
+    }
+
     /// Reads supervisor settings from the validated server configuration.
     #[must_use]
     pub fn from_server_config(config: &ServerConfig) -> Self {

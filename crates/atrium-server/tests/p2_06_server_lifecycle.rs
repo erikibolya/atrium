@@ -2925,20 +2925,25 @@ async fn merge_conflict_returns_task_ready_with_guidance_within_attempt_budget()
         failure: None,
         post_merge_status: Some("target_unchanged".to_owned()),
     };
-    complete_merge_run(
-        &service,
-        &hook,
-        &merge_claim,
-        CommandCompletionStatus::Failed,
-        Some(conflict_result),
-        Some(CommandError {
-            code: "merge_conflict".to_owned(),
-            classification: ProtocolFailureClass::Task,
-            retryable: false,
-            message: "Merge conflict in src/lib.rs".to_owned(),
-            details: serde_json::Map::new(),
-        }),
-        at(4),
+    support::db::with_project_reader(
+        &pool,
+        project,
+        task,
+        Box::pin(complete_merge_run(
+            &service,
+            &hook,
+            &merge_claim,
+            CommandCompletionStatus::Failed,
+            Some(conflict_result),
+            Some(CommandError {
+                code: "merge_conflict".to_owned(),
+                classification: ProtocolFailureClass::Task,
+                retryable: false,
+                message: "Merge conflict in src/lib.rs".to_owned(),
+                details: serde_json::Map::new(),
+            }),
+            at(4),
+        )),
     )
     .await
     .expect("merge conflict auto retry");
@@ -3343,6 +3348,89 @@ async fn merge_conflict_blocks_target_unchanged_and_merge_infra_retries() {
     .unwrap();
     assert_eq!(protected_merges, 0, "main is never a merge target");
     db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn shared_worker_skips_a_busy_merge_without_changing_its_review() {
+    let Some(db) = migrated_test_db_or_skip("p206_busy_merge").await else {
+        return;
+    };
+    let pool = db.pool();
+    let service = QueueService::new(pool.clone());
+    let owner = seed_account(pool, "busy-merge@example.test").await;
+    let project = seed_project(
+        pool,
+        "busy-merge",
+        owner,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let builder = seed_worker(pool, "busy-merge-builder").await;
+    let task = create_task(
+        &service,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Reviewed",
+        at(0),
+    )
+    .await;
+    let run = claim_next(&service, builder, project, at(1), &[CommandKind::RunTask]).await;
+    complete_run_task(
+        &service,
+        &RunsCompletionHook::new(),
+        &run,
+        CommandCompletionStatus::Succeeded,
+        Some(approve_result(&format!("atrium/task-{task}"), "verify.sh")),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(2),
+    )
+    .await
+    .unwrap();
+    let merge: Uuid = sqlx::query_scalar(
+        "SELECT id FROM worker_commands WHERE kind='merge_run' AND task_id=$1 AND status='queued'",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    for (index, lock) in [
+        "SELECT id FROM projects WHERE id=(SELECT project_id FROM tasks WHERE id=$1) FOR NO KEY UPDATE",
+        "SELECT id FROM tasks WHERE id=$1 FOR UPDATE",
+        "SELECT id FROM runs WHERE task_id=$1 FOR UPDATE",
+        "SELECT project_id FROM project_loops WHERE project_id=(SELECT project_id FROM tasks WHERE id=$1) FOR UPDATE",
+    ].into_iter().enumerate() {
+        let label = format!("unrelated-{index}");
+        let free = seed_project(pool, &label, owner, "full_autonomy", Some("verify.sh"), "dev").await;
+        let other = create_task(&service, free, owner, TaskKind::Implementation, &label, at(3)).await;
+        let worker = seed_worker(pool, &label).await;
+        let mut writer = pool.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(lock)).bind(task).fetch_one(writer.as_mut()).await.unwrap();
+        let claim = tokio::time::timeout(std::time::Duration::from_secs(5), service.claim_next(&ClaimContext{
+            worker_id:worker,
+            allowed_project_ids:vec![project, free],
+            supported_kinds:vec![CommandKind::MergeRun,CommandKind::RunTask],
+            available_slots:1,
+            now:at(4),
+        })).await.unwrap_or_else(|_| panic!("worker waited on {lock}")).unwrap()
+           .unwrap_or_else(|| panic!("worker ignored available work under {lock}"));
+        assert_eq!(claim.command.task_id,Some(other),"worker bypassed {lock}");
+        let unchanged: bool=sqlx::query_scalar(
+            "SELECT c.attempt=0 AND c.status='queued' AND c.lease_id IS NULL AND t.status='review'
+               AND (SELECT count(*) FROM review_decisions WHERE run_id=c.run_id AND verdict='approve')=1
+             FROM worker_commands c JOIN tasks t ON t.id=c.task_id WHERE c.id=$1"
+        ).bind(merge).fetch_one(writer.as_mut()).await.unwrap();
+        assert!(unchanged);
+        writer.rollback().await.unwrap();
+    }
+    let claimed = claim_next(&service, builder, project, at(5), &[CommandKind::MergeRun]).await;
+    assert_eq!(claimed.command.id, merge);
+    assert_eq!(claimed.attempt, 1);
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]
@@ -4233,6 +4321,7 @@ async fn worker_outage_lease_expiry_late_results_and_takeover_never_duplicate_me
     )
     .await;
     set_task_limits(&pool, budget_task, 3, 1).await;
+    support::idle_heartbeat(&service, worker_a, at(300)).await;
     let budget_claim = claim_next(
         &service,
         worker_a,

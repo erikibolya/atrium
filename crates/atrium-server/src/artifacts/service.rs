@@ -26,12 +26,14 @@ use crate::artifacts::model::{
 };
 use crate::artifacts::storage::{
     ArtifactConfig, ArtifactInspectionError, ArtifactStore, ArtifactStoreError, BlobRemoval,
-    StagedUpload, parse_content_hash, validate_kind,
+    StagedUpload, parse_content_hash, storage_key_for, validate_kind,
 };
 use crate::audit::{AuditError, AuditRecord, AuditRepository};
 use crate::auth::RequestContext;
 use crate::error::{ApiError, ApiResult, ErrorCode};
+use crate::queue::delivery::{CommandLeaseRow, UPLOAD_SCOPES};
 use crate::queue::{NewEvent, append_event_in_tx};
+use crate::tokens::grant::{Check, Credential};
 
 /// Result page default and max limit for artifact lists.
 pub const ARTIFACT_LIST_DEFAULT_LIMIT: u32 = 50;
@@ -52,6 +54,18 @@ pub(crate) const BRIEF_BLOB: &str = "EXISTS (
 pub struct ArtifactService {
     pool: PgPool,
     store: ArtifactStore,
+}
+
+/// One transaction covers every file and, for proof uploads, the round,
+/// worker evidence, audit and idempotency response. Staging files are still
+/// private while waiting for the last database lock.
+pub(crate) struct WorkerUpload<'a> {
+    pub(crate) tx: Transaction<'static, Postgres>,
+    service: &'a ArtifactService,
+    command: CommandLeaseRow,
+    credential: Option<&'a Credential>,
+    now: OffsetDateTime,
+    files: Vec<StagedUpload>,
 }
 
 impl ArtifactService {
@@ -293,7 +307,6 @@ impl ArtifactService {
     /// # Errors
     ///
     /// Returns lease-lost, conflict, quota, validation or storage/database errors.
-    #[allow(clippy::too_many_lines)]
     pub async fn ingest_staged_worker(
         &self,
         staged: StagedUpload,
@@ -301,93 +314,118 @@ impl ArtifactService {
         now: OffsetDateTime,
         context: Option<&RequestContext>,
     ) -> ApiResult<ArtifactMetadataView> {
-        let mut staged = staged;
-        staged.finish().map_err(|error| store_error(&error))?;
-        let inspected = self
-            .store
-            .inspect_staged(&staged)
-            .map_err(inspection_error)?;
-        let hex = staged.sha256_hex();
-        let size_bytes = staged.size_bytes();
-        let size_i64 = i64::try_from(size_bytes).map_err(|_| ApiError::internal_error())?;
+        self.ingest_worker(staged, input, now, context, None).await
+    }
+
+    pub(crate) async fn ingest_worker(
+        &self,
+        staged: StagedUpload,
+        input: WorkerIngestInput,
+        now: OffsetDateTime,
+        context: Option<&RequestContext>,
+        credential: Option<&Credential>,
+    ) -> ApiResult<ArtifactMetadataView> {
+        let mut upload = self
+            .begin_worker_upload(
+                input.command_id,
+                input.worker_id,
+                input.lease_id,
+                &input.lease_token,
+                now,
+                credential,
+            )
+            .await?;
+        let artifact = upload
+            .stage(
+                staged,
+                &input.filename,
+                input.kind.as_deref(),
+                input.agent_token_id,
+                context,
+            )
+            .await?;
+        upload.commit().await?;
+        Ok(artifact)
+    }
+
+    pub(crate) async fn begin_worker_upload<'a>(
+        &'a self,
+        command_id: Uuid,
+        worker_id: Uuid,
+        lease_id: Uuid,
+        lease_token: &str,
+        now: OffsetDateTime,
+        credential: Option<&'a Credential>,
+    ) -> ApiResult<WorkerUpload<'a>> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|error| database_error(&error))?;
-        let command_row = sqlx::query(
-            "SELECT project_id, task_id, run_id, worker_id, lease_id, lease_token_hash, \
-                    command_lease_deadline(lease_expires_at, lease_renewed_at, $2) AS lease_expires_at, status \
-             FROM worker_commands WHERE id = $1 AND kind <> 'capture.chat' FOR UPDATE",
-        )
-        .bind(input.command_id)
-        .bind(crate::queue::DEFAULT_LEASE_TTL)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
-        let Some(command_row) = command_row else {
-            return Err(lease_lost_error());
+        let command =
+            CommandLeaseRow::lock(&mut tx, command_id, crate::queue::DEFAULT_LEASE_TTL).await?;
+        command.prove(worker_id, lease_id, lease_token)?;
+        command.check_registration(&mut tx).await?;
+        let mut upload = WorkerUpload {
+            tx,
+            service: self,
+            command,
+            credential,
+            now,
+            files: Vec::new(),
         };
-        let command_project: Uuid = command_row
-            .try_get("project_id")
-            .map_err(|_| ApiError::internal_error())?;
-        let command_task: Option<Uuid> = command_row
-            .try_get("task_id")
-            .map_err(|_| ApiError::internal_error())?;
-        let command_run: Option<Uuid> = command_row
-            .try_get("run_id")
-            .map_err(|_| ApiError::internal_error())?;
-        let command_worker: Option<Uuid> = command_row
-            .try_get("worker_id")
-            .map_err(|_| ApiError::internal_error())?;
-        let command_lease: Option<Uuid> = command_row
-            .try_get("lease_id")
-            .map_err(|_| ApiError::internal_error())?;
-        let lease_hash: Option<String> = command_row
-            .try_get("lease_token_hash")
-            .map_err(|_| ApiError::internal_error())?;
-        let lease_expires: Option<OffsetDateTime> = command_row
-            .try_get("lease_expires_at")
-            .map_err(|_| ApiError::internal_error())?;
-        let command_status: String = command_row
-            .try_get("status")
-            .map_err(|_| ApiError::internal_error())?;
-        let lease_valid = command_worker == Some(input.worker_id)
-            && command_lease == Some(input.lease_id)
-            && matches!(command_status.as_str(), "claimed" | "running")
-            && lease_expires.is_some_and(|expires| expires > now)
-            && lease_hash
-                .as_deref()
-                .is_some_and(|hash| crate::auth::verify_hashed_secret(&input.lease_token, hash));
-        if !lease_valid {
+        upload.check(Check::Observe).await?;
+        Ok(upload)
+    }
+}
+
+impl WorkerUpload<'_> {
+    pub(crate) async fn check(&mut self, check: Check) -> ApiResult<()> {
+        if let Some(credential) = self.credential {
+            self.now = self
+                .command
+                .authorize_active(&mut self.tx, credential, UPLOAD_SCOPES, check)
+                .await?;
+        } else if !self.command.active(self.now) {
             return Err(lease_lost_error());
         }
-        let worker_row = sqlx::query("SELECT revoked_at FROM workers WHERE id = $1")
-            .bind(input.worker_id)
-            .fetch_optional(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
-        let Some(worker_row) = worker_row else {
-            return Err(lease_lost_error());
-        };
-        let revoked_at: Option<OffsetDateTime> = worker_row
-            .try_get("revoked_at")
-            .map_err(|_| ApiError::internal_error())?;
-        if revoked_at.is_some() {
-            return Err(ApiError::new(
-                ErrorCode::Forbidden,
-                "Worker registration is revoked.",
-            ));
+        Ok(())
+    }
+
+    pub(crate) async fn stage(
+        &mut self,
+        mut staged: StagedUpload,
+        filename: &str,
+        kind: Option<&str>,
+        agent_token_id: Option<Uuid>,
+        context: Option<&RequestContext>,
+    ) -> ApiResult<ArtifactMetadataView> {
+        staged.finish().map_err(|error| store_error(&error))?;
+        let inspected = self
+            .service
+            .store
+            .inspect_staged(&staged)
+            .map_err(inspection_error)?;
+        let hex = staged.sha256_hex();
+        let size_i64 =
+            i64::try_from(staged.size_bytes()).map_err(|_| ApiError::internal_error())?;
+        let command_project = self.command.project_id;
+        if self.files.is_empty() {
+            if lock_project_status(&mut self.tx, command_project).await? == "archived" {
+                return Err(archived_error());
+            }
+            self.command.design_job(&mut self.tx).await?;
         }
-        let project_status = lock_project_status(&mut tx, command_project).await?;
-        if project_status == "archived" {
-            return Err(archived_error());
-        }
-        self.enforce_quota_in_tx(&mut tx, command_project, size_i64, 1)
+        self.service
+            .enforce_quota_in_tx(&mut self.tx, command_project, size_i64, 1)
             .await?;
-        let storage_key = self.promote_under_lock(&mut tx, staged, &hex).await?;
         let artifact_id = Uuid::now_v7();
         let sha256 = format!("sha256:{hex}");
+        let storage_key = storage_key_for(&hex);
+        acquire_blob_lock(&mut self.tx, &sha256).await?;
+        self.check(Check::Observe).await?;
+        let now = self.now;
+        let worker_id = self.command.worker_id.ok_or_else(lease_lost_error)?;
         let sql = format!(
             "INSERT INTO artifacts \
              (id, project_id, task_id, run_id, uploaded_by, filename, mime, size_bytes, sha256, \
@@ -399,33 +437,53 @@ impl ArtifactService {
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(artifact_id)
             .bind(command_project)
-            .bind(command_task)
-            .bind(command_run)
-            .bind(&input.filename)
+            .bind(self.command.task_id)
+            .bind(self.command.run_id)
+            .bind(filename)
             .bind(inspected.mime)
             .bind(size_i64)
             .bind(&sha256)
             .bind(&storage_key)
-            .bind(input.kind.as_deref())
+            .bind(kind)
             .bind(now)
-            .bind(input.worker_id)
-            .bind(input.command_id)
+            .bind(worker_id)
+            .bind(self.command.id)
             .bind(inspected.active_content)
             .bind(&inspected.security_flags)
             .bind(&inspected.metadata)
-            .fetch_one(tx.as_mut())
+            .fetch_one(self.tx.as_mut())
             .await
             .map_err(|error| database_error(&error))?;
         let record = map_artifact_row(&row)?;
         let actor = ArtifactActor::Worker {
-            worker_id: input.worker_id,
-            agent_token_id: input.agent_token_id,
+            worker_id,
+            agent_token_id,
         };
-        emit_created_event_and_audit(&mut tx, &record, actor, now, context).await?;
-        tx.commit().await.map_err(|error| database_error(&error))?;
+        emit_created_event_and_audit(&mut self.tx, &record, actor, now, context).await?;
+        self.files.push(staged);
         record.metadata_view()
     }
 
+    pub(crate) async fn commit(mut self) -> ApiResult<()> {
+        self.check(Check::Delivery).await?;
+        for staged in self.files.drain(..) {
+            let hex = staged.sha256_hex();
+            self.service
+                .store
+                .commit_staged(staged, &hex)
+                .map_err(|error| store_error(&error))?;
+        }
+        // A shared blob may require a full hash verification. If the lease
+        // expires during IO, leave any unreferenced blob to normal orphan GC.
+        self.check(Check::Delivery).await?;
+        self.tx
+            .commit()
+            .await
+            .map_err(|error| database_error(&error))
+    }
+}
+
+impl ArtifactService {
     /// Soft-deletes an artifact (idempotent), scheduling purge after the grace period.
     ///
     /// # Errors

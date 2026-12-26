@@ -1599,9 +1599,28 @@ pub struct HandoffReferenceInput {
     pub missing: bool,
 }
 
+/// Machine-generated reference lines at the end of a handoff description.
+/// On repair the server only replaces an intact, previously generated suffix.
+#[must_use]
+pub fn handoff_reference_lines(references: &[HandoffReferenceInput]) -> String {
+    let mut lines = String::new();
+    for reference in references {
+        let _ = writeln!(
+            lines,
+            "Reference ({}): artifact {} {}",
+            reference.role,
+            reference.artifact_id,
+            reference.sha256.as_deref().unwrap_or("(hash unavailable)")
+        );
+    }
+    lines
+}
+
 /// Input to the pure implementation handoff planner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplementationHandoffInput {
+    /// Persistent study identifier, independent of the display title.
+    pub study_id: String,
     /// Study title (untrusted, redacted/capped).
     pub study_title: String,
     /// Approved study brief.
@@ -1690,7 +1709,7 @@ pub fn plan_implementation_handoff(
 
     let mut description = format!(
         "Implement the human-approved Design Studio variant.\n\nStudy: {study_title}\nVariant: {variant_name} ({})\nStudy id: {}\nVariant id: {}\n\nApproved brief:\n{brief_text}\n",
-        input.variant_id, input.study_title, input.variant_id
+        input.variant_id, input.study_id, input.variant_id
     );
     if let Some(viewport) = input.viewport_summary.as_deref() {
         let _ = writeln!(description, "Viewport: {viewport}");
@@ -1701,25 +1720,20 @@ pub fn plan_implementation_handoff(
     if let Some(theme) = input.theme.as_deref() {
         let _ = writeln!(description, "Theme: {theme}");
     }
-    for reference in &input.references {
-        let _ = writeln!(
-            description,
-            "Reference ({}): artifact {} {}",
-            reference.role,
-            reference.artifact_id,
-            reference.sha256.as_deref().unwrap_or("(hash unavailable)")
-        );
-    }
+    description.push_str(&handoff_reference_lines(&input.references));
     let description = bound_text(&description, 16_000);
 
-    let pending_rebuild =
-        input.references.is_empty() || input.references.iter().any(|reference| reference.missing);
+    let pending_rebuild = !input
+        .references
+        .iter()
+        .any(|reference| reference.role == "preview")
+        || input.references.iter().any(|reference| reference.missing);
     let mut acceptance = String::from(
         "Implement the approved design variant in the project codebase. Normal verify and review gates apply; visual/design evidence never bypasses verify/review and no design branch is auto-merged. Keep references to the approved variant artifacts available as design references.\n",
     );
     if pending_rebuild {
         acceptance.push_str(
-            "One or more approved design reference artifacts are missing; P4-07 rebuild/recovery must restore them (recorded as pending_rebuild) before treating the references as complete.\n",
+            "If any design reference is missing (pending_rebuild), restore all required artifacts before starting work.\n",
         );
     }
     let acceptance_criteria = bound_text(&acceptance, 16_000);
@@ -2471,6 +2485,7 @@ mod tests {
     #[test]
     fn handoff_plan_requires_approval_and_never_enqueues_merge() {
         let input = ImplementationHandoffInput {
+            study_id: "study-1".to_owned(),
             study_title: "Checkout".to_owned(),
             study_brief: Some("Cleaner checkout".to_owned()),
             study_state: DesignStudyState::Approved,
@@ -2496,6 +2511,14 @@ mod tests {
         assert!(!plan.enqueue_merge);
         assert!(plan.design_never_automerge);
         assert!(!plan.pending_rebuild);
+        assert!(plan.description.contains("Study id: study-1\n"));
+        let mut no_preview = input.clone();
+        no_preview.references[0].role = "screenshot".to_owned();
+        assert!(
+            plan_implementation_handoff(&no_preview)
+                .unwrap()
+                .pending_rebuild
+        );
         assert!(plan.title.contains("Implement design variant"));
 
         let mut bad = input.clone();

@@ -137,6 +137,7 @@ async fn failed_render(
             "worker:claim",
             "worker:result",
             "worker:lease",
+            "worker:events",
         ],
     )
     .await;
@@ -502,11 +503,15 @@ async fn manual_render_validates_both_copies_before_lease_and_keeps_other_studie
         "limits",
         "request_id",
         "manifest",
+        "issued_attempt",
+        "wrong_job_attempt",
     ] {
         let study = queue(kind).await;
         match kind {
             "altered_command" => sqlx::query("UPDATE worker_commands SET payload=payload||'{\"source_ref\":\"other\"}' WHERE status='queued'"),
             "bad_command" => sqlx::query("UPDATE worker_commands SET payload='{}' WHERE status='queued'"),
+            "issued_attempt" => sqlx::query("UPDATE worker_commands SET attempt=1 WHERE status='queued'"),
+            "wrong_job_attempt" => sqlx::query("UPDATE design_render_jobs SET attempt=8 WHERE state='queued'"),
             "deep_command" => sqlx::query("UPDATE worker_commands SET payload=jsonb_set(payload,'{adapter_config}',jsonb_build_object('value',(repeat('[',180)||repeat(']',180))::jsonb)) WHERE status='queued'"),
             "altered_plan" => sqlx::query("UPDATE design_render_jobs SET source_ref='other' WHERE state='queued'"),
             "deep_plan" => sqlx::query("UPDATE design_render_jobs SET adapter_config=jsonb_build_object('value',(repeat('[',180)||repeat(']',180))::jsonb) WHERE state='queued'"),
@@ -900,6 +905,7 @@ async fn manual_render_attempt_numbers_survive_claim_and_a_second_retry() {
         assert_eq!(queued.body["job"]["attempt"], number);
         let command = claim_design_render(&app, &token, worker).await;
         assert_eq!(command["attempt"], number);
+        p406::check_attempt_binding(&app, &token, worker, &command).await;
         let result = send_command_result(
             &app,
             &token,

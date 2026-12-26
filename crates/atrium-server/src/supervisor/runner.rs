@@ -25,8 +25,9 @@ pub fn spawn_supervisor_loop(state: AppState) -> Option<JoinHandle<()>> {
         return None;
     }
     Some(tokio::spawn(async move {
-        let service = SupervisorService::with_config(state.pool().clone(), config.clone());
-        let queue = QueueService::new(state.pool().clone());
+        let service = SupervisorService::with_config(state.pool().clone(), config.clone())
+            .with_artifact_store(state.artifact_store());
+        let queue = QueueService::for_server(&state);
         loop {
             let observed = supervisor_wake_generation();
             let now = state.auth().now();

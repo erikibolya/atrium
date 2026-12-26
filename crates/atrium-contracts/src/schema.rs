@@ -57,7 +57,7 @@ use crate::capture::{
     VisualCapture, VisualRound,
 };
 use crate::common::{Metadata, TokenUsage};
-use crate::design::DesignGenerationJobEventPayload;
+use crate::design::{DesignGenerationJobEventPayload, DesignHandoffEventPayload};
 use crate::environments::{
     EnvironmentCandidateEventPayload, EnvironmentDeploymentEventPayload, EnvironmentEventPayload,
 };
@@ -503,6 +503,7 @@ fn register_event_payload_types(generator: &mut SchemaGenerator) {
     let _ = register_type::<DesignGenerationJobEventPayload>(generator);
     let _ = register_type::<DesignVariantReadyPayload>(generator);
     let _ = register_type::<DesignDecisionEventPayload>(generator);
+    let _ = register_type::<DesignHandoffEventPayload>(generator);
     let _ = register_type::<KnowledgeProposedPayload>(generator);
     let _ = register_type::<KnowledgeActivatedPayload>(generator);
     let _ = register_type::<KnowledgeSupersededPayload>(generator);

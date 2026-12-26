@@ -1166,6 +1166,50 @@
         }
       ]
     },
+    "DesignHandoffEventPayload": {
+      "description": "Implementation handoff event payload.",
+      "properties": {
+        "decision_id": {
+          "$ref": "#/$defs/DesignDecisionId",
+          "description": "Decision id."
+        },
+        "handoff_id": {
+          "$ref": "#/$defs/DesignHandoffId",
+          "description": "Handoff id."
+        },
+        "implementation_task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Implementation task id."
+        },
+        "pending_rebuild": {
+          "description": "Pending rebuild marker.",
+          "type": "boolean"
+        },
+        "study_id": {
+          "$ref": "#/$defs/DesignStudyId",
+          "description": "Study id."
+        },
+        "variant_id": {
+          "$ref": "#/$defs/DesignVariantId",
+          "description": "Variant id."
+        }
+      },
+      "required": [
+        "decision_id",
+        "handoff_id",
+        "implementation_task_id",
+        "pending_rebuild",
+        "study_id",
+        "variant_id"
+      ],
+      "type": "object"
+    },
+    "DesignHandoffId": {
+      "description": "UUIDv7 string identifier (design handoff id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
     "DesignRoundId": {
       "description": "UUIDv7 string identifier (design round id)",
       "format": "uuid",
@@ -1635,6 +1679,9 @@
         "design.generation_cancelled",
         "design.variant_ready",
         "design.decision_recorded",
+        "design.handoff_created",
+        "design.handoff_pending_rebuild",
+        "design.handoff_restored",
         "knowledge.proposed",
         "knowledge.activated",
         "knowledge.superseded",
@@ -1725,6 +1772,9 @@
         "design.generation_cancelled",
         "design.variant_ready",
         "design.decision_recorded",
+        "design.handoff_created",
+        "design.handoff_pending_rebuild",
+        "design.handoff_restored",
         "knowledge.proposed",
         "knowledge.activated",
         "knowledge.superseded",
@@ -3597,6 +3647,24 @@
       "payload_ref": "#/$defs/DesignDecisionEventPayload",
       "payload_schema": "DesignDecisionEventPayload",
       "type": "design.decision_recorded",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignHandoffEventPayload",
+      "payload_schema": "DesignHandoffEventPayload",
+      "type": "design.handoff_created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignHandoffEventPayload",
+      "payload_schema": "DesignHandoffEventPayload",
+      "type": "design.handoff_pending_rebuild",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignHandoffEventPayload",
+      "payload_schema": "DesignHandoffEventPayload",
+      "type": "design.handoff_restored",
       "version": 1
     },
     {

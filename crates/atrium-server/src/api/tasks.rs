@@ -37,8 +37,9 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::access::{
-    authorize_project, load_task_authorized, lock_and_authorize_project, map_queue_error,
-    record_audit_in_tx, require_actor,
+    MutationCredential, authorize_project, authorize_project_conn, load_task_authorized,
+    lock_and_authorize_project, lock_task_authorized, map_queue_error, record_audit_in_tx,
+    require_actor,
 };
 use crate::api::http::{
     CursorPosition, body_validation_failed, check_expected_revision, conflict_error,
@@ -57,7 +58,7 @@ use crate::queue::rows::{TASK_AUTHOR_JOIN, TASK_COLUMNS, map_run_row, map_task_r
 use crate::queue::{
     CancelTaskRequest, CreateTaskInput, NewEvent, QueueActor, QueueService, QueueTaskRequest,
     TaskRecord, UpdateTaskInput, append_event_in_tx, create_task_with_dependencies_in_tx,
-    load_task_in_tx, lock_task_in_tx, update_task_with_dependencies_in_tx,
+    load_task_in_tx, update_task_with_dependencies_in_tx,
 };
 
 const TASK_LIST_LIMIT_DEFAULT: u32 = 50;
@@ -659,21 +660,14 @@ async fn update_task(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let task = lock_task_in_tx(&mut tx, task_id)
-        .await
-        .map_err(map_queue_error)?
-        .ok_or_else(ApiError::not_found)?;
-    lock_and_authorize_project(
-        tx.as_mut(),
+    let task = lock_task_authorized(
+        &mut tx,
         &actor,
-        task.project_id,
+        task_id,
         Capability::TaskWrite,
         &["task:write"],
     )
     .await?;
-    if !actor.allows_team(task.team_id) {
-        return Err(ApiError::not_found());
-    }
     let body: UpdateTaskRequest = read_json_body(request).await?;
     validate_body(&body)?;
     check_expected_revision(body.expected_revision, if_match, task.revision)?;
@@ -745,16 +739,12 @@ async fn delete_task(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let task = lock_task_in_tx(&mut tx, task_id)
-        .await
-        .map_err(map_queue_error)?
-        .ok_or_else(ApiError::not_found)?;
     // Only global owner/admin or a project manager may delete tasks; archived projects remain
     // read-only. Reuses the manager-only archive capability so the role matrix stays central.
-    lock_and_authorize_project(
-        tx.as_mut(),
+    let task = lock_task_authorized(
+        &mut tx,
         &actor,
-        task.project_id,
+        task_id,
         Capability::ProjectArchive,
         &["task:write"],
     )
@@ -904,12 +894,30 @@ async fn queue_task(
         &["task:queue"],
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: TaskQueueRequest = read_json_body_or_default(request).await?;
     check_expected_revision(body.expected_revision, if_match, task.revision)?;
+    // The first authorization protects the request boundary. A project writer
+    // may revoke membership while we wait for the admission lock.
+    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
+    let locked = lock_task_authorized(
+        &mut tx,
+        &actor,
+        task_id,
+        Capability::TaskQueue,
+        &["task:queue"],
+    )
+    .await?;
+    if locked.project_id != task.project_id {
+        return Err(ApiError::not_found());
+    }
     let now = state.auth().now();
-    let service = QueueService::new(state.pool().clone());
-    let mut outcome = service
-        .queue_task_scoped(
+    let service =
+        QueueService::new(state.pool().clone()).with_artifact_store(state.artifact_store());
+    let write = service
+        .queue_locked_task(
+            &mut tx,
+            locked,
             &QueueTaskRequest {
                 task_id,
                 expected_revision: body.expected_revision.or(if_match),
@@ -918,10 +926,13 @@ async fn queue_task(
                 actor: actor.queue_actor(),
                 now,
             },
-            actor.allowed_team_ids().as_deref(),
         )
         .await
         .map_err(map_queue_error)?;
+    let checked = credential
+        .check(&state, tx.as_mut(), task.project_id, Capability::TaskQueue)
+        .await?;
+    let mut outcome = write.commit(tx, checked).await.map_err(map_queue_error)?;
     actor
         .scope_task_response(state.pool(), &mut outcome.task)
         .await?;
@@ -948,10 +959,10 @@ async fn cancel_task(
         &["task:queue", "task:write"],
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: TaskCancelRequest = read_json_body_or_default(request).await?;
     validate_body(&body)?;
     check_expected_revision(body.expected_revision, if_match, task.revision)?;
-    let now = state.auth().now();
     let mut tx = state
         .pool()
         .begin()
@@ -960,6 +971,14 @@ async fn cancel_task(
     let locks = crate::queue::tx::lock_cancellation_in_tx(&mut tx, task_id)
         .await
         .map_err(map_queue_error)?;
+    authorize_project_conn(
+        tx.as_mut(),
+        &actor,
+        locks.task.project_id,
+        Capability::TaskQueue,
+        &["task:queue", "task:write"],
+    )
+    .await?;
     actor.require_cancel_scope(&mut tx, &locks.task).await?;
     let mut outcome = crate::queue::tx::cancel_locked_task_in_tx(
         &mut tx,
@@ -968,7 +987,7 @@ async fn cancel_task(
             expected_revision: body.expected_revision.or(if_match),
             reason: body.reason,
             actor: actor.queue_actor(),
-            now,
+            now: state.auth().now(),
         },
         locks,
     )
@@ -976,6 +995,14 @@ async fn cancel_task(
     .map_err(map_queue_error)?;
     actor
         .scope_task_views(&mut tx, std::slice::from_mut(&mut outcome.task))
+        .await?;
+    credential
+        .check(
+            &state,
+            tx.as_mut(),
+            outcome.task.project_id,
+            Capability::TaskQueue,
+        )
         .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     let response = TaskCancelResponse {
@@ -1089,7 +1116,8 @@ pub async fn enqueue_ready_task_trigger(
     actor: QueueActor,
     now: OffsetDateTime,
 ) -> Result<(Uuid, bool), ApiError> {
-    let service = QueueService::new(state.pool().clone());
+    let service =
+        QueueService::new(state.pool().clone()).with_artifact_store(state.artifact_store());
     let outcome = service
         .enqueue_run_task(&crate::queue::EnqueueRunTaskRequest {
             task_id,

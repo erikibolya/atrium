@@ -22,8 +22,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::access::{
-    authorize_project, authorize_project_conn, check_pat_project, lock_and_authorize_project,
-    map_queue_error, require_actor,
+    MutationCredential, authorize_project, authorize_project_conn, check_pat_project,
+    lock_and_authorize_project, map_queue_error, require_actor,
 };
 use crate::api::http::{
     check_expected_revision, conflict_error, database_error, datetime_from_timestamp,
@@ -32,6 +32,7 @@ use crate::api::http::{
 };
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
+use crate::design::artifacts::Inspection;
 use crate::error::{ApiError, ApiResult};
 use crate::queue::model::LoopSelection;
 use crate::queue::{
@@ -182,6 +183,7 @@ async fn select_generation(
     actor: &super::access::Actor<'_>,
     project_id: Uuid,
     selection: GenerationSelection,
+    inspection: &mut Inspection<'_>,
     now: time::OffsetDateTime,
 ) -> ApiResult<LoopSelection> {
     if actor.principal.session_id().is_none() || !actor.principal.team_ids.is_empty() {
@@ -208,7 +210,7 @@ async fn select_generation(
     .map_err(|error| super::http::lock_error(&error))?
     .ok_or_else(ApiError::not_found)?;
     let attempts = crate::design::generation::validate_selection_in_tx(
-        tx, actor, project_id, study_id, selection, now,
+        tx, actor, project_id, study_id, selection, inspection, now,
     )
     .await?;
     Ok(LoopSelection::Generation(id, attempts))
@@ -254,6 +256,7 @@ async fn select_task(
     Ok(task)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resume_options(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     actor: &super::access::Actor<'_>,
@@ -261,6 +264,7 @@ async fn resume_options(
     body: &LoopActionRequest,
     target: ProjectLoopState,
     expected: Option<u64>,
+    inspection: &mut Inspection<'_>,
     now: time::OffsetDateTime,
 ) -> ApiResult<(
     ProjectLoopTransitionOptions,
@@ -287,7 +291,7 @@ async fn resume_options(
         (Some(task), None, false) => LoopSelection::Only(task.as_uuid()),
         (None, None, true) => LoopSelection::All,
         (None, Some(generation), false) => {
-            select_generation(tx, actor, project_id, generation, now).await?
+            select_generation(tx, actor, project_id, generation, inspection, now).await?
         }
         _ => {
             return Err(conflict_error(
@@ -313,7 +317,8 @@ async fn resume_options(
             ));
         }
         if !actor.principal.team_ids.is_empty()
-            || (current.only_generation_job_id.is_some() && actor.principal.session_id().is_none())
+            || ((selection == LoopSelection::All || current.only_generation_job_id.is_some())
+                && actor.principal.session_id().is_none())
         {
             return Err(forbidden_error());
         }
@@ -327,7 +332,23 @@ async fn resume_options(
         .await?;
     }
     let selected = if let LoopSelection::Only(task_id) = selection {
-        Some(select_task(tx, actor, current, task_id, body.verify_existing.is_some()).await?)
+        let task = select_task(tx, actor, current, task_id, body.verify_existing.is_some()).await?;
+        if body.verify_existing.is_none() {
+            let evidence = crate::design::handoff::check(
+                tx,
+                Some(inspection.require_store()?),
+                &task,
+                None,
+                now,
+            )
+            .await
+            .map_err(map_queue_error)?;
+            if let Some(reason) = evidence.reason() {
+                return Err(conflict_error(reason));
+            }
+            inspection.include_deadline(evidence.expires_at());
+        }
+        Some(task)
     } else {
         None
     };
@@ -338,6 +359,26 @@ async fn resume_options(
         deadline_at,
     };
     Ok((options, selected))
+}
+
+// A selected start (including an explicit switch back to all tasks) needs
+// an open window through commit. An unrestricted deadline edit can set a
+// past cutoff: claims respect it and the next tick records the deadline stop.
+fn check_start_window(
+    updated: &ProjectLoopRecord,
+    selection: LoopSelection,
+    checked: time::OffsetDateTime,
+) -> ApiResult<()> {
+    let selected_start = selection != LoopSelection::Preserve
+        || updated.only_task_id.is_some()
+        || updated.only_generation_job_id.is_some();
+    if updated.state == ProjectLoopState::Active
+        && selected_start
+        && updated.deadline_at.is_none_or(|end| end <= checked)
+    {
+        return Err(conflict_error("The requested start window has expired."));
+    }
+    Ok(())
 }
 
 async fn set_loop_state(
@@ -351,6 +392,7 @@ async fn set_loop_state(
     let actor = require_actor(principal)?;
     let project_id = parse_path_uuid(project_id)?;
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(principal, request.headers())?;
     let mut tx = state
         .pool()
         .begin()
@@ -382,8 +424,18 @@ async fn set_loop_state(
         .ok_or_else(ApiError::not_found)?;
     check_expected_revision(body.expected_revision, if_match, current.revision)?;
     let expected = body.expected_revision.or(if_match);
-    let (options, selected) =
-        resume_options(&mut tx, &actor, &current, &body, target, expected, now).await?;
+    let mut inspection = Inspection::locked(Some(state.artifact_store()));
+    let (options, selected) = resume_options(
+        &mut tx,
+        &actor,
+        &current,
+        &body,
+        target,
+        expected,
+        &mut inspection,
+        now,
+    )
+    .await?;
     let updated = crate::supervisor::apply_project_loop_transition_in_tx(
         &mut tx,
         project_id,
@@ -397,11 +449,35 @@ async fn set_loop_state(
     .map_err(ApiError::from)?;
     // The resumed loop is visible to us alone until the pin and its audit are
     // committed. On any failure the selection, deadline and queue stay as they were.
-    if let Some((task, pin)) = selected.zip(body.verify_existing) {
-        Box::pin(super::verify_existing::admit(
-            &mut tx, &actor, context, task, &pin, None, now,
-        ))
+    let admission = if let Some((task, pin)) = selected.zip(body.verify_existing) {
+        Some(
+            Box::pin(super::verify_existing::admit(
+                &mut tx,
+                &actor,
+                context,
+                task,
+                &pin,
+                None,
+                &mut inspection,
+                now,
+            ))
+            .await?,
+        )
+    } else {
+        None
+    };
+    let checked = credential
+        .check(
+            state,
+            tx.as_mut(),
+            project_id,
+            Capability::ProjectLoopManage,
+        )
         .await?;
+    check_start_window(&updated, options.selection, checked)?;
+    inspection.ensure_current(checked)?;
+    if let Some(admission) = admission {
+        admission.check_window(&mut tx, checked).await?;
     }
     tx.commit().await.map_err(|error| database_error(&error))?;
     crate::supervisor::wake(crate::supervisor::WakeReason::LoopChanged);
@@ -475,6 +551,7 @@ async fn stop_loop(
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let mut tx = state
         .pool()
         .begin()
@@ -518,6 +595,14 @@ async fn stop_loop(
     )
     .await
     .map_err(ApiError::from)?;
+    credential
+        .check(
+            &state,
+            tx.as_mut(),
+            project_id,
+            Capability::ProjectLoopManage,
+        )
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     crate::supervisor::wake(crate::supervisor::WakeReason::LoopChanged);
     let counts = load_loop_counts(&state, project_id).await?;

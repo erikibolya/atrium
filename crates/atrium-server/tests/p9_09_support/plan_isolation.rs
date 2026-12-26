@@ -395,6 +395,64 @@ async fn worker_claim_checks_the_newest_round_after_waiting_for_the_study() {
 
 #[tokio::test]
 async fn a_locked_study_does_not_block_supervisor_dispatch_for_another_study() {
+    check_busy_dispatch("SELECT id FROM design_studies WHERE id=$1 FOR UPDATE").await;
+}
+
+#[tokio::test]
+async fn a_locked_round_does_not_stall_dispatch_or_leak_a_reservation() {
+    check_busy_dispatch("SELECT id FROM design_rounds WHERE study_id=$1 FOR UPDATE").await;
+}
+
+#[tokio::test]
+async fn a_busy_model_lookup_cannot_fail_a_study_or_prevent_an_explicit_selection() {
+    let Some(db) = migrated_test_db_or_skip("generation_busy_model").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, _, _, _, _, _, project, other, owner, ..) = p406::seed_design_project(&app).await;
+    sqlx::query("UPDATE roles SET model='test/explicit' WHERE project_id=$1 AND key='designer'")
+        .bind(other)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let one = create_study(&app, &owner, project, "Default", Some("Editing")).await;
+    let two = create_study(&app, &owner, other, "Explicit", Some("Ready")).await;
+    assert_eq!(one.status, StatusCode::OK);
+    assert_eq!(two.status, StatusCode::OK);
+    let mut editing = app.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE instance_role_model_defaults IN ACCESS EXCLUSIVE MODE")
+        .execute(editing.as_mut())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), tick(&app))
+        .await
+        .expect("unrelated dispatch");
+    let status: (String, i32, bool, i64) = sqlx::query_as(
+        "SELECT state, attempt, command_id IS NULL AND failure_code IS NULL,
+                (SELECT count(*) FROM budget_reservations WHERE project_id=$1)
+           FROM design_generation_jobs WHERE project_id=$1",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, ("queued".to_owned(), 0, true, 0));
+    let model: String =
+        sqlx::query_scalar("SELECT payload->>'model' FROM worker_commands WHERE project_id=$1")
+            .bind(other)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(model, "test/explicit");
+    editing.rollback().await.unwrap();
+    tick(&app).await;
+    for table in ["worker_commands", "budget_reservations"] {
+        assert_eq!(capture::count_rows(&app.pool, table).await, 2);
+    }
+    db.cleanup().await.unwrap();
+}
+
+async fn check_busy_dispatch(lock: &'static str) {
     let Some(db) = migrated_test_db_or_skip("generation_dispatch_skip_study").await else {
         return;
     };
@@ -404,7 +462,7 @@ async fn a_locked_study_does_not_block_supervisor_dispatch_for_another_study() {
     let two = create_study(&app, &member, project, "Next", Some("Ready")).await;
     let study: Uuid = serde_json::from_value(one.body["id"].clone()).unwrap();
     let mut editing = app.pool.begin().await.unwrap();
-    sqlx::query("SELECT id FROM design_studies WHERE id=$1 FOR UPDATE")
+    sqlx::query(sqlx::AssertSqlSafe(lock))
         .bind(study)
         .fetch_one(editing.as_mut())
         .await
@@ -423,6 +481,18 @@ async fn a_locked_study_does_not_block_supervisor_dispatch_for_another_study() {
         capture::count_rows(&app.pool, "budget_reservations").await,
         1
     );
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT j.command_id IS NULL AND j.attempt=0 AND j.state='queued'
+           AND j.study_revision=s.revision AND s.generation_state='queued'
+           AND NOT EXISTS(SELECT FROM audit_events a WHERE a.target_id=j.id
+               AND a.action='design.generate.dispatched')
+         FROM design_generation_jobs j JOIN design_studies s ON s.id=j.study_id WHERE s.id=$1",
+    )
+    .bind(study)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(unchanged, "busy dispatch must preserve the study and job");
     editing.rollback().await.unwrap();
     tick(&app).await;
     assert_eq!(capture::count_rows(&app.pool, "worker_commands").await, 2);
@@ -503,6 +573,22 @@ async fn editing_or_cancelling_cannot_wait_on_a_worker_while_holding_the_study()
         .await
         .expect("brief edit must yield to the lease");
         edit.assert_error(StatusCode::CONFLICT, "conflict");
+        if kind == "job" {
+            let approval = tokio::time::timeout(
+                limit,
+                p406::approve_brief(
+                    &app,
+                    &member,
+                    project,
+                    study,
+                    Some(revision.try_into().unwrap()),
+                ),
+            )
+            .await
+            .expect("brief approval must yield to the generation worker");
+            approval.assert_error(StatusCode::CONFLICT, "conflict");
+            assert_eq!(capture::count_rows(&app.pool, "design_decisions").await, 0);
+        }
         let unchanged: bool = sqlx::query_scalar(
             "SELECT s.revision=$2 AND j.state='running' AND c.status='running'
             AND (SELECT count(*) FROM budget_reservations
@@ -977,6 +1063,9 @@ async fn claim_quarantines_corrupt_commands_and_plans_before_issuing_a_lease() {
         "mismatch",
         "illegal_limit",
         "edited",
+        "oversized_key",
+        "unrelated_key",
+        "issued_attempt",
     ] {
         let created = create_study(&app, &member, project, kind, Some("Keep this brief")).await;
         let job: Uuid = serde_json::from_value(created.body["generation_job_id"].clone()).unwrap();
@@ -988,12 +1077,29 @@ async fn claim_quarantines_corrupt_commands_and_plans_before_issuing_a_lease() {
                 .await
                 .unwrap();
         match kind {
+            "oversized_key" | "unrelated_key" | "issued_attempt" => {
+                sqlx::query(
+                    "UPDATE worker_commands SET
+                    idempotency_key=CASE $2 WHEN 'oversized_key' THEN repeat('x',257)
+                        WHEN 'unrelated_key' THEN 'design.generate:'||id::text||':attempt:1'
+                        ELSE idempotency_key END,
+                    attempt=CASE WHEN $2='issued_attempt' THEN 1 ELSE 0 END WHERE id=$1",
+                )
+                .bind(command)
+                .bind(kind)
+                .execute(&app.pool)
+                .await
+                .unwrap();
+            }
             "broken_command" | "unreadable" => plan = json!({"unsupported":1}),
             "mismatch" => plan["study_title"] = json!("Another title"),
             "illegal_limit" => plan["limits"]["max_artifacts"] = json!(201),
             _ => plan["limits"]["wall_timeout_ms"] = json!(30_001),
         }
-        if !matches!(kind, "unreadable") {
+        if matches!(
+            kind,
+            "broken_command" | "mismatch" | "illegal_limit" | "edited"
+        ) {
             sqlx::query("UPDATE worker_commands SET payload=$2 WHERE id=$1")
                 .bind(command)
                 .bind(&plan)
@@ -1001,7 +1107,7 @@ async fn claim_quarantines_corrupt_commands_and_plans_before_issuing_a_lease() {
                 .await
                 .unwrap();
         }
-        if !matches!(kind, "broken_command" | "mismatch") {
+        if matches!(kind, "unreadable" | "illegal_limit" | "edited") {
             sqlx::query("UPDATE design_generation_jobs SET payload=$2 WHERE id=$1")
                 .bind(job)
                 .bind(&plan)
@@ -1009,8 +1115,8 @@ async fn claim_quarantines_corrupt_commands_and_plans_before_issuing_a_lease() {
                 .await
                 .unwrap();
         }
-        let (status, _, text) = claim_generation(&app, &token, worker).await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{kind}: {text}");
+        let (status, _, _) = claim_generation(&app, &token, worker).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{kind}");
         let state: (String,String,i32,String,bool) = sqlx::query_as(
             "SELECT j.state,j.failure_code,j.attempt,c.status,c.lease_id IS NULL FROM design_generation_jobs j JOIN worker_commands c ON j.command_id=c.id WHERE j.id=$1")
             .bind(job).fetch_one(&app.pool).await.unwrap();
@@ -1033,6 +1139,59 @@ async fn claim_quarantines_corrupt_commands_and_plans_before_issuing_a_lease() {
     assert_eq!(status, StatusCode::OK, "{text}");
     assert_eq!(body["command"]["payload"]["study_id"], healthy.body["id"]);
     assert_eq!(design_budget_events(&app, project).await, (0, 0));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn generation_rejects_a_missing_preview_blob_and_accounts_once() {
+    let Some(db) = migrated_test_db_or_skip("generation_lost_blob").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member, ..) =
+        p406::seed_design_project(&app).await;
+    configure_priced_design_budget(&app.pool, project).await;
+    let (token, worker) = register_generation_worker_token(&app, manager, project).await;
+    let (_, job, command) =
+        start_claimed_design_generation(&app, &member, project, "Lost preview", &token, worker)
+            .await;
+    let uploads = upload_variant_previews(&app, &token, &command).await;
+    let result = manifest_result(
+        &command,
+        &uploads,
+        &"a".repeat(40),
+        &format!("atrium/task-design-{job}"),
+        &"b".repeat(40),
+    );
+    let key: String = sqlx::query_scalar("SELECT storage_key FROM artifacts WHERE id=$1")
+        .bind(Uuid::parse_str(uploads[0]["id"].as_str().unwrap()).unwrap())
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    std::fs::remove_file(app.artifact_root.join(key)).unwrap();
+    for _ in 0..2 {
+        let response = submit_design_result(
+            &app,
+            &token,
+            worker,
+            &command,
+            "succeeded",
+            Some(result.clone()),
+            None,
+            Some(json!({"input_tokens":30,"output_tokens":10,"cost_micros":20})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    }
+    assert_eq!(design_budget_events(&app, project).await, (1, 1));
+    assert_eq!(capture::count_rows(&app.pool, "design_variants").await, 0);
+    let failed: bool = sqlx::query_scalar(
+        "SELECT j.state='failed' AND j.failure_class='infrastructure' AND j.failure_code='artifact_io_failed'
+         AND j.infrastructure_attempts=1 AND j.task_attempts=0 AND c.status='failed'
+         AND c.result->>'status'='succeeded' FROM design_generation_jobs j
+         JOIN worker_commands c ON j.command_id=c.id WHERE j.id=$1")
+        .bind(job).fetch_one(&app.pool).await.unwrap();
+    assert!(failed);
     db.cleanup().await.unwrap();
 }
 

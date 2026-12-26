@@ -217,18 +217,63 @@ pub async fn task_dependencies_satisfied(
     task_id: Uuid,
 ) -> Result<bool, QueueError> {
     let satisfied: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS ( \
-             SELECT 1 FROM task_dependencies d \
-             LEFT JOIN tasks dep \
-                    ON dep.id = d.depends_on_task_id AND dep.deleted_at IS NULL \
-             WHERE d.task_id = $1 \
-               AND (dep.id IS NULL OR dep.status <> 'done') \
-         )",
+        "SELECT NOT EXISTS (SELECT FROM open_task_dependencies WHERE task_id=$1)",
     )
     .bind(task_id)
     .fetch_one(conn)
     .await?;
     Ok(satisfied)
+}
+
+/// Free estimates which would otherwise prevent a prerequisite from starting.
+/// The supervisor sweeps active, unrestricted queues; a competing admission can
+/// do the same for its own project before recording a wait. Skip busy rows in
+/// every lock class, including when a worker already has the command lock.
+///
+/// Only suspend a command for which we actually released a live estimate.
+/// Never alter a lease, a model phase, a preview, or an expired admission.
+pub(crate) async fn defer_waiting_estimates(
+    tx: &mut Transaction<'_, Postgres>,
+    admission: Option<(Uuid, Uuid)>,
+    now: OffsetDateTime,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "WITH waiting AS MATERIALIZED (
+            SELECT c.id AS command_id, b.id AS reservation_id
+            FROM worker_commands c
+            JOIN projects p ON p.id=c.project_id AND p.status='active' AND p.deleted_at IS NULL
+            JOIN project_loops l ON l.project_id=p.id AND l.state='active'
+                AND l.only_task_id IS NULL AND l.only_generation_job_id IS NULL
+                AND (l.deadline_at IS NULL OR l.deadline_at>$1)
+            JOIN tasks t ON t.id=c.task_id AND t.project_id=p.id AND t.status='ready'
+                AND t.deleted_at IS NULL AND t.pending_approver_id IS NULL
+            JOIN budget_reservations b ON b.task_id=t.id AND b.project_id=p.id
+                AND b.status='active' AND b.phase='run' AND b.run_id IS NULL
+                AND b.design_generation_job_id IS NULL AND b.capture_command_id IS NULL
+                AND b.reservation_key LIKE 'run-estimate:' || t.id::text || ':rev:%'
+                AND (b.expires_at IS NULL OR b.expires_at>$1)
+            WHERE c.kind='run_task' AND c.status='queued' AND c.run_id IS NULL
+                AND c.attempt=0 AND c.claimed_at IS NULL AND c.lease_id IS NULL
+                AND ($2::uuid IS NULL OR p.id=$2) AND c.task_id IS DISTINCT FROM $3
+                AND EXISTS (SELECT FROM open_task_dependencies d WHERE d.task_id=t.id)
+                AND NOT EXISTS (SELECT FROM project_schedules s WHERE s.project_id=p.id AND s.enabled
+                    AND NOT atrium_schedule_open(s.timezone,s.windows,s.manual_override_until,$1))
+            ORDER BY c.id,b.id FOR UPDATE OF c SKIP LOCKED
+                FOR NO KEY UPDATE OF p,t,b SKIP LOCKED FOR SHARE OF l SKIP LOCKED
+         ), released AS (
+            UPDATE budget_reservations b SET status='released',released_reason='released',
+                released_at=$1,updated_at=$1
+            FROM waiting w WHERE b.id=w.reservation_id RETURNING w.command_id
+         )
+         UPDATE worker_commands c SET dependency_deferred_at=$1,updated_at=$1
+         WHERE c.id IN (SELECT command_id FROM released)",
+    )
+    .bind(now)
+    .bind(admission.map(|a| a.0))
+    .bind(admission.map(|a| a.1))
+    .execute(tx.as_mut())
+    .await?;
+    Ok(result.rows_affected() != 0)
 }
 
 /// Removes all dependency edges that mention a soft-deleted task.

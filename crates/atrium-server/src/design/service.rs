@@ -1,8 +1,6 @@
 //! Design Studio transactional services: studies, brief edits, human decisions, render job
 //! orchestration, comments and implementation handoff.
 
-use std::collections::BTreeSet;
-
 use atrium_contracts::common::{CursorPage, Metadata};
 use atrium_contracts::design::{
     CreateDesignCommentRequest, CreateDesignDecisionRequest, CreateDesignHandoffRequest,
@@ -28,10 +26,10 @@ use atrium_contracts::validation::{Validate, ValidationIssue};
 use atrium_contracts::worker::DesignRenderCommandPayload;
 use atrium_core::design::{
     DesignDecisionAction, DesignDecisionActor, DesignRenderJobState, DesignStudyState,
-    HandoffReferenceInput, ImplementationHandoffInput, MAX_FEEDBACK_CHARS,
-    MAX_RENDER_INFRA_ATTEMPTS, MAX_RENDER_TASK_ATTEMPTS, authorize_design_decision, can_edit_brief,
-    can_request_render, can_retry_render_job, evaluate_decision, plan_implementation_handoff,
-    sanitize_design_text, validate_brief_input, validate_comment_body, validate_decision_feedback,
+    ImplementationHandoffInput, MAX_FEEDBACK_CHARS, MAX_RENDER_INFRA_ATTEMPTS,
+    MAX_RENDER_TASK_ATTEMPTS, authorize_design_decision, can_edit_brief, can_request_render,
+    can_retry_render_job, evaluate_decision, plan_implementation_handoff, sanitize_design_text,
+    validate_brief_input, validate_comment_body, validate_decision_feedback,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -51,22 +49,23 @@ use crate::audit::AuditRecord;
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::brief::lock_brief_in_tx;
-use crate::design::artifacts::load_project_artifact;
+use crate::design::artifacts::Inspection;
 use crate::design::brief_link::{
     clear_brief_link_variant_in_tx, get_brief_link, insert_brief_link_in_tx,
     load_brief_revision_snapshot, resolve_study_brief_link, set_brief_link_variant_in_tx,
 };
+use crate::design::handoff;
 use crate::design::model::{
     COMMENT_SELECT, DECISION_SELECT, HandoffRecord, JOB_SELECT, ROUND_SELECT, STUDY_SELECT,
     StudyRecord, VARIANT_SELECT, VariantRecord, comment_view, decision_view, handoff_view,
     job_view, map_comment_row, map_decision_row, map_job_row, map_round_row, map_study_row,
     map_variant_row, round_view, study_view, variant_view,
 };
+use crate::design::mutation::DesignWrite;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::{
-    CreateTaskInput, EnqueueRunTaskRequest, NewEvent, QueueActor, QueueError, TaskTransitionInput,
-    append_event_in_tx, create_task_in_tx, enqueue_run_task_in_tx, load_task_in_tx,
-    transition_task_in_tx,
+    CreateTaskInput, NewEvent, QueueActor, QueueError, append_event_in_tx, create_task_in_tx,
+    load_task_in_tx,
 };
 use crate::tokens::principal_has_scope;
 
@@ -164,64 +163,6 @@ fn bounded_validation_issues(error: Vec<ValidationIssue>) -> ApiError {
     body_validation_failed(error)
 }
 
-pub(crate) enum StudyMutation {
-    Edit,
-    Comment,
-    Decide,
-}
-
-/// Completion and supervisor dispatch take the study before the project
-/// budget lock. Wait for the study first, then yield to an existing project
-/// writer. Decisions can also enqueue a handoff, so take the budget lock
-/// directly instead of upgrading two concurrent shared locks.
-pub(crate) async fn lock_study_for_mutation(
-    tx: &mut Transaction<'_, Postgres>,
-    actor: &Actor<'_>,
-    project_id: Uuid,
-    study_id: Uuid,
-    mutation: StudyMutation,
-) -> ApiResult<StudyRecord> {
-    sqlx::query("SELECT id FROM design_studies WHERE id=$1 AND project_id=$2 FOR UPDATE")
-        .bind(study_id)
-        .bind(project_id)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?
-        .ok_or_else(ApiError::not_found)?;
-    let lock = match mutation {
-        StudyMutation::Decide => {
-            "SELECT id FROM projects WHERE id=$1 AND deleted_at IS NULL FOR NO KEY UPDATE NOWAIT"
-        }
-        StudyMutation::Edit | StudyMutation::Comment => {
-            "SELECT id FROM projects WHERE id=$1 AND deleted_at IS NULL FOR SHARE NOWAIT"
-        }
-    };
-    sqlx::query(sqlx::AssertSqlSafe(lock))
-        .bind(project_id)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(super::cancel::design_lock_error)?
-        .ok_or_else(ApiError::not_found)?;
-    // Both membership and the latest round can change while waiting. Read
-    // them from a fresh statement snapshot after acquiring both locks.
-    let (capability, scope) = match mutation {
-        StudyMutation::Edit => (Capability::DesignWrite, "design:write"),
-        StudyMutation::Comment => (Capability::CommentWrite, "design:write"),
-        StudyMutation::Decide => (Capability::DesignDecide, "design:decide"),
-    };
-    crate::api::access::authorize_project_conn(
-        tx.as_mut(),
-        actor,
-        project_id,
-        capability,
-        &[scope],
-    )
-    .await?;
-    load_study(tx.as_mut(), project_id, study_id)
-        .await?
-        .ok_or_else(ApiError::not_found)
-}
-
 /// For a mutation, acquire the study lock in a *separate* statement first.
 /// The active round is a subquery and needs the snapshot after any lock wait.
 pub(crate) async fn load_study<'a>(
@@ -260,12 +201,12 @@ async fn latest_round_in_tx(
     row.as_ref().map(map_round_row).transpose()
 }
 
-async fn load_variant_in_tx(
+pub(super) async fn load_variant_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     study_id: Uuid,
     variant_id: Uuid,
     for_update: bool,
-) -> ApiResult<Option<VariantRecord>> {
+) -> Result<Option<VariantRecord>, QueueError> {
     let suffix = if for_update { " FOR UPDATE" } else { "" };
     let sql = format!(
         "SELECT {VARIANT_SELECT} FROM design_variants \
@@ -275,9 +216,11 @@ async fn load_variant_in_tx(
         .bind(variant_id)
         .bind(study_id)
         .fetch_optional(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
-    row.as_ref().map(map_variant_row).transpose()
+        .await?;
+    row.as_ref()
+        .map(map_variant_row)
+        .transpose()
+        .map_err(|_| QueueError::CorruptRow("design_variant"))
 }
 
 async fn load_job_in_tx(
@@ -458,6 +401,7 @@ pub(crate) async fn ensure_generation_in_tx(
         now,
         None,
         agent_timeout_ms,
+        &mut Inspection::locked(None), // recovery never reads a visual source
     )
     .await;
     match generation {
@@ -525,16 +469,15 @@ fn compose_brief_from_node(
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn persist_created_study(
     tx: &mut Transaction<'_, Postgres>,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    write: &DesignWrite<'_>,
+    inspection: &mut Inspection<'_>,
     title: &str,
     brief: &str,
     origin: StudyOrigin<'_>,
     key: Option<&CreationKey>,
     now: OffsetDateTime,
-    agent_timeout_ms: u64,
 ) -> ApiResult<(StudyOutcome, bool)> {
+    let (actor, context, project_id) = (write.actor, write.context, write.project_id);
     let (link, capture) = match origin {
         StudyOrigin::Brief(link) => (Some(link), None),
         StudyOrigin::Studio(source) => (None, source),
@@ -557,7 +500,7 @@ async fn persist_created_study(
     }
     // Both origin types have been authorized and validated under the project lock.
     if let Some(key) = key
-        && let Some(previous) = key.begin(tx, actor, project_id, now).await?
+        && let Some(previous) = key.begin(tx, actor, project_id, inspection, now).await?
     {
         return Ok((previous, true));
     }
@@ -622,7 +565,8 @@ async fn persist_created_study(
         actor.queue_actor(),
         now,
         None,
-        agent_timeout_ms,
+        write.state.config().agent_timeout_ms(),
+        inspection,
     )
     .await?;
     let study = load_study(tx.as_mut(), project_id, study_id)
@@ -777,10 +721,7 @@ pub(crate) async fn insert_study_for_task_in_tx(
 /// Creates a Design Studio study with an already human-approved brief and requests automatic AI
 /// generation. No task rows are created and the study is independent of tasks.
 pub(crate) async fn create_study(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    write: &DesignWrite<'_>,
     request: &CreateDesignStudyRequest,
     idempotency_key: Option<&str>,
 ) -> ApiResult<(StudyOutcome, bool)> {
@@ -796,28 +737,27 @@ pub(crate) async fn create_study(
     }
     let title = sanitize_design_text(title_raw, 200);
     let brief = sanitize_design_text(&request.brief, 16_000);
-    let now = state.auth().now();
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
-    creation::authorize(&mut tx, actor, project_id).await?;
-    let key = CreationKey::new(actor, project_id, None, request, idempotency_key)?;
+    let (mut tx, mut inspection) = write.begin().await?;
+    creation::authorize(&mut tx, write.actor, write.project_id).await?;
+    let key = CreationKey::new(
+        write.actor,
+        write.project_id,
+        None,
+        request,
+        idempotency_key,
+    )?;
     let outcome = persist_created_study(
         &mut tx,
-        actor,
-        context,
-        project_id,
+        write,
+        &mut inspection,
         &title,
         &brief,
         StudyOrigin::Studio(request.source_capture),
         key.as_ref(),
-        now,
-        state.config().agent_timeout_ms(),
+        write.state.auth().now(),
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    write.commit(tx, inspection).await?;
     Ok(outcome)
 }
 
@@ -825,21 +765,14 @@ pub(crate) async fn create_study(
 /// link (project, Brief document, revision, step, screen and original selection state).
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn create_study_from_brief(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    write: &DesignWrite<'_>,
     brief_id: Uuid,
     request: &CreateBriefDesignStudyRequest,
     idempotency_key: Option<&str>,
 ) -> ApiResult<(CreateBriefDesignStudyResponse, u64, bool)> {
     request.validate().map_err(bounded_validation_issues)?;
-    let now = state.auth().now();
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
+    let (actor, project_id) = (write.actor, write.project_id);
+    let (mut tx, mut inspection) = write.begin().await?;
     creation::authorize(&mut tx, actor, project_id).await?;
     crate::api::access::authorize_project_conn(
         tx.as_mut(),
@@ -918,21 +851,19 @@ pub(crate) async fn create_study_from_brief(
     let key = CreationKey::new(actor, project_id, Some(brief_id), request, idempotency_key)?;
     let (outcome, replayed) = persist_created_study(
         &mut tx,
-        actor,
-        context,
-        project_id,
+        write,
+        &mut inspection,
         &title,
         &brief,
         StudyOrigin::Brief(&link),
         key.as_ref(),
-        now,
-        state.config().agent_timeout_ms(),
+        write.state.auth().now(),
     )
     .await?;
     let brief_link = resolve_study_brief_link(&mut tx, project_id, outcome.study.id.as_uuid())
         .await?
         .ok_or_else(ApiError::internal_error)?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    write.commit(tx, inspection).await?;
     let revision = outcome.revision;
     Ok((
         CreateBriefDesignStudyResponse {
@@ -1103,24 +1034,21 @@ pub(crate) async fn get_study(
 /// Updates title/brief, resetting the workflow to draft (requires re-approval).
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn update_brief(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    write: &DesignWrite<'_>,
     study_id: Uuid,
     request: &UpdateDesignBriefRequest,
     if_match: Option<u64>,
 ) -> ApiResult<StudyOutcome> {
     request.validate().map_err(bounded_validation_issues)?;
-    let now = state.auth().now();
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
-    let study =
-        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Edit).await?;
+    let (actor, context, project_id) = (write.actor, write.context, write.project_id);
+    let (mut tx, inspection, study) = write.study(study_id).await?;
+    let now = write.state.auth().now();
     check_expected_revision(request.expected_revision, if_match, study.revision)?;
+    if manual_render_active(&mut tx, study_id).await? {
+        return Err(conflict_error(
+            "A render or preview rebuild is in progress.",
+        ));
+    }
     if let Some(title) = request.title.as_deref()
         && title.trim().is_empty()
     {
@@ -1233,7 +1161,7 @@ pub(crate) async fn update_brief(
         }),
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    write.commit(tx, inspection).await?;
     let revision = updated.revision;
     Ok(StudyOutcome {
         study: study_view(&updated)?,
@@ -1422,14 +1350,54 @@ fn action_from_contract(kind: DesignDecisionKind) -> DesignDecisionAction {
     }
 }
 
+/// The study is locked. The round and its original brief must still match at
+/// decision, rebuild admission, worker claim and publication.
+pub(crate) async fn ready_round_matches(
+    tx: &mut Transaction<'_, Postgres>,
+    study: &StudyRecord,
+    round: Uuid,
+) -> Result<bool, QueueError> {
+    if study.active_round_id != Some(round)
+        || !matches!(
+            study.state,
+            DesignStudyState::VariantsReady | DesignStudyState::Approved
+        )
+    {
+        return Ok(false);
+    }
+    let current: Option<bool> = sqlx::query_scalar(
+        "SELECT id=$2 AND state='ready' AND brief_snapshot IS NOT DISTINCT FROM $3
+         FROM design_rounds WHERE study_id=$1 ORDER BY round_number DESC,id DESC LIMIT 1 FOR SHARE",
+    )
+    .bind(study.id)
+    .bind(round)
+    .bind(study.brief.as_deref())
+    .fetch_optional(tx.as_mut())
+    .await?;
+    Ok(current == Some(true))
+}
+
+async fn check_decision_round(
+    tx: &mut Transaction<'_, Postgres>,
+    study: &StudyRecord,
+    variant: &VariantRecord,
+) -> ApiResult<()> {
+    if !ready_round_matches(tx, study, variant.round_id)
+        .await
+        .map_err(map_queue_error)?
+    {
+        return Err(conflict_error(
+            "The preview does not belong to the current brief and round.",
+        ));
+    }
+    Ok(())
+}
+
 /// Records one human-only design decision transactionally and applies study/variant state.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn record_decision(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
+    write: &DesignWrite<'_>,
     decision_actor: &DesignDecisionActor,
-    project_id: Uuid,
     study_id: Uuid,
     request: &CreateDesignDecisionRequest,
     if_match: Option<u64>,
@@ -1444,15 +1412,21 @@ pub(crate) async fn record_decision(
         action == DesignDecisionAction::RequestRevision,
     )
     .map_err(design_rule_error)?;
-    let now = state.auth().now();
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
-    let study =
-        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Decide)
+    let (actor, context, project_id) = (write.actor, write.context, write.project_id);
+    let (mut tx, mut inspection, study) = write.study(study_id).await?;
+    let now = write.state.auth().now();
+    if matches!(
+        action,
+        DesignDecisionAction::ApproveBrief | DesignDecisionAction::ApproveVariant
+    ) {
+        super::generation::authorize_render_source(&mut tx, actor, &study, &mut inspection, now)
             .await?;
+    }
+    if manual_render_active(&mut tx, study_id).await? {
+        return Err(conflict_error(
+            "A render or preview rebuild is in progress.",
+        ));
+    }
 
     let variant = match variant_id {
         Some(id) => Some(
@@ -1485,7 +1459,31 @@ pub(crate) async fn record_decision(
                 atrium_core::design::DesignRuleError::BriefRequired,
             ));
         }
+        // A worker can already own the generation row and be waiting for
+        // this study. Take the reverse lock with NOWAIT. Do not revive an
+        // older generation by rewriting its study_revision on approval.
+        if let Some(job) = super::generation::active_generation_job_in_tx(&mut tx, study_id).await?
+            && !super::generation::generation_job_matches_study(&job, &study)
+        {
+            return Err(conflict_error(
+                "The generation no longer matches the brief.",
+            ));
+        }
     }
+    if let Some(variant) = &variant {
+        check_decision_round(&mut tx, &study, variant).await?;
+    }
+    let feedback_clean = request
+        .feedback
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| sanitize_design_text(text, MAX_FEEDBACK_CHARS));
+    let preconditions = json!({
+        "expected_revision": request.expected_revision,
+        "if_match": if_match,
+        "expected_variant_revision": request.expected_variant_revision,
+    });
     // Duplicate human variant approval is idempotent: return the existing decision and the
     // already-created implementation handoff task without creating another task/command.
     if action == DesignDecisionAction::ApproveVariant
@@ -1512,19 +1510,55 @@ pub(crate) async fn record_decision(
             ));
         };
         let existing_decision = map_decision_row(&row)?;
-        set_brief_link_variant_in_tx(&mut tx, study_id, variant_record.id, now).await?;
-        let handoff = load_handoff_by_study_in_tx(&mut tx, project_id, study_id).await?;
-        let existing_task_id = handoff
-            .as_ref()
-            .map(|record| record.implementation_task_id)
-            .or(existing_decision.implementation_task_id);
+        if existing_decision.actor_account_id != actor.account_id
+            || existing_decision.actor_token_id
+                != actor
+                    .principal
+                    .token_id
+                    .map(atrium_contracts::ids::PatId::as_uuid)
+            || existing_decision.feedback != feedback_clean
+            || existing_decision.round_id != Some(variant_record.round_id)
+        {
+            return Err(conflict_error("This variant was already approved."));
+        }
+        let snapshot = &existing_decision.policy_snapshot;
+        if let Some(original) = snapshot.get("preconditions") {
+            if original != &preconditions
+                || snapshot.get("study_revision").and_then(Value::as_u64)
+                    != study.revision.checked_sub(1)
+                || snapshot.get("variant_revision").and_then(Value::as_u64)
+                    != variant_record.revision.checked_sub(1)
+            {
+                return Err(revision_conflict_error(study.revision));
+            }
+        } else {
+            if request.expected_revision.is_some()
+                || if_match.is_some()
+                || request.expected_variant_revision.is_some()
+                || variant_record.revision != 2
+            {
+                return Err(revision_conflict_error(study.revision));
+            }
+            crate::api::access::authorize_project_conn(
+                tx.as_mut(),
+                actor,
+                project_id,
+                Capability::DesignRead,
+                &["design:read"],
+            )
+            .await?;
+        }
+        // Use the same project-scoped, live task link as the decision history.
+        // A handoff by study alone can point at a different decision or task.
         let response = DesignDecisionResponse {
             decision: decision_view(&existing_decision)?,
             study: study_view(&study)?,
             variant: Some(variant_view(variant_record)?),
-            implementation_task_id: existing_task_id.map(TaskId::from_uuid),
+            implementation_task_id: existing_decision
+                .implementation_task_id
+                .map(TaskId::from_uuid),
         };
-        tx.commit().await.map_err(|error| database_error(&error))?;
+        write.commit(tx, inspection).await?;
         return Ok(DecisionSubmitOutcome {
             response,
             study_revision: study.revision,
@@ -1532,6 +1566,9 @@ pub(crate) async fn record_decision(
     }
     check_expected_revision(request.expected_revision, if_match, study.revision)?;
     let other_ready: usize = if let Some(variant) = &variant {
+        if request.expected_variant_revision.unwrap_or(1) != variant.revision {
+            return Err(revision_conflict_error(variant.revision));
+        }
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM design_variants \
              WHERE study_id = $1 AND round_id = $2 AND state = 'ready' AND id <> $3",
@@ -1546,12 +1583,6 @@ pub(crate) async fn record_decision(
     } else {
         0
     };
-    let feedback_clean = request
-        .feedback
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(|text| sanitize_design_text(text, MAX_FEEDBACK_CHARS));
     let outcome = evaluate_decision(
         study.state,
         variant.as_ref().map(|record| record.state),
@@ -1573,6 +1604,11 @@ pub(crate) async fn record_decision(
     snapshot.insert("decision".to_owned(), json!(action.as_str()));
     snapshot.insert("verdict".to_owned(), json!(action.verdict()));
     snapshot.insert("account_id".to_owned(), json!(actor.account_id.to_string()));
+    snapshot.insert("study_revision".to_owned(), json!(study.revision));
+    snapshot.insert("preconditions".to_owned(), preconditions);
+    if let Some(variant) = &variant {
+        snapshot.insert("variant_revision".to_owned(), json!(variant.revision));
+    }
     if let Some(token_id) = actor.principal.token_id {
         snapshot.insert("token_id".to_owned(), json!(token_id.as_uuid().to_string()));
     }
@@ -1642,10 +1678,11 @@ pub(crate) async fn record_decision(
             sqlx::query(
                 "UPDATE design_generation_jobs SET study_revision = \
                  (SELECT revision FROM design_studies WHERE id = $1), updated_at = $2 \
-                 WHERE study_id = $1 AND state IN ('queued', 'running')",
+                 WHERE study_id = $1 AND state IN ('queued', 'running') AND id = $3",
             )
             .bind(study_id)
             .bind(now)
+            .bind(study.generation_job_id)
             .execute(tx.as_mut())
             .await
             .map_err(|error| database_error(&error))?;
@@ -1702,11 +1739,12 @@ pub(crate) async fn record_decision(
             sqlx::query(
                 "UPDATE design_variants SET state = 'superseded', status = 'rejected', \
                  revision = revision + 1, updated_at = $1 \
-                 WHERE study_id = $2 AND state = 'ready' AND id <> $3",
+                 WHERE study_id = $2 AND state = 'ready' AND id <> $3 AND round_id = $4",
             )
             .bind(now)
             .bind(study_id)
             .bind(variant.id)
+            .bind(variant.round_id)
             .execute(tx.as_mut())
             .await
             .map_err(|error| database_error(&error))?;
@@ -1876,8 +1914,8 @@ pub(crate) async fn record_decision(
         None => None,
     };
 
-    // Human variant approval is the only path that creates and queues the linked Implementation
-    // handoff task (idempotent, never enqueues a merge).
+    // A human decision creates one implementation task. Missing evidence and
+    // submission approval are independent reasons to leave it in Backlog.
     let mut implementation_task_id: Option<Uuid> = None;
     if action == DesignDecisionAction::ApproveVariant {
         let variant_record = updated_variant
@@ -1887,9 +1925,8 @@ pub(crate) async fn record_decision(
         let handoff_request = CreateDesignHandoffRequest::default();
         let handoff_response = ensure_handoff_in_tx(
             &mut tx,
-            actor,
-            context,
-            project_id,
+            &mut inspection,
+            write,
             &updated_study,
             variant_record,
             variant_uuid,
@@ -2056,11 +2093,10 @@ pub(crate) async fn record_decision(
         .await
         .map_err(map_queue_error)?;
     }
-    tx.commit().await.map_err(|error| database_error(&error))?;
-
     let variant_view = updated_variant.as_ref().map(variant_view).transpose()?;
     let study_detail = study_view(&updated_study)?;
     let decision_detail = decision_view(&decision_record)?;
+    write.commit(tx, inspection).await?;
     let revision = updated_study.revision;
     Ok(DecisionSubmitOutcome {
         response: DesignDecisionResponse {
@@ -2439,12 +2475,9 @@ async fn requeue_failed_job_in_tx(
 }
 
 /// Requests a design render (idempotent per plan/idempotency key; one active job per study).
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn request_render(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    write: &DesignWrite<'_>,
     study_id: Uuid,
     request: &RequestDesignRenderRequest,
     idempotency_key: Option<&str>,
@@ -2468,15 +2501,11 @@ pub(crate) async fn request_render(
             "Idempotency-Key must be 1..=300 characters.",
         )]));
     }
-    let now = state.auth().now();
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
-    let study =
-        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Edit).await?;
-    super::generation::authorize_render_source(&mut tx, actor, &study, now).await?;
+    let (actor, context, project_id) = (write.actor, write.context, write.project_id);
+    let (mut tx, mut inspection, study) = write.study(study_id).await?;
+    let now = write.state.auth().now();
+    super::generation::authorize_render_source(&mut tx, actor, &study, &mut inspection, now)
+        .await?;
     let fingerprint = sha256_hex(
         &serde_json::to_vec(&(request, if_match))
             .map_err(|error| internal_error("render request encoding failed", &error))?,
@@ -2562,7 +2591,7 @@ pub(crate) async fn request_render(
         .await?;
         let view = job_view(&existing)?;
         let study_view = study_view(&study)?;
-        tx.commit().await.map_err(|error| database_error(&error))?;
+        write.commit(tx, inspection).await?;
         return Ok(RequestDesignRenderResponse {
             job: view,
             study: study_view,
@@ -2761,7 +2790,7 @@ pub(crate) async fn request_render(
         }),
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    write.commit(tx, inspection).await?;
     Ok(RequestDesignRenderResponse {
         job: job_view(&updated_job)?,
         study: study_view(&updated_study)?,
@@ -2771,30 +2800,24 @@ pub(crate) async fn request_render(
 
 /// Retries a failed retryable render job by enqueueing a new `design.render` command attempt.
 pub(super) async fn retry_render(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    write: &DesignWrite<'_>,
     study_id: Uuid,
     job_id: Uuid,
     request: &super::retry::RetryRequest,
 ) -> ApiResult<RequestDesignRenderResponse> {
-    let now = state.auth().now();
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
-    let study =
-        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Edit).await?;
+    let (actor, context, project_id) = (write.actor, write.context, write.project_id);
+    let (mut tx, mut inspection, study) = write.study(study_id).await?;
+    let now = write.state.auth().now();
     let job = load_job_in_tx(&mut tx, project_id, study_id, job_id, true)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    super::generation::authorize_render_source(&mut tx, actor, &study, now).await?;
+    super::generation::authorize_render_source(&mut tx, actor, &study, &mut inspection, now)
+        .await?;
     let super::retry::Action::Submit(receipt) = request
         .begin(&mut tx, actor, &study, super::retry::Job::Render(&job), now)
         .await?
     else {
+        write.commit(tx, inspection).await?;
         return Ok(RequestDesignRenderResponse {
             job: job_view(&job)?,
             study: study_view(&study)?,
@@ -2825,7 +2848,7 @@ pub(super) async fn retry_render(
     )
     .await?;
     super::retry::complete(&mut tx, receipt, Some(updated_study.revision)).await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    write.commit(tx, inspection).await?;
     Ok(RequestDesignRenderResponse {
         job: job_view(&requeued)?,
         study: study_view(&updated_study)?,
@@ -2941,24 +2964,15 @@ pub(crate) async fn get_render_job(
 
 /// Creates a redacted/bounded design comment.
 pub(crate) async fn create_comment(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    write: &DesignWrite<'_>,
     study_id: Uuid,
     request: &CreateDesignCommentRequest,
 ) -> ApiResult<DesignCommentView> {
     request.validate().map_err(bounded_validation_issues)?;
     validate_comment_body(&request.body).map_err(design_rule_error)?;
-    let now = state.auth().now();
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
-    let study =
-        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Comment)
-            .await?;
+    let (actor, context, project_id) = (write.actor, write.context, write.project_id);
+    let (mut tx, inspection, study) = write.study(study_id).await?;
+    let now = write.state.auth().now();
     if let Some(round_id) = request.round_id {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM design_rounds WHERE id = $1 AND study_id = $2)",
@@ -3039,7 +3053,7 @@ pub(crate) async fn create_comment(
         }),
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    write.commit(tx, inspection).await?;
     comment_view(&record)
 }
 
@@ -3319,7 +3333,8 @@ async fn load_handoff_references_in_tx(
     let rows = sqlx::query(
         "SELECT r.role, r.artifact_id, a.sha256, a.mime, a.size_bytes, a.kind \
          FROM design_handoff_references r \
-         JOIN artifacts a ON a.id = r.artifact_id AND a.deleted_at IS NULL \
+         JOIN design_handoffs h ON h.id=r.handoff_id \
+         JOIN artifacts a ON a.id = r.artifact_id AND a.project_id=h.project_id AND a.deleted_at IS NULL \
          WHERE r.handoff_id = $1 ORDER BY r.ordinal ASC, r.role ASC, r.artifact_id ASC",
     )
     .bind(handoff_id)
@@ -3464,13 +3479,25 @@ async fn handoff_response_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     record: &HandoffRecord,
     replayed: bool,
+    inspect: Option<(&mut Inspection<'_>, OffsetDateTime)>,
 ) -> ApiResult<CreateDesignHandoffResponse> {
     let task = load_task_in_tx(tx, record.implementation_task_id)
         .await
         .map_err(map_queue_error)?
-        .ok_or_else(ApiError::internal_error)?;
+        .filter(|task| task.project_id == record.project_id)
+        .ok_or_else(ApiError::not_found)?;
+    let mut handoff = handoff_view(record)?;
+    // Replays, including those with a different explicit key, report the
+    // same current state as GET. A fresh creation already verified the files.
+    if !handoff.pending_rebuild
+        && let Some((inspection, now)) = inspect
+    {
+        handoff.pending_rebuild = handoff::task_waiting(tx, inspection, &task, now)
+            .await
+            .map_err(map_queue_error)?;
+    }
     Ok(CreateDesignHandoffResponse {
-        handoff: handoff_view(record)?,
+        handoff,
         implementation_task: handoff_task_view(&task)?,
         replayed,
     })
@@ -3479,11 +3506,10 @@ async fn handoff_response_in_tx(
 /// Ensures an idempotent Implementation task handoff exists for an approved variant inside an
 /// existing transaction. Shared by explicit handoff API calls and human variant approval.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub(crate) async fn ensure_handoff_in_tx(
+async fn ensure_handoff_in_tx(
     tx: &mut Transaction<'_, Postgres>,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    inspection: &mut Inspection<'_>,
+    write: &DesignWrite<'_>,
     study: &StudyRecord,
     variant: &VariantRecord,
     variant_id: Uuid,
@@ -3492,83 +3518,8 @@ pub(crate) async fn ensure_handoff_in_tx(
     idempotency_key: Option<&str>,
     now: OffsetDateTime,
 ) -> ApiResult<CreateDesignHandoffResponse> {
+    let (actor, context, project_id) = (write.actor, write.context, write.project_id);
     let study_id = study.id;
-    // Gather variant artifact references from structured metadata plus explicit id columns.
-    let mut references_input: Vec<HandoffReferenceInput> = Vec::new();
-    let mut artifact_records =
-        std::collections::BTreeMap::<Uuid, crate::design::artifacts::ArtifactRecord>::new();
-    let mut seen_ids = BTreeSet::new();
-    let mut ordered_artifact_ids: Vec<(String, Uuid)> = Vec::new();
-    if let Some(Value::Array(items)) = variant.metadata.get("artifacts") {
-        for item in items {
-            let Some(id_str) = item.get("artifact_id").and_then(Value::as_str) else {
-                continue;
-            };
-            let Ok(id) = Uuid::parse_str(id_str) else {
-                continue;
-            };
-            let role = item
-                .get("role")
-                .and_then(Value::as_str)
-                .filter(|role| matches!(*role, "manifest" | "preview" | "screenshot" | "asset"))
-                .unwrap_or("asset")
-                .to_owned();
-            if seen_ids.insert(id) {
-                ordered_artifact_ids.push((role, id));
-            }
-        }
-    }
-    for (role, maybe_id) in [
-        ("manifest", variant.manifest_artifact_id),
-        ("preview", variant.preview_artifact_id),
-        ("screenshot", variant.screenshot_artifact_id),
-    ] {
-        if let Some(id) = maybe_id
-            && seen_ids.insert(id)
-        {
-            ordered_artifact_ids.push((role.to_owned(), id));
-        }
-    }
-    for (role, id) in &ordered_artifact_ids {
-        if let Some(record) = load_project_artifact(tx.as_mut(), project_id, *id).await? {
-            references_input.push(HandoffReferenceInput {
-                role: role.clone(),
-                artifact_id: record.id.to_string(),
-                sha256: Some(record.sha256.clone()),
-                kind: record.kind.clone(),
-                missing: false,
-            });
-            artifact_records.insert(record.id, record);
-        } else {
-            references_input.push(HandoffReferenceInput {
-                role: role.clone(),
-                artifact_id: id.to_string(),
-                sha256: None,
-                kind: None,
-                missing: true,
-            });
-        }
-    }
-    let viewport_summary = format!(
-        "{}x{}@{}",
-        variant.viewport.width, variant.viewport.height, variant.viewport.device_scale_factor
-    );
-    let plan = plan_implementation_handoff(&ImplementationHandoffInput {
-        study_title: study.title.clone(),
-        study_brief: study.brief.clone(),
-        study_state: study.state,
-        study_brief_approved: study.brief_approved_by.is_some(),
-        selected_variant_id: study.selected_variant_id.map(|id| id.to_string()),
-        variant_id: variant_id.to_string(),
-        variant_state: variant.state,
-        variant_name: variant.name.clone(),
-        viewport_summary: Some(viewport_summary),
-        route: variant.route.clone(),
-        theme: variant.theme.clone(),
-        references: references_input.clone(),
-    })
-    .map_err(design_rule_error)?;
-
     let request_fingerprint = request_hash(&json!({
         "project_id": project_id,
         "study_id": study_id,
@@ -3583,6 +3534,19 @@ pub(crate) async fn ensure_handoff_in_tx(
         str::to_owned,
     );
     let explicit_key = idempotency_key.map(str::trim);
+
+    // Review and recovery can already own the task and need the study.
+    // Stabilize both sides of any existing link before reading or recording
+    // a receipt. A diagnostic GET uses its own read-only snapshot instead.
+    sqlx::query(
+        "SELECT t.id FROM design_handoffs h JOIN tasks t ON t.id=h.implementation_task_id
+         WHERE h.project_id=$1 AND h.study_id=$2 FOR SHARE OF t,h NOWAIT",
+    )
+    .bind(project_id)
+    .bind(study_id)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(super::cancel::design_lock_error)?;
 
     // Reused explicit keys are checked against the ledger first so keys that replayed an
     // auto-created handoff are also remembered for conflict detection.
@@ -3599,7 +3563,7 @@ pub(crate) async fn ensure_handoff_in_tx(
         let existing = load_handoff_by_id_in_tx(tx, project_id, handoff_id, true)
             .await?
             .ok_or_else(ApiError::internal_error)?;
-        return handoff_response_in_tx(tx, &existing, true).await;
+        return handoff_response_in_tx(tx, &existing, true, Some((inspection, now))).await;
     }
 
     if let Some(existing) = load_handoff_by_key_in_tx(tx, project_id, &key, true).await? {
@@ -3620,7 +3584,7 @@ pub(crate) async fn ensure_handoff_in_tx(
             )
             .await?;
         }
-        return handoff_response_in_tx(tx, &existing, true).await;
+        return handoff_response_in_tx(tx, &existing, true, Some((inspection, now))).await;
     }
     if let Some(existing) = load_handoff_by_study_in_tx(tx, project_id, study_id).await? {
         if existing.decision_id != decision.id || existing.variant_id != variant_id {
@@ -3644,8 +3608,38 @@ pub(crate) async fn ensure_handoff_in_tx(
             )
             .await?;
         }
-        return handoff_response_in_tx(tx, &existing, true).await;
+        return handoff_response_in_tx(tx, &existing, true, Some((inspection, now))).await;
     }
+
+    if active_job_in_tx(tx, study_id).await?.is_some() {
+        return Err(conflict_error(
+            "A render or preview rebuild is in progress.",
+        ));
+    }
+    let references_input = handoff::references(tx, inspection, project_id, variant, now)
+        .await
+        .map_err(map_queue_error)?;
+    let viewport_summary = format!(
+        "{}x{}@{}",
+        variant.viewport.width, variant.viewport.height, variant.viewport.device_scale_factor
+    );
+    let plan = plan_implementation_handoff(&ImplementationHandoffInput {
+        study_id: study_id.to_string(),
+        study_title: study.title.clone(),
+        study_brief: study.brief.clone(),
+        study_state: study.state,
+        study_brief_approved: study.brief_approved_by.is_some()
+            && study.brief_approved_at.is_some(),
+        selected_variant_id: study.selected_variant_id.map(|id| id.to_string()),
+        variant_id: variant_id.to_string(),
+        variant_state: variant.state,
+        variant_name: variant.name.clone(),
+        viewport_summary: Some(viewport_summary),
+        route: variant.route.clone(),
+        theme: variant.theme.clone(),
+        references: references_input.clone(),
+    })
+    .map_err(design_rule_error)?;
 
     let title = request
         .title
@@ -3683,18 +3677,7 @@ pub(crate) async fn ensure_handoff_in_tx(
     .await
     .map_err(map_queue_error)?;
     let handoff_id = Uuid::now_v7();
-    let reference_summary: Vec<Value> = references_input
-        .iter()
-        .map(|reference| {
-            json!({
-                "role": reference.role,
-                "artifact_id": reference.artifact_id,
-                "sha256": reference.sha256,
-                "kind": reference.kind,
-                "missing": reference.missing,
-            })
-        })
-        .collect();
+    let reference_summary = handoff::summary(&references_input);
     let selected_snapshot = json!({
         "study_title": study.title,
         "study_brief": study.brief,
@@ -3752,45 +3735,23 @@ pub(crate) async fn ensure_handoff_in_tx(
         )
         .await?;
     }
-    let mut ordinal = 0_i32;
-    for reference in &references_input {
-        if reference.missing {
-            ordinal = ordinal.saturating_add(1);
-            continue;
-        }
-        let Ok(artifact_id) = Uuid::parse_str(&reference.artifact_id) else {
-            continue;
-        };
-        sqlx::query(
-            "INSERT INTO design_handoff_references (handoff_id, artifact_id, role, ordinal) \
-             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-        )
-        .bind(handoff_id)
-        .bind(artifact_id)
-        .bind(&reference.role)
-        .bind(ordinal)
-        .execute(tx.as_mut())
+    handoff::write_references(tx, handoff_id, &references_input)
         .await
-        .map_err(|error| database_error(&error))?;
-        ordinal = ordinal.saturating_add(1);
-    }
-    let _ = artifact_records;
+        .map_err(map_queue_error)?;
     // Link the implementation task to the approved study/variant/decision/handoff review refs.
-    let review_refs = json!({
+    let mut review_refs = json!({
         "design_study_id": study_id,
         "design_variant_id": variant_id,
         "design_decision_id": decision.id,
         "design_handoff_id": handoff_id,
-        "artifact_refs": references_input.iter().map(|reference| json!({
-            "role": reference.role,
-            "artifact_id": reference.artifact_id,
-            "sha256": reference.sha256,
-            "kind": reference.kind,
-            "missing": reference.missing,
-        })).collect::<Vec<_>>(),
+        "artifact_refs": reference_summary,
         "pending_rebuild": plan.pending_rebuild,
         "never_automerge_design": true,
     });
+    if request.description.is_none() {
+        review_refs["generated_description_sha256"] =
+            json!(crate::artifacts::sha256_hex(task.description.as_bytes()));
+    }
     sqlx::query(
         "UPDATE tasks SET design_study_id = $1, design_variant_id = $2, \
          design_decision_id = $3, design_handoff_id = $4, design_review_refs = $5, updated_at = $6 \
@@ -3806,38 +3767,10 @@ pub(crate) async fn ensure_handoff_in_tx(
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
-    // Queue the implementation task (Backlog -> Ready + idempotent run_task command).
-    let ready_task = transition_task_in_tx(
-        tx,
-        &TaskTransitionInput {
-            task_id: task.id,
-            expected_status: Some(atrium_core::TaskStatus::Backlog),
-            expected_revision: Some(task.revision),
-            to: atrium_core::TaskStatus::Ready,
-            reason: Some("design_handoff".to_owned()),
-            attempt_budget: None,
-            actor: QueueActor::User(actor.account_id),
-            now,
-        },
-    )
-    .await
-    .map_err(map_queue_error)?;
-    match enqueue_run_task_in_tx(
-        tx,
-        &EnqueueRunTaskRequest {
-            task_id: ready_task.id,
-            idempotency_key: Some(format!("design.handoff.run:{}:{handoff_id}", ready_task.id)),
-            payload: json!({"source": "design_handoff", "handoff_id": handoff_id}),
-            priority: None,
-            actor: QueueActor::User(actor.account_id),
-            now,
-        },
-    )
-    .await
-    {
-        Ok(_) | Err(crate::queue::QueueError::BudgetUnavailable(_)) => {}
-        Err(error) => return Err(map_queue_error(error)),
-    }
+    let task_queued = !plan.pending_rebuild
+        && handoff::queue_if_approved(tx, &task, handoff_id, actor.queue_actor(), now)
+            .await
+            .map_err(map_queue_error)?;
     let event_payload = serde_json::to_value(DesignHandoffEventPayload {
         handoff_id: atrium_contracts::design::DesignHandoffId::from_uuid(handoff_id),
         study_id: DesignStudyId::from_uuid(study_id),
@@ -3876,24 +3809,22 @@ pub(crate) async fn ensure_handoff_in_tx(
             "pending_rebuild": plan.pending_rebuild,
             "task_kind": plan.task_kind.as_str(),
             "enqueue_merge": false,
-            "task_queued": true,
+            "task_queued": task_queued,
+            "pending_task_approval": task.pending_approver_id.is_some(),
         }),
     )
     .await?;
     let record = load_handoff_by_key_in_tx(tx, project_id, &key, false)
         .await?
         .ok_or_else(ApiError::internal_error)?;
-    handoff_response_in_tx(tx, &record, false).await
+    handoff_response_in_tx(tx, &record, false, None).await
 }
 
 /// Creates an Implementation task handoff from an approved variant (idempotent).
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn create_handoff(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
+    write: &DesignWrite<'_>,
     decision_actor: &DesignDecisionActor,
-    project_id: Uuid,
     study_id: Uuid,
     request: &CreateDesignHandoffRequest,
     idempotency_key: Option<&str>,
@@ -3910,15 +3841,24 @@ pub(crate) async fn create_handoff(
             "Idempotency-Key must be 1..=300 characters.",
         )]));
     }
-    let now = state.auth().now();
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
-    let study =
-        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Decide)
-            .await?;
+    let (actor, project_id) = (write.actor, write.project_id);
+    let (mut tx, mut inspection, study) = write.study(study_id).await?;
+    let now = write.state.auth().now();
+    // This explicit endpoint returns the entire implementation task, including
+    // edits made after the decision. A decision alone only returns its ID.
+    for (capability, scope) in [
+        (Capability::DesignRead, "design:read"),
+        (Capability::TaskRead, "task:read"),
+    ] {
+        crate::api::access::authorize_project_conn(
+            tx.as_mut(),
+            actor,
+            project_id,
+            capability,
+            &[scope],
+        )
+        .await?;
+    }
     check_expected_revision(request.expected_revision, if_match, study.revision)?;
     let variant_id = request
         .variant_id
@@ -3928,6 +3868,19 @@ pub(crate) async fn create_handoff(
     let variant = load_variant_in_tx(&mut tx, study_id, variant_id, true)
         .await?
         .ok_or_else(ApiError::not_found)?;
+    super::generation::authorize_render_source(&mut tx, actor, &study, &mut inspection, now)
+        .await?;
+    check_decision_round(&mut tx, &study, &variant).await?;
+    if study.state != DesignStudyState::Approved
+        || study.selected_variant_id != Some(variant.id)
+        || variant.state != atrium_core::design::DesignVariantState::Approved
+        || study.brief_approved_by.is_none()
+        || study.brief_approved_at.is_none()
+    {
+        return Err(conflict_error(
+            "The variant is no longer the approved selection.",
+        ));
+    }
     let decision = if let Some(id) = request.decision_id {
         let record = load_decision_in_tx(&mut tx, study_id, id.as_uuid())
             .await?
@@ -3953,11 +3906,15 @@ pub(crate) async fn create_handoff(
             .ok_or_else(|| conflict_error("Approved variant decision not found."))?;
         map_decision_row(&row)?
     };
+    if decision.round_id != Some(variant.round_id) {
+        return Err(conflict_error(
+            "The decision does not belong to the current round.",
+        ));
+    }
     let response = ensure_handoff_in_tx(
         &mut tx,
-        actor,
-        context,
-        project_id,
+        &mut inspection,
+        write,
         &study,
         &variant,
         variant_id,
@@ -3967,7 +3924,7 @@ pub(crate) async fn create_handoff(
         now,
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    write.commit(tx, inspection).await?;
     Ok(response)
 }
 
@@ -4196,13 +4153,26 @@ pub(crate) async fn get_handoff(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
     load_study(tx.as_mut(), project_id, study_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
     let record = load_handoff_by_study_in_tx(&mut tx, project_id, study_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let response = handoff_response_in_tx(&mut tx, &record, false).await?;
+    let response = handoff_response_in_tx(
+        &mut tx,
+        &record,
+        false,
+        Some((
+            &mut Inspection::snapshot(state.artifact_store()),
+            state.auth().now(),
+        )),
+    )
+    .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     Ok(response)
 }

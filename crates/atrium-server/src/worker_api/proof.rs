@@ -30,16 +30,13 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 use axum::response::Response;
 use axum::routing::post;
 use sha2::{Digest, Sha256};
-use sqlx::Postgres;
-use sqlx::Transaction;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::http::{
-    body_validation_failed, database_error, json_ok, malformed_body_error, parse_path_uuid,
+    body_validation_failed, json_ok, malformed_body_error, parse_path_uuid,
     payload_too_large_error, unsupported_media_type_error, validation_failed_error,
 };
-use crate::artifacts::model::WorkerIngestInput;
 use crate::artifacts::{
     ArtifactInspectionError, ArtifactService, ArtifactStoreError, StagedUpload, detect_upload_mime,
     validate_filename,
@@ -47,6 +44,7 @@ use crate::artifacts::{
 use crate::audit::redact_log_message;
 use crate::auth::{Principal, RateLimitPolicy, RequestContext};
 use crate::error::{ApiError, ApiResult, ErrorCode};
+use crate::tokens::grant::Check;
 use crate::tokens::principal_has_any_scope;
 use crate::visual::ProofRoundArtifactInput;
 use crate::visual::media::visual_config;
@@ -370,7 +368,7 @@ struct PreparedArtifact {
     kind_label: String,
     sha256: String,
     size_bytes: u64,
-    staged: Option<StagedUpload>,
+    staged: StagedUpload,
 }
 
 fn proof_mime_allowed(kind: RoundArtifactKind, mime: &str) -> bool {
@@ -486,7 +484,7 @@ fn prepare_artifacts(
             kind_label: round_artifact_kind_label(descriptor.kind).to_owned(),
             sha256,
             size_bytes,
-            staged: Some(staged),
+            staged,
         });
     }
     if !issues.is_empty() {
@@ -608,6 +606,7 @@ async fn upload_proof_round(
         .map(atrium_contracts::ids::AgentTokenId::as_uuid);
     let run_id = parse_path_uuid(&run_id_raw)?;
     enforce_upload_rate_limit(&state, worker_uuid)?;
+    let credential = super::http::worker_credential(&state, &principal, request.headers())?;
     let idempotency_key = parse_idempotency_key(request.headers())?;
     let parsed = parse_proof_multipart(&state, request).await?;
     let ParsedProofUpload {
@@ -659,27 +658,37 @@ async fn upload_proof_round(
     let request_hash = proof_upload_request_hash(run_id, &metadata, &prepared)?;
     let route = format!("POST /api/v1/worker/runs/{run_id}/proof-rounds");
     let actor_key = format!("worker:{worker_uuid}");
-    let mut tx_guard: Option<Transaction<'_, Postgres>> = None;
+    let artifact_service =
+        ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
+    let mut upload = artifact_service
+        .begin_worker_upload(
+            command_id,
+            worker_uuid,
+            lease_id,
+            &lease_token,
+            now,
+            Some(&credential),
+        )
+        .await?;
     if let Some(key) = idempotency_key.as_deref() {
-        let mut tx = state
-            .pool()
-            .begin()
-            .await
-            .map_err(|error| database_error(&error))?;
-        match repo::begin_idempotency_in_tx(&mut tx, &actor_key, &route, key, &request_hash, now)
-            .await?
+        match repo::begin_idempotency_in_tx(
+            &mut upload.tx,
+            &actor_key,
+            &route,
+            key,
+            &request_hash,
+            state.auth().now(),
+        )
+        .await?
         {
-            IdempotencyBegin::New => {
-                tx_guard = Some(tx);
-            }
+            IdempotencyBegin::New => {}
             IdempotencyBegin::Replay { body, .. } => {
-                let _ = tx.rollback().await;
+                upload.check(Check::Delivery).await?;
                 let response: atrium_contracts::proof::ProofRoundUploadResponse =
                     serde_json::from_value(body).map_err(|_| ApiError::internal_error())?;
                 return proof_json_ok(&response, true);
             }
             IdempotencyBegin::Conflict => {
-                let _ = tx.rollback().await;
                 return Err(ApiError::new(
                     ErrorCode::IdempotencyConflict,
                     "Idempotency key was reused with a different request payload.",
@@ -687,53 +696,25 @@ async fn upload_proof_round(
             }
         }
     }
-    let artifact_service =
-        ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
     let mut artifact_inputs = Vec::with_capacity(prepared.len());
-    for mut artifact in prepared {
-        let Some(staged) = artifact.staged.take() else {
-            if let Some(tx) = tx_guard.take() {
-                let _ = tx.rollback().await;
-            }
-            return Err(ApiError::internal_error());
-        };
-        let ingest_now = state.auth().now();
-        let input = WorkerIngestInput {
-            command_id,
-            lease_id,
-            lease_token: lease_token.clone(),
-            worker_id: worker_uuid,
-            agent_token_id,
-            filename: artifact.filename.clone(),
-            kind: Some(artifact.kind_label.clone()),
-        };
-        match artifact_service
-            .ingest_staged_worker(staged, input, ingest_now, Some(&context))
-            .await
-        {
-            Ok(view) => artifact_inputs.push(ProofRoundArtifactInput {
-                kind: artifact.kind,
-                artifact_id: view.artifact.id.as_uuid(),
-            }),
-            Err(error) => {
-                if let Some(tx) = tx_guard.take() {
-                    let _ = tx.rollback().await;
-                }
-                return Err(error);
-            }
-        }
+    for artifact in prepared {
+        let view = upload
+            .stage(
+                artifact.staged,
+                &artifact.filename,
+                Some(&artifact.kind_label),
+                agent_token_id,
+                Some(&context),
+            )
+            .await?;
+        artifact_inputs.push(ProofRoundArtifactInput {
+            kind: artifact.kind,
+            artifact_id: view.artifact.id.as_uuid(),
+        });
     }
-    let mut tx = match tx_guard {
-        Some(tx) => tx,
-        None => state
-            .pool()
-            .begin()
-            .await
-            .map_err(|error| database_error(&error))?,
-    };
     let final_now = state.auth().now();
-    let response = match create_worker_proof_round_in_tx(
-        &mut tx,
+    let response = create_worker_proof_round_in_tx(
+        &mut upload.tx,
         NewWorkerProofRoundInput {
             project_id: worker_ctx.project_id,
             task_id: worker_ctx.task_id,
@@ -752,23 +733,12 @@ async fn upload_proof_round(
             now: final_now,
         },
     )
-    .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            let _ = tx.rollback().await;
-            return Err(error);
-        }
-    };
+    .await?;
     if let Some(key) = idempotency_key.as_deref() {
         let body = serde_json::to_value(&response).map_err(|_| ApiError::internal_error())?;
-        if let Err(error) =
-            repo::complete_idempotency_in_tx(&mut tx, &actor_key, &route, key, 200, &body).await
-        {
-            let _ = tx.rollback().await;
-            return Err(error);
-        }
+        repo::complete_idempotency_in_tx(&mut upload.tx, &actor_key, &route, key, 200, &body)
+            .await?;
     }
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    upload.commit().await?;
     proof_json_ok(&response, false)
 }

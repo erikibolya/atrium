@@ -1,10 +1,12 @@
 //! A single preview job can serve several callers and change without a
 //! study revision. Bind each submission to the view it actually returned.
 use super::{PreviewRebuildRecord, rebuild_job_view};
-use crate::api::access::{Actor, authorize_project_conn};
+use crate::api::access::authorize_project_conn;
 use crate::api::http::database_error;
 use crate::artifacts::sha256_hex;
 use crate::authz::Capability;
+use crate::design::artifacts::Inspection;
+use crate::design::mutation::DesignWrite;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use atrium_contracts::preview::PreviewRebuildResponse;
 use sqlx::{Postgres, Transaction};
@@ -17,7 +19,8 @@ pub(super) enum Receipt<'a> {
 
 pub(super) async fn acknowledge(
     mut tx: Transaction<'_, Postgres>,
-    actor: &Actor<'_>,
+    write: &DesignWrite<'_>,
+    inspection: Inspection<'_>,
     record: &PreviewRebuildRecord,
     key_hash: Option<&str>,
     request_hash: &str,
@@ -33,7 +36,7 @@ pub(super) async fn acknowledge(
     if needs_read {
         authorize_project_conn(
             tx.as_mut(),
-            actor,
+            write.actor,
             record.project_id,
             Capability::DesignRead,
             &["design:read"],
@@ -61,7 +64,7 @@ pub(super) async fn acknowledge(
             ));
         }
     }
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    write.commit(tx, inspection).await?;
     Ok(PreviewRebuildResponse {
         job,
         replayed: !matches!(receipt, Receipt::Started),

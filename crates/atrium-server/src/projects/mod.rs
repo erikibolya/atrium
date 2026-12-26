@@ -51,7 +51,7 @@ mod handlers_roles;
 pub(crate) mod http;
 pub mod roster;
 mod store;
-pub(crate) use store::{parse_project_role, parse_project_status};
+pub(crate) use store::{parse_global_role, parse_project_role, parse_project_status};
 
 use axum::Router;
 

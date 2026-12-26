@@ -103,7 +103,9 @@ fn drain_view(status: &DeployDrainStatus) -> ApiResult<DeployDrainView> {
 }
 
 fn service_for(state: &AppState) -> SupervisorService {
-    SupervisorService::new(state.pool().clone())
+    let config = crate::supervisor::SupervisorConfig::from_server_config(state.config());
+    SupervisorService::with_config(state.pool().clone(), config)
+        .with_artifact_store(state.artifact_store())
 }
 
 /// Returns the deploy drain router merged by the Ops actions router.

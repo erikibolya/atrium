@@ -4124,6 +4124,15 @@
               "null"
             ]
           },
+          "expected_variant_revision": {
+            "description": "Revision of the preview reviewed by the human. Omission selects the first version.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "feedback": {
             "description": "Human feedback/note.",
             "type": [
@@ -8103,6 +8112,12 @@
               "null"
             ]
           },
+          "revision": {
+            "description": "Changes on preview replacement, even when the study revision stays the same.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "round_id": {
             "$ref": "#/components/schemas/DesignRoundId",
             "description": "Round id."
@@ -8170,6 +8185,7 @@
           "id",
           "name",
           "position",
+          "revision",
           "round_id",
           "state",
           "status",
@@ -8999,6 +9015,9 @@
           "design.generation_cancelled",
           "design.variant_ready",
           "design.decision_recorded",
+          "design.handoff_created",
+          "design.handoff_pending_rebuild",
+          "design.handoff_restored",
           "knowledge.proposed",
           "knowledge.activated",
           "knowledge.superseded",
@@ -9089,6 +9108,9 @@
           "design.generation_cancelled",
           "design.variant_ready",
           "design.decision_recorded",
+          "design.handoff_created",
+          "design.handoff_pending_rebuild",
+          "design.handoff_restored",
           "knowledge.proposed",
           "knowledge.activated",
           "knowledge.superseded",
@@ -10610,7 +10632,7 @@
             "description": "Limit a paused or stopped loop to one ready implementation and its merge."
           },
           "resume_all_tasks": {
-            "description": "Explicitly clear a prior restriction when resuming the project. After a preview\nthis requires an interactive manager and a new deadline within one hour.",
+            "description": "Explicitly resume all work. Requires an interactive manager, the current\nrevision and a new deadline within one hour, including after a task selection.",
             "type": "boolean"
           },
           "verify_existing": {
@@ -14140,6 +14162,13 @@
             "additionalProperties": true,
             "description": "Per-cause counts for long-waiting Ready tasks.",
             "type": "object"
+          },
+          "design_waiting_count": {
+            "default": 0,
+            "description": "Subset of the primary dependency waits requiring a Design preview or source.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           },
           "evaluated_at": {
             "$ref": "#/components/schemas/Timestamp",
@@ -18408,6 +18437,15 @@
           },
           "expected_revision": {
             "description": "Expected study revision (also accepted via `If-Match`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expected_variant_revision": {
+            "description": "Revision of the preview reviewed by the human. Omission selects the first version.",
             "format": "uint64",
             "minimum": 0,
             "type": [

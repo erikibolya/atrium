@@ -1,8 +1,7 @@
 //! Transactional audit completion hook (P3-06).
 //!
-//! [`AuditReportCompletionHook`] wraps the server completion chain (by default P3-04's
-//! [`BudgetSpendCompletionHook`], which in turn wraps P2-06's [`RunsCompletionHook`]) and adds
-//! the read-only audit report contract *before* the wrapped hook marks an audit task Done:
+//! [`AuditReportCompletionHook`] checks the read-only report after usage settlement
+//! and before the run lifecycle can mark an audit task Done:
 //!
 //! - non-audit tasks and audit failure/dirty results delegate unchanged to the wrapped hook
 //!   (shared `RunFailureClassifier` handles infrastructure retries, configuration blocks and
@@ -16,11 +15,8 @@
 //!   configuration classification (refunds the claimed agent attempt, blocks the task for
 //!   attention, never marks Done).
 //!
-//! Orchestrator wiring: replace the default `BudgetSpendCompletionHook` in `AppState` with
-//! `Arc::new(AuditReportCompletionHook::new())` (or call
-//! [`super::record_audit_report_after_completion`] inside the shared completion hook before the
-//! P2-06 Audit Done branch). `AuditReportCompletionHook::with_inner` supports custom chains in
-//! tests or serialised integration.
+//! The orchestrator installs its own outer settlement step and supplies the
+//! run lifecycle to [`AuditReportCompletionHook::with_inner`].
 
 use std::sync::Arc;
 
@@ -37,6 +33,10 @@ use super::service::{AuditCompletionRecord, record_audit_report_after_completion
 
 /// Completion hook wrapper enforcing structured audit reports before P2-06 audit completion.
 pub struct AuditReportCompletionHook {
+    chain: Arc<dyn CommandCompletionHook>,
+}
+
+struct ValidateReport {
     inner: Arc<dyn CommandCompletionHook>,
 }
 
@@ -47,19 +47,22 @@ impl std::fmt::Debug for AuditReportCompletionHook {
 }
 
 impl AuditReportCompletionHook {
-    /// Creates the production chain: audit validation/persistence in front of P3-04 spend + P2-06
-    /// run/review completion.
+    /// Settle the original receipt before classifying a missing or invalid audit report.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(BudgetSpendCompletionHook::new()),
+            chain: Arc::new(BudgetSpendCompletionHook::wrapping(ValidateReport {
+                inner: Arc::new(crate::runs::RunsCompletionHook::new()),
+            })),
         }
     }
 
-    /// Wraps an explicit inner completion hook.
+    /// Wraps an explicit inner completion hook. The caller owns settlement.
     #[must_use]
     pub fn with_inner(inner: Arc<dyn CommandCompletionHook>) -> Self {
-        Self { inner }
+        Self {
+            chain: Arc::new(ValidateReport { inner }),
+        }
     }
 }
 
@@ -99,15 +102,17 @@ impl CommandCompletionHook for AuditReportCompletionHook {
         context: &'a CompletionContext,
         tx: &'a mut Transaction<'_, Postgres>,
     ) -> CompletionHookFuture<'a> {
+        self.chain.on_completed(context, tx)
+    }
+}
+
+impl CommandCompletionHook for ValidateReport {
+    fn on_completed<'a>(
+        &'a self,
+        context: &'a CompletionContext,
+        tx: &'a mut Transaction<'_, Postgres>,
+    ) -> CompletionHookFuture<'a> {
         Box::pin(async move {
-            let task_kind: Option<String> =
-                sqlx::query_scalar("SELECT kind FROM tasks WHERE id = $1")
-                    .bind(context.task_id)
-                    .fetch_optional(tx.as_mut())
-                    .await?;
-            if task_kind.as_deref() != Some("audit") {
-                return self.inner.on_completed(context, tx).await;
-            }
             match record_audit_report_after_completion(tx, context).await? {
                 AuditCompletionRecord::Invalid { message } => {
                     let failed = invalid_report_context(context, &message);

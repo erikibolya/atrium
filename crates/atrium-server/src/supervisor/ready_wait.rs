@@ -370,12 +370,23 @@ fn has_open_brief_dependency(
     })
 }
 
+/// The planner has already checked the candidate files in this transaction.
+/// Standalone incident checks and read-only GETs must inspect their own snapshot.
+#[derive(Clone, Copy)]
+pub(super) enum Proof<'a> {
+    Planned,
+    Inspect(Option<&'a crate::artifacts::ArtifactStore>),
+}
+
 async fn load_ready_tasks_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
-) -> Result<Vec<(ReadyWaitTask, String)>, SupervisorError> {
+    proof: Proof<'_>,
+    now: OffsetDateTime,
+) -> Result<Vec<(ReadyWaitTask, bool)>, SupervisorError> {
     let rows = sqlx::query(
-        "SELECT t.id, t.description, t.created_at, \
+        "SELECT t.id, t.description, t.created_at, t.design_handoff_id, \
+                EXISTS(SELECT FROM design_implementation_holds h WHERE h.task_id=t.id) AS held, \
                 COALESCE(( \
                     SELECT max(e.occurred_at) FROM events e \
                     WHERE e.task_id = t.id AND e.type = 'task.status_changed' \
@@ -390,9 +401,7 @@ async fn load_ready_tasks_in_tx(
                     WHERE c.parent_id = t.id AND c.deleted_at IS NULL \
                       AND c.status NOT IN ('done', 'cancelled') \
                 ) OR EXISTS( \
-                    SELECT 1 FROM task_dependencies td \
-                    LEFT JOIN tasks dep ON dep.id=td.depends_on_task_id AND dep.deleted_at IS NULL \
-                    WHERE td.task_id=t.id AND (dep.id IS NULL OR dep.status <> 'done') \
+                    SELECT FROM open_task_dependencies td WHERE td.task_id=t.id \
                 )) AS has_open_dependency \
          FROM tasks t \
          WHERE t.project_id = $1 AND t.deleted_at IS NULL AND t.status = 'ready' \
@@ -441,7 +450,17 @@ async fn load_ready_tasks_in_tx(
         let description: String = row.try_get("description")?;
         let ready_since: OffsetDateTime = row.try_get("ready_since")?;
         let has_budget_wait: bool = row.try_get("has_budget_wait")?;
-        let has_open_dependency = row.try_get::<bool, _>("has_open_dependency")?
+        let mut design_wait: bool = row.try_get("held")?;
+        if !design_wait
+            && row
+                .try_get::<Option<Uuid>, _>("design_handoff_id")?
+                .is_some()
+            && let Proof::Inspect(store) = proof
+        {
+            design_wait = crate::design::handoff::waiting(tx, store, task_id, now).await?;
+        }
+        let has_open_dependency = design_wait
+            || row.try_get::<bool, _>("has_open_dependency")?
             || has_open_brief_dependency(task_id, &description, &origins_by_task, &links_by_scope);
         tasks.push((
             ReadyWaitTask {
@@ -450,7 +469,7 @@ async fn load_ready_tasks_in_tx(
                 has_open_dependency,
                 has_open_budget_wait: has_budget_wait,
             },
-            description,
+            design_wait,
         ));
     }
     Ok(tasks)
@@ -468,10 +487,8 @@ async fn load_worker_snapshot_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     now: OffsetDateTime,
-    offline_after: std::time::Duration,
+    threshold: OffsetDateTime,
 ) -> Result<WorkerSnapshot, SupervisorError> {
-    let offline_ms = i64::try_from(offline_after.as_millis()).unwrap_or(i64::MAX);
-    let threshold = now - time::Duration::milliseconds(offline_ms);
     // Only workers that can actually claim this project's run_task commands are eligible: a
     // fresh, non-revoked worker bound to an active (non-revoked, non-expired) agent token that
     // satisfies the claim route's `worker:claim` scope (or `worker:*` wildcard), allowlists this
@@ -479,7 +496,7 @@ async fn load_worker_snapshot_in_tx(
     // after its active leases (including leases for other projects, since those occupy the
     // shared worker).
     let rows = sqlx::query(
-        "SELECT w.capacity_slots, \
+        "SELECT LEAST(w.capacity_slots, w.capacity_override) AS capacity_slots, \
                 (SELECT count(*) FROM worker_commands wc \
                  WHERE wc.worker_id = w.id \
                    AND wc.status IN ('claimed', 'running') \
@@ -487,7 +504,7 @@ async fn load_worker_snapshot_in_tx(
          FROM workers w \
          WHERE w.revoked_at IS NULL \
            AND w.status IN ('idle', 'busy', 'degraded') \
-           AND w.last_heartbeat_at IS NOT NULL AND w.last_heartbeat_at >= $3 \
+           AND w.last_heartbeat_at > $3 \
            AND ( \
              jsonb_typeof(w.capabilities->'command_kinds') IS DISTINCT FROM 'array' \
              OR jsonb_array_length(w.capabilities->'command_kinds') = 0 \
@@ -532,27 +549,39 @@ async fn load_worker_snapshot_in_tx(
     })
 }
 
-/// Counts project lanes that actually occupy capacity at `now`.
+/// Counts occupied project lanes, pending reviews and the subset of lanes
+/// occupied by reviews from one snapshot.
 ///
 /// Only commands holding an unexpired worker lease and active runs without such a command count.
 /// A merely `queued` command reserves no worker lane: when an eligible worker has a free slot the
 /// command can be claimed, so counting it as occupied capacity would raise a false capacity alarm
 /// for an idle worker with a pending command.
-async fn load_project_occupied_lanes_in_tx(
+async fn load_occupancy_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     now: OffsetDateTime,
-) -> Result<u32, SupervisorError> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM ( \
-            SELECT wc.id FROM worker_commands wc \
+    proof: Proof<'_>,
+) -> Result<(u32, u32, u32), SupervisorError> {
+    let (active,pending,review,unleased):(i64,i64,i64,Vec<Uuid>) = sqlx::query_as(
+        "SELECT count(*), \
+            (SELECT count(*) FROM runs r JOIN tasks t ON t.id=r.task_id \
+             WHERE t.project_id=$1 AND t.deleted_at IS NULL AND r.status='waiting_for_approval') \
+            + (SELECT count(*) FROM tasks t WHERE t.project_id=$1 AND t.deleted_at IS NULL AND t.status='review'), \
+            count(*) FILTER (WHERE reviewing), \
+            COALESCE(array_agg(design_task) FILTER (WHERE reviewing AND design_task IS NOT NULL),'{}'::uuid[]) \
+         FROM ( \
+            SELECT t.deleted_at IS NULL AND t.status='review' AS reviewing, NULL::uuid AS design_task \
+            FROM worker_commands wc LEFT JOIN tasks t ON t.id=wc.task_id \
             WHERE wc.project_id = $1 \
               AND wc.status IN ('claimed', 'running') \
               AND command_lease_deadline(wc.lease_expires_at, wc.lease_renewed_at, $3) > $2 \
             UNION ALL \
-            SELECT r.id FROM runs r JOIN tasks t ON t.id = r.task_id \
+            SELECT t.deleted_at IS NULL AND (t.status='review' OR r.status='waiting_for_approval'), \
+                   CASE WHEN t.design_handoff_id IS NOT NULL THEN t.id END \
+            FROM runs r JOIN tasks t ON t.id = r.task_id \
             WHERE t.project_id = $1 \
               AND r.status IN ('starting', 'running', 'waiting_for_approval') \
+              AND NOT EXISTS (SELECT FROM design_implementation_holds h WHERE h.task_id=r.task_id) \
               AND NOT EXISTS ( \
                 SELECT 1 FROM worker_commands wc2 \
                 WHERE wc2.run_id = r.id \
@@ -566,7 +595,22 @@ async fn load_project_occupied_lanes_in_tx(
     .bind(crate::queue::DEFAULT_LEASE_TTL)
     .fetch_one(tx.as_mut())
     .await?;
-    Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+    // A GET may precede the tick which records a missing file. Ignore the
+    // idle review in both counts, never a worker with a live lease.
+    let mut missing = 0;
+    if let Proof::Inspect(store) = proof {
+        for task in unleased {
+            if crate::design::handoff::waiting(tx, store, task, now).await? {
+                missing += 1;
+            }
+        }
+    }
+    let count = |value: i64| u32::try_from(value.max(0)).unwrap_or(u32::MAX);
+    Ok((
+        count(active - missing),
+        count(pending),
+        count(review - missing),
+    ))
 }
 
 async fn load_active_boost_slots_in_tx(
@@ -586,63 +630,6 @@ async fn load_active_boost_slots_in_tx(
     Ok(u32::try_from(total.max(0)).unwrap_or(u32::MAX))
 }
 
-/// Loads (all pending review work, project capacity lanes actually occupied by review work).
-///
-/// `review_pending` is the diagnostic count of runs awaiting approval plus tasks in review.
-/// `review_occupied_lanes` counts only the lanes that actually occupy capacity at `now`: active
-/// worker leases (or active runs without a lease) belonging to a `review` task or a run in
-/// `waiting_for_approval`. A `review` task without an occupying run/command never counts as
-/// review occupancy and must not explain saturated capacity.
-async fn load_review_occupancy_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-    now: OffsetDateTime,
-) -> Result<(u32, u32), SupervisorError> {
-    let row = sqlx::query(
-        "SELECT \
-            ( \
-              (SELECT count(*) FROM runs r JOIN tasks t ON t.id = r.task_id \
-               WHERE t.project_id = $1 AND t.deleted_at IS NULL \
-                 AND r.status = 'waiting_for_approval') \
-              + \
-              (SELECT count(*) FROM tasks t \
-               WHERE t.project_id = $1 AND t.deleted_at IS NULL AND t.status = 'review') \
-            )::bigint AS review_pending, \
-            ( \
-              SELECT COUNT(*)::bigint FROM ( \
-                SELECT wc.id FROM worker_commands wc \
-                JOIN tasks t ON t.id = wc.task_id \
-                WHERE wc.project_id = $1 \
-                  AND wc.status IN ('claimed', 'running') \
-                  AND command_lease_deadline(wc.lease_expires_at, wc.lease_renewed_at, $3) > $2 \
-                  AND t.deleted_at IS NULL AND t.status = 'review' \
-                UNION ALL \
-                SELECT r.id FROM runs r JOIN tasks t ON t.id = r.task_id \
-                WHERE t.project_id = $1 AND t.deleted_at IS NULL \
-                  AND r.status IN ('starting', 'running', 'waiting_for_approval') \
-                  AND (r.status = 'waiting_for_approval' OR t.status = 'review') \
-                  AND NOT EXISTS ( \
-                    SELECT 1 FROM worker_commands wc2 \
-                    WHERE wc2.run_id = r.id \
-                      AND wc2.status IN ('claimed', 'running') \
-                      AND command_lease_deadline(wc2.lease_expires_at, wc2.lease_renewed_at, $3) > $2 \
-                  ) \
-              ) review_lanes \
-            )::bigint AS review_occupied_lanes",
-    )
-    .bind(project_id)
-    .bind(now)
-    .bind(crate::queue::DEFAULT_LEASE_TTL)
-    .fetch_one(tx.as_mut())
-    .await?;
-    let pending: i64 = row.try_get("review_pending")?;
-    let occupied: i64 = row.try_get("review_occupied_lanes")?;
-    Ok((
-        u32::try_from(pending.max(0)).unwrap_or(u32::MAX),
-        u32::try_from(occupied.max(0)).unwrap_or(u32::MAX),
-    ))
-}
-
 fn project_cap(
     base_setting: Option<u32>,
     config: &SupervisorConfig,
@@ -657,6 +644,7 @@ fn project_cap(
 
 #[derive(Debug, Clone, Copy, Default)]
 struct EvaluationFacts {
+    design_waiting_count: u32,
     in_flight: u32,
     free_slots: u32,
     workers_active: u32,
@@ -671,6 +659,7 @@ async fn evaluate_project_snapshot_in_tx(
     now: OffsetDateTime,
     config: &SupervisorConfig,
     deploy_draining: bool,
+    proof: Proof<'_>,
 ) -> Result<(ReadyWaitEvaluation, EvaluationFacts), SupervisorError> {
     let threshold_ms = i64::try_from(config.ready_wait_threshold_ms()).unwrap_or(i64::MAX);
     if context.status != "active" {
@@ -694,18 +683,21 @@ async fn evaluate_project_snapshot_in_tx(
         let evaluation = evaluate_ready_wait(&input);
         return Ok((evaluation, EvaluationFacts::default()));
     }
-    let ready_with_desc = load_ready_tasks_in_tx(tx, context.project_id).await?;
+    let ready = load_ready_tasks_in_tx(tx, context.project_id, proof, now).await?;
+    let design_waits: BTreeSet<_> = ready
+        .iter()
+        .filter_map(|(task, waiting)| waiting.then_some(task.task_id))
+        .collect();
     let worker_snapshot =
-        load_worker_snapshot_in_tx(tx, context.project_id, now, config.worker_offline_after)
+        load_worker_snapshot_in_tx(tx, context.project_id, now, config.heartbeat_threshold(now))
             .await?;
     let workers_active = worker_snapshot.active;
     let capacity_slots = worker_snapshot.capacity_slots;
     let free_slots = worker_snapshot.free_slots;
     let in_flight = worker_snapshot.in_flight;
-    let project_in_flight = load_project_occupied_lanes_in_tx(tx, context.project_id, now).await?;
+    let (project_in_flight, review_pending, review_occupied_lanes) =
+        load_occupancy_in_tx(tx, context.project_id, now, proof).await?;
     let active_boost_slots = load_active_boost_slots_in_tx(tx, context.project_id, now).await?;
-    let (review_pending, review_occupied_lanes) =
-        load_review_occupancy_in_tx(tx, context.project_id, now).await?;
     let cap = project_cap(
         context.base_capacity_setting,
         config,
@@ -727,10 +719,34 @@ async fn evaluate_project_snapshot_in_tx(
         project_cap: cap,
         review_pending,
         review_occupied_lanes,
-        tasks: ready_with_desc.into_iter().map(|(task, _)| task).collect(),
+        tasks: ready.into_iter().map(|(task, _)| task).collect(),
     };
-    let evaluation = evaluate_ready_wait(&input);
+    let mut evaluation = evaluate_ready_wait(&input);
+    let mut design_waiting_count = 0;
+    if evaluation.cause == Some(ReadyWaitCause::Dependencies) {
+        design_waiting_count = u32::try_from(
+            evaluation
+                .pickup_task_ids
+                .iter()
+                .filter(|id| design_waits.contains(id))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        if design_waiting_count > 0 {
+            if design_waiting_count == evaluation.primary_task_count {
+                "The approved Design references are missing or being rebuilt."
+                    .clone_into(&mut evaluation.explanation);
+                "Check the approved preview in Design. Wait for a running rebuild or restore the missing files."
+                    .clone_into(&mut evaluation.recommendation);
+            } else {
+                evaluation
+                    .recommendation
+                    .push_str(" Also check missing or rebuilding previews in Design.");
+            }
+        }
+    }
     let facts = EvaluationFacts {
+        design_waiting_count,
         in_flight,
         free_slots,
         workers_active,
@@ -747,9 +763,10 @@ async fn evaluate_project_in_tx(
     now: OffsetDateTime,
     config: &SupervisorConfig,
     deploy_draining: bool,
+    proof: Proof<'_>,
 ) -> Result<(ReadyWaitEvaluation, Vec<IncidentRow>), SupervisorError> {
     let (evaluation, facts) =
-        evaluate_project_snapshot_in_tx(tx, context, now, config, deploy_draining).await?;
+        evaluate_project_snapshot_in_tx(tx, context, now, config, deploy_draining, proof).await?;
     let incident_updates = reconcile_incident_in_tx(tx, context, &evaluation, now, facts).await?;
     Ok((evaluation, incident_updates))
 }
@@ -1279,6 +1296,7 @@ pub(crate) async fn read_project_in_tx(
     project_id: Uuid,
     now: OffsetDateTime,
     config: &SupervisorConfig,
+    store: Option<&crate::artifacts::ArtifactStore>,
 ) -> Result<ReadyWaitView, SupervisorError> {
     let deploy_draining: bool =
         sqlx::query_scalar("SELECT deploy_draining FROM supervisor_state WHERE id = 1")
@@ -1288,8 +1306,15 @@ pub(crate) async fn read_project_in_tx(
     let Some(context) = load_project_context_in_tx(tx, project_id, now).await? else {
         return Err(SupervisorError::NotFound("project"));
     };
-    let (evaluation, _) =
-        evaluate_project_snapshot_in_tx(tx, &context, now, config, deploy_draining).await?;
+    let (evaluation, facts) = evaluate_project_snapshot_in_tx(
+        tx,
+        &context,
+        now,
+        config,
+        deploy_draining,
+        Proof::Inspect(store),
+    )
+    .await?;
     let open_incident = load_open_incident_readonly_in_tx(tx, project_id).await?;
     let recent = load_recent_incidents_in_tx(tx, project_id, 20).await?;
     let incidents = recent
@@ -1320,6 +1345,7 @@ pub(crate) async fn read_project_in_tx(
         total_ready_count: evaluation.total_ready_count,
         long_waiting_count: evaluation.long_waiting_count,
         primary_task_count: evaluation.primary_task_count,
+        design_waiting_count: facts.design_waiting_count,
         primary_oldest_ready_at: evaluation
             .primary_oldest_ready_at_ms
             .map(timestamp)
@@ -1343,10 +1369,11 @@ pub(crate) async fn read_project_in_tx(
 
 /// Runs the Ready-wait check for every active project inside an existing supervisor transaction.
 /// Resolves open incidents for projects that are no longer active/deleted.
-pub(crate) async fn check_all_in_tx(
+pub(super) async fn check_all_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     now: OffsetDateTime,
     config: &SupervisorConfig,
+    proof: Proof<'_>,
 ) -> Result<usize, SupervisorError> {
     let deploy_draining: bool =
         sqlx::query_scalar("SELECT deploy_draining FROM supervisor_state WHERE id = 1")
@@ -1365,7 +1392,7 @@ pub(crate) async fn check_all_in_tx(
             continue;
         };
         let (_, updates) =
-            evaluate_project_in_tx(tx, &context, now, config, deploy_draining).await?;
+            evaluate_project_in_tx(tx, &context, now, config, deploy_draining, proof).await?;
         changed = changed.saturating_add(updates.len());
     }
     // Resolve incidents whose project was archived/deleted or otherwise no longer active.

@@ -16,7 +16,7 @@ use atrium_server::queue::{
     CommandCompletionStatus, CommandKind, CompleteCommandRequest, CompletionContext,
     CompletionHookFuture, CreateTaskInput, EnqueueMergeRunRequest, EnqueueRunTaskRequest,
     EventQuery, NoopCompletionHook, ProjectLoopState, QueueActor, QueueConfig, QueueError,
-    QueueService, QueueTaskRequest, ReleaseLeaseRequest, RenewLeaseRequest,
+    QueueService, QueueTaskRequest, RecoveredCommand, ReleaseLeaseRequest, RenewLeaseRequest,
     SetProjectLoopStateRequest, TaskTransitionInput, WorkerHeartbeatUpdate, WorkerStatus,
 };
 use sqlx::types::Json;
@@ -396,6 +396,30 @@ async fn queue_task_enqueue_idempotency_redaction_and_cancel() {
         .expect("replay merge enqueue");
     assert!(merge_replay.replayed);
     assert_eq!(merge_replay.command.id, merge_one.command.id);
+    // A worker already owns the command and may need this task. A replay
+    // must release its locks without waiting in the opposite direction.
+    let mut claiming = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM worker_commands WHERE id=$1 FOR UPDATE")
+        .bind(merge_one.command.id)
+        .fetch_one(claiming.as_mut())
+        .await
+        .unwrap();
+    for key in [
+        None,
+        Some(merge_one.command.idempotency_key.clone()),
+        Some("other:merge".to_string()),
+    ] {
+        let mut concurrent = merge_request.clone();
+        concurrent.idempotency_key = key;
+        let conflict = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            service.enqueue_merge_run(&concurrent),
+        )
+        .await
+        .expect("merge replay waited on the command");
+        assert!(matches!(conflict, Err(QueueError::Conflict(_))));
+    }
+    claiming.rollback().await.unwrap();
     let mut conflict_request = merge_request.clone();
     conflict_request.payload = serde_json::json!({"target_branch": "main"});
     let conflict = service
@@ -1138,8 +1162,164 @@ async fn stale_commands_are_cancelled_and_claim_scans_next_candidate() {
         .await
         .expect("count exhausted runs");
     assert_eq!(exhausted_runs, 0);
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM budget_reservations
+         WHERE task_id=ANY($1) AND phase='run' AND run_id IS NULL AND status='active'",
+    )
+    .bind([exhausted_task.id, stale.command.task_id.unwrap()].as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        active, 0,
+        "stale and exhausted commands must release their estimates"
+    );
 
     db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn busy_expired_leases_do_not_stall_a_claim_or_duplicate_recovery() {
+    let Some(db) = migrated_test_db_or_skip("busy_lease_recovery").await else {
+        return;
+    };
+    let pool = db.pool();
+    let service = QueueService::new(pool.clone());
+    let (owner, project) = seed_project(pool, "recover-multiple").await;
+    let (other, second) = seed_project(pool, "recover-other").await;
+    support::provision_programmers(pool, project, 2).await;
+    support::provision_programmers(pool, second, 2).await;
+    let shared = insert_worker_with_capacity(pool, "shared-recovery", at(0), 5).await;
+    let mut leases = Vec::new();
+    for (who, scope) in [(owner, project), (owner, project), (other, second)] {
+        let task = create_task(&service, scope, who, "Lost lease", 0, at(0)).await;
+        queue_task(&service, task.id, who, None, serde_json::json!({}), at(1)).await;
+        let claimed = service
+            .claim_next(&claim_context(shared, &[scope], run_kinds(), 1, at(2)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.command.task_id, Some(task.id));
+        leases.push((task.id, claimed.command.id, claimed.command.run_id.unwrap()));
+    }
+    let next = create_task(&service, second, other, "Available", 10, at(3)).await;
+    let queued = queue_task(&service, next.id, other, None, serde_json::json!({}), at(4)).await;
+    let mut editor = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM projects WHERE id=$1 FOR SHARE")
+        .bind(project)
+        .fetch_one(editor.as_mut())
+        .await
+        .unwrap();
+    let context = claim_context(shared, &[second], run_kinds(), 1, at(123));
+    let claim = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        service.claim_next(&context),
+    )
+    .await
+    .expect("an unrelated pricing edit blocked the worker during its expiry sweep")
+    .unwrap()
+    .unwrap();
+    assert_eq!(claim.command.id, queued.command.id);
+    let statuses = async || {
+        sqlx::query_as::<_, (String,i32,i32,i64,i64)>(
+            "SELECT c.status,t.attempts_used,t.infra_attempts,
+                (SELECT count(*) FROM worker_commands WHERE task_id=t.id AND status='queued'),
+                (SELECT count(*) FROM audit_events WHERE action='queue.lease_expired' AND target_id=c.id)
+             FROM tasks t JOIN worker_commands c ON c.task_id=t.id
+             WHERE c.id=ANY($1) ORDER BY array_position($1,c.id)"
+        ).bind(leases.iter().map(|l|l.1).collect::<Vec<_>>()).fetch_all(pool).await.unwrap()
+    };
+    let active = ("running".to_string(), 1, 0, 0, 0);
+    let recovered = ("failed".to_string(), 0, 1, 1, 1);
+    assert_eq!(
+        statuses().await,
+        [active.clone(), active.clone(), recovered.clone()]
+    );
+    editor.commit().await.unwrap();
+    let mut editing = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE")
+        .bind(leases[0].0)
+        .fetch_one(editing.as_mut())
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM runs WHERE id=$1 FOR UPDATE")
+        .bind(leases[1].2)
+        .fetch_one(editing.as_mut())
+        .await
+        .unwrap();
+    let sweep = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        service.recover_expired(at(124)),
+    )
+    .await
+    .expect("a locked task or run stalled lease recovery")
+    .unwrap();
+    assert_eq!(sweep.recovered_commands, Vec::<RecoveredCommand>::new());
+    assert_eq!(
+        statuses().await,
+        [active.clone(), active.clone(), recovered.clone()]
+    );
+    editing.commit().await.unwrap();
+    // The audit comes after state changes. Lock contention at this point
+    // must roll them all back, including events, refunds and retry commands.
+    let mut audit = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE audit_events IN SHARE MODE")
+        .execute(audit.as_mut())
+        .await
+        .unwrap();
+    let delayed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        service.recover_expired(at(124)),
+    )
+    .await
+    .expect("recovery waited on the audit log")
+    .expect("busy audit must defer these leases");
+    assert_eq!(delayed.recovered_commands, Vec::<RecoveredCommand>::new());
+    assert_eq!(
+        statuses().await,
+        [active.clone(), active.clone(), recovered.clone()]
+    );
+    audit.commit().await.unwrap();
+    // A real storage failure must reach the caller. Only lock contention
+    // qualifies for deferral. No event, retry or refund may leak out.
+    sqlx::query(
+        "ALTER TABLE audit_events ADD CONSTRAINT reject_expiry_audit
+           CHECK (action<>'queue.lease_expired') NOT VALID",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let error = service.recover_expired(at(124)).await.unwrap_err();
+    assert!(
+        matches!(&error, QueueError::Database(sqlx::Error::Database(db)) if db.code().as_deref()==Some("23514")),
+        "unexpected recovery error: {error}"
+    );
+    assert_eq!(
+        statuses().await,
+        [active.clone(), active, recovered.clone()]
+    );
+    sqlx::query("ALTER TABLE audit_events DROP CONSTRAINT reject_expiry_audit")
+        .execute(pool)
+        .await
+        .unwrap();
+    support::db::assert_busy_expiry_deferred(
+        pool,
+        leases[0].1,
+        at(124),
+        &["SELECT id FROM budget_reservations WHERE run_id IN
+            (SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task_id
+             WHERE t.project_id=(SELECT project_id FROM worker_commands WHERE id=$1)) FOR UPDATE"],
+    )
+    .await;
+    let (a, b) = tokio::join!(
+        service.recover_expired(at(125)),
+        service.recover_expired(at(125))
+    );
+    let mut ids = a.unwrap().recovered_commands;
+    ids.extend(b.unwrap().recovered_commands);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(statuses().await, vec![recovered; 3]);
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]
@@ -2126,11 +2306,35 @@ async fn heartbeat_worker_updates_presence_capabilities_and_rejects_revoked() {
     ));
     // Mark stale offline and verify revoked worker rejects heartbeat.
     let stale = insert_worker(&pool, "heartbeat-stale", at(0)).await;
-    let offline = service
-        .mark_stale_workers_offline(at(600), at(300))
+    let mut heartbeat = pool.begin().await.unwrap();
+    sqlx::query("UPDATE workers SET last_heartbeat_at=$2 WHERE id=$1")
+        .bind(worker)
+        .bind(at(599))
+        .execute(heartbeat.as_mut())
         .await
-        .expect("mark stale offline");
-    assert!(offline.contains(&stale));
+        .unwrap();
+    let sweep = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        service.recover_expired(at(600)),
+    )
+    .await
+    .expect("a heartbeat in flight must not stall unrelated worker claims")
+    .unwrap();
+    assert_eq!(sweep.workers_marked_offline, [stale]);
+    heartbeat.commit().await.unwrap();
+    assert_eq!(
+        service
+            .mark_stale_workers_offline(at(601), at(301))
+            .await
+            .unwrap(),
+        Vec::<Uuid>::new()
+    );
+    let stale_audits: Vec<Uuid> =
+        sqlx::query_scalar("SELECT target_id FROM audit_events WHERE action='worker.offline'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stale_audits, [stale]);
     sqlx::query("UPDATE workers SET revoked_at = $1 WHERE id = $2")
         .bind(at(7))
         .bind(worker)

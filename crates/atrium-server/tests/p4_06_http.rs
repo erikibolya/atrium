@@ -538,6 +538,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
         project,
         study,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::ApproveBrief,
             variant_id: None,
             feedback: None,
@@ -590,6 +591,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
         project,
         study,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::ApproveBrief,
             variant_id: None,
             feedback: None,
@@ -1001,6 +1003,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
     // Human variant decision: viewer/write PAT denied, human PAT design:decide allowed.
     let desktop_id = desktop["id"].as_str().expect("variant id").to_owned();
     let approve_body = CreateDesignDecisionRequest {
+        expected_variant_revision: None,
         decision: DesignDecisionKind::ApproveVariant,
         variant_id: Some(
             atrium_contracts::ids::DesignVariantId::parse(&desktop_id).expect("variant id"),
@@ -1798,6 +1801,11 @@ async fn render_failure_retry_and_config_block_without_fake_variants() {
     .await;
     assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.text);
     assert_eq!(stale.body["error"]["code"], "lease_lost");
+    support::db::assert_busy_expiry_deferred(
+        &app.pool,leased_command_id,time::OffsetDateTime::now_utc(), &[
+            "SELECT id FROM design_render_jobs WHERE command_id=$1 FOR UPDATE",
+            "SELECT id FROM design_studies WHERE id=(SELECT study_id FROM design_render_jobs WHERE command_id=$1) FOR UPDATE",
+        ]).await;
     let queue = atrium_server::queue::QueueService::new(app.pool.clone());
     queue
         .recover_expired(time::OffsetDateTime::now_utc())
@@ -1927,6 +1935,7 @@ async fn revision_round_supersedes_previous_variants_and_links_previous_round() 
         project,
         study,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::RequestRevision,
             variant_id: None,
             feedback: Some("Increase spacing and contrast.".to_owned()),
@@ -2066,6 +2075,7 @@ async fn handoff_records_pending_rebuild_when_approved_artifact_is_missing() {
         project,
         study,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::ApproveVariant,
             variant_id: Some(
                 atrium_contracts::ids::DesignVariantId::parse(
@@ -2195,12 +2205,14 @@ async fn concurrent_variant_approvals_single_winner() {
         .expect("id")
         .to_owned();
     let first_request = CreateDesignDecisionRequest {
+        expected_variant_revision: None,
         decision: DesignDecisionKind::ApproveVariant,
         variant_id: Some(atrium_contracts::ids::DesignVariantId::parse(&desktop_id).expect("id")),
         feedback: None,
         expected_revision: None,
     };
     let second_request = CreateDesignDecisionRequest {
+        expected_variant_revision: None,
         decision: DesignDecisionKind::ApproveVariant,
         variant_id: Some(atrium_contracts::ids::DesignVariantId::parse(&mobile_id).expect("id")),
         feedback: None,
@@ -2250,14 +2262,43 @@ async fn concurrent_variant_approvals_single_winner() {
 
 #[tokio::test]
 async fn render_result_with_cross_project_artifact_is_rejected_without_fake_variants() {
-    let Some(db) = migrated_test_db_or_skip(
-        "render_result_with_cross_project_artifact_is_rejected_without_fake_variants",
-    )
-    .await
-    else {
+    reject_unavailable_render_upload("render_other_project").await;
+}
+
+#[tokio::test]
+async fn render_cannot_substitute_an_unrelated_upload_in_the_same_project() {
+    reject_unavailable_render_upload("render_other_upload").await;
+}
+
+#[tokio::test]
+async fn render_rejects_an_expired_command_upload() {
+    reject_unavailable_render_upload("render_expired").await;
+}
+
+#[tokio::test]
+async fn upload_expiring_during_variant_publication_does_not_create_a_preview() {
+    reject_unavailable_render_upload("render_expires_while_publishing").await;
+}
+
+#[tokio::test]
+async fn render_rejects_same_length_corruption_before_ingesting_variants() {
+    reject_unavailable_render_upload("render_corrupt").await;
+}
+
+#[tokio::test]
+async fn render_cannot_relabel_an_unrelated_command_or_artifact_kind() {
+    reject_unavailable_render_upload("render_other_command").await;
+    reject_unavailable_render_upload("render_wrong_kind").await;
+}
+
+async fn reject_unavailable_render_upload(case: &str) {
+    let Some(db) = migrated_test_db_or_skip(case).await else {
         return;
     };
-    let app = TestApp::new(&db, 1024 * 1024);
+    let clock = std::sync::Arc::new(atrium_server::auth::ManualClock::new(
+        time::OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(&db, 1024 * 1024, clock.clone());
     let (
         _owner,
         manager,
@@ -2274,12 +2315,18 @@ async fn render_result_with_cross_project_artifact_is_rejected_without_fake_vari
         _tester_session,
     ) = p406::seed_design_project(&app).await;
     let outsider_session = login(&app, "p406-outsider@example.test").await;
-    // Artifact exists in project B only; a manifest rendered for project A must not resolve it.
+    // The matching bytes may be in a different project, a user upload, or an
+    // unavailable upload from the right worker and command.
     let foreign_bytes = b"<!doctype html><html><body><h1>Other project only</h1></body></html>";
+    let (uploader, target) = if case == "render_other_project" {
+        (&outsider_session, project_b)
+    } else {
+        (&member_session, project)
+    };
     let foreign_artifact = upload_project_artifact(
         &app,
-        &outsider_session,
-        project_b,
+        uploader,
+        target,
         "foreign.html",
         "preview_html",
         foreign_bytes,
@@ -2324,6 +2371,47 @@ async fn render_result_with_cross_project_artifact_is_rejected_without_fake_vari
     .await;
     let worker_id = register_design_worker(&app, &token).await;
     let command = claim_design_render(&app, &token, worker_id).await;
+    let mut expiring = None;
+    if matches!(
+        case,
+        "render_expired"
+            | "render_corrupt"
+            | "render_other_command"
+            | "render_wrong_kind"
+            | "render_expires_while_publishing"
+    ) {
+        let kind = if case == "render_wrong_kind" {
+            "asset"
+        } else {
+            "preview_html"
+        };
+        let own =
+            worker_upload_artifact(&app, &token, &command, "own.html", kind, foreign_bytes).await;
+        let id = Uuid::parse_str(own.body["id"].as_str().unwrap()).unwrap();
+        if case == "render_expires_while_publishing" {
+            expiring = Some(id);
+        } else if case == "render_expired" {
+            sqlx::query("UPDATE artifacts SET retention_until=$2 WHERE id=$1")
+                .bind(id)
+                .bind(clock.current() - time::Duration::seconds(1))
+                .execute(&app.pool)
+                .await
+                .unwrap();
+        } else if case == "render_other_command" {
+            sqlx::query("UPDATE artifacts SET worker_command_id=NULL WHERE id=$1")
+                .bind(id)
+                .execute(&app.pool)
+                .await
+                .unwrap();
+        } else if case == "render_corrupt" {
+            let key: String = sqlx::query_scalar("SELECT storage_key FROM artifacts WHERE id=$1")
+                .bind(id)
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+            std::fs::write(app.artifact_root.join(key), vec![0; foreign_bytes.len()]).unwrap();
+        }
+    }
     let manifest_variants = vec![manifest_variant(
         "desktop",
         "Desktop 1440",
@@ -2342,7 +2430,7 @@ async fn render_result_with_cross_project_artifact_is_rejected_without_fake_vari
         Some("desktop"),
     )];
     let result = design_render_result(&request_id, "dev", manifest_variants, manifest_artifacts);
-    let response = send_command_result(
+    let pending = send_command_result(
         &app,
         &token,
         worker_id,
@@ -2350,8 +2438,12 @@ async fn render_result_with_cross_project_artifact_is_rejected_without_fake_vari
         "succeeded",
         Some(result.clone()),
         None,
-    )
-    .await;
+    );
+    let response = if let Some(id) = expiring {
+        support::db::expire_during_write(&app.pool, &clock, id, "design_variants", pending).await
+    } else {
+        pending.await
+    };
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
     let replay = send_command_result(
         &app,

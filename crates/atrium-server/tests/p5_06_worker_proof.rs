@@ -254,6 +254,209 @@ async fn setup(app: &TestApp, label: &str) -> Setup {
 }
 
 #[tokio::test]
+async fn delayed_worker_proof_rolls_back_its_files_if_the_round_expires_before_commit() {
+    let Some(db) = migrated_test_db_or_skip("delayed-worker-round").await else {
+        return;
+    };
+    init_default_visual_config();
+    let clock = Arc::new(atrium_server::auth::ManualClock::new(
+        time::OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(&db, 512 * 1024 * 1024, clock.clone());
+    let s = setup(&app, "delayed-round").await;
+    let bytes = png_bytes(320, 200, 7);
+    let parts = proof_parts(
+        &s.claimed,
+        &proof_metadata(None, vec![], "Layout"),
+        "proof.png",
+        &bytes,
+        None,
+        None,
+        None,
+    );
+    let mut control = app.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE visual_proof_round_metadata IN SHARE MODE")
+        .execute(control.as_mut())
+        .await
+        .unwrap();
+    let headers = bearer_headers(&s.worker_token);
+    let pending =
+        upload_proof_round_multipart(&app, s.run_id, &headers, parts, Some("expiring-round"));
+    tokio::pin!(pending);
+    tokio::select! {
+        reply=&mut pending => panic!("missing round metadata: {}",reply.status),
+        ()=support::db::wait_for_lock_wait(&app.pool,"INSERT INTO visual_proof_round_metadata",Some(false),"worker proof") => {}
+    }
+    clock.advance(time::Duration::minutes(3));
+    control.rollback().await.unwrap();
+    let reply = pending.await;
+    let records:(i64,i64,i64,i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM visual_rounds WHERE run_id=$1 AND kind='proof'),
+                (SELECT count(*) FROM artifacts WHERE run_id=$1),
+                (SELECT count(*) FROM visual_idempotency_keys WHERE idempotency_key='expiring-round'),
+                (SELECT count(*) FROM audit_events WHERE action='proof.round_created')"
+    ).bind(s.run_id).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(
+        (reply.status, records),
+        (StatusCode::CONFLICT, (0, 0, 0, 0))
+    );
+    assert_eq!(reply.body["error"]["code"], "lease_lost");
+    let key =
+        atrium_server::artifacts::storage_key_for(&atrium_server::artifacts::sha256_hex(&bytes));
+    assert!(
+        !app.artifact_root.join(key).exists(),
+        "expired proof was promoted"
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn delayed_worker_artifact_checks_the_current_grant_and_lease() {
+    delayed_upload(false).await;
+}
+
+#[tokio::test]
+async fn delayed_worker_proof_checks_the_current_grant_and_lease() {
+    delayed_upload(true).await;
+}
+
+// Hold the project row until the file passed multipart validation and the
+// command lock. A lost grant must also roll back metadata for attached files.
+async fn delayed_upload(proof: bool) {
+    let Some(db) = migrated_test_db_or_skip("delayed-worker-upload").await else {
+        return;
+    };
+    init_default_visual_config();
+    let clock = Arc::new(atrium_server::auth::ManualClock::new(
+        time::OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(&db, 512 * 1024 * 1024, clock.clone());
+    let s = setup(&app, "delayed-proof").await;
+    let pool = &app.pool;
+    let bytes = png_bytes(320, 200, 7);
+    let upload = async || {
+        let mut headers = bearer_headers(&s.worker_token);
+        if proof {
+            let parts = proof_parts(
+                &s.claimed,
+                &proof_metadata(None, vec![], "Verified layout"),
+                "proof.png",
+                &bytes,
+                None,
+                None,
+                None,
+            );
+            return upload_proof_round_multipart(
+                &app,
+                s.run_id,
+                &headers,
+                parts,
+                Some("delayed-proof"),
+            )
+            .await;
+        }
+        let (mime, body) = multipart_request_body(&[
+            text_part("command_id", &s.claimed.command.id.to_string()),
+            text_part("lease_id", &s.claimed.lease_id.to_string()),
+            text_part("lease_token", &s.claimed.lease_token),
+            text_part("kind", "screenshot"),
+            file_part("file", Some("layout.png"), Some("image/png"), &bytes),
+        ]);
+        headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/worker/artifacts",
+            headers,
+            Some(body),
+        )
+        .await
+    };
+    let initial = clock.current();
+    let snapshot = async || {
+        sqlx::query_scalar::<_,Value>(
+            "SELECT jsonb_build_array(
+                (SELECT count(*) FROM visual_rounds WHERE run_id=$1 AND kind='proof'),
+                (SELECT count(*) FROM artifacts WHERE run_id=$1),
+                (SELECT count(*) FROM events WHERE run_id=$1),
+                (SELECT xmin::text FROM runs WHERE id=$1),
+                (SELECT count(*) FROM audit_events WHERE action IN ('artifact.created','proof.round_created')))"
+        ).bind(s.run_id).fetch_one(pool).await.unwrap()
+    };
+    let before = snapshot().await;
+    for edit in ["remove scopes", "remove project", "expire"] {
+        let mut control = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM projects WHERE id=$1 FOR SHARE")
+            .bind(s.project)
+            .fetch_one(control.as_mut())
+            .await
+            .unwrap();
+        let pending = upload();
+        tokio::pin!(pending);
+        tokio::select! {
+            reply=&mut pending => panic!("worker upload skipped project lock: {}",reply.status),
+            ()=support::db::wait_for_lock_wait(pool,"FROM projects",Some(false),"worker upload") => {}
+        }
+        match edit {
+            "remove scopes" => {
+                sqlx::query(
+                    "UPDATE agent_tokens SET scopes=ARRAY['worker:register'] WHERE worker_id=$1",
+                )
+                .bind(s.worker_id)
+                .execute(control.as_mut())
+                .await
+                .unwrap();
+            }
+            "remove project" => {
+                sqlx::query("DELETE FROM agent_token_projects WHERE token_id IN (SELECT id FROM agent_tokens WHERE worker_id=$1)")
+                    .bind(s.worker_id).execute(control.as_mut()).await.unwrap();
+            }
+            _ => clock.advance(time::Duration::minutes(3)),
+        }
+        control.commit().await.unwrap();
+        let reply = pending.await;
+        assert_eq!(
+            reply.status,
+            StatusCode::CONFLICT,
+            "worker upload accepted after {edit}"
+        );
+        assert_eq!(reply.body["error"]["code"], "lease_lost");
+        assert_eq!(snapshot().await, before, "left proof data after {edit}");
+        match edit {
+            "remove scopes" => {
+                sqlx::query("UPDATE agent_tokens SET scopes=ARRAY['worker:*'] WHERE worker_id=$1")
+                    .bind(s.worker_id)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            "remove project" => {
+                sqlx::query("INSERT INTO agent_token_projects(token_id,project_id) SELECT id,$2 FROM agent_tokens WHERE worker_id=$1")
+                    .bind(s.worker_id).bind(s.project).execute(pool).await.unwrap();
+            }
+            _ => clock.set(initial),
+        }
+    }
+    let restored = upload().await;
+    assert_eq!(
+        restored.status,
+        if proof {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        }
+    );
+    if proof {
+        let replay = upload().await;
+        assert_eq!(replay.status, StatusCode::OK);
+        assert_eq!(replay.body, restored.body);
+        assert_eq!(snapshot().await[0], 1);
+    }
+    assert_eq!(snapshot().await[1], 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn proof_and_files_require_a_team_grant_even_with_a_valid_lease() {
     let Some(db) = migrated_test_db_or_skip("team-proof-upload").await else {
         return;

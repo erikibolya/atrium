@@ -646,6 +646,58 @@ async fn narrowed_worker_loses_task_lease_when_a_recorded_team_is_outside_its_gr
             .unwrap()
     };
     let before = revision().await;
+    // Keep the worker's token unchanged. A move of the task, or either
+    // historical assignment, must invalidate a request which was already
+    // through HTTP scope checks but has not acquired its command yet.
+    sqlx::query("UPDATE runs SET reviewer_team_id=$2,agent_team_id=$2 WHERE task_id=$1")
+        .bind(task)
+        .bind(team)
+        .execute(pool)
+        .await
+        .unwrap();
+    for edit in [
+        "UPDATE runs SET reviewer_team_id=$2 WHERE task_id=$1",
+        "UPDATE runs SET agent_team_id=$2 WHERE task_id=$1",
+        "UPDATE tasks SET team_id=$2 WHERE id=$1",
+    ] {
+        let mut moving = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM worker_commands WHERE id=$1 FOR UPDATE")
+            .bind(cmd.command_id.as_uuid())
+            .fetch_one(moving.as_mut())
+            .await
+            .unwrap();
+        let pending = heartbeat();
+        tokio::pin!(pending);
+        tokio::select! {
+            done=&mut pending => panic!("missing leased command: {done}"),
+            ()=support::db::wait_for_lock_wait(pool,"FROM worker_commands",Some(false),"team change") => {}
+        }
+        sqlx::query(edit)
+            .bind(task)
+            .bind(other)
+            .execute(moving.as_mut())
+            .await
+            .unwrap();
+        moving.commit().await.unwrap();
+        assert_eq!(
+            pending.await,
+            StatusCode::CONFLICT,
+            "renewal accepted after {edit}"
+        );
+        assert_eq!(revision().await, before);
+        sqlx::query(edit)
+            .bind(task)
+            .bind(team)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE runs SET reviewer_team_id=$2 WHERE task_id=$1")
+        .bind(task)
+        .bind(other)
+        .execute(pool)
+        .await
+        .unwrap();
     let report = || async {
         let response = send_json(&app,Method::POST,"/api/v1/worker/heartbeat",worker_headers(&token),
             Some(&json!({"worker_id":worker,"status":"busy","version":"0.1.0","build_commit":"abc1234",

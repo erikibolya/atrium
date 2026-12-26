@@ -19,12 +19,11 @@ use crate::queue::QueueActor;
 use crate::queue::parse_failure_reason;
 use crate::queue::rows::{TASK_COLUMNS, map_task_row};
 use crate::queue::tx::{
-    enqueue_run_task_in_tx, ensure_project_loop_in_tx, lock_run_in_tx, lock_task_in_tx,
+    enqueue_retry_in_tx, ensure_project_loop_in_tx, lock_run_in_tx, lock_task_in_tx,
     record_audit_in_tx, transition_run_in_tx, transition_task_in_tx,
 };
 use crate::queue::{
-    EnqueueRunTaskRequest, NewEvent, QueueError, RunTransitionInput, TaskRecord,
-    TaskTransitionInput, append_event_in_tx,
+    NewEvent, QueueError, RunTransitionInput, TaskRecord, TaskTransitionInput, append_event_in_tx,
 };
 use crate::runs::evidence::{append_run_event_in_tx, redact_bounded};
 
@@ -598,7 +597,13 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
             "Failure run must belong to the task.",
         ));
     }
-    if task.status != TaskStatus::Running {
+    // A Design review can lose the exact evidence the run was verified
+    // against. Its caller has excluded any merge that has already started.
+    let superseded_review = task.status == TaskStatus::Review
+        && task.design_handoff_id.is_some()
+        && reason == FailureReason::ArtifactIoFailed
+        && actor == QueueActor::System;
+    if task.status != TaskStatus::Running && !superseded_review {
         return Err(QueueError::Conflict("Task is not running."));
     }
     if run.status.is_terminal() {
@@ -624,7 +629,7 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
         tx,
         &TaskTransitionInput {
             task_id: task.id,
-            expected_status: Some(TaskStatus::Running),
+            expected_status: Some(task.status),
             expected_revision: Some(task.revision),
             to: if adopted {
                 TaskStatus::Blocked
@@ -655,28 +660,13 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
     )
     .await?;
     let mut next_command_id = None;
-    if updated_task.status == TaskStatus::Ready {
-        match enqueue_run_task_in_tx(
-            tx,
-            &EnqueueRunTaskRequest {
-                task_id: updated_task.id,
-                idempotency_key: None,
-                payload: json!({}),
-                priority: None,
-                actor,
-                now,
-            },
-        )
-        .await
-        {
-            Ok(enqueue) => next_command_id = Some(enqueue.command.id),
-            Err(QueueError::BudgetUnavailable(_)) => {
-                if let Some(refreshed) = lock_task_in_tx(tx, updated_task.id).await? {
-                    updated_task = refreshed;
-                }
-            }
-            Err(error) => return Err(error),
-        }
+    let waiting_for_design = crate::design::handoff::held(tx, &updated_task).await?;
+    let admission_deferred = updated_task.status == TaskStatus::Ready
+        && !waiting_for_design
+        && updated_task.design_handoff_id.is_some()
+        && !crate::design::handoff::try_lock_admission(tx, &updated_task).await?;
+    if updated_task.status == TaskStatus::Ready && !waiting_for_design && !admission_deferred {
+        next_command_id = enqueue_retry_in_tx(tx, &mut updated_task, actor, now).await?;
     }
     let outcome = if next_command_id.is_some() {
         "auto_takeover"
@@ -707,6 +697,10 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
                 "Infrastructure budget is exhausted and the task is blocked for a human. Check the worker/connection, then unblock the task."
             } else if outcome == "auto_takeover" {
                 "The task was requeued automatically without consuming a task attempt; a worker will take over."
+            } else if waiting_for_design {
+                crate::design::handoff::UNAVAILABLE
+            } else if admission_deferred {
+                "The task is Ready. The supervisor will retry admission after the concurrent update."
             } else {
                 "No task attempt was consumed (the claimed attempt was refunded) and no replacement command was enqueued because the task is no longer running. Review the task state and worker or infrastructure health."
             },

@@ -39,7 +39,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::access::{Actor, record_audit_in_tx};
+use crate::api::access::{Actor, MutationCredential, record_audit_in_tx};
 use crate::api::http::{
     CursorPosition, body_validation_failed, conflict_error, database_error, datetime_from_micros,
     datetime_from_timestamp, datetime_micros, decode_cursor, encode_cursor, forbidden_error,
@@ -52,8 +52,8 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::model::{CancelTaskRequest, CreateTaskInput, QueueActor, TaskRecord};
 use crate::queue::rows::{TASK_COLUMNS, map_task_row};
 use crate::queue::{
-    EnqueueRunTaskRequest, NewEvent, TaskTransitionInput, append_event_in_tx, create_task_in_tx,
-    enqueue_run_task_in_tx, lock_task_in_tx, transition_task_in_tx,
+    EnqueueRunTaskRequest, NewEvent, QueueError, TaskTransitionInput, append_event_in_tx,
+    create_task_in_tx, enqueue_run_task_in_tx, lock_task_in_tx, transition_task_in_tx,
 };
 use crate::visual::media::{
     ParsedCaptureUpload, ScrubbedTraceDocument, detect_and_validate_media, parse_and_scrub_trace,
@@ -1702,11 +1702,12 @@ pub async fn append_account_event_in_tx(
     payload: &Value,
     dedupe_key: Option<&str>,
     occurred_at: OffsetDateTime,
-) -> ApiResult<()> {
+) -> Result<(), QueueError> {
     let redacted = RedactionConfig::default().redact_json_value(payload);
-    let encoded = serde_json::to_vec(&redacted).map_err(|_| ApiError::internal_error())?;
+    let encoded = serde_json::to_vec(&redacted)
+        .map_err(|_| QueueError::Internal("account event encoding"))?;
     if encoded.len() > 65_536 || !redacted.is_object() {
-        return Err(ApiError::internal_error());
+        return Err(QueueError::Internal("invalid account event payload"));
     }
     let event_id = Uuid::now_v7();
     sqlx::query(
@@ -1724,8 +1725,7 @@ pub async fn append_account_event_in_tx(
     .bind(dedupe_key)
     .bind(occurred_at)
     .execute(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
+    .await?;
     Ok(())
 }
 
@@ -1738,7 +1738,7 @@ pub async fn append_account_event_in_tx(
 pub async fn create_notification_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &NewNotification,
-) -> ApiResult<Option<NotificationView>> {
+) -> Result<Option<NotificationView>, QueueError> {
     let redaction = RedactionConfig::default();
     let title_raw = core_visual::sanitize_plain_text(
         input.title.trim(),
@@ -1785,7 +1785,7 @@ pub async fn create_notification_in_tx(
         kind: view.kind,
         project_id: view.project_id,
     })
-    .map_err(|_| ApiError::internal_error())?;
+    .map_err(|_| QueueError::Internal("notification event encoding"))?;
     append_account_event_in_tx(
         tx,
         input.account_id,
@@ -2279,7 +2279,7 @@ pub(crate) async fn stop_task(
     task_id: Uuid,
     request: &StopTaskRequest,
     expected_revision: Option<u64>,
-    now: OffsetDateTime,
+    credential: &MutationCredential<'_>,
 ) -> ApiResult<StopTaskResponse> {
     request.validate().map_err(body_validation_failed)?;
     let reason = core_visual::validate_stop_reason(
@@ -2302,6 +2302,19 @@ pub(crate) async fn stop_task(
         .await
         .map_err(crate::api::access::map_queue_error)?;
     let task = &locks.task;
+    crate::api::access::authorize_project_conn(
+        tx.as_mut(),
+        actor,
+        task.project_id,
+        crate::authz::Capability::RunAction,
+        &["task:queue", "task:write", "run:cancel", "run:write"],
+    )
+    .await?;
+    crate::api::http::check_expected_revision(
+        request.expected_revision,
+        expected_revision,
+        task.revision,
+    )?;
     let active_runs: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM runs WHERE task_id = $1 AND status IN ('starting', 'running', 'waiting_for_approval')",
     )
@@ -2314,17 +2327,9 @@ pub(crate) async fn stop_task(
         core_visual::StopPlan::ConflictClosed => {
             return Err(conflict_error("Completed tasks cannot be stopped."));
         }
-        core_visual::StopPlan::ReplayCancelled => {
-            tx.commit().await.map_err(|error| database_error(&error))?;
-            return Ok(StopTaskResponse {
-                task: task_view_from_record(task)?,
-                cancelled_command_count: 0,
-                cancelled_run_count: 0,
-                replayed: true,
-            });
-        }
-        core_visual::StopPlan::Cancel { .. } => {}
+        core_visual::StopPlan::ReplayCancelled | core_visual::StopPlan::Cancel { .. } => {}
     }
+    let now = state.auth().now();
     let outcome = crate::queue::tx::cancel_locked_task_in_tx(
         &mut tx,
         &CancelTaskRequest {
@@ -2375,6 +2380,14 @@ pub(crate) async fn stop_task(
             }));
         record_audit_in_tx(&mut tx, context, audit).await?;
     }
+    credential
+        .check(
+            state,
+            tx.as_mut(),
+            outcome.task.project_id,
+            crate::authz::Capability::RunAction,
+        )
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     Ok(StopTaskResponse {
         task: task_view_from_record(&outcome.task)?,

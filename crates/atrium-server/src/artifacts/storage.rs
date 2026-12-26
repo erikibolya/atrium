@@ -870,8 +870,21 @@ impl ArtifactStore {
         expected_sha256: &str,
         expected_size: Option<u64>,
     ) -> Result<Vec<u8>, ArtifactStoreError> {
-        self.verify_blob(storage_key, expected_sha256, expected_size)?;
-        self.read_blob(storage_key)
+        // Verify exactly the bytes to be returned. Reopening the path after
+        // hashing would allow a concurrent replacement to change the reply.
+        let expected_hex = parse_content_hash(expected_sha256)?;
+        let path = self.open_blob_path(storage_key)?;
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        if expected_size.is_some_and(|expected| expected != size) {
+            return Err(ArtifactStoreError::HashMismatch);
+        }
+        let mut bytes = Vec::new();
+        file.take(size.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != size || sha256_hex(&bytes) != expected_hex {
+            return Err(ArtifactStoreError::HashMismatch);
+        }
+        Ok(bytes)
     }
 
     /// Returns the canonical path of an existing valid blob (for streaming readers) after

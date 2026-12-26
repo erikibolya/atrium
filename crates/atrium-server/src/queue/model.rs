@@ -455,6 +455,8 @@ pub struct TaskRecord {
     pub created_by: Option<Uuid>,
     /// Account required to approve this task before queueing.
     pub pending_approver_id: Option<Uuid>,
+    /// Implementation work must retain the approved Design evidence.
+    pub design_handoff_id: Option<Uuid>,
     /// Last updating account.
     pub updated_by: Option<Uuid>,
     /// Creation timestamp.
@@ -916,6 +918,8 @@ pub struct ClaimedCommand {
     pub attempt: u32,
     /// Newly created run row for `run_task` commands.
     pub run: Option<RunRecord>,
+    /// Validated Design reference lines at claim, independent of owner edits to the task.
+    pub design_references: Option<String>,
 }
 
 impl fmt::Debug for ClaimedCommand {
@@ -928,6 +932,10 @@ impl fmt::Debug for ClaimedCommand {
             .field("lease_expires_at", &self.lease_expires_at)
             .field("attempt", &self.attempt)
             .field("run", &self.run)
+            .field(
+                "design_references",
+                &self.design_references.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }

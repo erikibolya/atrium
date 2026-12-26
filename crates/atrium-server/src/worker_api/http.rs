@@ -31,14 +31,13 @@ pub(crate) async fn check_command_teams(
     let Some(teams) = principal.allowed_team_ids() else {
         return Ok(());
     };
-    let allowed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM worker_commands c
-           JOIN tasks t ON t.id=c.task_id AND t.project_id=c.project_id
-           JOIN runs r ON r.id=c.run_id AND r.task_id=t.id
-           WHERE c.id=$1 AND c.kind IN ('run_task','merge_run') AND t.deleted_at IS NULL
-            AND t.team_id=ANY($2) AND array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $2)",
-    ).bind(command).bind(teams).fetch_one(pool).await
-        .map_err(|error|internal_error("worker command team lookup failed",&error))?;
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|error| internal_error("worker team lookup failed", &error))?;
+    let allowed = crate::tokens::grant::command_in_teams(&mut conn, command, &teams, false)
+        .await
+        .map_err(|error| internal_error("worker command team lookup failed", &error))?;
     if !allowed {
         return Err(ApiError::not_found());
     }
@@ -177,6 +176,39 @@ pub(crate) fn require_agent_principal(
 pub(crate) fn require_bound_worker(principal: &Principal) -> ApiResult<WorkerId> {
     let _ = require_agent_principal(principal)?;
     principal.worker_id.ok_or_else(ApiError::not_found)
+}
+
+pub(crate) fn worker_credential(
+    state: &crate::AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+) -> ApiResult<crate::tokens::grant::Credential> {
+    Ok(crate::tokens::grant::Credential::new(
+        require_bound_worker(principal)?.as_uuid(),
+        require_agent_principal(principal)?.as_uuid(),
+        crate::auth::bearer_digest(headers)?,
+        principal.allowed_team_ids().unwrap_or_default(),
+        state.auth().clock().clone(),
+    ))
+}
+
+/// Called with the worker locked, immediately before committing a change to
+/// its registration or capacity. No project is selected for these requests.
+pub(crate) async fn check_control_scope(
+    conn: &mut sqlx::PgConnection,
+    credential: &crate::tokens::grant::Credential,
+    required: &str,
+) -> ApiResult<()> {
+    let scopes = credential
+        .control_scopes(conn)
+        .await?
+        .ok_or_else(crate::auth::invalid_token_error)?;
+    if !crate::tokens::scopes_satisfy(&scopes, required) {
+        return Err(insufficient_scope_error(
+            "Worker control scope is required.",
+        ));
+    }
+    Ok(())
 }
 
 /// Ensures a request body's `worker_id` matches the worker bound to the agent token.

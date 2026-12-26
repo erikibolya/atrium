@@ -19,7 +19,6 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::post;
 use serde_json::json;
-use sqlx::Row;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -31,11 +30,11 @@ use crate::ops_actions::http::{
     complete_idempotency, json_action_response, json_value_replay_response, normalize_note,
     parse_idempotency_key, read_action_body, record_ops_action_in_tx,
 };
-use crate::queue::tx::enqueue_run_task_in_tx;
+use crate::queue::service::{RunActionLocks, lock_run_action_in_tx, recover_locked_run_in_tx};
+use crate::queue::tx::enqueue_admitted_run_task_in_tx;
 use crate::queue::{
     EnqueueRunTaskRequest, QueueActor, QueueError, RunRecoveryOutcome, TaskTransitionInput,
-    load_run_in_tx, load_task_in_tx, lock_task_in_tx, parse_failure_reason, parse_run_status,
-    recover_run_in_tx, transition_task_in_tx,
+    load_run_in_tx, transition_task_in_tx,
 };
 use crate::supervisor::WakeReason;
 
@@ -49,83 +48,28 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/ops/actions/runs/{run_id}/retry", post(retry_run))
 }
 
-struct RunRow {
-    task_id: Uuid,
-    status: RunStatus,
-    failure_reason: Option<FailureReason>,
-    revision: u64,
-}
-
-async fn load_run_row(
+async fn lock_action(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run_id: Uuid,
-) -> ApiResult<RunRow> {
-    let row =
-        sqlx::query("SELECT task_id, status, failure_reason, revision FROM runs WHERE id = $1")
-            .bind(run_id)
-            .fetch_optional(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?
-            .ok_or_else(ApiError::not_found)?;
-    let task_id: Uuid = row
-        .try_get("task_id")
-        .map_err(|_| ApiError::internal_error())?;
-    let status_raw: String = row
-        .try_get("status")
-        .map_err(|_| ApiError::internal_error())?;
-    let status = parse_run_status(&status_raw).ok_or_else(ApiError::internal_error)?;
-    let failure_reason_raw: Option<String> = row
-        .try_get("failure_reason")
-        .map_err(|_| ApiError::internal_error())?;
-    let failure_reason = failure_reason_raw
-        .as_deref()
-        .map(|raw| parse_failure_reason(raw).ok_or_else(ApiError::internal_error))
-        .transpose()?;
-    let revision_i64: i64 = row
-        .try_get("revision")
-        .map_err(|_| ApiError::internal_error())?;
-    Ok(RunRow {
-        task_id,
-        status,
-        failure_reason,
-        revision: u64::try_from(revision_i64).unwrap_or(0),
-    })
-}
-
-struct TaskRow {
-    project_id: Uuid,
-    status: TaskStatus,
-    revision: u64,
-    attempts_used: u32,
-    infra_attempts: u32,
-}
-
-async fn load_task_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    task_id: Uuid,
-    lock: bool,
-) -> ApiResult<TaskRow> {
-    let task = if lock {
-        lock_task_in_tx(tx, task_id).await.map_err(ApiError::from)?
-    } else {
-        load_task_in_tx(tx, task_id).await.map_err(ApiError::from)?
-    };
-    let task = task.ok_or_else(ApiError::not_found)?;
-    Ok(TaskRow {
-        project_id: task.project_id,
-        status: task.status,
-        revision: task.revision,
-        attempts_used: task.attempts_used,
-        infra_attempts: task.infra_attempts,
-    })
-}
-
-async fn ensure_project_active(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    project_id: Uuid,
-) -> ApiResult<()> {
+    body: &OpsRunActionRequest,
+) -> ApiResult<RunActionLocks> {
+    let locks = lock_run_action_in_tx(tx, run_id)
+        .await
+        .map_err(map_recovery_error)?;
+    if body
+        .expected_run_revision
+        .is_some_and(|expected| expected != locks.run.revision)
+    {
+        return Err(revision_conflict_error(locks.run.revision));
+    }
+    if body
+        .expected_task_revision
+        .is_some_and(|expected| expected != locks.task.revision)
+    {
+        return Err(revision_conflict_error(locks.task.revision));
+    }
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM projects WHERE id = $1")
-        .bind(project_id)
+        .bind(locks.task.project_id)
         .fetch_optional(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
@@ -135,7 +79,7 @@ async fn ensure_project_active(
     if status == "archived" {
         return Err(archived_error());
     }
-    Ok(())
+    Ok(locks)
 }
 
 fn map_recovery_error(error: QueueError) -> ApiError {
@@ -231,112 +175,114 @@ async fn recover_run(
             IdempotencyClaim::Proceed => {}
         }
     }
-    let run = load_run_row(&mut tx, run_id).await?;
-    if let Some(expected) = body.expected_run_revision
-        && expected != run.revision
-    {
-        return Err(revision_conflict_error(run.revision));
-    }
-    let task = load_task_row(&mut tx, run.task_id, false).await?;
-    if let Some(expected) = body.expected_task_revision
-        && expected != task.revision
-    {
-        return Err(revision_conflict_error(task.revision));
-    }
-    ensure_project_active(&mut tx, task.project_id).await?;
+    let locks = lock_action(&mut tx, run_id, &body).await?;
+    let (run, task) = (&locks.run, &locks.task);
+    let now = state.auth().now();
 
-    let (response, wake, resource_revision, extra_metadata) =
-        if matches!(run.status, RunStatus::Starting | RunStatus::Running) {
-            let outcome: RunRecoveryOutcome =
-                recover_run_in_tx(&mut tx, run_id, QueueActor::User(actor.account_id), now)
-                    .await
-                    .map_err(map_recovery_error)?;
-            let response = recovery_response(
-                outcome.run_id,
-                outcome.task_id,
-                outcome.project_id,
-                OpsRunActionKind::Recover,
-                outcome.run_status,
-                Some(outcome.failure_reason),
-                outcome.task_status,
-                outcome.attempts_used,
-                outcome.infra_attempts,
-                outcome.new_command_id,
-                false,
-            );
-            let wake =
-                outcome.new_command_id.is_some() || outcome.task_status == TaskStatus::Blocked;
-            (
-                response,
-                wake,
-                load_run_row(&mut tx, run_id)
-                    .await
-                    .ok()
-                    .map(|row| row.revision),
-                json!({
-                    "operation": "recover",
-                    "previous_run_status": outcome.previous_run_status.as_str(),
-                    "run_status": outcome.run_status.as_str(),
-                    "task_status": outcome.task_status.as_str(),
-                    "failure_reason": outcome.failure_reason.as_str(),
-                    "new_command_id": outcome.new_command_id.map(|id| id.to_string()),
-                    "attempts_used": outcome.attempts_used,
-                    "infra_attempts": outcome.infra_attempts,
-                    "lease_was_expired": outcome.lease_was_expired,
-                    "previous_worker_id": outcome.previous_worker_id.map(|id| id.to_string()),
-                }),
-            )
-        } else if run.status == RunStatus::Failed
-            && run
-                .failure_reason
-                .is_some_and(FailureReason::is_infrastructure)
-            && matches!(task.status, TaskStatus::Ready | TaskStatus::Blocked)
-        {
-            // Semantic idempotent replay: the run was already reconciled as an infrastructure
-            // failure and the task is Ready (with an active queued command) or Blocked.
-            let active_command = if task.status == TaskStatus::Ready {
-                active_run_task_command_id(&mut tx, run.task_id).await?
-            } else {
-                None
-            };
-            if task.status == TaskStatus::Ready && active_command.is_none() {
+    let (response, wake, resource_revision, extra_metadata) = if matches!(
+        run.status,
+        RunStatus::Starting | RunStatus::Running
+    ) {
+        let outcome: RunRecoveryOutcome = recover_locked_run_in_tx(
+            &mut tx,
+            Some(state.artifact_store()),
+            &locks,
+            QueueActor::User(actor.account_id),
+            now,
+        )
+        .await
+        .map_err(map_recovery_error)?;
+        let response = recovery_response(
+            outcome.run_id,
+            outcome.task_id,
+            outcome.project_id,
+            OpsRunActionKind::Recover,
+            outcome.run_status,
+            Some(outcome.failure_reason),
+            outcome.task_status,
+            outcome.attempts_used,
+            outcome.infra_attempts,
+            outcome.new_command_id,
+            false,
+        );
+        let wake = outcome.new_command_id.is_some() || outcome.task_status == TaskStatus::Blocked;
+        (
+            response,
+            wake,
+            load_run_in_tx(&mut tx, run_id)
+                .await
+                .map_err(ApiError::from)?
+                .map(|row| row.revision),
+            json!({
+                "operation": "recover",
+                "previous_run_status": outcome.previous_run_status.as_str(),
+                "run_status": outcome.run_status.as_str(),
+                "task_status": outcome.task_status.as_str(),
+                "failure_reason": outcome.failure_reason.as_str(),
+                "new_command_id": outcome.new_command_id.map(|id| id.to_string()),
+                "attempts_used": outcome.attempts_used,
+                "infra_attempts": outcome.infra_attempts,
+                "lease_was_expired": outcome.lease_was_expired,
+                "previous_worker_id": outcome.previous_worker_id.map(|id| id.to_string()),
+            }),
+        )
+    } else if run.status == RunStatus::Failed
+        && run
+            .failure_reason
+            .is_some_and(FailureReason::is_infrastructure)
+        && matches!(task.status, TaskStatus::Ready | TaskStatus::Blocked)
+    {
+        // Semantic idempotent replay: the run was already reconciled as an infrastructure
+        // failure and the task is Ready (queued or held for Design) or Blocked.
+        let active_command = if task.status == TaskStatus::Ready {
+            active_run_task_command_id(&mut tx, run.task_id).await?
+        } else {
+            None
+        };
+        if task.status == TaskStatus::Ready && active_command.is_none()
+                && !sqlx::query_scalar::<_,bool>(
+                    "SELECT EXISTS(SELECT FROM design_implementation_holds h WHERE h.task_id=$1
+                        AND $2=(SELECT id FROM runs WHERE task_id=h.task_id ORDER BY created_at DESC,id DESC LIMIT 1))")
+                    .bind(run.task_id).bind(run_id).fetch_one(tx.as_mut()).await
+                    .map_err(|error| database_error(&error))?
+            {
                 return Err(ApiError::new(
                     ErrorCode::Conflict,
                     "Run is not active and has no queued recovery command.",
                 )
                 .with_details(json!({ "reason_code": "run_not_active" })));
             }
-            let response = recovery_response(
-                run_id,
-                run.task_id,
-                task.project_id,
-                OpsRunActionKind::Recover,
-                run.status,
-                run.failure_reason,
-                task.status,
-                task.attempts_used,
-                task.infra_attempts,
-                active_command,
-                true,
-            );
-            (
-                response,
-                false,
-                Some(run.revision),
-                json!({
-                    "operation": "recover",
-                    "run_status": run.status.as_str(),
-                    "task_status": task.status.as_str(),
-                    "failure_reason": run.failure_reason.map(FailureReason::as_str),
-                    "new_command_id": active_command.map(|id| id.to_string()),
-                    "attempts_used": task.attempts_used,
-                    "infra_attempts": task.infra_attempts,
-                }),
-            )
-        } else {
-            return Err(ApiError::new(ErrorCode::Conflict, "Run is not active.")
-                .with_details(json!({ "reason_code": "run_not_active" })));
-        };
+        let response = recovery_response(
+            run_id,
+            run.task_id,
+            task.project_id,
+            OpsRunActionKind::Recover,
+            run.status,
+            run.failure_reason,
+            task.status,
+            task.attempts_used,
+            task.infra_attempts,
+            active_command,
+            true,
+        );
+        (
+            response,
+            false,
+            Some(run.revision),
+            json!({
+                "operation": "recover",
+                "run_status": run.status.as_str(),
+                "task_status": task.status.as_str(),
+                "failure_reason": run.failure_reason.map(FailureReason::as_str),
+                "new_command_id": active_command.map(|id| id.to_string()),
+                "attempts_used": task.attempts_used,
+                "infra_attempts": task.infra_attempts,
+            }),
+        )
+    } else {
+        return Err(ApiError::new(ErrorCode::Conflict, "Run is not active.")
+            .with_details(json!({ "reason_code": "run_not_active" })));
+    };
 
     record_ops_action_in_tx(
         &mut tx,
@@ -396,12 +342,9 @@ async fn retry_run(
             IdempotencyClaim::Proceed => {}
         }
     }
-    let run = load_run_row(&mut tx, run_id).await?;
-    if let Some(expected) = body.expected_run_revision
-        && expected != run.revision
-    {
-        return Err(revision_conflict_error(run.revision));
-    }
+    let locks = lock_action(&mut tx, run_id, &body).await?;
+    let (run, task) = (&locks.run, &locks.task);
+    let now = state.auth().now();
     match run.status {
         RunStatus::Failed => {}
         RunStatus::Starting | RunStatus::Running => {
@@ -418,17 +361,15 @@ async fn retry_run(
             );
         }
     }
-    let task_row = load_task_row(&mut tx, run.task_id, true).await?;
-    if let Some(expected) = body.expected_task_revision
-        && expected != task_row.revision
+    if let Some(reason) =
+        crate::design::handoff::check(&mut tx, Some(state.artifact_store()), task, None, now)
+            .await
+            .map_err(ApiError::from)?
+            .reason()
     {
-        return Err(revision_conflict_error(task_row.revision));
+        // Roll back the idempotency claim so the same retry can succeed after repair.
+        return Err(ApiError::new(ErrorCode::Conflict, reason));
     }
-    ensure_project_active(&mut tx, task_row.project_id).await?;
-    let task = lock_task_in_tx(&mut tx, run.task_id)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(ApiError::not_found)?;
     let actor_queue = QueueActor::User(actor.account_id);
     let (task_status, attempts_used, infra_attempts, new_command_id, replayed) = match task.status {
         TaskStatus::Backlog | TaskStatus::Blocked => {
@@ -453,7 +394,7 @@ async fn retry_run(
                 actor: actor_queue,
                 now,
             };
-            let outcome = enqueue_run_task_in_tx(&mut tx, &enqueue)
+            let outcome = enqueue_admitted_run_task_in_tx(&mut tx, &enqueue)
                 .await
                 .map_err(ApiError::from)?;
             (
@@ -473,7 +414,7 @@ async fn retry_run(
                 actor: actor_queue,
                 now,
             };
-            let outcome = enqueue_run_task_in_tx(&mut tx, &enqueue)
+            let outcome = enqueue_admitted_run_task_in_tx(&mut tx, &enqueue)
                 .await
                 .map_err(ApiError::from)?;
             (
@@ -499,7 +440,7 @@ async fn retry_run(
     let response = recovery_response(
         run_id,
         run.task_id,
-        task_row.project_id,
+        task.project_id,
         OpsRunActionKind::Retry,
         updated_run.status,
         updated_run.failure_reason.or(run.failure_reason),
@@ -516,7 +457,7 @@ async fn retry_run(
         action_key,
         "run",
         run_id,
-        Some(task_row.project_id),
+        Some(task.project_id),
         body.reason_code,
         note.as_deref(),
         replayed,

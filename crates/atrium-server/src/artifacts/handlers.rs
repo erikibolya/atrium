@@ -626,6 +626,8 @@ async fn upload_worker_artifact(
         worker_id: worker_uuid,
         agent_token_id,
     };
+    let credential =
+        crate::worker_api::http::worker_credential(&state, &principal, request.headers())?;
     enforce_upload_rate_limit(&state, artifact_actor, &context).await?;
     let mut known_project = None;
     let result = async {
@@ -692,7 +694,7 @@ async fn upload_worker_artifact(
         let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
         let now = state.auth().now();
         let view = service
-            .ingest_staged_worker(parsed.staged, input, now, Some(&context))
+            .ingest_worker(parsed.staged, input, now, Some(&context), Some(&credential))
             .await?;
         json_response(StatusCode::CREATED, &view, Some(view.revision))
     }

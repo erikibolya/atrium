@@ -43,7 +43,7 @@ pub(crate) const ROUND_SELECT: &str = concat!(
 );
 
 pub(crate) const VARIANT_SELECT: &str = concat!(
-    "id, study_id, round_id, render_job_id, variant_key, name, viewport, route, theme, position, ",
+    "id, revision, study_id, round_id, render_job_id, variant_key, name, viewport, route, theme, position, ",
     "status, state, manifest, renderer_adapter, renderer_version, manifest_artifact_id, ",
     "preview_artifact_id, screenshot_artifact_id, warnings, metadata, created_at, updated_at"
 );
@@ -62,7 +62,10 @@ pub(crate) const JOB_SELECT: &str = concat!(
 pub(crate) const DECISION_SELECT: &str = concat!(
     "id, project_id, study_id, round_id, variant_id, decision, verdict, actor_kind, ",
     "actor_account_id, actor_token_id, feedback, policy_snapshot, created_at, ",
-    "(SELECT h.implementation_task_id FROM design_handoffs h WHERE h.decision_id = design_decisions.id) ",
+    "(SELECT t.id FROM design_handoffs h JOIN tasks t ON t.id=h.implementation_task_id ",
+    "AND t.project_id=h.project_id AND t.deleted_at IS NULL ",
+    "WHERE h.decision_id=design_decisions.id AND h.project_id=design_decisions.project_id ",
+    "AND h.study_id=design_decisions.study_id AND h.variant_id=design_decisions.variant_id) ",
     "AS implementation_task_id"
 );
 
@@ -114,6 +117,7 @@ pub(crate) struct RoundRecord {
 #[derive(Debug, Clone)]
 pub(crate) struct VariantRecord {
     pub id: Uuid,
+    pub revision: u64,
     pub study_id: Uuid,
     pub round_id: Uuid,
     pub variant_key: String,
@@ -394,6 +398,10 @@ pub(crate) fn map_variant_row(row: &PgRow) -> ApiResult<VariantRecord> {
     let renderer_adapter = adapter_raw.as_deref().map(parse_adapter).transpose()?;
     Ok(VariantRecord {
         id: row.try_get("id").map_err(|_| ApiError::internal_error())?,
+        revision: parse_revision(
+            row.try_get("revision")
+                .map_err(|_| ApiError::internal_error())?,
+        )?,
         study_id: row
             .try_get("study_id")
             .map_err(|_| ApiError::internal_error())?,
@@ -796,6 +804,7 @@ pub(crate) fn round_view(record: &RoundRecord) -> ApiResult<DesignRoundView> {
 pub(crate) fn variant_view(record: &VariantRecord) -> ApiResult<DesignVariantDetailView> {
     Ok(DesignVariantDetailView {
         id: DesignVariantId::from_uuid(record.id),
+        revision: record.revision,
         study_id: DesignStudyId::from_uuid(record.study_id),
         round_id: DesignRoundId::from_uuid(record.round_id),
         variant_key: record.variant_key.clone(),

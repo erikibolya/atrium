@@ -109,6 +109,46 @@ wait reasons in the Hub.
 - Hub budget status exposes remaining cost/token budget, per-task remaining balances, unknown
   counters and the active waiting reason in EN/CS.
 
+## Admission, contention and recovery
+
+- The server locks a command before its project, task, run and reservations
+  when those rows already exist. Price changes and settlement use the same
+  project lock. A path holding a later lock must defer or return a conflict
+  if it cannot acquire an earlier lock immediately.
+- Reuse a live whole-run estimate while the amount, tokens and both
+  completeness flags match. Keep the old row and allocate a new key after
+  repricing. Recheck project, daily and task limits before issuing a lease.
+  A claim or a replay of a prepared commit requires an existing live
+  estimate. Fresh scheduling can replace an expired one.
+- A first lease and its renewals extend shorter live reservations. Leave
+  later or unlimited reservations intact. Keep each Designer attempt tied
+  to its own command even when an older result arrives after a retry.
+  Late usage requires the original lease, project, task (if any), issued
+  `design.generate:{job}:attempt:{n}` command and matching
+  `design-generate:{job}:command:{command}` reservation. A released row
+  can prove attribution. Settlement keeps it released, leaves the current
+  retry alone and adds at most one charge for the original command.
+- Migration `0096` records `dependency_deferred_at` only when the server
+  releases a queued dependent's live estimate for its prerequisites.
+  Preserve the command, payload, queue epoch and verification pin. Exclude
+  the suspended command from claims and capacity until its prerequisites
+  finish and a new estimate passes the gate.
+- Settle the original worker receipt before validating an orchestrator plan
+  or audit report. Invalid reports still cost what the provider billed.
+  When children exceed the remaining budget, retain the approved plan,
+  edges and children. A project or daily wait leaves the child Ready. A
+  task limit blocks it. Issue commands only for funded children.
+- A shared worker can skip a busy candidate and claim another project.
+  Expiry recovery uses the same fixed clock for all pages, ordered by
+  deadline and command ID. Lock contention (`55P03`) rolls back the
+  individual candidate, including audit and refund changes. Other database
+  failures abort the operation. Capture chat never retries paid inference
+  automatically after lease loss.
+
+See the [queue regression inventory](../TESTING.md#queue-admission-and-recovery)
+for the PostgreSQL tests and [prepared verification](verify-existing.md) for
+operator recovery.
+
 ## Tests
 
 - Core: `crates/atrium-core/tests/at_s02_ai_budget.rs` (zero vs unknown price, whole-run estimate

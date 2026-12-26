@@ -10,7 +10,9 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::api::access::{authorize_project, lock_and_authorize_project, require_actor};
+use crate::api::access::{
+    MutationCredential, authorize_project, lock_and_authorize_project, require_actor,
+};
 use crate::api::http::{
     database_error, json_ok, parse_if_match, parse_path_uuid, parse_query_pairs, parse_query_u32,
     parse_query_uuid, query_validation_failed, read_json_body, read_json_body_or_default,
@@ -548,10 +550,12 @@ async fn decide_feature(
         &["task:review"],
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: FeatureDecisionRequest = read_json_body(request).await?;
     let now = state.auth().now();
-    let review_service = ReviewService::new(state.pool().clone());
-    let response = service::decide_feature_in_tx(
+    let review_service =
+        ReviewService::new(state.pool().clone()).with_artifact_store(state.artifact_store());
+    let write = service::decide_feature_in_tx(
         &mut tx,
         &review_service,
         project_id,
@@ -572,7 +576,10 @@ async fn decide_feature(
         now,
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    let checked = credential
+        .check(&state, tx.as_mut(), project_id, Capability::TaskReview)
+        .await?;
+    let response = write.commit(tx, checked).await?;
     json_ok(&response, None)
 }
 

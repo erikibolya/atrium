@@ -50,7 +50,8 @@ async fn get_ready_wait(
     )
     .await?;
     let config = SupervisorConfig::from_server_config(state.config());
-    let service = SupervisorService::with_config(state.pool().clone(), config);
+    let service = SupervisorService::with_config(state.pool().clone(), config)
+        .with_artifact_store(state.artifact_store());
     let now = state.auth().now();
     let view = service
         .project_ready_wait(project_id, now)

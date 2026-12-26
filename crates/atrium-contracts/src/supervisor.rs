@@ -208,6 +208,9 @@ pub struct ReadyWaitView {
     pub long_waiting_count: u32,
     /// Number of long-waiting Ready tasks contributing to the primary disposition/cause.
     pub primary_task_count: u32,
+    /// Subset of the primary dependency waits requiring a Design preview or source.
+    #[serde(default)]
+    pub design_waiting_count: u32,
     /// Oldest Ready task timestamp among the tasks contributing to the primary cause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_oldest_ready_at: Option<Timestamp>,

@@ -272,9 +272,11 @@ fn sensitive_lease_tokens_are_redacted_from_debug_output() {
         lease_expires_at: now,
         attempt: 1,
         run: None,
+        design_references: Some("TEST_PrivateDesignReference".to_owned()),
     };
     let debug = format!("{claimed:?}");
     assert!(!debug.contains("TEST_LeaseTokenSecretValue"));
+    assert!(!debug.contains("TEST_PrivateDesignReference"));
     assert!(debug.contains("<redacted>"));
     let renew = RenewLeaseRequest {
         command_id: Uuid::now_v7(),

@@ -29,7 +29,7 @@ use time::Duration;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::access::{Actor, authorize_project, require_actor};
+use crate::api::access::{Actor, MutationCredential, authorize_project, require_actor};
 use crate::api::http::{
     body_validation_failed, database_error, insufficient_scope_error, invalid_query_value, json_ok,
     parse_if_match, parse_path_uuid, parse_query_pairs, parse_query_u32, parse_query_uuid,
@@ -790,11 +790,19 @@ async fn stop_task_handler(
     )
     .await?;
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: StopTaskRequest = read_json_body(request).await?;
     body.validate().map_err(body_validation_failed)?;
-    let now = state.auth().now();
-    let response =
-        service::stop_task(&state, &actor, &context, task_id, &body, if_match, now).await?;
+    let response = service::stop_task(
+        &state,
+        &actor,
+        &context,
+        task_id,
+        &body,
+        if_match,
+        &credential,
+    )
+    .await?;
     let revision = response.task.revision;
     json_ok(&response, Some(revision))
 }

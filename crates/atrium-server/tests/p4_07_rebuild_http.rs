@@ -13,6 +13,12 @@ mod p207;
 use p207 as p2_07_support;
 #[path = "p5_02_support/mod.rs"]
 mod capture;
+#[path = "p4_07_support/decisions.rs"]
+mod decisions;
+#[path = "p4_07_support/evidence.rs"]
+mod evidence;
+#[path = "p4_07_support/handoff.rs"]
+mod handoff;
 #[path = "p4_06_support/mod.rs"]
 mod p406;
 #[path = "p4_07_support/mod.rs"]
@@ -878,6 +884,16 @@ async fn rebuild_requires_its_capture_for_request_replay_and_dispatch() {
     post(admin.mutation_headers())
         .await
         .assert_error(StatusCode::NOT_FOUND, "not_found");
+    let decision = send_json(
+        &app,
+        Method::POST,
+        &p406::study_child_url(project, rendered.study_id, "/decisions"),
+        member.mutation_headers(),
+        Some(&json!({"decision":"approve_variant","variant_id":rendered.variant_id})),
+    )
+    .await;
+    decision.assert_error(StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(capture::count_rows(&app.pool, "design_handoffs").await, 0);
     send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id)
         .await
         .assert_error(StatusCode::NOT_FOUND, "not_found");
@@ -891,6 +907,103 @@ async fn rebuild_requires_its_capture_for_request_replay_and_dispatch() {
             JOIN design_render_jobs j ON j.id=r.design_render_job_id JOIN worker_commands c ON c.id=r.command_id")
         .fetch_one(&app.pool).await.unwrap();
     assert!(closed);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_rejects_an_obsolete_or_unapproved_brief_before_dispatch() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_stale_brief").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    for mutation in [
+        "UPDATE design_studies SET brief='Later brief' WHERE id=$1",
+        "UPDATE design_studies SET brief_approved_at=NULL,brief_approved_by=NULL WHERE id=$1",
+        "UPDATE design_rounds SET state='rendering' WHERE study_id=$1",
+    ] {
+        let rendered = render_one_variant(
+            &app,
+            manager,
+            &member,
+            project,
+            b"<html><body>Prior brief</body></html>",
+        )
+        .await;
+        sqlx::query(sqlx::AssertSqlSafe(mutation))
+            .bind(rendered.study_id)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let response =
+            send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id).await;
+        assert_eq!(
+            response.status,
+            StatusCode::CONFLICT,
+            "{mutation}: {}",
+            response.text
+        );
+        assert_eq!(preview_job_count(&app, rendered.variant_id).await, 0);
+        assert_eq!(design_job_count_for_study(&app, rendered.study_id).await, 1);
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_rechecks_round_and_brief_before_claim_and_before_replacing_a_variant() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_obsolete_result").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    for after_claim in [false, true] {
+        let rendered = render_one_variant(
+            &app,
+            manager,
+            &member,
+            project,
+            b"<html><body>Prior</body></html>",
+        )
+        .await;
+        let response =
+            send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        let command = if after_claim {
+            Some(p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await)
+        } else {
+            None
+        };
+        sqlx::query("UPDATE design_rounds SET brief_snapshot='Earlier brief' WHERE study_id=$1")
+            .bind(rendered.study_id)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        if let Some(command) = command {
+            let result = complete_rebuild_with_preview(
+                &app,
+                &rendered.token,
+                rendered.worker_id,
+                &command,
+                b"<html><body>Obsolete</body></html>",
+            )
+            .await;
+            assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+        } else {
+            let claim=send_json(&app,Method::POST,"/api/v1/worker/claim",p406::worker_headers(&rendered.token),
+                Some(&json!({"worker_id":rendered.worker_id,"available_slots":1,"supported_kinds":["design.render"],"wait_ms":0}))).await;
+            assert_eq!(claim.status, StatusCode::NO_CONTENT);
+        }
+        let unchanged:bool=sqlx::query_scalar(
+            "SELECT v.revision=1 AND v.preview_artifact_id=$2 AND b.state='cancelled'
+                AND NOT b.retryable AND j.task_attempts=0 AND j.infrastructure_attempts=0 AND c.status='cancelled'
+             FROM design_variants v JOIN preview_rebuild_jobs b ON b.variant_id=v.id
+             JOIN design_render_jobs j ON j.id=b.design_render_job_id JOIN worker_commands c ON c.id=b.command_id
+             WHERE v.id=$1")
+            .bind(rendered.variant_id).bind(rendered.preview_artifact_id).fetch_one(&app.pool).await.unwrap();
+        assert!(unchanged);
+    }
     db.cleanup().await.unwrap();
 }
 
@@ -1032,6 +1145,7 @@ async fn rebuild_replay_checks_if_match_and_keeps_each_retry_receipt() {
         assert_eq!(accepted.body["job"]["attempt"], number);
         assert_eq!(accepted.body["job"]["state"], "queued");
         let command = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+        p406::check_attempt_binding(&app, &rendered.token, rendered.worker_id, &command).await;
         let failed = fail_rebuild_command(
             &app,
             &rendered.token,
@@ -1070,6 +1184,49 @@ async fn rebuild_replay_checks_if_match_and_keeps_each_retry_receipt() {
         .await
         .assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
     assert_eq!(worker_command_count_for_project(&app, project).await, 3);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_does_not_issue_a_lease_from_a_different_render_attempt() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_wrong_job_attempt").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>Keep the original</body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let accepted = send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id).await;
+    assert_eq!(accepted.status, StatusCode::OK);
+    sqlx::query("UPDATE design_render_jobs SET attempt=8 WHERE state='queued' AND study_id=$1")
+        .bind(rendered.study_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let claim=send_json(&app,Method::POST,"/api/v1/worker/claim",p406::worker_headers(&rendered.token),
+        Some(&json!({"worker_id":rendered.worker_id,"available_slots":1,"supported_kinds":["design.render"],"wait_ms":0}))).await;
+    assert_eq!(claim.status, StatusCode::NO_CONTENT);
+    let rejected: bool = sqlx::query_scalar(
+        "SELECT r.state='unrecoverable' AND r.failure_class='configuration' AND NOT r.retryable
+          AND c.status='cancelled' AND c.attempt=0 AND c.lease_id IS NULL
+          AND v.preview_artifact_id=$2 AND v.state='ready'
+         FROM preview_rebuild_jobs r JOIN worker_commands c ON c.id=r.command_id
+           JOIN design_variants v ON v.id=r.variant_id WHERE r.variant_id=$1",
+    )
+    .bind(rendered.variant_id)
+    .bind(rendered.preview_artifact_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(rejected);
     db.cleanup().await.unwrap();
 }
 
@@ -1889,6 +2046,7 @@ async fn rebuild_skips_superseded_and_rejected_domain_references() {
         project,
         rendered.study_id,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::RequestRevision,
             variant_id: Some(
                 atrium_contracts::ids::DesignVariantId::parse(&rendered.variant_id.to_string())

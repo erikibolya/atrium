@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use p7_03_support::{
     TestApp, add_membership, bearer_headers, create_agent_token, login, seed_account, seed_project,
-    seed_worker, send, send_json,
+    seed_worker_at, send, send_json,
 };
 use support::db::migrated_test_db_or_skip;
 
@@ -58,6 +58,76 @@ async fn seed_roles(pool: &PgPool, project: Uuid) {
         .execute(pool)
         .await
         .expect("set verify command");
+}
+
+#[tokio::test]
+async fn queue_rechecks_membership_after_the_project_lock() {
+    let Some(db) = migrated_test_db_or_skip("intake_queue_access").await else {
+        return;
+    };
+    let app = TestApp::new(&db, dt("2026-12-16T12:00:00.000Z"));
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let manager = seed_account(&app.pool, "admin@example.test", "member").await;
+    let project = seed_project(&app.pool, "withdrawn", "Withdrawn", owner).await;
+    add_membership(&app.pool, project, manager, "manager", owner).await;
+    let user = login(&app, "admin@example.test").await;
+    let task = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tasks (id, project_id, title, created_by)
+                 VALUES ($1,$2,'Waiting for approval',$3)",
+    )
+    .bind(task)
+    .bind(project)
+    .bind(owner)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let mut edit = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM projects WHERE id=$1 FOR UPDATE")
+        .bind(project)
+        .fetch_one(edit.as_mut())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM project_memberships WHERE project_id=$1 AND account_id=$2")
+        .bind(project)
+        .bind(manager)
+        .execute(edit.as_mut())
+        .await
+        .unwrap();
+    let path = format!("/api/v1/tasks/{task}/queue");
+    let body = json!({"expected_revision":1});
+    let (response, ()) = tokio::join!(
+        send_json(
+            &app,
+            Method::POST,
+            &path,
+            user.mutation_headers(),
+            Some(&body)
+        ),
+        async {
+            support::db::wait_for_lock_wait(
+                &app.pool,
+                "FROM projects",
+                Some(false),
+                "queue membership",
+            )
+            .await;
+            edit.commit().await.unwrap();
+        }
+    );
+    assert_eq!(response.status, StatusCode::NOT_FOUND, "{}", response.text);
+    let held: bool = sqlx::query_scalar(
+        "SELECT status='backlog' AND revision=1 AND attempts_used=0
+         AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=$1)
+         AND NOT EXISTS(SELECT FROM worker_commands WHERE task_id=$1)
+         FROM tasks WHERE id=$1",
+    )
+    .bind(task)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(held);
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]
@@ -405,7 +475,7 @@ async fn orchestrator_plan_creates_and_queues_child_tasks_transactionally() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let worker = seed_worker(&app.pool, "p906-orchestrator-worker").await;
+    let worker = seed_worker_at(&app.pool, "p906-orchestrator-worker", now, &["run_task"]).await;
     let service = QueueService::new(app.pool.clone());
 
     let goal = service
@@ -524,6 +594,11 @@ async fn orchestrator_plan_creates_and_queues_child_tasks_transactionally() {
         artifacts: Vec::new(),
     };
     let completion_time = dt("2026-12-16T12:00:20.000Z");
+    let mut reported = serde_json::to_value(&result).expect("result json");
+    reported["agent"]["stats"] = json!({"ai_usage":{
+        "agent":{"input_tokens":10,"output_tokens":5,"cost_micros":15},
+        "reviewer":{"input_tokens":6,"output_tokens":1,"cost_micros":7}
+    }});
     let completion = CompleteCommandRequest {
         command_id: claimed.command.id,
         worker_id: worker,
@@ -531,7 +606,7 @@ async fn orchestrator_plan_creates_and_queues_child_tasks_transactionally() {
         lease_token: claimed.lease_token.clone(),
         idempotency_key: Some(claimed.command.idempotency_key.clone()),
         status: CommandCompletionStatus::Succeeded,
-        result: Some(serde_json::to_value(&result).expect("result json")),
+        result: Some(reported),
         error: None,
         usage: None,
         artifacts: Vec::new(),
@@ -549,6 +624,22 @@ async fn orchestrator_plan_creates_and_queues_child_tasks_transactionally() {
         .await
         .unwrap();
     assert!(replay.replayed);
+    let usage: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT source,cost_micros,tokens_in+tokens_out FROM spend_ledger
+         WHERE run_id=$1 AND task_id=$2 AND cost_known AND tokens_known ORDER BY source",
+    )
+    .bind(run_id)
+    .bind(goal.id)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        usage,
+        vec![
+            ("reviewer_usage".into(), 7, 7),
+            ("run_usage".into(), 15, 15)
+        ]
+    );
 
     let goal_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1")
         .bind(goal.id)
@@ -1191,7 +1282,7 @@ async fn invalid_rule_and_non_independent_review_write_nothing_and_duplicate_wai
     add_membership(&app.pool, project, owner, "manager", owner).await;
     seed_roles(&app.pool, project).await;
     let other = seed_project(&app.pool, "planning-other", "Other", owner).await;
-    let worker = seed_worker(&app.pool, "planning-worker").await;
+    let worker = seed_worker_at(&app.pool, "planning-worker", now, &["run_task"]).await;
     let service = QueueService::new(app.pool.clone());
     let input = CreateTaskInput {
         project_id: project,
@@ -1274,7 +1365,8 @@ async fn invalid_rule_and_non_independent_review_write_nothing_and_duplicate_wai
             "original" => plan["rules"] = json!([]),
             _ => {}
         }
-        let result = json!({"head_commit":"d".repeat(40),"agent":{"session_id":"planner"},
+        let result = json!({"head_commit":"d".repeat(40),"agent":{"session_id":"planner",
+            "usage":{"input_tokens":12,"output_tokens":6,"cost_micros":18}},
             "reviewer":{"session_id":if mode=="review" {"planner"} else {"independent"},"verdict":"approve","summary":"Coverage checked."},
             "orchestrator_plan":plan,"dirty_tree":false,"changed_files":[],"commits":[],"artifacts":[]});
         let _: RunTaskResult = serde_json::from_value(result.clone()).unwrap();
@@ -1299,6 +1391,17 @@ async fn invalid_rule_and_non_independent_review_write_nothing_and_duplicate_wai
             )
             .await
             .unwrap();
+        let settlement: (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*),coalesce(sum(cost_micros),0)::bigint,
+             (SELECT count(*) FROM budget_reservations WHERE task_id=$1 AND status='active')
+             FROM spend_ledger WHERE task_id=$1 AND run_id=$2",
+        )
+        .bind(task)
+        .bind(claim.command.run_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        assert_eq!(settlement, (1, 18, 0), "settle planner even for {mode}");
         let state: (String, Option<String>, i64, i64) = sqlx::query_as(
             "SELECT status,needs_attention_reason,
             (SELECT count(*) FROM goal_acceptance_plans WHERE task_id=$1),
@@ -1695,6 +1798,15 @@ async fn check_acceptance(
 
 #[tokio::test]
 async fn orchestrator_plan_with_dependencies_creates_edges_and_gates_claims() {
+    Box::pin(check_planned_dependencies(false)).await;
+}
+
+#[tokio::test]
+async fn orchestrator_keeps_reviewed_plan_while_only_one_child_fits_the_budget() {
+    Box::pin(check_planned_dependencies(true)).await;
+}
+
+async fn check_planned_dependencies(limited: bool) {
     let Some(db) = migrated_test_db_or_skip("p906_orchestrator_plan_dependencies").await else {
         return;
     };
@@ -1709,8 +1821,45 @@ async fn orchestrator_plan_with_dependencies_creates_edges_and_gates_claims() {
         .unwrap();
     add_membership(&app.pool, project, owner, "manager", owner).await;
     seed_roles(&app.pool, project).await;
-    let worker = seed_worker(&app.pool, "p906-deps-worker").await;
+    let worker = seed_worker_at(
+        &app.pool,
+        "p906-deps-worker",
+        now,
+        &["run_task", "merge_run"],
+    )
+    .await;
     let service = QueueService::new(app.pool.clone());
+    if limited {
+        use atrium_core::budget::BudgetLimit;
+        use atrium_server::budgets::{BudgetActor, BudgetLimitService, ReplaceBudgetLimitsInput};
+        sqlx::query(
+            "UPDATE projects SET settings=jsonb_set(settings,'{ai_budget}',$2) WHERE id=$1",
+        )
+        .bind(project)
+        .bind(json!({
+            "agent_input_tokens":40,"agent_output_tokens":20,
+            "reviewer_input_tokens":20,"reviewer_output_tokens":10
+        }))
+        .execute(&app.pool)
+        .await
+        .unwrap();
+        BudgetLimitService::new(app.pool.clone())
+            .replace_limits(
+                project,
+                &ReplaceBudgetLimitsInput {
+                    project_limit: BudgetLimit::new(None, Some(90)),
+                    daily_limit: BudgetLimit::default(),
+                    task_limits: Vec::new(),
+                    expected_revision: None,
+                    if_match: None,
+                },
+                now,
+                None,
+                &BudgetActor::system(),
+            )
+            .await
+            .unwrap();
+    }
 
     let goal = service
         .create_task(&CreateTaskInput {
@@ -1854,8 +2003,26 @@ async fn orchestrator_plan_with_dependencies_creates_edges_and_gates_claims() {
     assert_eq!(edges[0].get::<Uuid, _>("task_id"), review_id);
     assert_eq!(edges[0].get::<Uuid, _>("depends_on_task_id"), implement_id);
 
-    // Both children are Ready and queued, but only the prerequisite can be claimed even though
-    // the dependent has a higher priority.
+    // Both children remain in the approved plan. The dependent has a higher
+    // priority, but cannot take the prerequisite's budget or worker.
+    if limited {
+        let planner: (String,Option<String>,i64) = sqlx::query_as(
+            "SELECT status,released_reason,(SELECT count(*) FROM spend_ledger WHERE run_id=b.run_id)
+             FROM budget_reservations b WHERE task_id=$1 AND run_id=$2"
+        ).bind(goal.id).bind(claimed.command.run_id).fetch_one(&app.pool).await.unwrap();
+        assert_eq!(planner, ("consumed".into(), Some("completed".into()), 1));
+        let persisted:bool=sqlx::query_scalar(
+            "SELECT g.status='backlog' AND g.attempts_used=1 AND r.status='succeeded'
+              AND EXISTS(SELECT FROM goal_acceptance_plans WHERE task_id=g.id)
+              AND (SELECT count(*) FROM tasks WHERE parent_id=g.id AND status='ready' AND attempts_used=0)=2
+              AND (SELECT count(*) FROM budget_reservations WHERE project_id=g.project_id AND status='active')=1
+              AND EXISTS(SELECT FROM budget_reservations WHERE task_id=$2 AND tokens=90 AND status='active')
+              AND NOT EXISTS(SELECT FROM worker_commands WHERE task_id=$3)
+              AND EXISTS(SELECT FROM budget_waits WHERE task_id=$3 AND cleared_at IS NULL)
+             FROM tasks g JOIN runs r ON r.task_id=g.id WHERE g.id=$1")
+            .bind(goal.id).bind(implement_id).bind(review_id).fetch_one(&app.pool).await.unwrap();
+        assert!(persisted);
+    }
     let first = service
         .claim_next(&ClaimContext {
             worker_id: worker,
@@ -1896,6 +2063,18 @@ async fn orchestrator_plan_with_dependencies_creates_edges_and_gates_claims() {
         TaskStatus::Done,
     )
     .await;
+    if limited {
+        atrium_server::supervisor::SupervisorService::new(app.pool.clone())
+            .tick(dt("2026-12-16T13:00:32.000Z"))
+            .await
+            .unwrap();
+        let admitted:bool=sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM worker_commands WHERE task_id=$1 AND status='queued')=1
+                AND (SELECT count(*) FROM budget_reservations WHERE task_id=$1 AND status='active' AND tokens=90)=1
+                AND NOT EXISTS(SELECT FROM budget_waits WHERE task_id=$1 AND cleared_at IS NULL)")
+            .bind(review_id).fetch_one(&app.pool).await.unwrap();
+        assert!(admitted);
+    }
     let second = service
         .claim_next(&ClaimContext {
             worker_id: worker,

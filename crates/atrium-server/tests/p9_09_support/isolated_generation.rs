@@ -63,6 +63,174 @@ async fn availability(app: &TestApp, session: &p207::Session, study: &Value) -> 
 }
 
 #[tokio::test]
+async fn capture_expiring_during_preview_selection_cannot_start_the_project() {
+    delayed_selection("capture").await;
+}
+
+#[tokio::test]
+async fn delayed_preview_selection_rejects_an_expired_start_window() {
+    delayed_selection("deadline").await;
+}
+
+#[tokio::test]
+async fn delayed_preview_selection_requires_the_original_active_session() {
+    delayed_selection("session").await;
+}
+
+async fn delayed_selection(mode: &str) {
+    let Some(db) = migrated_test_db_or_skip("delayed_preview_selection").await else {
+        return;
+    };
+    let base = OffsetDateTime::now_utc();
+    let clock = Arc::new(ManualClock::new(base));
+    let app = TestApp::with_clock(&db, 2 * 1024 * 1024, clock.clone());
+    let (_, _, _, _, _, _, project, _, session, ..) = p406::seed_design_project(&app).await;
+    let stopped = action(
+        &app,
+        project,
+        session.mutation_headers(),
+        "stop",
+        json!({"expected_revision":1}),
+    )
+    .await;
+    assert_eq!(stopped.status, StatusCode::OK);
+    let upload = capture::upload_capture(
+        &app,
+        project,
+        &session.mutation_headers(),
+        &capture::screenshot_metadata(320, 200, vec![]),
+        Some(&capture::png_bytes(320, 200, 0)),
+        None,
+        None,
+        "selected.png",
+        Some("image/png"),
+    )
+    .await;
+    assert_eq!(upload.status, StatusCode::OK, "{}", upload.text);
+    let source = &upload.body["capture"];
+    let asset: Uuid = serde_json::from_value(source["media"]["artifact_id"].clone()).unwrap();
+    let created = send_json(
+        &app,
+        Method::POST,
+        &p406::design_url(project, "/studies"),
+        session.mutation_headers(),
+        Some(
+            &json!({"title":"Short retention","brief":"Keep the selected notes",
+            "source_capture":{"capture_id":source["id"],"round_id":source["round_id"]}}),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text);
+    let until = base + Duration::minutes(5);
+    let request = action(
+        &app,
+        project,
+        session.mutation_headers(),
+        "resume",
+        selection(&created.body, 2, until),
+    );
+    let response = if mode == "capture" {
+        support::db::expire_during_write(&app.pool, &clock, asset, "audit_events", request).await
+    } else {
+        support::db::during_write(&app.pool, "audit_events", request, async {
+            if mode == "deadline" {
+                clock.set(until);
+            } else {
+                sqlx::query("UPDATE sessions SET revoked_at=now() WHERE revoked_at IS NULL")
+                    .execute(&app.pool)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+    };
+    assert_eq!(
+        response.status,
+        if mode == "session" {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::CONFLICT
+        },
+        "{}",
+        response.text
+    );
+    let intact:bool=sqlx::query_scalar(
+        "SELECT state='stopped' AND revision=2 AND only_generation_job_id IS NULL AND deadline_at IS NULL
+            AND NOT EXISTS(SELECT FROM budget_reservations WHERE project_id=$1)
+            AND NOT EXISTS(SELECT FROM worker_commands WHERE project_id=$1)
+            AND NOT EXISTS(SELECT FROM audit_events WHERE project_id=$1 AND action='loop.updated' AND metadata->>'state'='active')
+         FROM project_loops WHERE project_id=$1")
+        .bind(project).fetch_one(&app.pool).await.unwrap();
+    assert!(intact);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_whole_queue_resume_always_requires_a_session_revision_and_deadline() {
+    let Some(db) = migrated_test_db_or_skip("delayed_full_queue").await else {
+        return;
+    };
+    let base = OffsetDateTime::now_utc();
+    let clock = Arc::new(ManualClock::new(base));
+    let app = TestApp::with_clock(&db, 2 * 1024 * 1024, clock);
+    let (owner, _, _, _, _, _, project, _, session, ..) = p406::seed_design_project(&app).await;
+    let stopped = action(
+        &app,
+        project,
+        session.mutation_headers(),
+        "stop",
+        json!({"expected_revision":1}),
+    )
+    .await;
+    assert_eq!(stopped.status, StatusCode::OK);
+    let pat = p207::create_pat(
+        &app.pool,
+        owner,
+        &[project],
+        &["project:write", "task:read"],
+        false,
+        "loop",
+    )
+    .await;
+    let body = |minutes: i64| {
+        json!({"expected_revision":2,"resume_all_tasks":true,
+        "deadline_at":selection(&Value::Null,2,base+Duration::minutes(minutes))["deadline_at"]})
+    };
+    let valid = body(15);
+    let denied = action(&app, project, pat_headers(&pat), "resume", valid.clone()).await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    for mut bad in [
+        body(0),
+        body(61),
+        json!({"expected_revision":2,"resume_all_tasks":true}),
+        valid.clone(),
+    ] {
+        if bad == valid {
+            bad.as_object_mut().unwrap().remove("expected_revision");
+        }
+        let response = action(&app, project, session.mutation_headers(), "resume", bad).await;
+        assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.text);
+    }
+    let held = read_loop(&app, project, session.read_headers()).await;
+    assert_eq!(held["revision"], 2);
+    assert_eq!(held["state"], "stopped");
+    let active = action(
+        &app,
+        project,
+        session.mutation_headers(),
+        "resume",
+        valid.clone(),
+    )
+    .await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.text);
+    let saved = read_loop(&app, project, session.read_headers()).await;
+    assert_eq!(saved["state"], "active");
+    assert_eq!(saved["deadline_at"], valid["deadline_at"]);
+    assert_eq!(saved["revision"], 3);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn only_the_selected_generation_runs_and_the_project_pauses_after_success() {
     let Some(db) = migrated_test_db_or_skip("one_preview").await else {
         return;
@@ -420,7 +588,25 @@ async fn generation_selection_rechecks_permissions_revisions_and_the_absolute_cl
         StatusCode::NO_CONTENT
     );
     lock.rollback().await.unwrap();
+    let mut editing = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM design_studies WHERE project_id=$1 FOR UPDATE")
+        .bind(project)
+        .fetch_one(editing.as_mut())
+        .await
+        .unwrap();
+    let pending = claim_generation(&app, &token, worker);
+    tokio::pin!(pending);
+    tokio::select! {
+        _=&mut pending => panic!("worker skipped the selected study lock"),
+        ()=wait_for_lock_wait(&app.pool,"FROM design_studies",Some(false),"selected study") => {}
+    }
     clock.set(until);
+    editing.rollback().await.unwrap();
+    assert_eq!(
+        pending.await.0,
+        StatusCode::NO_CONTENT,
+        "claim crossed the deadline while waiting"
+    );
     assert_eq!(
         claim_generation(&app, &token, worker).await.0,
         StatusCode::NO_CONTENT
@@ -928,6 +1114,150 @@ async fn an_infrastructure_failure_does_not_authorize_another_generation_attempt
 }
 
 #[tokio::test]
+async fn selected_preview_precedes_a_full_queue_and_dispatch_position_commits_with_the_tick() {
+    let Some(db) = migrated_test_db_or_skip("preview_dispatch_atomicity").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, _, _, _, _, _, scoped, ordinary, owner, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let paused = action(
+        &app,
+        scoped,
+        admin.mutation_headers(),
+        "pause",
+        json!({"expected_revision":1}),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK);
+    let mut jobs: Vec<Uuid> = Vec::new();
+    let mut last = Value::Null;
+    for i in 0..51 {
+        let earlier = create_study(
+            &app,
+            &owner,
+            ordinary,
+            &format!("Earlier {i}"),
+            Some("Generate."),
+        )
+        .await;
+        assert_eq!(earlier.status, StatusCode::OK, "{}", earlier.text);
+        jobs.push(serde_json::from_value(earlier.body["generation_job_id"].clone()).unwrap());
+        last = earlier.body;
+    }
+    sqlx::query(
+        "UPDATE design_generation_jobs SET created_at=now()-interval '2 hours'
+                    +array_position($1,id)*interval '1 second' WHERE id=ANY($1)",
+    )
+    .bind(&jobs)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let selected = create_study(
+        &app,
+        &member,
+        scoped,
+        "Priority preview",
+        Some("Just this one."),
+    )
+    .await;
+    assert_eq!(selected.status, StatusCode::OK);
+    let selected_id: Uuid =
+        serde_json::from_value(selected.body["generation_job_id"].clone()).unwrap();
+    let now = OffsetDateTime::now_utc();
+    let resumed = action(
+        &app,
+        scoped,
+        admin.mutation_headers(),
+        "resume",
+        selection(&selected.body, 2, now + Duration::minutes(10)),
+    )
+    .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.text);
+    let supervisor = SupervisorService::new(app.pool.clone());
+    let cursor =
+        async || {
+            sqlx::query_as::<_,(bool,Uuid,Uuid)>(
+            "SELECT selected,after_id,through_id FROM design_dispatch_cursors ORDER BY selected"
+        ).fetch_all(&app.pool).await.unwrap()
+        };
+    let issued = async || {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT j.id FROM design_generation_jobs j
+            JOIN worker_commands c ON j.command_id=c.id AND c.status='queued'
+            JOIN budget_reservations b ON b.design_generation_job_id=j.id AND b.status='active'
+            ORDER BY j.created_at,j.id",
+        )
+        .fetch_all(&app.pool)
+        .await
+        .unwrap()
+    };
+    // Fail at cursor publication, after reserving and issuing work. None
+    // of the attempted writes should be visible to the restarted scheduler.
+    sqlx::query(
+        "ALTER TABLE design_dispatch_cursors ADD CONSTRAINT interrupt_tick CHECK(selected)",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    assert!(supervisor.tick(now).await.is_err());
+    assert_eq!(cursor().await, Vec::<(bool, Uuid, Uuid)>::new());
+    assert_eq!(capture::count_rows(&app.pool, "worker_commands").await, 0);
+    assert_eq!(
+        capture::count_rows(&app.pool, "budget_reservations").await,
+        0
+    );
+    sqlx::query("ALTER TABLE design_dispatch_cursors DROP CONSTRAINT interrupt_tick")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let mut busy = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM design_generation_jobs WHERE id=$1 FOR UPDATE")
+        .bind(jobs[0])
+        .fetch_one(busy.as_mut())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), tick_at(&app, now))
+        .await
+        .expect("unrelated dispatch waited on the first job");
+    let mut expected = jobs[1..50].to_vec();
+    expected.push(selected_id);
+    assert_eq!(issued().await, expected);
+    assert_eq!(cursor().await, [(false, jobs[49], jobs[50])]);
+    busy.commit().await.unwrap();
+    supervisor
+        .start_deploy_drain(now, None, None, None)
+        .await
+        .unwrap();
+    let tail = serde_json::from_value(last["id"].clone()).unwrap();
+    let cancelled = send_json(
+        &app,
+        Method::POST,
+        &study_child_url(ordinary, tail, &format!("/generations/{}/cancel", jobs[50])),
+        owner.mutation_headers(),
+        Some(&json!({"expected_revision":last["revision"]})),
+    )
+    .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text);
+    tick_at(&app, now).await;
+    assert_eq!(issued().await, expected);
+    assert_eq!(cursor().await, [(false, jobs[49], jobs[50])]);
+    supervisor.resume_deploy_drain(now, None).await.unwrap();
+    // The entire unvisited tail disappeared. Wrap in this tick and issue
+    // exactly the previously locked job, with no second selected preview.
+    tick_at(&app, now).await;
+    expected.insert(0, jobs[0]);
+    assert_eq!(issued().await, expected);
+    assert_eq!(cursor().await, Vec::<(bool, Uuid, Uuid)>::new());
+    assert_eq!(capture::count_rows(&app.pool, "worker_commands").await, 51);
+    assert_eq!(
+        capture::count_rows(&app.pool, "budget_reservations").await,
+        51
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn selection_behind_a_full_batch_obeys_the_budget_deploy_drain_and_live_lease() {
     let Some(db) = migrated_test_db_or_skip("preview_batch").await else {
         return;
@@ -1136,6 +1466,13 @@ async fn check_schedule_during_preview(minutes: i64) {
     assert_eq!(scheduled, ("skipped".into(), "supervisor_busy".into()));
     let reopened = now + Duration::minutes(31);
     clock.set(reopened);
+    // The schedule can resume a loop without bringing its worker back online.
+    // Both branches must check the original deadline with a live worker.
+    assert_eq!(
+        claim_generation(&app, &token, worker).await.0,
+        StatusCode::NO_CONTENT
+    );
+    support::idle_heartbeat(&QueueService::new(app.pool.clone()), worker, reopened).await;
     tick_at(&app, reopened).await;
     tick_at(&app, reopened).await;
     let current = read_loop(&app, project, admin.read_headers()).await;

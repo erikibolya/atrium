@@ -12,6 +12,7 @@ use crate::api::http::{
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::design::live_preview_host::LivePreviewSettings;
+use crate::design::mutation::StudyMutation;
 use crate::design::service::{
     create_comment, create_handoff, create_study, create_study_from_brief, decision_actor_for,
     get_handoff, get_render_job, get_study, get_study_brief_link, list_comments, list_decisions,
@@ -223,18 +224,12 @@ async fn create_study_handler(
 ) -> ApiResult<Response> {
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::DesignWrite,
-        &["design:write"],
-    )
-    .await?;
+    let write = StudyMutation::Edit
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     let key = idempotency_key_header(request.headers())?;
     let body: CreateDesignStudyRequest = read_json_body(request).await?;
-    let (outcome, replayed) =
-        create_study(&state, &actor, &context, project_id, &body, key.as_deref()).await?;
+    let (outcome, replayed) = create_study(&write, &body, key.as_deref()).await?;
     Ok(with_replay_header(
         json_ok(&outcome.study, Some(outcome.revision))?,
         replayed,
@@ -251,14 +246,9 @@ async fn create_study_from_brief_handler(
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let brief_id = parse_path_uuid(&brief_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::DesignWrite,
-        &["design:write"],
-    )
-    .await?;
+    let write = StudyMutation::Edit
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     authorize_project(
         &state,
         &actor,
@@ -269,16 +259,8 @@ async fn create_study_from_brief_handler(
     .await?;
     let key = idempotency_key_header(request.headers())?;
     let body: CreateBriefDesignStudyRequest = read_json_body(request).await?;
-    let (outcome, revision, replayed) = create_study_from_brief(
-        &state,
-        &actor,
-        &context,
-        project_id,
-        brief_id,
-        &body,
-        key.as_deref(),
-    )
-    .await?;
+    let (outcome, revision, replayed) =
+        create_study_from_brief(&write, brief_id, &body, key.as_deref()).await?;
     Ok(with_replay_header(
         json_ok(&outcome, Some(revision))?,
         replayed,
@@ -345,20 +327,12 @@ async fn update_brief_handler(
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let study_id = parse_path_uuid(&study_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::DesignWrite,
-        &["design:write"],
-    )
-    .await?;
+    let write = StudyMutation::Edit
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     let if_match = parse_if_match(request.headers())?;
     let body: UpdateDesignBriefRequest = read_json_body(request).await?;
-    let outcome = update_brief(
-        &state, &actor, &context, project_id, study_id, &body, if_match,
-    )
-    .await?;
+    let outcome = update_brief(&write, study_id, &body, if_match).await?;
     json_ok(&outcome.study, Some(outcome.revision))
 }
 
@@ -579,29 +553,13 @@ async fn create_decision_handler(
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let study_id = parse_path_uuid(&study_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::DesignDecide,
-        &["design:decide"],
-    )
-    .await?;
+    let write = StudyMutation::Decide
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     let decision_actor = decision_actor_for(&principal, actor.account_id, true);
     let if_match = parse_if_match(request.headers())?;
     let body: CreateDesignDecisionRequest = read_json_body(request).await?;
-    let outcome = record_decision(
-        &state,
-        &actor,
-        &context,
-        &decision_actor,
-        project_id,
-        study_id,
-        &body,
-        if_match,
-        None,
-    )
-    .await?;
+    let outcome = record_decision(&write, &decision_actor, study_id, &body, if_match, None).await?;
     json_ok(&outcome.response, Some(outcome.study_revision))
 }
 
@@ -616,14 +574,9 @@ async fn create_variant_decision_handler(
     let project_id = parse_path_uuid(&project_id)?;
     let study_id = parse_path_uuid(&study_id)?;
     let variant_id = parse_path_uuid(&variant_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::DesignDecide,
-        &["design:decide"],
-    )
-    .await?;
+    let write = StudyMutation::Decide
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     let decision_actor = decision_actor_for(&principal, actor.account_id, true);
     let if_match = parse_if_match(request.headers())?;
     let body: VariantDecisionRequest = read_json_body(request).await?;
@@ -632,6 +585,7 @@ async fn create_variant_decision_handler(
     }
     let mapped = CreateDesignDecisionRequest {
         decision: body.decision,
+        expected_variant_revision: body.expected_variant_revision,
         variant_id: Some(atrium_contracts::ids::DesignVariantId::from_uuid(
             variant_id,
         )),
@@ -639,11 +593,8 @@ async fn create_variant_decision_handler(
         expected_revision: body.expected_revision,
     };
     let outcome = record_decision(
-        &state,
-        &actor,
-        &context,
+        &write,
         &decision_actor,
-        project_id,
         study_id,
         &mapped,
         if_match,
@@ -663,22 +614,14 @@ async fn request_render_handler(
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let study_id = parse_path_uuid(&study_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::DesignWrite,
-        &["design:write"],
-    )
-    .await?;
+    let write = StudyMutation::Edit
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     let if_match = parse_if_match(request.headers())?;
     let idempotency_key = idempotency_key_header(request.headers())?;
     let body: RequestDesignRenderRequest = read_json_body(request).await?;
     let response = request_render(
-        &state,
-        &actor,
-        &context,
-        project_id,
+        &write,
         study_id,
         &body,
         idempotency_key.as_deref(),
@@ -748,22 +691,14 @@ async fn retry_render_handler(
     let project_id = parse_path_uuid(&project_id)?;
     let study_id = parse_path_uuid(&study_id)?;
     let job_id = parse_path_uuid(&job_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::DesignWrite,
-        &["design:write"],
-    )
-    .await?;
+    let write = StudyMutation::Edit
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     let if_match = parse_if_match(request.headers())?;
     let key = idempotency_key_header(request.headers())?;
     let body: DesignJobActionRequest = read_json_body_or_default(request).await?;
     let response = retry_render(
-        &state,
-        &actor,
-        &context,
-        project_id,
+        &write,
         study_id,
         job_id,
         &super::retry::RetryRequest {
@@ -790,16 +725,11 @@ async fn create_comment_handler(
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let study_id = parse_path_uuid(&study_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::CommentWrite,
-        &["design:write"],
-    )
-    .await?;
+    let write = StudyMutation::Comment
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     let body: CreateDesignCommentRequest = read_json_body(request).await?;
-    let comment = create_comment(&state, &actor, &context, project_id, study_id, &body).await?;
+    let comment = create_comment(&write, study_id, &body).await?;
     json_ok(&comment, None)
 }
 
@@ -839,24 +769,16 @@ async fn create_handoff_handler(
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let study_id = parse_path_uuid(&study_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::DesignDecide,
-        &["design:decide"],
-    )
-    .await?;
+    let write = StudyMutation::Decide
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     let decision_actor = decision_actor_for(&principal, actor.account_id, true);
     let if_match = parse_if_match(request.headers())?;
     let idempotency_key = idempotency_key_header(request.headers())?;
     let body: CreateDesignHandoffRequest = read_json_body(request).await?;
     let response = create_handoff(
-        &state,
-        &actor,
-        &context,
+        &write,
         &decision_actor,
-        project_id,
         study_id,
         &body,
         idempotency_key.as_deref(),
@@ -882,6 +804,14 @@ async fn get_handoff_handler(
         project_id,
         Capability::DesignRead,
         &["design:read"],
+    )
+    .await?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::TaskRead,
+        &["task:read"],
     )
     .await?;
     let response = get_handoff(&state, project_id, study_id).await?;

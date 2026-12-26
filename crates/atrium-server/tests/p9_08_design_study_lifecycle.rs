@@ -531,6 +531,7 @@ async fn study_creation_auto_generation_and_variant_approval_handoff_queue() {
     assert_eq!(activity_ready.body["studies"][0]["variant_count"], 1);
 
     let decision_body = CreateDesignDecisionRequest {
+        expected_variant_revision: None,
         decision: DesignDecisionKind::ApproveVariant,
         variant_id: Some(
             atrium_contracts::ids::DesignVariantId::parse(&variant_id.to_string())
@@ -934,6 +935,7 @@ async fn cancelled_auto_generation_on_brief_edit_or_revision_is_not_failed_activ
         project,
         study_b,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::RequestRevision,
             variant_id: None,
             feedback: Some("Rework the layout while generation is active.".to_owned()),

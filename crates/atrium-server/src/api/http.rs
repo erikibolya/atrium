@@ -44,12 +44,7 @@ pub fn database_error(error: &sqlx::Error) -> ApiError {
 
 /// A NOWAIT lock conflict is safe to retry after reloading the resource.
 pub(super) fn lock_error(error: &sqlx::Error) -> ApiError {
-    if error
-        .as_database_error()
-        .and_then(sqlx::error::DatabaseError::code)
-        .as_deref()
-        == Some("55P03")
-    {
+    if crate::queue::error::lock_unavailable(error) {
         conflict_error("Loop, task or command is being updated. Refresh before retrying.")
     } else {
         database_error(error)

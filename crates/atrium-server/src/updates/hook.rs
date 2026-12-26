@@ -17,8 +17,14 @@ use crate::updates::sync_jobs::{
 
 /// Completion hook wrapper adding idempotent checkout-sync job recording on merge success.
 #[derive(Debug, Clone, Default)]
-pub struct UpdatesCompletionHook {
-    inner: BudgetSpendCompletionHook,
+pub struct UpdatesCompletionHook<H = BudgetSpendCompletionHook> {
+    inner: H,
+}
+
+impl<H> UpdatesCompletionHook<H> {
+    pub(crate) const fn wrapping(inner: H) -> Self {
+        Self { inner }
+    }
 }
 
 impl UpdatesCompletionHook {
@@ -35,7 +41,7 @@ impl UpdatesCompletionHook {
     }
 }
 
-impl CommandCompletionHook for UpdatesCompletionHook {
+impl<H: CommandCompletionHook> CommandCompletionHook for UpdatesCompletionHook<H> {
     fn on_completed<'a>(
         &'a self,
         context: &'a CompletionContext,

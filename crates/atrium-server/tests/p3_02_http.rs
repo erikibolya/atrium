@@ -206,6 +206,79 @@ fn mutation_with_key(session: &p2_07_support::Session, key: &str) -> HeaderMap {
 }
 
 #[tokio::test]
+async fn retry_guidance_requires_the_original_session_at_the_audit_write() {
+    delayed_recovery("feedback").await;
+}
+
+#[tokio::test]
+async fn unblock_requires_the_original_session_at_the_audit_write() {
+    delayed_recovery("unblock").await;
+}
+
+#[tokio::test]
+async fn split_requires_the_original_session_at_the_audit_write() {
+    delayed_recovery("split").await;
+}
+
+async fn delayed_recovery(action: &str) {
+    let Some(db) = migrated_test_db_or_skip("delayed_recovery").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "owner@example.test", "owner").await;
+    let project = seed_project(pool, "recovery", owner).await;
+    let session = login(&app, "owner@example.test").await;
+    let task = create_blocked_task(pool, project, owner, "Recovery").await;
+    let revision = task_revision(pool, task).await;
+    let path = format!("/api/v1/tasks/{task}/{action}");
+    let (method, body) = match action {
+        "feedback" => (
+            Method::PATCH,
+            json!({"expected_revision":revision, "retry_guidance":"Check the form"}),
+        ),
+        "split" => (
+            Method::POST,
+            json!({"expected_revision":revision, "children":[{"key":"form","title":"Check the form"}]}),
+        ),
+        _ => (
+            Method::POST,
+            json!({"expected_revision":revision, "reason":"Checked the form"}),
+        ),
+    };
+    let snapshot = async || {
+        sqlx::query_as::<_, (String, i64, i64, i64, i64, i64, i64)>(
+            "SELECT status, revision, (SELECT count(*) FROM tasks),
+               (SELECT count(*) FROM worker_commands), (SELECT count(*) FROM budget_reservations),
+               (SELECT count(*) FROM events WHERE project_id=$2),
+               (SELECT count(*) FROM audit_events WHERE project_id=$2) FROM tasks WHERE id=$1",
+        )
+        .bind(task)
+        .bind(project)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let before = snapshot().await;
+    let response = support::db::during_write(
+        pool,
+        "audit_events",
+        send_json(&app, method, &path, session.mutation_headers(), Some(&body)),
+        async {
+            sqlx::query("UPDATE sessions SET revoked_at=now() WHERE account_id=$1 RETURNING id")
+                .bind(owner)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED, "{action}");
+    assert_eq!(snapshot().await, before);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn feedback_http_auth_matrix_scopes_validation_and_archived() {
     let Some(db) = migrated_test_db_or_skip("p302_http_auth_matrix_validation_archived").await
     else {
@@ -403,12 +476,17 @@ async fn feedback_http_auth_matrix_scopes_validation_and_archived() {
         "retry_guidance": format!("Use password={secret} and {token_secret}"),
         "expected_revision": current_revision,
     });
-    let updated = send_json(
-        &app,
-        Method::PATCH,
-        &feedback_url,
-        member_session.mutation_headers(),
-        Some(&update_body),
+    let updated = support::db::with_project_reader(
+        &pool,
+        project,
+        feedback_task,
+        send_json(
+            &app,
+            Method::PATCH,
+            &feedback_url,
+            member_session.mutation_headers(),
+            Some(&update_body),
+        ),
     )
     .await;
     assert_eq!(updated.status, StatusCode::OK, "{}", updated.text);
@@ -972,16 +1050,21 @@ async fn unblock_http_idempotency_revision_validation_and_concurrency() {
 
     // Explicit grant with reason redacts the audit note.
     let secret = "TEST_p302_unblock_reason_secret";
-    let response = send_json(
-        &app,
-        Method::POST,
-        &url,
-        member_session.mutation_headers(),
-        Some(&json!({
-            "grant_extra_attempts": 2,
-            "reason": format!("Human checked password={secret}"),
-            "expected_revision": revision,
-        })),
+    let response = support::db::with_project_reader(
+        &pool,
+        project,
+        blocked,
+        send_json(
+            &app,
+            Method::POST,
+            &url,
+            member_session.mutation_headers(),
+            Some(&json!({
+                "grant_extra_attempts": 2,
+                "reason": format!("Human checked password={secret}"),
+                "expected_revision": revision,
+            })),
+        ),
     )
     .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
@@ -1320,7 +1403,13 @@ async fn split_http_validation_idempotency_revisions_findings_and_children() {
         "expected_revision": revision
     });
     let headers = mutation_with_key(&member_session, "p302-http-split-key");
-    let created = send_json(&app, Method::POST, &url, headers, Some(&body)).await;
+    let created = support::db::with_project_reader(
+        &pool,
+        project,
+        parent_id,
+        send_json(&app, Method::POST, &url, headers, Some(&body)),
+    )
+    .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.text);
     assert!(created.header("x-atrium-idempotent-replay").is_none());
     assert_eq!(created.body["parent"]["id"], parent_id.to_string());

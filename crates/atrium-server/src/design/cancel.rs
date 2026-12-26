@@ -17,12 +17,7 @@ use crate::queue::{QueueActor, QueueError, TaskRecord};
 // A concurrent Design edit can already hold the study/job and need the
 // command or task. Do not wait in reverse order or commit partial cancellation.
 pub(super) fn design_lock_error(error: sqlx::Error) -> QueueError {
-    if error
-        .as_database_error()
-        .and_then(sqlx::error::DatabaseError::code)
-        .as_deref()
-        == Some("55P03")
-    {
+    if crate::queue::error::lock_unavailable(&error) {
         QueueError::Conflict("Design work is being updated. Refresh before retrying.")
     } else {
         error.into()
@@ -128,6 +123,7 @@ async fn cancel_task_renders(
             // A preview rebuild must leave the approved round/variants intact.
             record_rebuild_failure_in_tx(
                 tx,
+                None,
                 &job,
                 &rebuild,
                 "cancelled",

@@ -1,7 +1,6 @@
 //! Preview serving/recovery HTTP routes (P4-07).
 
 use atrium_contracts::preview::PreviewRebuildRequest;
-use atrium_contracts::projects::{ProjectRole, ProjectStatus};
 use atrium_contracts::validation::ValidationIssue;
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -12,17 +11,14 @@ use serde_json::json;
 use time::Duration;
 
 use crate::AppState;
-use crate::api::access::{
-    authorize_project, check_pat_project, load_project_access,
-    require_project_actor as require_actor,
-};
+use crate::api::access::{authorize_project, require_project_actor as require_actor};
 use crate::api::http::{
-    archived_error, body_validation_failed, database_error, forbidden_error, json_ok,
-    parse_if_match, parse_path_uuid, read_json_body_or_default,
+    body_validation_failed, json_ok, parse_if_match, parse_path_uuid, read_json_body_or_default,
 };
 use crate::artifacts::{ArtifactService, authorize_brief_blobs};
 use crate::auth::{Principal, RateLimitPolicy, RequestContext};
-use crate::authz::{AccessPolicy, Capability};
+use crate::authz::Capability;
+use crate::design::mutation::StudyMutation;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 
 use super::rebuild::{request_manual_rebuild, scan_project_recovery};
@@ -126,41 +122,6 @@ async fn authorize_preview_artifact(
         &["artifact:read", "design:read"],
     )
     .await?;
-    Ok(())
-}
-
-/// Manager+/owner/admin `design:write` authorization with the standard 404/403/archived order.
-async fn authorize_rebuild_manager(
-    state: &AppState,
-    actor: &crate::api::access::Actor<'_>,
-    project_id: uuid::Uuid,
-) -> ApiResult<()> {
-    let mut conn = state
-        .pool()
-        .acquire()
-        .await
-        .map_err(|error| database_error(&error))?;
-    authorize_rebuild_manager_conn(&mut conn, actor, project_id).await
-}
-
-pub(super) async fn authorize_rebuild_manager_conn(
-    conn: &mut sqlx::PgConnection,
-    actor: &crate::api::access::Actor<'_>,
-    project_id: uuid::Uuid,
-) -> ApiResult<()> {
-    let Some((status, role)) = load_project_access(conn, project_id, actor.account_id).await?
-    else {
-        return Err(ApiError::not_found());
-    };
-    check_pat_project(actor.principal, project_id, &["design:write"], true)?;
-    let allowed_role = AccessPolicy::is_global_admin(actor.global_role)
-        || matches!(role, Some(ProjectRole::Manager));
-    if !allowed_role {
-        return Err(forbidden_error());
-    }
-    if status == ProjectStatus::Archived {
-        return Err(archived_error());
-    }
     Ok(())
 }
 
@@ -337,7 +298,9 @@ async fn rebuild_variant_handler(
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id_raw)?;
     let variant_id = parse_path_uuid(&variant_id_raw)?;
-    authorize_rebuild_manager(&state, &actor, project_id).await?;
+    let write = StudyMutation::Rebuild
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     enforce_rate_limit(
         &state,
         &format!("preview.rebuild:{}", actor.account_id),
@@ -348,10 +311,7 @@ async fn rebuild_variant_handler(
     let idempotency_key = idempotency_key_header(request.headers())?;
     let body: PreviewRebuildRequest = read_json_body_or_default(request).await?;
     let response = request_manual_rebuild(
-        &state,
-        &actor,
-        &context,
-        project_id,
+        &write,
         variant_id,
         &body,
         idempotency_key.as_deref(),
@@ -368,17 +328,20 @@ async fn recovery_scan_handler(
     principal: Principal,
     context: RequestContext,
     Path(project_id_raw): Path<String>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id_raw)?;
-    authorize_rebuild_manager(&state, &actor, project_id).await?;
+    let write = StudyMutation::Rebuild
+        .authorize(&state, &actor, &context, project_id, &headers)
+        .await?;
     enforce_rate_limit(
         &state,
         &format!("preview.rebuild:{}", actor.account_id),
         PREVIEW_REBUILD_RATE_MAX,
         PREVIEW_REBUILD_RATE_WINDOW_MINUTES,
     )?;
-    let report = scan_project_recovery(&state, &actor, &context, project_id).await?;
+    let report = scan_project_recovery(&write).await?;
     let response = json_ok(&report, None)?;
     Ok(with_json_no_store(response))
 }

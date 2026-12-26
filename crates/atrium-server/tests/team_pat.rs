@@ -565,6 +565,97 @@ async fn mcp_task_views_queue_and_transitions_follow_the_same_grant() {
 }
 
 #[tokio::test]
+async fn project_only_feedback_and_recovery_require_a_project_grant_even_for_local_tasks() {
+    let Some(db) = migrated_test_db_or_skip("team-feedback-write").await else {
+        return;
+    };
+    let f = Fixture::new(&db).await;
+    let foreign = format!("/api/v1/tasks/{}", f.hidden_child);
+    let patch = json!({"retry_guidance":"Check the local test."});
+    f.denied(
+        Method::PATCH,
+        &format!("{foreign}/feedback"),
+        Some(patch.clone()),
+    )
+    .await;
+    f.denied(
+        Method::POST,
+        &format!("{foreign}/split"),
+        Some(json!({"children":[{"key":"extra","title":"Child"}]})),
+    )
+    .await;
+    sqlx::query("UPDATE tasks SET status='blocked' WHERE id=$1")
+        .bind(f.hidden_child)
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    f.denied(Method::POST, &format!("{foreign}/unblock"), Some(json!({})))
+        .await;
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT status='blocked' AND retry_guidance IS NULL AND attempts_used=0
+         AND NOT EXISTS(SELECT FROM tasks WHERE parent_id=$1)
+         AND NOT EXISTS(SELECT FROM worker_commands WHERE task_id=$1)
+         AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=$1)
+         FROM tasks WHERE id=$1",
+    )
+    .bind(f.hidden_child)
+    .fetch_one(&f.app.pool)
+    .await
+    .unwrap();
+    assert!(untouched);
+    // These endpoints can expose the whole review history, dependants and
+    // parent goal. The team-aware task endpoint remains available.
+    let local = format!("/api/v1/tasks/{}", f.linked);
+    f.denied(Method::GET, &format!("{local}/feedback"), None)
+        .await;
+    f.denied(Method::PATCH, &format!("{local}/feedback"), Some(patch))
+        .await;
+    f.denied(Method::POST, &format!("{local}/unblock"), Some(json!({})))
+        .await;
+    let view = f.get(&local).await;
+    assert!(view["retry_guidance"].is_null());
+    assert_eq!(view["depends_on_task_ids"], json!([f.child]));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_team_grant_cannot_replay_an_owners_project_split() {
+    let Some(db) = migrated_test_db_or_skip("team-split-replay").await else {
+        return;
+    };
+    let f = Fixture::new(&db).await;
+    let path = format!("/api/v1/tasks/{}/split", f.child);
+    let body = json!({"children":[{"key":"work","title":"Local follow-up"}]});
+    let session = login(&f.app, "team-scope@example.test").await;
+    let split = async |mut headers: axum::http::HeaderMap| {
+        headers.insert("idempotency-key", "split-team".parse().unwrap());
+        send_json(&f.app, Method::POST, &path, headers, Some(&body)).await
+    };
+    let created = split(session.mutation_headers()).await;
+    assert_eq!(created.status, 200, "{}", created.text);
+    f.assert_visible(&created.text);
+    let child: Uuid = sqlx::query_scalar(
+        "UPDATE tasks SET team_id=$2 WHERE parent_id=$1 AND team_id=$3 RETURNING id",
+    )
+    .bind(f.child)
+    .bind(f.foreign)
+    .bind(f.local)
+    .fetch_one(&f.app.pool)
+    .await
+    .unwrap();
+    let replay = split(bearer_headers(&f.token)).await;
+    assert_eq!(replay.status, 404);
+    assert!(!replay.text.contains(&child.to_string()));
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tasks WHERE parent_id=$1")
+        .bind(f.child)
+        .fetch_all(&f.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, [child]);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn run_history_evidence_and_events_require_current_and_both_historical_teams() {
     let Some(db) = migrated_test_db_or_skip("team-run-history").await else {
         return;
@@ -584,6 +675,25 @@ async fn run_history_evidence_and_events_require_current_and_both_historical_tea
         run(f.child, 3, f.local, f.foreign).await,
         run(f.hidden_child, 4, f.local, f.local).await,
     ];
+    for (offset, id) in [(1, allowed), (2, hidden[0]), (3, hidden[1])] {
+        sqlx::query(
+            "INSERT INTO review_decisions(id,task_id,run_id,source,verdict,created_at)
+            VALUES($1,$2,$3,'system','approve',now()+$4 * interval '1 second')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(f.child)
+        .bind(id)
+        .bind(offset)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    f.denied(
+        Method::GET,
+        &format!("/api/v1/tasks/{}/feedback?limit=1", f.child),
+        None,
+    )
+    .await;
     let project = format!("/api/v1/projects/{}/runs", f.project);
     for path in [
         format!("{project}?limit=1"),

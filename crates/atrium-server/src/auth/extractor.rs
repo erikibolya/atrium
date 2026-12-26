@@ -343,6 +343,16 @@ fn parse_bearer_header(value: &axum::http::HeaderValue) -> Option<String> {
     Some(token.to_owned())
 }
 
+/// Bind a delayed operation to the credential that passed authentication.
+/// Rotation replaces the secret without changing the token identifier.
+pub(crate) fn bearer_digest(headers: &axum::http::HeaderMap) -> ApiResult<String> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(parse_bearer_header)
+        .ok_or_else(invalid_token_error)?;
+    Ok(crate::tokens::hash_token(&bearer))
+}
+
 pub(crate) fn auth_required_error() -> ApiError {
     ApiError::new(ErrorCode::AuthRequired, "Authentication required.")
 }

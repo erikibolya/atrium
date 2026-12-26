@@ -54,6 +54,14 @@ Hub separates audit text from instructions for the next run and supplies the
 `Guidance:` prefix when appropriate. The server repeats its check under lock. A
 blocked goal awaiting independent acceptance still requires its verifier.
 
+Hub keeps the selected run and its revision when the operator opens a review
+dialog. A changed task, run or decision disables submission and keeps the text
+available to copy. After a conflict, close the dialog to reload the evidence.
+The server checks `If-Match` against the locked run. Review, stop, split, retry
+guidance and unblock recheck the original credential and project role after
+the last write. A missing Design preview leaves a visible hold; a preview that
+expires during the write rolls back the unblock and any new reservation.
+
 For an indispensable fact only a human can supply, reject with a blocker
 whose message starts with `[requires_human_evidence]`. This category uses
 the existing strict reviewer JSON contract. Ordinary references to evidence,

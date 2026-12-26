@@ -73,6 +73,7 @@ fn expected_manager_capabilities() -> BTreeSet<Capability> {
         Capability::MembershipManage,
         Capability::RoleManage,
         Capability::AgentManage,
+        Capability::DesignRebuild,
         Capability::KnowledgeApprove,
         Capability::EnvironmentApprove,
         Capability::EnvironmentManage,

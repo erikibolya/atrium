@@ -5,6 +5,8 @@
 #![allow(clippy::too_many_lines, clippy::similar_names)]
 
 mod support;
+#[path = "support/worker_claim.rs"]
+mod worker_claim;
 
 #[path = "support/lease_delivery.rs"]
 mod lease_delivery;
@@ -74,6 +76,25 @@ impl TestApp {
         expected_commit: Option<&str>,
         hook: Arc<dyn CommandCompletionHook>,
     ) -> Self {
+        Self::with_clock(db, expected_commit, hook, Arc::new(SystemClock))
+    }
+
+    fn with_clock(
+        db: &TestDatabase,
+        expected_commit: Option<&str>,
+        hook: Arc<dyn CommandCompletionHook>,
+        clock: Arc<dyn atrium_server::auth::Clock>,
+    ) -> Self {
+        Self::configured(db, expected_commit, hook, clock, None)
+    }
+
+    fn configured(
+        db: &TestDatabase,
+        expected_commit: Option<&str>,
+        hook: Arc<dyn CommandCompletionHook>,
+        clock: Arc<dyn atrium_server::auth::Clock>,
+        offline_ms: Option<u64>,
+    ) -> Self {
         let pool = db.pool().clone();
         let expected = expected_commit.map(str::to_owned);
         let config = ServerConfig::from_lookup(|name| {
@@ -81,6 +102,8 @@ impl TestApp {
                 Some(db.url().to_owned())
             } else if name == EXPECTED_COMMIT_ENV {
                 expected.clone()
+            } else if name == atrium_server::config::WORKER_OFFLINE_AFTER_MS_ENV {
+                offline_ms.map(|n| n.to_string())
             } else {
                 None
             }
@@ -88,7 +111,7 @@ impl TestApp {
         .expect("valid server config");
         let auth_config =
             AuthConfig::from_server_config(&config).with_password_hasher(PasswordHasher::testing());
-        let state = AppState::with_auth(pool.clone(), config, auth_config, Arc::new(SystemClock))
+        let state = AppState::with_auth(pool.clone(), config, auth_config, clock)
             .with_worker_completion_hook(hook);
         let router = build_router(state);
         Self { router, pool }
@@ -1037,6 +1060,707 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
     revoked_claim.assert_error(StatusCode::FORBIDDEN, "forbidden");
 
     db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn worker_reregistration_must_not_hold_the_secret_while_waiting_for_revocation() {
+    let Some(db) = migrated_test_db_or_skip("worker_reregistration").await else {
+        return;
+    };
+    let app = TestApp::new(&db, None);
+    let owner = seed_account(&app.pool, "reregister@example.test", "owner").await;
+    let project = seed_project(&app.pool, "reregister", owner).await;
+    let token = seed_agent_token(&app.pool, owner, &[project], ALL_WORKER_SCOPES, None).await;
+    let (worker, _) = register_worker(
+        &app,
+        &token.token,
+        &register_body("deliver", "worker", "abc", 1),
+    )
+    .await;
+    let mut editing = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM workers WHERE id=$1 FOR UPDATE")
+        .bind(worker.as_uuid())
+        .fetch_one(editing.as_mut())
+        .await
+        .unwrap();
+    let body = register_body("deliver", "replacement", "def", 5);
+    let pending = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/register",
+        auth_headers(&token.token, Some("1")),
+        Some(&body),
+    );
+    tokio::pin!(pending);
+    tokio::select! {
+        reply=&mut pending => panic!("worker lock not checked: {}",reply.status),
+        ()=support::db::wait_for_lock_wait(&app.pool,"FROM workers",Some(false),"reregistration") => {}
+    }
+    sqlx::query("SELECT id FROM agent_tokens WHERE id=$1 FOR UPDATE NOWAIT")
+        .bind(token.id)
+        .fetch_one(editing.as_mut())
+        .await
+        .expect("registration inverted worker revocation locks");
+    let fresh = generate_token(TokenKind::Agent).unwrap();
+    TokenRepository::replace_agent_token_secret_in_tx(
+        &mut editing,
+        token.id,
+        &fresh.token_hash,
+        &fresh.token_prefix,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    editing.commit().await.unwrap();
+    assert_eq!(pending.await.status, StatusCode::UNAUTHORIZED);
+    let saved: (String, i32) =
+        sqlx::query_as("SELECT name,capacity_slots FROM workers WHERE id=$1")
+            .bind(worker.as_uuid())
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(saved, ("worker".to_owned(), 1));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn delayed_registration_rejects_a_replaced_or_expired_credential() {
+    let Some(db) = migrated_test_db_or_skip("delayed_registration").await else {
+        return;
+    };
+    let clock = Arc::new(atrium_server::auth::ManualClock::new(
+        OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(&db, None, Arc::new(NoopCompletionHook), clock.clone());
+    let owner = seed_account(&app.pool, "register@example.test", "owner").await;
+    let project = seed_project(&app.pool, "register-worker", owner).await;
+    for edit in ["expire", "rotate", "scope"] {
+        let expires = clock.current() + TimeDuration::seconds(10);
+        let token = seed_agent_token(
+            &app.pool,
+            owner,
+            &[project],
+            ALL_WORKER_SCOPES,
+            Some(expires),
+        )
+        .await;
+        let mut editing = app.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM agent_tokens WHERE id=$1 FOR UPDATE")
+            .bind(token.id)
+            .fetch_one(editing.as_mut())
+            .await
+            .unwrap();
+        let body = register_body("pending-registration", "registration", "abc", 1);
+        let request = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/worker/register",
+            auth_headers(&token.token, Some("1")),
+            Some(&body),
+        );
+        tokio::pin!(request);
+        tokio::select! {
+            done=&mut request => panic!("missing agent authentication write: {}",done.status),
+            ()=support::db::wait_for_lock_wait(&app.pool,"UPDATE agent_tokens SET last_used_at",Some(false),"worker authentication") => {}
+        }
+        match edit {
+            "rotate" => {
+                let fresh = generate_token(TokenKind::Agent).unwrap();
+                TokenRepository::replace_agent_token_secret_in_tx(
+                    &mut editing,
+                    token.id,
+                    &fresh.token_hash,
+                    &fresh.token_prefix,
+                    clock.current(),
+                )
+                .await
+                .unwrap();
+            }
+            "expire" => clock.advance(TimeDuration::seconds(10)),
+            _ => {
+                sqlx::query("UPDATE agent_tokens SET scopes=ARRAY['worker:claim'] WHERE id=$1")
+                    .bind(token.id)
+                    .execute(editing.as_mut())
+                    .await
+                    .unwrap();
+            }
+        }
+        editing.commit().await.unwrap();
+        let response = request.await;
+        assert_eq!(
+            response.status,
+            if edit == "scope" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            },
+            "worker registered after {edit}"
+        );
+        let clean: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT FROM workers)
+            AND NOT EXISTS(SELECT FROM agent_tokens WHERE worker_id IS NOT NULL)
+            AND NOT EXISTS(SELECT FROM audit_events WHERE action='worker.registered')",
+        )
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        assert!(clean, "rejected registration created a worker");
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn delayed_heartbeat_cannot_update_capacity_after_token_loss() {
+    let Some(db) = migrated_test_db_or_skip("delayed_worker_capacity").await else {
+        return;
+    };
+    let clock = Arc::new(atrium_server::auth::ManualClock::new(
+        OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(&db, None, Arc::new(NoopCompletionHook), clock.clone());
+    let owner = seed_account(&app.pool, "capacity@example.test", "owner").await;
+    let project = seed_project(&app.pool, "capacity-worker", owner).await;
+    for edit in ["scope", "expire", "rotate"] {
+        let expires = clock.current() + TimeDuration::seconds(30);
+        let token = seed_agent_token(
+            &app.pool,
+            owner,
+            &[project],
+            ALL_WORKER_SCOPES,
+            Some(expires),
+        )
+        .await;
+        let (worker, _) = register_worker(
+            &app,
+            &token.token,
+            &register_body(&format!("delayed-{edit}"), "capacity-worker", "abc", 1),
+        )
+        .await;
+        let mut editing = app.pool.begin().await.unwrap();
+        let before: String =
+            sqlx::query_scalar("SELECT xmin::text FROM workers WHERE id=$1 FOR NO KEY UPDATE")
+                .bind(worker.as_uuid())
+                .fetch_one(editing.as_mut())
+                .await
+                .unwrap();
+        let body = json!({"worker_id":worker,"status":"busy","version":"0.2.0",
+            "build_commit":"updated","capabilities_digest":"sha256:fixture","active_leases":[],
+            "load":{"used_slots":0,"capacity_slots":8}});
+        let pending = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/worker/heartbeat",
+            auth_headers(&token.token, Some("1")),
+            Some(&body),
+        );
+        tokio::pin!(pending);
+        tokio::select! {
+            reply=&mut pending => panic!("heartbeat skipped worker lock: {}",reply.status),
+            ()=support::db::wait_for_lock_wait(&app.pool,"FROM workers",Some(false),"worker capacity heartbeat") => {}
+        }
+        match edit {
+            "rotate" => {
+                let fresh = generate_token(TokenKind::Agent).unwrap();
+                TokenRepository::replace_agent_token_secret_in_tx(
+                    &mut editing,
+                    token.id,
+                    &fresh.token_hash,
+                    &fresh.token_prefix,
+                    clock.current(),
+                )
+                .await
+                .unwrap();
+            }
+            "expire" => clock.advance(TimeDuration::seconds(30)),
+            _ => {
+                sqlx::query("UPDATE agent_tokens SET scopes=ARRAY['worker:claim'] WHERE id=$1")
+                    .bind(token.id)
+                    .execute(editing.as_mut())
+                    .await
+                    .unwrap();
+            }
+        }
+        editing.commit().await.unwrap();
+        let response = pending.await;
+        assert_eq!(
+            response.status,
+            if edit == "scope" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            },
+            "worker heartbeat accepted after {edit}"
+        );
+        let persisted: (String, i32) =
+            sqlx::query_as("SELECT xmin::text,capacity_slots FROM workers WHERE id=$1")
+                .bind(worker.as_uuid())
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+        assert_eq!(persisted, (before, 1));
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn delayed_worker_heartbeat_requests_cancellation_when_access_changes() {
+    delayed_delivery(worker_claim::Delivery::Heartbeat).await;
+}
+
+#[tokio::test]
+async fn delayed_worker_renewal_must_not_revive_a_lapsed_reservation() {
+    delayed_delivery(worker_claim::Delivery::ExpiringHold).await;
+}
+
+#[tokio::test]
+async fn delayed_worker_completion_expiring_during_settlement_only_accounts_once() {
+    delayed_delivery(worker_claim::Delivery::PaidResult).await;
+}
+
+#[tokio::test]
+async fn delayed_worker_settlement_requires_the_original_grant_even_after_lease_loss() {
+    delayed_delivery(worker_claim::Delivery::PaidGrant).await;
+}
+
+#[tokio::test]
+async fn delayed_worker_renewal_needs_current_project_and_lease() {
+    delayed_delivery(worker_claim::Delivery::Renewal).await;
+}
+
+#[tokio::test]
+async fn delayed_worker_events_need_current_project_and_lease() {
+    delayed_delivery(worker_claim::Delivery::Events).await;
+}
+
+#[tokio::test]
+async fn delayed_worker_result_needs_current_project_and_lease() {
+    delayed_delivery(worker_claim::Delivery::Result).await;
+}
+
+#[tokio::test]
+async fn delayed_merge_deliveries_need_current_project_and_lease() {
+    for delivery in [
+        worker_claim::Delivery::Renewal,
+        worker_claim::Delivery::Events,
+        worker_claim::Delivery::Result,
+    ] {
+        delayed_delivery_for(delivery, CommandKind::MergeRun).await;
+    }
+}
+
+async fn delayed_delivery(delivery: worker_claim::Delivery) {
+    delayed_delivery_for(delivery, CommandKind::RunTask).await;
+}
+
+async fn delayed_delivery_for(delivery: worker_claim::Delivery, kind: CommandKind) {
+    let Some(db) = migrated_test_db_or_skip("delayed_task_delivery").await else {
+        return;
+    };
+    let clock = Arc::new(atrium_server::auth::ManualClock::new(
+        OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(
+        &db,
+        None,
+        Arc::new(atrium_server::budgets::BudgetSpendCompletionHook::new()),
+        clock.clone(),
+    );
+    let owner = seed_account(&app.pool, "lease@example.test", "owner").await;
+    let project = seed_project(&app.pool, "lease-worker", owner).await;
+    let token = seed_agent_token(&app.pool, owner, &[project], ALL_WORKER_SCOPES, None).await;
+    let (worker, _) = register_worker(
+        &app,
+        &token.token,
+        &register_body("deliver", "delivery-worker", "abc", 1),
+    )
+    .await;
+    queue_for_worker(&app, worker, project, owner, kind).await;
+    let command = claim_command(&app, &token.token, worker, &[kind])
+        .await
+        .unwrap();
+    worker_claim::delayed_delivery(
+        &app.pool,
+        &clock,
+        worker.as_uuid(),
+        &json!(command),
+        delivery,
+        async |path, body| {
+            let response = send_json(
+                &app,
+                Method::POST,
+                path,
+                auth_headers(&token.token, Some("1")),
+                Some(body),
+            )
+            .await;
+            (response.status, response.body)
+        },
+    )
+    .await;
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn delayed_task_claim_cannot_revive_a_hold_that_expired_while_waiting() {
+    let Some(db) = migrated_test_db_or_skip("delayed_task_hold").await else {
+        return;
+    };
+    let clock = Arc::new(atrium_server::auth::ManualClock::new(
+        OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(&db, None, Arc::new(NoopCompletionHook), clock.clone());
+    let owner = seed_account(&app.pool, "hold@example.test", "owner").await;
+    let project = seed_project(&app.pool, "delayed-hold", owner).await;
+    let token = seed_agent_token(&app.pool, owner, &[project], ALL_WORKER_SCOPES, None).await;
+    let (worker, _) = register_worker(
+        &app,
+        &token.token,
+        &register_body("delayed", "claim-worker", "abc", 1),
+    )
+    .await;
+    let queue = QueueService::new(app.pool.clone());
+    let (task, command) = create_queued_task(
+        &queue,
+        project,
+        owner,
+        "Delayed task",
+        "Project-only details",
+        0,
+    )
+    .await;
+    clock.set(OffsetDateTime::now_utc());
+    let expires = clock.current() + TimeDuration::seconds(5);
+    let reservation: Uuid = sqlx::query_scalar(
+        "UPDATE budget_reservations SET expires_at=$2 WHERE task_id=$1 RETURNING id",
+    )
+    .bind(task)
+    .bind(expires)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let mut editing = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM budget_reservations WHERE id=$1 FOR UPDATE")
+        .bind(reservation)
+        .fetch_one(editing.as_mut())
+        .await
+        .unwrap();
+    let claim = async || claim_command(&app, &token.token, worker, &[CommandKind::RunTask]).await;
+    let pending = claim();
+    tokio::pin!(pending);
+    tokio::select! {
+        _=&mut pending => panic!("worker skipped the reservation lock"),
+        ()=support::db::wait_for_lock_wait(&app.pool,"FROM budget_reservations",Some(false),"run hold") => {}
+    }
+    clock.advance(TimeDuration::seconds(6));
+    editing.rollback().await.unwrap();
+    assert!(pending.await.is_none(), "worker renewed a lapsed hold");
+    assert!(claim().await.is_none());
+    let closed: bool = sqlx::query_scalar(
+        "SELECT c.attempt=0 AND c.status='cancelled' AND b.status='released'
+           AND b.released_reason='expired' AND b.expires_at=$2 AND b.run_id IS NULL
+           AND t.status='ready' AND t.attempts_used=0 AND NOT EXISTS(SELECT FROM runs)
+          FROM worker_commands c JOIN budget_reservations b ON b.task_id=c.task_id
+          JOIN tasks t ON t.id=c.task_id WHERE c.id=$1 AND b.id=$3",
+    )
+    .bind(command)
+    .bind(expires)
+    .bind(reservation)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(closed);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn delayed_prompt_assembly_cannot_publish_an_unfunded_or_unauthorized_claim() {
+    let Some(db) = migrated_test_db_or_skip("delayed_prompt_grant").await else {
+        return;
+    };
+    let clock = Arc::new(atrium_server::auth::ManualClock::new(
+        OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(&db, None, Arc::new(NoopCompletionHook), clock.clone());
+    let pool = &app.pool;
+    let owner = seed_account(pool, "assembly@example.test", "owner").await;
+    let project = seed_project(pool, "prompt-assembly", owner).await;
+    let token = seed_agent_token(pool, owner, &[project], ALL_WORKER_SCOPES, None).await;
+    let (worker, _) = register_worker(
+        &app,
+        &token.token,
+        &register_body("prompt", "prompt-worker", "abc", 1),
+    )
+    .await;
+    let id = queue_for_worker(&app, worker, project, owner, CommandKind::RunTask).await;
+    clock.set(OffsetDateTime::now_utc());
+    let snapshot = async || {
+        sqlx::query_scalar::<_,Value>(
+        "SELECT jsonb_build_array(t.status,t.attempts_used,t.infra_attempts,c.status,c.attempt,c.lease_id,
+                (SELECT count(*) FROM runs),b.id,b.status,b.run_id,b.expires_at,
+                (SELECT count(*) FROM audit_events WHERE action='queue.command_claimed'),
+                (SELECT count(*) FROM events WHERE task_id=t.id))
+           FROM worker_commands c JOIN tasks t ON t.id=c.task_id JOIN budget_reservations b ON b.task_id=t.id
+          WHERE c.id=$1"
+    ).bind(id).fetch_one(pool).await.unwrap()
+    };
+    let before = snapshot().await;
+    let claim = || claim_command(&app, &token.token, worker, &[CommandKind::RunTask]);
+    for edit in ["remove access", "expire lease"] {
+        let mut writer = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE knowledge_documents IN ACCESS EXCLUSIVE MODE")
+            .execute(writer.as_mut())
+            .await
+            .unwrap();
+        let pending = claim();
+        tokio::pin!(pending);
+        tokio::select! {
+            _=&mut pending => panic!("worker skipped knowledge lookup"),
+            ()=support::db::wait_for_lock_wait(pool,"FROM knowledge_documents",Some(false),"assemble prompts") => {}
+        }
+        if edit == "remove access" {
+            sqlx::query("DELETE FROM agent_token_projects WHERE token_id=$1")
+                .bind(token.id)
+                .execute(writer.as_mut())
+                .await
+                .unwrap();
+        } else {
+            clock.advance(TimeDuration::minutes(3));
+        }
+        writer.commit().await.unwrap();
+        assert!(
+            pending.await.is_none(),
+            "returned a private prompt after {edit}"
+        );
+        assert_eq!(
+            snapshot().await,
+            before,
+            "persisted a partial claim after {edit}"
+        );
+        if edit == "remove access" {
+            sqlx::query("INSERT INTO agent_token_projects(token_id,project_id) VALUES($1,$2)")
+                .bind(token.id)
+                .bind(project)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+    let restored = claim().await.unwrap();
+    assert_eq!(restored.command_id.as_uuid(), id);
+    assert_eq!(restored.attempt, 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn both_prompt_receipts_are_required_before_sending_a_claim() {
+    let Some(db) = migrated_test_db_or_skip("prompt_receipts").await else {
+        return;
+    };
+    let app = TestApp::new(&db, None);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "receipt@example.test", "owner").await;
+    let project = seed_project(pool, "prompt-receipts", owner).await;
+    let token = seed_agent_token(pool, owner, &[project], ALL_WORKER_SCOPES, None).await;
+    let (worker, _) = register_worker(
+        &app,
+        &token.token,
+        &register_body("receipt", "worker", "abc", 1),
+    )
+    .await;
+    let id = queue_for_worker(&app, worker, project, owner, CommandKind::RunTask).await;
+    let claim = async || {
+        send_json(
+            &app,
+            Method::POST,
+            "/api/v1/worker/commands/claim",
+            auth_headers(&token.token, Some("1")),
+            Some(&claim_body(worker, 1, &[CommandKind::RunTask])),
+        )
+        .await
+    };
+    for constraint in [
+        "ALTER TABLE runs ADD CONSTRAINT unavailable_receipt CHECK (agent_prompt_sha256 IS NULL)",
+        "ALTER TABLE runs ADD CONSTRAINT unavailable_receipt CHECK (reviewer_prompt_sha256 IS NULL)",
+    ] {
+        sqlx::query(constraint).execute(pool).await.unwrap();
+        let failed = claim().await;
+        assert_eq!(
+            failed.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "claim delivered without both receipts"
+        );
+        assert!(failed.body.get("command").is_none());
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT c.status='queued' AND c.attempt=0 AND c.lease_id IS NULL AND c.run_id IS NULL
+                    AND t.status='ready' AND t.attempts_used=0 AND t.infra_attempts=0 AND NOT EXISTS(SELECT FROM runs)
+                    AND b.status='active' AND b.run_id IS NULL
+                    AND NOT EXISTS(SELECT FROM audit_events WHERE action='queue.command_claimed')
+             FROM worker_commands c JOIN tasks t ON t.id=c.task_id JOIN budget_reservations b ON b.task_id=t.id
+             WHERE c.id=$1"
+        ).bind(id).fetch_one(pool).await.unwrap();
+        assert!(untouched, "partial assignment survived receipt failure");
+        sqlx::query("ALTER TABLE runs DROP CONSTRAINT unavailable_receipt")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(claim().await.status, StatusCode::OK);
+    let published: bool = sqlx::query_scalar(
+        "SELECT c.attempt=1 AND c.status='running' AND r.agent_prompt_sha256 IS NOT NULL
+            AND r.reviewer_prompt_sha256 IS NOT NULL AND t.attempts_used=1 AND t.infra_attempts=0
+         FROM worker_commands c JOIN tasks t ON t.id=c.task_id JOIN runs r ON r.id=c.run_id WHERE c.id=$1"
+    ).bind(id).fetch_one(pool).await.unwrap();
+    assert!(published);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn claim_and_recovery_use_the_configured_heartbeat_cutoff() {
+    let Some(db) = migrated_test_db_or_skip("p202_worker_cutoff").await else {
+        return;
+    };
+    let clock = Arc::new(atrium_server::auth::ManualClock::new(
+        OffsetDateTime::now_utc(),
+    ));
+    let pool = db.pool();
+    let owner = seed_account(pool, "cutoff@example.test", "owner").await;
+    let project = seed_project(pool, "cutoff", owner).await;
+    let token = seed_agent_token(pool, owner, &[project], ALL_WORKER_SCOPES, None).await;
+    let worker_body = register_body("cutoff", "cutoff-worker", "abc", 1);
+    let configured = |ms| {
+        TestApp::configured(
+            &db,
+            None,
+            Arc::new(NoopCompletionHook),
+            clock.clone(),
+            Some(ms),
+        )
+    };
+    let app = configured(30_000);
+    let (worker, _) = register_worker(&app, &token.token, &worker_body).await;
+    let command = queue_for_worker(&app, worker, project, owner, CommandKind::RunTask).await;
+    let state = async || {
+        sqlx::query_as::<_,(String,String,i32,i64)>(
+        "SELECT w.status,c.status,c.attempt,(SELECT count(*) FROM audit_events WHERE action='worker.offline')
+         FROM workers w,worker_commands c WHERE w.id=$1 AND c.id=$2"
+    ).bind(worker.as_uuid()).bind(command).fetch_one(pool).await.unwrap()
+    };
+    clock.advance(TimeDuration::seconds(30));
+    for _ in 0..2 {
+        assert!(
+            claim_command(&app, &token.token, worker, &[CommandKind::RunTask])
+                .await
+                .is_none()
+        );
+        assert_eq!(state().await, ("offline".into(), "queued".into(), 0, 1));
+    }
+
+    // A longer configured window must survive the default five-minute sweep.
+    let app = configured(600_000);
+    assert_eq!(
+        register_worker(&app, &token.token, &worker_body).await.0,
+        worker
+    );
+    clock.advance(TimeDuration::seconds(301));
+    let claimed = claim_command(&app, &token.token, worker, &[CommandKind::RunTask])
+        .await
+        .unwrap();
+    assert_eq!(claimed.command_id.as_uuid(), command);
+    assert_eq!(state().await, ("idle".into(), "running".into(), 1, 1));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn delayed_task_claim_rechecks_the_current_worker_grant_and_drain() {
+    delayed_claim(CommandKind::RunTask).await;
+}
+
+#[tokio::test]
+async fn delayed_merge_claim_rechecks_the_current_worker_grant_and_drain() {
+    delayed_claim(CommandKind::MergeRun).await;
+}
+
+async fn delayed_claim(kind: CommandKind) {
+    let Some(db) = migrated_test_db_or_skip("delayed_task_grant").await else {
+        return;
+    };
+    let clock = Arc::new(atrium_server::auth::ManualClock::new(
+        OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(&db, None, Arc::new(NoopCompletionHook), clock.clone());
+    let owner = seed_account(&app.pool, "claim@example.test", "owner").await;
+    let project = seed_project(&app.pool, "delayed-task", owner).await;
+    let token = seed_agent_token(&app.pool, owner, &[project], ALL_WORKER_SCOPES, None).await;
+    let (worker, _) = register_worker(
+        &app,
+        &token.token,
+        &register_body("delayed", "claim-worker", "abc", 1),
+    )
+    .await;
+    let command = queue_for_worker(&app, worker, project, owner, kind).await;
+    worker_claim::check(
+        &app.pool,
+        &clock,
+        project,
+        worker.as_uuid(),
+        command,
+        async || {
+            claim_command(&app, &token.token, worker, &[kind])
+                .await
+                .is_some()
+        },
+    )
+    .await;
+    db.cleanup().await.unwrap();
+}
+
+async fn queue_for_worker(
+    app: &TestApp,
+    worker: WorkerId,
+    project: Uuid,
+    owner: Uuid,
+    kind: CommandKind,
+) -> Uuid {
+    let queue = QueueService::new(app.pool.clone());
+    let (task, run_command) = create_queued_task(
+        &queue,
+        project,
+        owner,
+        "Delayed task",
+        "Project-only details",
+        0,
+    )
+    .await;
+    if kind == CommandKind::MergeRun {
+        let run_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO runs (id, task_id, attempt_number, worker_id, status, branch_name,
+             base_branch, base_commit, head_commit)
+             VALUES ($1, $2, 1, $3, 'succeeded', $4, 'dev', 'base111', 'head222')",
+        )
+        .bind(run_id)
+        .bind(task)
+        .bind(worker.as_uuid())
+        .bind(format!("atrium/task-{task}"))
+        .execute(&app.pool)
+        .await
+        .unwrap();
+        queue
+            .enqueue_merge_run(&EnqueueMergeRunRequest {
+                run_id,
+                idempotency_key: None,
+                payload: json!({}),
+                priority: None,
+                actor: QueueActor::System,
+                now: OffsetDateTime::now_utc(),
+            })
+            .await
+            .unwrap()
+            .command
+            .id
+    } else {
+        run_command
+    }
 }
 
 #[tokio::test]
