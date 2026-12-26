@@ -53,7 +53,10 @@ deadline within an hour to remove it.
 For a screenshot that created a task, the copied intake round proves the
 artifact link. The notes still belong to the capture's original round.
 Only that creation link can select the original screenshot. The server
-rechecks the selected source on replay, authorization, dispatch and claim.
+rechecks the selected source on replay, authorization, dispatch, claim,
+completion and expired lease recovery. Manual rendering and preview recovery
+check the same permissions and availability without copying capture content
+into the render command.
 An expired source can prevent generation or cancel an unclaimed command;
 it must never cause a silent switch to a different screenshot. A cancelled
 task stays cancelled. The model receives the brief and selected notes as
@@ -86,7 +89,43 @@ requires a new generation. A rejected preflight creates no usage record when the
 confirms that no session started and reports no conflicting evidence. Usage already
 observed during a failed session is retained.
 
+## Designer time limit
+
+The server saves the Designer time limit in `limits.wall_timeout_ms` when it
+creates a generation plan. The project setting `agent_timeout_ms` accepts
+integers from 1 to 3,600,000. Missing or invalid settings use the server's
+`ATRIUM_AGENT_TIMEOUT_MS` (30 minutes by default). This applies to Studio,
+Brief, Capture and supervisor recovery. A separate `design.render` request
+still has a three-minute ceiling and requires a compatible sandbox.
+
+On a timeout, check the saved limit and the failure details. A connection or
+stream can time out sooner. **Retry generation** uses the saved plan, including
+the three-minute limit of older plans. **Generate again** creates a new plan
+using the current settings. The worker bounds preflight, prompt, event stream,
+transcript and statistics together, aborts on expiry and collects available
+usage during cleanup. The loop's own deadline and worker lease still apply.
+
 ## Diagnose before retrying
+
+- Check `render_availability` on the study detail. `adapters` lists the protocols
+  supported by eligible renderers. `gate` explains a hold due to a paused queue,
+  schedule, restricted run or inactive project. A busy renderer retains its
+  capabilities; claims still require a free slot under the current capacity
+  override. A worker that supports both command kinds can render while a
+  generation waits for another model.
+- `generation_plan_unreadable`, `generation_plan_invalid` and
+  `generation_payload_too_large` require a new generation after correcting
+  the input or settings. The server checks the original saved JSON and its
+  hash, then the command with its model selection. Each must fit the 64 KiB
+  PostgreSQL JSONB text limit. Invalid input stops the affected job, preserves
+  the brief and releases its reservation without an automatic retry. An
+  unreadable job is omitted from lists; its direct GET returns 409. Do not
+  retry a historical job in its place.
+- The server settles observed model usage even if the source expires or a
+  newer study revision supersedes the result. A repeated result with the same
+  lease and content cannot apply the charge twice. A successful worker reply
+  still requires the referenced artifacts. Missing evidence fails the command
+  and preserves the original reply for reconciliation.
 
 - Inspect the current job via `GET …/design/studies/{study_id}/generations`.
   `metadata.availability` is a read-time snapshot for queued and failed jobs. It uses
@@ -112,6 +151,36 @@ observed during a failed session is retained.
   message. After repair, retry the current job with its study revision if permitted.
   When attempts are exhausted, a writer can request a fresh generation for the failed study.
   Never edit leases, retry counters or study state directly.
+
+## Recover a missing preview
+
+1. Recheck the artifact. For a current ready or approved variant, a manager
+   can choose **Request rebuild**. Recovery requires the successful original
+   render plan, matching manifest, current round and a compatible renderer.
+   A generated preview without a reproducible render plan requires a separate
+   human decision. Check the original brief before generating new variants.
+2. Only one render or rebuild can occupy a study. A competing variant receives
+   409. Wait for the active render, then request the next variant. A recovery
+   scan reports missing variants separately from the jobs it could admit.
+3. If the renderer is unavailable, restore the compatible worker first and
+   submit a new request. An earlier submission only returns its receipt. A
+   failed rebuild retains its attempt count and history. The cap is three
+   dispatches. Recovery preserves the existing study and decisions.
+4. If the response is lost, retry with the same account, key, revision fields
+   and body. A completed rebuild changes the variant; a failed rebuild may
+   leave both revisions unchanged. Studio refreshes the artifact descriptors
+   on either event.
+
+## Concurrent changes
+
+The worker locks the command and job before the study. A writer that already
+holds the study returns 409 when a conflicting command, job or project budget
+lock is busy. This rolls back the edit, including any new receipt or reservation.
+Refresh the study before trying again. A supervisor pass skips occupied studies
+and can dispatch other jobs. After waiting for a study, the server reads its
+current round again and rechecks the writer's project access, including manager
+access for rebuilds. A newer round invalidates the old claim even if the study
+revision stayed the same.
 
 ## Preview boundary
 

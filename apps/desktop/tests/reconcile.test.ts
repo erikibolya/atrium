@@ -222,6 +222,15 @@ describe("RealtimeQueryBridge cache reconciliation", () => {
     expect(keys).toContain(JSON.stringify(queryKeys.metrics(PROJECT_ID)));
   });
 
+  it.each(["requested", "dispatched", "failed", "succeeded"])("refreshes design snapshots for preview.rebuild.%s", (status) => {
+    const { queryClient, bridge } = setup();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    bridge.apply(envelope({ seq: 52, type: `preview.rebuild.${status}`, payload: { study_id: "study-1" } }));
+    const keys = invalidate.mock.calls.map(([arg]) => arg?.queryKey);
+    expect(keys).toContainEqual(queryKeys.design(PROJECT_ID));
+    expect(keys).toContainEqual(queryKeys.designActivity(PROJECT_ID));
+  });
+
   it("invalidates design caches on generation/handoff events and task caches after handoff", () => {
     const { queryClient, bridge } = setup();
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");

@@ -49,6 +49,8 @@ export function GenerationQueue({ study, job, canSelect, onSelect }: Props) {
       <p role="status" className="min-w-0 flex-1 basis-52">
         {selected && <span className="block font-medium text-primary">{t("studio.generation.selected")}</span>}
         {reason === "loop_paused" ? t("studio.generation.paused")
+          : reason === "outside_schedule" ? t("studio.generation.outsideSchedule")
+          : reason === "project_inactive" ? t("studio.generation.inactive")
           : reason === "task_only" ? t("studio.generation.restricted")
           : reason === "generation_only" ? t("studio.generation.otherSelection")
           : reason === "designer_model_unavailable" ? t("studio.generation.missingModel")

@@ -22,12 +22,14 @@ import {
   cn,
 } from "@atrium/ui";
 import { BriefPanel, DEFAULT_RENDER_VIEWPORTS, type RenderViewportId } from "./BriefPanel";
+import { isStudioEvent } from "../../lib/events/types";
 import { CommentsPanel } from "./CommentsPanel";
 import { DecisionPanel } from "./DecisionPanel";
 import { isNetworkError, isRevokedError, isStudyAccessLost, localizedError } from "./errors";
 import { GenerationPanel } from "./GenerationPanel";
 import { studyStateBadge } from "./helpers";
 import { useStudioI18n } from "./i18n";
+import { useJobKey } from "./useJobKey";
 import type { StudioMessageKey, StudioTranslateParams } from "./catalog";
 import type { StudioPermissions } from "./permissions";
 import { RenderPanel } from "./RenderPanel";
@@ -87,6 +89,7 @@ export interface StudyDetailProps {
 interface Notice {
   key: StudioMessageKey;
   params?: StudioTranslateParams;
+  warning?: boolean;
 }
 
 function briefSelectionFromState(state: unknown): {
@@ -129,6 +132,10 @@ export function StudyDetail({
   const projectId = project.id;
 
   const [study, setStudy] = React.useState<DesignStudyDetailView | null>(null);
+  // Mutation responses contain the persisted study only. Keep the last project
+  // snapshot until the next successful detail GET, even at the same revision.
+  const [renderAvailability, setRenderAvailability] =
+    React.useState<DesignStudyDetailView["render_availability"]>();
   const [rounds, setRounds] = React.useState<DesignRoundView[]>([]);
   const [variants, setVariants] = React.useState<DesignVariantDetailView[]>([]);
   const [jobs, setJobs] = React.useState<DesignRenderJobView[]>([]);
@@ -149,12 +156,14 @@ export function StudyDetail({
   const [notice, setNotice] = React.useState<Notice | null>(null);
   const flight = React.useRef<{ refresh: boolean } | null>(null);
   const studyRef = React.useRef<DesignStudyDetailView | null>(null);
-  studyRef.current = study;
+  const generationKey = useJobKey();
   const onStudyUpdatedRef = React.useRef(onStudyUpdated);
   onStudyUpdatedRef.current = onStudyUpdated;
 
   const resetForStudy = React.useCallback(() => {
+    studyRef.current = null;
     setStudy(null);
+    setRenderAvailability(undefined);
     setRounds([]);
     setVariants([]);
     setJobs([]);
@@ -257,10 +266,18 @@ export function StudyDetail({
             ? api.listVariants(projectId, studyId) : variantList,
         ]);
         if (flight.current !== request) return;
-        if (studyRef.current && snapshot.study.revision < studyRef.current.revision) return;
+        if (studyRef.current && snapshot.study.revision < studyRef.current.revision) {
+          setLoading(false);
+          return;
+        }
+        studyRef.current = snapshot.study;
         setStudy(snapshot.study);
+        setRenderAvailability(snapshot.study.render_availability);
         if (snapshot.study.state !== "generating") {
           setNotice((current) => current?.key.startsWith("studio.generation.") ? null : current);
+        }
+        if (snapshot.study.state !== "rendering") {
+          setNotice((current) => current?.key.startsWith("studio.render.") ? null : current);
         }
         setStale(false);
         setRounds(currentRounds);
@@ -302,7 +319,7 @@ export function StudyDetail({
       return;
     }
     void loadAll();
-    return () => { flight.current = null; };
+    return () => { flight.current = null; studyRef.current = null; };
   }, [loadAll, resetForStudy, permissions.designRead]);
 
   const activeJob = React.useMemo(
@@ -334,12 +351,12 @@ export function StudyDetail({
   }, [activeGeneration, activeJob, loadAll, permissions.designRead, pollIntervalMs]);
 
   // Live updates from the shell SSE/reconciliation event bridge. Authoritative snapshots are
-  // re-fetched on matching design.* events so generation progress, variants, decisions and
+  // re-fetched on matching design and rebuild events so generation progress, variants, decisions and
   // handoff state update without a manual refresh.
   React.useEffect(() => {
     if (!subscribeEvents || !permissions.designRead) return undefined;
     return subscribeEvents((event) => {
-      if (!event || typeof event.type !== "string" || !event.type.startsWith("design.")) {
+      if (!event || typeof event.type !== "string" || !isStudioEvent(event.type)) {
         return;
       }
       if (event.project_id && event.project_id !== projectId) return;
@@ -360,6 +377,9 @@ export function StudyDetail({
         resourceStudyId !== studyId
       ) {
         return;
+      }
+      if (event.type === "preview.rebuild.failed" || event.type === "preview.rebuild.succeeded") {
+        setNotice((current) => current?.key.startsWith("studio.preview.") ? null : current);
       }
       void loadAll({ silent: true });
     });
@@ -419,7 +439,20 @@ export function StudyDetail({
       : null;
 
 
+  // An event can deliver the resulting revision (or a newer one) before
+  // the POST returns. Keep that snapshot, including its newer job state.
+  const acceptMutation = React.useCallback((next: DesignStudyDetailView) => {
+    const current = studyRef.current;
+    if (!current || current.id !== next.id || current.project_id !== next.project_id ||
+        next.revision <= current.revision) return false;
+    studyRef.current = next;
+    setStudy(next);
+    onStudyUpdatedRef.current?.(next);
+    return true;
+  }, []);
+
   const refreshDerived = React.useCallback(async () => {
+    const base = studyRef.current;
     const generationPromise: Promise<DesignGenerationJobView[]> =
       typeof api.listGenerationJobs === "function"
         ? api.listGenerationJobs(projectId, studyId)
@@ -436,6 +469,7 @@ export function StudyDetail({
         generationPromise,
         briefLinkPromise,
       ]);
+    if (!base || base !== studyRef.current) return;
     setRounds(roundList);
     setVariants(variantList);
     setJobs(jobList);
@@ -471,8 +505,7 @@ export function StudyDetail({
             },
             current.revision,
           );
-      setStudy(response.study);
-      onStudyUpdatedRef.current?.(response.study);
+      if (!acceptMutation(response.study)) return response;
       setDecisions((previous) => [
         response.decision,
         ...previous.filter((decision) => decision.id !== response.decision.id),
@@ -506,7 +539,7 @@ export function StudyDetail({
       setNotice({ key: noticeKey });
       return response;
     },
-    [api, projectId, refreshDerived, studyId],
+    [acceptMutation, api, projectId, refreshDerived, studyId],
   );
 
   const saveBrief = React.useCallback(
@@ -519,8 +552,7 @@ export function StudyDetail({
         { title: input.title, brief: input.brief },
         current.revision,
       );
-      setStudy(snapshot.study);
-      onStudyUpdatedRef.current?.(snapshot.study);
+      if (!acceptMutation(snapshot.study)) return;
       try {
         await refreshDerived();
       } catch {
@@ -528,7 +560,7 @@ export function StudyDetail({
       }
       setNotice({ key: "studio.brief.saved" });
     },
-    [api, projectId, refreshDerived, studyId],
+    [acceptMutation, api, projectId, refreshDerived, studyId],
   );
 
   const createHandoff = React.useCallback(
@@ -566,8 +598,7 @@ export function StudyDetail({
 
   const applyRenderResponse = React.useCallback(
     (response: RequestDesignRenderResponse, noticeKey: StudioMessageKey) => {
-      setStudy(response.study);
-      onStudyUpdatedRef.current?.(response.study);
+      if (!acceptMutation(response.study)) return;
       setJobs((previous) => [
         response.job,
         ...previous.filter((job) => job.id !== response.job.id),
@@ -575,12 +606,17 @@ export function StudyDetail({
       setNotice({ key: noticeKey });
       void loadAll({ silent: true });
     },
-    [loadAll],
+    [acceptMutation, loadAll],
   );
 
   const handleRebuildRequested = React.useCallback(
-    (_variantId: string, _response: StudioRebuildResponse) => {
-      setNotice({ key: "studio.preview.rebuildRequested" });
+    (_variantId: string, response: StudioRebuildResponse) => {
+      const failed = !response.requested || ["failed", "cancelled", "unrecoverable"].includes(response.status ?? "");
+      setNotice({
+        key: response.replayed ? "studio.preview.rebuildReplayed"
+          : failed ? "studio.preview.rebuildError" : "studio.preview.rebuildRequested",
+        warning: failed,
+      });
       void loadAll({ silent: true });
     },
     [loadAll],
@@ -595,9 +631,9 @@ export function StudyDetail({
         studyId,
         jobId,
         current.revision,
+        generationKey(projectId, studyId, current.revision, jobId),
       );
-      setStudy(response.study);
-      onStudyUpdatedRef.current?.(response.study);
+      if (!acceptMutation(response.study)) return response;
       setGenerationJobs((previous) => [
         response.job,
         ...previous.filter((job) => job.id !== response.job.id),
@@ -608,7 +644,7 @@ export function StudyDetail({
       void loadAll({ silent: true });
       return response;
     },
-    [api, loadAll, projectId, studyId],
+    [acceptMutation, api, generationKey, loadAll, projectId, studyId],
   );
 
   const requestGeneration = React.useCallback(
@@ -620,9 +656,9 @@ export function StudyDetail({
         studyId,
         { variant_count: variantCount },
         current.revision,
+        generationKey(projectId, studyId, current.revision, variantCount),
       );
-      setStudy(response.study);
-      onStudyUpdatedRef.current?.(response.study);
+      if (!acceptMutation(response.study)) return response;
       setGenerationJobs((previous) => [
         response.job,
         ...previous.filter((job) => job.id !== response.job.id),
@@ -635,7 +671,7 @@ export function StudyDetail({
       void loadAll({ silent: true });
       return response;
     },
-    [api, loadAll, projectId, studyId],
+    [acceptMutation, api, generationKey, loadAll, projectId, studyId],
   );
 
   const loadHandoff = React.useCallback(async () => {
@@ -924,7 +960,9 @@ export function StudyDetail({
           role="status"
           aria-live="polite"
           data-studio-notice={notice.key}
-          className="border-b border-success-border bg-success-bg px-3 py-1 text-sm text-success"
+          className={cn("border-b px-3 py-1 text-sm", notice.warning
+            ? "border-warning-border bg-warning-bg text-warning"
+            : "border-success-border bg-success-bg text-success")}
         >
           {t(notice.key, notice.params)}
         </div>
@@ -935,6 +973,7 @@ export function StudyDetail({
           <GenerationPanel
             study={study}
             jobs={generationJobs}
+            renderActive={Boolean(activeJob)}
             variants={variants}
             permissions={permissions}
             onRetryGeneration={retryGeneration}
@@ -951,6 +990,8 @@ export function StudyDetail({
           />
           <VariantStage
             api={api}
+            renderActive={Boolean(activeJob)}
+            availability={renderAvailability}
             projectId={projectId}
             studyId={study.id}
             study={study}
@@ -1024,6 +1065,7 @@ export function StudyDetail({
               </TabsContent>
               <TabsContent value="render" className="min-h-0 flex-1 overflow-auto p-2">
                 <RenderPanel
+                  availability={renderAvailability}
                   api={api}
                   projectId={projectId}
                   studyId={study.id}

@@ -23,6 +23,14 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
   duplicate after the desktop request key expires.
 - [x] **Design recovery (local)**: catch a missing managed Designer model at dispatch
   and claim, retain the brief and link the failure to the editable role.
+- [x] **Designer deadlines (local)**: save the project or server agent timeout in
+  each new plan. Bound the complete session and show the saved limit on failure.
+  Keep the original deadline on retry and the separate ceiling on manual renders.
+- [x] **Render and rebuild recovery (local)**: admit compatible workers, isolate
+  invalid plans, verify the current source, round and command, replay the original
+  request safely and refresh the preview after a rebuild.
+- [ ] **Deployment verification**: check namespace isolation on the intended
+  renderer host and verify a preview with the configured Designer provider.
 - [x] **[One Design preview](tasks/Design-previews.md) (local)**: recover the
   original Capture notes, allow one authorized claim, pause and require a new
   manager decision before reopening the queue. Check saved previews, role

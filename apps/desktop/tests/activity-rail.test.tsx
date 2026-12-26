@@ -370,6 +370,10 @@ describe("activity rail projection selectors", () => {
       "design.round_render_started",
       "design.round_failed",
       "design.render.failed",
+      "preview.rebuild.requested",
+      "preview.rebuild.dispatched",
+      "preview.rebuild.failed",
+      "preview.rebuild.succeeded",
     ]) {
       expect(isKnownEventType(type)).toBe(true);
     }

@@ -58,7 +58,7 @@ import { normalizeDeepLinkAction } from "../../lib/auth/validation";
 import { createBridgeSseTransport } from "../../lib/events/transport";
 import { RealtimeStreamClient, type ConnectionState } from "../../lib/events/client";
 import { queryKeys, RealtimeQueryBridge } from "../../lib/events/reconcile";
-import type { EventEnvelope } from "../../lib/events/types";
+import { isStudioEvent, type EventEnvelope } from "../../lib/events/types";
 import { translate, useI18n, type Locale } from "../../lib/i18n";
 import { createHttpNotificationsAdapter } from "../../lib/notifications/adapter";
 import { NotificationDelivery } from "../../lib/notifications/delivery";
@@ -438,7 +438,7 @@ export function RuntimeShell({
     [],
   );
   const dispatchDesignEvent = React.useCallback((event: EventEnvelope) => {
-    if (!event.type.startsWith("design.")) return;
+    if (!isStudioEvent(event.type)) return;
     const studioEvent: StudioRealtimeEvent = {
       id: event.id,
       type: event.type,

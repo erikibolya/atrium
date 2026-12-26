@@ -9,7 +9,7 @@
 
 import type { QueryClient } from "@tanstack/react-query";
 
-import { KNOWN_EVENT_TYPES, type EventEnvelope } from "./types";
+import { isStudioEvent, KNOWN_EVENT_TYPES, type EventEnvelope } from "./types";
 
 export const queryKeys = {
   projects: ["projects"] as const,
@@ -133,7 +133,7 @@ export class RealtimeQueryBridge {
     }
     // Design lifecycle/generation/render events all reconcile the design caches and the
     // authoritative activity rail projection; new additive `design.*` event types stay covered.
-    if (event.type.startsWith("design.")) {
+    if (isStudioEvent(event.type)) {
       if (projectId) {
         this.invalidate(queryKeys.design(projectId));
         this.invalidate(queryKeys.designActivity(projectId));

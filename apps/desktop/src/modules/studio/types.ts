@@ -107,6 +107,12 @@ export type DesignGenerationJobState =
 
 export type RendererAdapter = "static-html" | "playwright-web" | "blazor-static";
 
+/** Project snapshot on the study GET. Older servers and writes may omit it. */
+export interface DesignRenderAvailability {
+  adapters: RendererAdapter[];
+  gate?: "loop_paused" | "outside_schedule" | "task_only" | "generation_only" | "project_inactive";
+}
+
 export type StudioFailureClass =
   | "infrastructure"
   | "task_attributable"
@@ -210,6 +216,7 @@ export interface DesignStudyDetailView {
   generation_failure_message?: string;
   /** True when the latest generation failure may be retried. */
   generation_retryable?: boolean;
+  render_availability?: DesignRenderAvailability;
   created_by: string;
   revision: number;
   created_at: string;
@@ -715,6 +722,10 @@ export interface StudioPreviewDescriptorArtifact {
 export interface StudioPreviewRebuildSummary {
   id?: string;
   state?: string;
+  command_id?: string | null;
+  design_render_job_id?: string | null;
+  attempt?: number;
+  max_attempts?: number;
   retryable?: boolean;
   failure_code?: string;
   failure_message?: string;
