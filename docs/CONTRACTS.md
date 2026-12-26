@@ -484,6 +484,40 @@ keys/branches, never host secrets):
 | `design.generate` | `job_id`, `study_id`, `round_id`, `request_id`, `study_title`, `brief`, `annotations[]`, `visual_evidence: [{label, note, artifact_id?, mime?}]`, `variants: [{id, name, viewport, route?, theme?}]` (2-3), `limits`, `output_prefix`, `source_ref`/`source_commit`, `default_branch`, optional `project_description`/`repository_url` | `manifest` (normalized, §7), `artifacts` refs, `adapter_versions`, `warnings`, `source_ref`/`source_commit`, `isolated_ref`, `isolated_commit`, `generation_metadata` |
 | `worker.update` | `target_version`, `expected_commit`, `artifact_url`, `sha256`, `signature`, `restart_policy` (`drain_then_restart`), `drain_timeout_ms` | `installed_version`, `restart_scheduled`, `drained` |
 
+`design.generate.limits.wall_timeout_ms` is the plan's Designer session limit
+(1–3,600,000 ms). New plans use the project agent timeout or the configured server
+default. Retries reuse the stored limit, including on legacy plans. Manual
+`design.render` keeps the 180,000 ms ceiling in §7. Both use the same artifact caps.
+
+The study detail may include `render_availability: { adapters, gate? }`. The
+adapter list uses wire names in a stable order. A gate is one of `loop_paused`,
+`outside_schedule`, `task_only`, `generation_only` or `project_inactive`.
+This snapshot exposes no worker identities and reserves no capacity.
+
+`POST …/studies/{study_id}/generations`, `…/renders`, both
+`…/{job_id}/retry` actions and `…/variants/{variant_id}/rebuild` accept
+`Idempotency-Key`. Retain the same account, route, body, `expected_revision`
+and `If-Match` on a transport retry. A matching submission returns the current
+resource with `replayed: true` and `X-Atrium-Idempotent-Replay: true`. Reuse
+with changed parameters returns 409. An explicit retry action uses a fresh key
+and a current revision. Retry action receipts use the 24-hour visual request
+cache. Generation, render and rebuild submission receipts follow their job
+lifetime. A new rebuild attempt can keep the same study revision.
+
+Migration 0093 preserves historical keys. Generation and render receipts
+without stored conditional headers can only be recovered unconditionally by
+the original account with read access. When the original acknowledgement
+cannot be proven or the resource changes, replay requires `design:read`.
+Selected Capture sources also require `capture:read` and `artifact:read`;
+linked tasks require `task:read`. The server rechecks availability before
+replay. A competing render or rebuild conflicts with an occupied study slot.
+
+The generation plan and final command must each fit 65,536 bytes in PostgreSQL
+JSONB text form. A changed, unreadable or oversized plan is a configuration
+failure. The server keeps the original evidence for diagnosis. A delivery
+receipt stores the worker reply separately from the server's command outcome,
+so replay of a successful worker reply cannot publish missing artifacts.
+
 A worker that cannot execute a kind it claimed returns a typed `failed` result with
 `classification: "infrastructure"` (e.g. `toolchain_missing`), not a hang. Merge/review/retry
 decisions remain server-side deterministic rules; `git` commands report facts only.

@@ -164,6 +164,7 @@ async fn retry_generation_handler(
     )
     .await?;
     let if_match = parse_if_match(request.headers())?;
+    let key = idempotency_key_header(request.headers())?;
     let body: DesignJobActionRequest = read_json_body_or_default(request).await?;
     let response = retry_generation(
         &state,
@@ -172,11 +173,17 @@ async fn retry_generation_handler(
         project_id,
         study_id,
         job_id,
-        body.expected_revision,
-        if_match,
+        &super::retry::RetryRequest {
+            expected_revision: body.expected_revision,
+            if_match,
+            key,
+        },
     )
     .await?;
-    json_ok(&response, Some(response.study.revision))
+    Ok(with_replay_header(
+        json_ok(&response, Some(response.study.revision))?,
+        response.replayed,
+    ))
 }
 
 async fn cancel_generation_handler(

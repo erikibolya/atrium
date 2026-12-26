@@ -266,25 +266,29 @@ fn generation_script() -> FakeScript {
     )
 }
 
-/// Fake runtime wrapper that cancels the command as a failed session's final stats return,
-/// modelling cancellation racing a failed result with unknown cost.
-struct CancelOnFailedStatsRuntime {
+enum SessionInterruption {
+    CancelOnStats(Cancellation),
+    StallTranscript,
+}
+
+/// Exercise interruptions outside the bounded event stream.
+struct InterruptedRuntime {
     inner: FakeRuntime,
-    cancellation: Cancellation,
+    interruption: SessionInterruption,
     cancelled: AtomicBool,
 }
 
-impl CancelOnFailedStatsRuntime {
-    fn new(inner: FakeRuntime, cancellation: Cancellation) -> Self {
+impl InterruptedRuntime {
+    fn new(inner: FakeRuntime, interruption: SessionInterruption) -> Self {
         Self {
             inner,
-            cancellation,
+            interruption,
             cancelled: AtomicBool::new(false),
         }
     }
 }
 
-impl OpenCodeRuntime for CancelOnFailedStatsRuntime {
+impl OpenCodeRuntime for InterruptedRuntime {
     fn start(&self, scope: RuntimeScope) -> BoxFuture<'_, OpenCodeResult<RuntimeHealth>> {
         self.inner.start(scope)
     }
@@ -325,6 +329,9 @@ impl OpenCodeRuntime for CancelOnFailedStatsRuntime {
         session_id: &'a str,
         cancel: CancelToken,
     ) -> BoxFuture<'a, OpenCodeResult<TranscriptSummary>> {
+        if matches!(self.interruption, SessionInterruption::StallTranscript) {
+            return Box::pin(std::future::pending());
+        }
         self.inner.transcript(session_id, cancel)
     }
 
@@ -335,9 +342,11 @@ impl OpenCodeRuntime for CancelOnFailedStatsRuntime {
     ) -> BoxFuture<'a, OpenCodeResult<SessionStats>> {
         Box::pin(async move {
             let result = self.inner.stats(session_id, cancel).await;
-            if result.is_ok() && !self.cancelled.swap(true, Ordering::SeqCst) {
-                self.cancellation
-                    .cancel(CommandCancelReason::ServerRequested);
+            if let SessionInterruption::CancelOnStats(token) = &self.interruption
+                && result.is_ok()
+                && !self.cancelled.swap(true, Ordering::SeqCst)
+            {
+                token.cancel(CommandCancelReason::ServerRequested);
             }
             result
         })
@@ -699,6 +708,99 @@ async fn generated_previews_prefer_the_variant_root_index_over_other_html() {
             "variants/concept_c/index.html",
         ]
     );
+}
+
+#[tokio::test]
+async fn generation_honours_the_agent_timeout_including_long_sessions_and_legacy_plans() {
+    use atrium_contracts::validation::Validate;
+    use atrium_contracts::worker::{DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS};
+    let env = TestEnv::new("p909gentime");
+    let repo = env.init_repo(PROJECT_ID);
+    let base = env.head_of(&repo, "dev");
+    let services = env.services();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let seen = observed.clone();
+    let provider: atrium_worker::executor::RuntimeProvider = Arc::new(move |config, _| {
+        seen.lock().unwrap().push(config.prompt_timeout);
+        Err(OpenCodeError::offline("health", "offline fixture"))
+    });
+    let uploader = RecordingUploader::new(false);
+    let handler = DesignGenerationHandler::new(
+        Arc::new(RecordingInner {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        provider,
+        uploader.clone(),
+    );
+    for ms in [
+        180_000,
+        1_234_567,
+        DEFAULT_AGENT_TIMEOUT_MS,
+        MAX_AGENT_TIMEOUT_MS,
+    ] {
+        let mut payload = generation_payload(2);
+        payload.limits.wall_timeout_ms = ms;
+        let (context, _events) = context_for(
+            &services,
+            CommandPayload::DesignGenerate(payload),
+            Cancellation::new(),
+        );
+        let result = handler.handle(context).await;
+        let error = result.error.expect("offline provider");
+        assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+        assert_eq!(error.details["model_session_started"], false);
+        assert_eq!(
+            observed.lock().unwrap().pop(),
+            Some(Duration::from_millis(ms))
+        );
+    }
+    assert!(uploader.uploads().is_empty());
+    assert_eq!(env.head_of(&repo, "dev"), base);
+    let mut invalid = generation_payload(2);
+    invalid.limits.wall_timeout_ms = MAX_AGENT_TIMEOUT_MS + 1;
+    assert!(
+        invalid
+            .validation_issues()
+            .iter()
+            .any(|issue| issue.path == "/limits/wall_timeout_ms")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn generation_deadline_includes_a_stalled_transcript_and_preserves_usage() {
+    let env = TestEnv::new("p909genstall");
+    let repo = env.init_repo(PROJECT_ID);
+    let base = env.head_of(&repo, "dev");
+    let services = env.services();
+    let runtime = Arc::new(InterruptedRuntime::new(
+        FakeRuntime::new(generation_script()),
+        SessionInterruption::StallTranscript,
+    ));
+    let uploader = RecordingUploader::new(false);
+    let (handler, _) = build_handler(runtime.clone(), uploader.clone());
+    let mut payload = generation_payload(3);
+    payload.limits.wall_timeout_ms = 1_234_567;
+    let (context, _events) = context_for(
+        &services,
+        CommandPayload::DesignGenerate(payload),
+        Cancellation::new(),
+    );
+    let start = tokio::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(1236), handler.handle(context))
+        .await
+        .expect("Designer must enforce its own deadline after the event stream ends");
+    assert!(start.elapsed() >= Duration::from_millis(1_234_567));
+    let error = result.error.expect("deadline failure");
+    assert_eq!(error.code, "opencode_timeout");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    assert_eq!(error.details["model_session_started"], true);
+    assert_design_ai_usage(&error, 320, 180, Some(42_500), true, true);
+    let calls = runtime.inner.recorded();
+    assert_eq!(calls.prompts.len(), 1);
+    assert_eq!(calls.aborts.len(), 1);
+    assert!(calls.stopped);
+    assert!(uploader.uploads().is_empty());
+    assert_eq!(env.head_of(&repo, "dev"), base);
 }
 
 #[tokio::test]
@@ -1226,9 +1328,9 @@ async fn cancellation_racing_failed_result_with_unknown_cost_keeps_unknown_flag(
         .with_usage(320, 180, 0)
         .with_unknown_cost();
     let cancellation = Cancellation::new();
-    let runtime: Arc<dyn OpenCodeRuntime> = Arc::new(CancelOnFailedStatsRuntime::new(
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::new(InterruptedRuntime::new(
         FakeRuntime::with_scripts(vec![failed]),
-        cancellation.clone(),
+        SessionInterruption::CancelOnStats(cancellation.clone()),
     ));
     let uploader = RecordingUploader::new(false);
     let (handler, _) = build_handler(runtime, Arc::clone(&uploader));

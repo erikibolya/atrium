@@ -6815,6 +6815,33 @@
         },
         "type": "object"
       },
+      "DesignRenderAvailability": {
+        "description": "Read-only snapshot for manual previews; no worker identities or credentials.",
+        "properties": {
+          "adapters": {
+            "description": "Compatible adapters registered on live, authorized project workers.",
+            "items": {
+              "$ref": "#/components/schemas/RendererAdapter"
+            },
+            "type": "array"
+          },
+          "gate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DesignRenderGate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Current project gate, independent of adapter availability or busy slots."
+          }
+        },
+        "required": [
+          "adapters"
+        ],
+        "type": "object"
+      },
       "DesignRenderCommandPayload": {
         "additionalProperties": false,
         "description": "Payload for `kind = design.render`.",
@@ -6877,6 +6904,36 @@
           "variants"
         ],
         "type": "object"
+      },
+      "DesignRenderGate": {
+        "description": "Project restrictions that currently prevent a manual renderer claim.",
+        "oneOf": [
+          {
+            "const": "project_inactive",
+            "description": "The project is archived or inactive.",
+            "type": "string"
+          },
+          {
+            "const": "outside_schedule",
+            "description": "The current time falls outside the project's working hours.",
+            "type": "string"
+          },
+          {
+            "const": "loop_paused",
+            "description": "The loop is stopped, paused, draining or past its deadline.",
+            "type": "string"
+          },
+          {
+            "const": "task_only",
+            "description": "Only one selected task can run.",
+            "type": "string"
+          },
+          {
+            "const": "generation_only",
+            "description": "Only one selected generation can run.",
+            "type": "string"
+          }
+        ]
       },
       "DesignRenderJobId": {
         "description": "UUIDv7 string identifier (design render job id)",
@@ -7792,6 +7849,17 @@
           "project_id": {
             "$ref": "#/components/schemas/ProjectId",
             "description": "Owning project."
+          },
+          "render_availability": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DesignRenderAvailability"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Live manual rendering status on individual study GETs. Does not change the study revision."
           },
           "revision": {
             "description": "Optimistic concurrency revision.",

@@ -10,7 +10,7 @@ use support::db::{empty_test_db_or_skip, migrated_test_db_or_skip};
 
 const DEV_MIGRATION_COUNT: usize = 55;
 const ENVIRONMENT_MIGRATION_VERSIONS: std::ops::RangeInclusive<i64> = 57..=66;
-const TOTAL_MIGRATION_COUNT: usize = 91;
+const TOTAL_MIGRATION_COUNT: usize = 92;
 
 async fn applied_migrations(pool: &PgPool) -> Vec<(i64, Vec<u8>, bool)> {
     sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version ASC")
@@ -39,6 +39,17 @@ async fn assert_environment_schema(pool: &PgPool) {
     .await
     .unwrap();
     assert!(acceptance);
+    let action_receipts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND (
+            (table_name='design_render_jobs' AND column_name='request_hash') OR
+            (table_name='design_generation_idempotency_keys' AND column_name='response_revision') OR
+            (table_name='preview_rebuild_idempotency_keys' AND column_name IN
+                ('key_hash','request_hash','response_hash','job_id')))",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("design request receipt columns");
+    assert_eq!(action_receipts, 6);
     for table in [
         "environments",
         "environment_candidates",

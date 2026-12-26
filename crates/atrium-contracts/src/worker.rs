@@ -1465,6 +1465,13 @@ impl Validate for DesignGenerateCommandPayload {
             issue.path = format!("/limits{}", issue.path);
             issues.push(issue);
         }
+        if self.limits.wall_timeout_ms > MAX_AGENT_TIMEOUT_MS {
+            issues.push(ValidationIssue::body(
+                "/limits/wall_timeout_ms",
+                "out_of_range",
+                "Designer session exceeds the agent timeout limit.",
+            ));
+        }
         if !is_safe_relative_posix_path(&self.output_prefix, false) {
             issues.push(ValidationIssue::body(
                 "/output_prefix",

@@ -14,10 +14,9 @@ use atrium_contracts::ids::{
     AccountId, ArtifactId, CommandId, DesignDecisionId, DesignStudyId, DesignVariantId, ProjectId,
     RenderRequestId, TaskId,
 };
-use atrium_contracts::renderer::{
-    RenderLimits, RenderManifest, RenderVariantRequest, RendererAdapter, Viewport,
-};
+use atrium_contracts::renderer::{RenderManifest, RendererAdapter, Viewport};
 use atrium_contracts::time::Timestamp;
+use atrium_contracts::worker::DesignRenderCommandPayload;
 use serde_json::Value;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -50,10 +49,13 @@ pub(crate) const VARIANT_SELECT: &str = concat!(
 );
 
 pub(crate) const JOB_SELECT: &str = concat!(
-    "id, project_id, study_id, round_id, task_id, auto_generated, command_id, idempotency_key, plan_hash, request_id, study_revision, ",
-    "adapter, adapter_config, source_commit, source_ref, variants, limits, output_prefix, ",
+    "id, project_id, study_id, round_id, task_id, auto_generated, command_id, idempotency_key, plan_hash, request_hash, request_id, study_revision, ",
+    "adapter, source_commit, source_ref, ",
+    "jsonb_build_object('request_id',request_id,'adapter',adapter,'adapter_config',adapter_config,",
+    "'source_commit',source_commit,'source_ref',source_ref,'variants',variants,'limits',limits,",
+    "'output_prefix',output_prefix)::text AS render_payload, ",
     "state, attempt, infrastructure_attempts, task_attempts, failure_class, failure_code, ",
-    "failure_message, retryable, result_manifest, warnings, adapter_versions, artifact_refs, ",
+    "failure_message, retryable, result_manifest::text AS result_manifest, warnings, adapter_versions, artifact_refs, ",
     "created_by, created_at, started_at, finished_at, updated_at"
 );
 
@@ -144,14 +146,14 @@ pub(crate) struct RenderJobRecord {
     pub command_id: Option<Uuid>,
     pub idempotency_key: String,
     pub plan_hash: String,
+    pub request_hash: Option<String>,
     pub request_id: Uuid,
+    pub study_revision: u64,
     pub adapter: RendererAdapter,
-    pub adapter_config: Metadata,
     pub source_commit: Option<String>,
     pub source_ref: Option<String>,
-    pub variants: Vec<RenderVariantRequest>,
-    pub limits: RenderLimits,
-    pub output_prefix: String,
+    /// Keep even a damaged job addressable for cancellation and diagnostics.
+    pub payload: Option<DesignRenderCommandPayload>,
     pub state: atrium_core::design::DesignRenderJobState,
     pub attempt: u32,
     pub infrastructure_attempts: u32,
@@ -169,6 +171,16 @@ pub(crate) struct RenderJobRecord {
     pub started_at: Option<OffsetDateTime>,
     pub finished_at: Option<OffsetDateTime>,
     pub updated_at: OffsetDateTime,
+}
+
+impl RenderJobRecord {
+    /// The original input revision stays fixed. Each completed failed attempt
+    /// advances it once on submission and once on failure. Older workers reset
+    /// `attempt` on retry, so only the persisted failure counters are reliable.
+    pub(super) fn revision_after_failures(&self) -> Option<u64> {
+        let failures = u64::from(self.infrastructure_attempts) + u64::from(self.task_attempts);
+        self.study_revision.checked_add(2 * failures)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -441,23 +453,10 @@ pub(crate) fn map_job_row(row: &PgRow) -> ApiResult<RenderJobRecord> {
         .map_err(|_| ApiError::internal_error())?;
     let state = atrium_core::design::DesignRenderJobState::parse(&state_raw)
         .ok_or_else(ApiError::internal_error)?;
-    let variants: Json<Value> = row
-        .try_get("variants")
+    let payload: &str = row
+        .try_get("render_payload")
         .map_err(|_| ApiError::internal_error())?;
-    let variants: Vec<RenderVariantRequest> =
-        serde_json::from_value(variants.0).map_err(|_| ApiError::internal_error())?;
-    let limits: Json<Value> = row
-        .try_get("limits")
-        .map_err(|_| ApiError::internal_error())?;
-    let limits: RenderLimits =
-        serde_json::from_value(limits.0).map_err(|_| ApiError::internal_error())?;
-    let result_manifest: Option<Json<Value>> = row
-        .try_get("result_manifest")
-        .map_err(|_| ApiError::internal_error())?;
-    let result_manifest = result_manifest
-        .map(|value| serde_json::from_value::<RenderManifest>(value.0))
-        .transpose()
-        .map_err(|_| ApiError::internal_error())?;
+    let (payload, result_manifest) = decode_job_evidence(row, serde_json::from_str(payload).ok())?;
     Ok(RenderJobRecord {
         id: row.try_get("id").map_err(|_| ApiError::internal_error())?,
         project_id: row
@@ -484,21 +483,23 @@ pub(crate) fn map_job_row(row: &PgRow) -> ApiResult<RenderJobRecord> {
         plan_hash: row
             .try_get("plan_hash")
             .map_err(|_| ApiError::internal_error())?,
+        request_hash: row
+            .try_get("request_hash")
+            .map_err(|_| ApiError::internal_error())?,
         request_id: row
             .try_get("request_id")
             .map_err(|_| ApiError::internal_error())?,
+        study_revision: parse_revision(
+            row.try_get("study_revision")
+                .map_err(|_| ApiError::internal_error())?,
+        )?,
         adapter: parse_adapter(&adapter_raw)?,
-        adapter_config: decode_json_object(row, "adapter_config")?,
+        payload,
         source_commit: row
             .try_get("source_commit")
             .map_err(|_| ApiError::internal_error())?,
         source_ref: row
             .try_get("source_ref")
-            .map_err(|_| ApiError::internal_error())?,
-        variants,
-        limits,
-        output_prefix: row
-            .try_get("output_prefix")
             .map_err(|_| ApiError::internal_error())?,
         state,
         attempt: parse_u32(
@@ -757,6 +758,7 @@ pub(crate) fn study_view(record: &StudyRecord) -> ApiResult<DesignStudyDetailVie
         brief_approved_by: record.brief_approved_by.map(AccountId::from_uuid),
         brief_approved_at: timestamp_from_option(record.brief_approved_at)?,
         active_round_id: record.active_round_id.map(DesignRoundId::from_uuid),
+        render_availability: None,
         generation_job_id: record
             .generation_job_id
             .map(DesignGenerationJobId::from_uuid),
@@ -817,7 +819,25 @@ pub(crate) fn variant_view(record: &VariantRecord) -> ApiResult<DesignVariantDet
     })
 }
 
+/// A malformed manifest cannot be presented as a successful render or used
+/// to reconstruct one. Keep the row and its identifiers for isolation/audit.
+pub(super) fn decode_job_evidence<T>(
+    row: &PgRow,
+    payload: Option<T>,
+) -> ApiResult<(Option<T>, Option<RenderManifest>)> {
+    let manifest: Option<&str> = row
+        .try_get("result_manifest")
+        .map_err(|_| ApiError::internal_error())?;
+    match manifest.map(serde_json::from_str).transpose() {
+        Ok(decoded) => Ok((payload, decoded)),
+        Err(_) => Ok((None, None)),
+    }
+}
+
 pub(crate) fn job_view(record: &RenderJobRecord) -> ApiResult<DesignRenderJobView> {
+    let payload = record.payload.as_ref().ok_or_else(|| {
+        crate::api::http::conflict_error("This render plan cannot be read. Request a new render.")
+    })?;
     Ok(DesignRenderJobView {
         id: DesignRenderJobId::from_uuid(record.id),
         project_id: ProjectId::from_uuid(record.project_id),
@@ -828,12 +848,12 @@ pub(crate) fn job_view(record: &RenderJobRecord) -> ApiResult<DesignRenderJobVie
         idempotency_key: record.idempotency_key.clone(),
         request_id: RenderRequestId::from_uuid(record.request_id),
         adapter: record.adapter,
-        adapter_config: record.adapter_config.clone(),
+        adapter_config: payload.adapter_config.clone(),
         source_commit: record.source_commit.clone(),
         source_ref: record.source_ref.clone(),
-        variants: record.variants.clone(),
-        limits: record.limits.clone(),
-        output_prefix: record.output_prefix.clone(),
+        variants: payload.variants.clone(),
+        limits: payload.limits.clone(),
+        output_prefix: payload.output_prefix.clone(),
         state: contract_job_state(record.state),
         attempt: record.attempt,
         infrastructure_attempts: record.infrastructure_attempts,

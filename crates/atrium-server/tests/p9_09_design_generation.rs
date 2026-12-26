@@ -20,8 +20,12 @@ mod cancel_capture;
 mod capture;
 #[path = "p9_09_support/isolated_generation.rs"]
 mod isolated_generation;
+#[path = "p9_09_support/limits.rs"]
+mod limits;
 #[path = "p4_06_support/mod.rs"]
 mod p406;
+#[path = "p9_09_support/plan_isolation.rs"]
+mod plan_isolation;
 mod support;
 
 use std::sync::Arc;
@@ -392,6 +396,8 @@ async fn assert_no_secret_anywhere(app: &TestApp, project: Uuid) {
 
 #[tokio::test]
 async fn legacy_signed_repository_url_is_redacted_on_generation_dispatch_and_claim() {
+    use sha2::{Digest, Sha256};
+
     let Some(db) = migrated_test_db_or_skip("p909_legacy_url").await else {
         return;
     };
@@ -409,8 +415,22 @@ async fn legacy_signed_repository_url_is_redacted_on_generation_dispatch_and_cla
     let study = create_study(&app, &member, project, "Legacy", Some("Simplify checkout")).await;
     assert_eq!(study.status, StatusCode::OK);
     let old = "https://git.example.test/org/repo.git?ticket=PRIVATE_SENTINEL";
-    sqlx::query("UPDATE design_generation_jobs SET payload=jsonb_set(payload,'{repository_url}',to_jsonb($2::text)) WHERE project_id=$1")
-        .bind(project).bind(old).execute(&app.pool).await.unwrap();
+    // Historical hashes cover the original URL. Dispatch projects it to a safe value.
+    let mut legacy: Value =
+        sqlx::query_scalar("SELECT payload FROM design_generation_jobs WHERE project_id=$1")
+            .bind(project)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    legacy["repository_url"] = json!(old);
+    let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&legacy).unwrap()));
+    sqlx::query("UPDATE design_generation_jobs SET payload=$2, plan_hash=$3 WHERE project_id=$1")
+        .bind(project)
+        .bind(&legacy)
+        .bind(hash)
+        .execute(&app.pool)
+        .await
+        .unwrap();
     tick(&app).await;
     let command: Value = sqlx::query_scalar(
         "SELECT payload FROM worker_commands WHERE project_id=$1 AND kind='design.generate'",
@@ -2462,6 +2482,15 @@ async fn restricted_loop_holds_linked_generation_render_and_new_dispatch_until_e
     assert_eq!(pending.status, StatusCode::OK, "{}", pending.text);
     let pending_id = Uuid::parse_str(pending.body["id"].as_str().unwrap()).unwrap();
     tick(&app).await;
+    let detail = send_json(
+        &app,
+        Method::GET,
+        &p406::study_url(project, render_id),
+        session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(detail.body["render_availability"]["gate"], "task_only");
     for supported in [&kinds[..], &kinds[1..], &kinds[..1]] {
         let (status, _, text) = claim_worker_with_kinds(&app, &token, worker, supported).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{text}");

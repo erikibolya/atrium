@@ -1196,7 +1196,9 @@ pub fn map_render_error_reason(code: &str) -> FailureReason {
         }
         "artifact_io_failed" | "hash_mismatch" => FailureReason::ArtifactIoFailed,
         "build_failed" => FailureReason::VerifyFailed,
-        "config_invalid" | "validation_failed" => FailureReason::ConfigurationFailed,
+        "config_invalid" | "validation_failed" | "capture_unavailable" => {
+            FailureReason::ConfigurationFailed
+        }
         "worker_offline" => FailureReason::WorkerOffline,
         _ => FailureReason::RendererEnvironmentFailed,
     }
@@ -1249,6 +1251,7 @@ pub fn classify_render_failure(
             | "build_failed"
             | "config_invalid"
             | "validation_failed"
+            | "capture_unavailable"
             | "renderer_stale_build"
             | "lease_expired"
             | "lease_lost"
@@ -1417,6 +1420,9 @@ pub fn map_generation_error_reason(code: &str) -> FailureReason {
         }
         "opencode_config_invalid"
         | "designer_model_required"
+        | "generation_plan_invalid"
+        | "generation_plan_unreadable"
+        | "generation_payload_too_large"
         | "config_invalid"
         | "validation_failed"
         | "model_unavailable"
@@ -1471,6 +1477,9 @@ pub fn classify_generation_failure(
             | "opencode_interrupted"
             | "opencode_config_invalid"
             | "designer_model_required"
+            | "generation_plan_invalid"
+            | "generation_plan_unreadable"
+            | "generation_payload_too_large"
             | "model_unavailable"
             | "model_provider_substituted"
             | "model_identity_substituted"

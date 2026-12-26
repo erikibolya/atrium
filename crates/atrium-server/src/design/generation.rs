@@ -20,7 +20,7 @@ use atrium_contracts::design::{
 };
 use atrium_contracts::ids::{DesignStudyId, DesignVariantId};
 use atrium_contracts::renderer::{
-    RenderAction, RenderManifest, RenderProject, RenderRequest, RenderVariantRequest,
+    RenderAction, RenderLimits, RenderManifest, RenderProject, RenderRequest, RenderVariantRequest,
     RendererAdapter, Viewport,
 };
 use atrium_contracts::updates::is_full_commit_oid;
@@ -35,7 +35,6 @@ use atrium_core::design::{
 };
 use atrium_core::redaction::{RedactionConfig, bound_text};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use time::OffsetDateTime;
@@ -56,12 +55,13 @@ use crate::budgets::ai::{
     extend_design_generation_reservation_for_lease_in_tx,
     release_design_generation_reservations_in_tx, reserve_design_generation_in_tx,
 };
-use crate::budgets::gate::release_reservation_in_tx;
 use crate::budgets::hook::parse_reported_usage_with_flags;
 use crate::budgets::ledger::record_design_generation_usage_in_tx;
 use crate::design::artifacts::{ArtifactRecord, find_project_artifact_for_manifest};
-use crate::design::model::{STUDY_SELECT, StudyRecord, map_study_row};
-use crate::design::service::SERVER_RENDER_CAPS;
+use crate::design::model::StudyRecord;
+use crate::design::service::{
+    SERVER_RENDER_CAPS, StudyMutation, fits_command_storage, load_study, lock_study_for_mutation,
+};
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::error::QueueError;
 use crate::queue::model::{
@@ -76,12 +76,15 @@ use crate::queue::{
     record_audit_in_tx as record_queue_audit_in_tx,
 };
 
+mod plan;
+pub(super) use plan::reject_recovery;
+
 /// Column list for `design_generation_jobs` selects.
 pub(crate) const GENERATION_JOB_SELECT: &str = concat!(
     "id, project_id, study_id, round_id, task_id, command_id, idempotency_key, plan_hash, ",
-    "request_id, study_revision, payload, variant_count, source_ref, source_commit, isolated_ref, ",
+    "request_id, study_revision, payload::text AS payload, variant_count, source_ref, source_commit, isolated_ref, ",
     "isolated_commit, state, attempt, infrastructure_attempts, task_attempts, failure_class, ",
-    "failure_code, failure_message, retryable, result_manifest, warnings, adapter_versions, ",
+    "failure_code, failure_message, retryable, result_manifest::text AS result_manifest, warnings, adapter_versions, ",
     "artifact_refs, metadata, created_by, created_at, started_at, finished_at, updated_at"
 );
 
@@ -97,7 +100,10 @@ pub(crate) struct GenerationJobRecord {
     pub plan_hash: String,
     pub request_id: Uuid,
     pub study_revision: u64,
-    pub payload: DesignGenerateCommandPayload,
+    // Keep an unreadable plan in storage so we can fail its job and settle any
+    // outstanding accounting without manufacturing a replacement payload.
+    payload: Option<DesignGenerateCommandPayload>,
+    payload_hash_matches: bool,
     pub variant_count: u32,
     pub source_ref: Option<String>,
     pub source_commit: Option<String>,
@@ -201,18 +207,23 @@ pub(crate) fn map_generation_job_row(
         .try_get("state")
         .map_err(|_| ApiError::internal_error())?;
     let state = CoreJobState::parse(&state_raw).ok_or_else(ApiError::internal_error)?;
-    let payload_json: Json<Value> = row
+    // Decode the bounded JSON separately from the row. Unsupported historical
+    // formats (including excessive nesting) must not abort the supervisor tick.
+    let payload_text: &str = row
         .try_get("payload")
         .map_err(|_| ApiError::internal_error())?;
-    let payload: DesignGenerateCommandPayload =
-        serde_json::from_value(payload_json.0).map_err(|_| ApiError::internal_error())?;
-    let result_manifest: Option<Json<Value>> = row
-        .try_get("result_manifest")
+    let plan_hash: String = row
+        .try_get("plan_hash")
         .map_err(|_| ApiError::internal_error())?;
-    let result_manifest = result_manifest
-        .map(|value| serde_json::from_value::<RenderManifest>(value.0))
-        .transpose()
-        .map_err(|_| ApiError::internal_error())?;
+    // Hash the original keys before Serde adds defaults for older plans.
+    let (payload, payload_hash_matches) = match serde_json::from_str::<Value>(payload_text) {
+        Ok(value) => {
+            let matches = generation_plan_hash(&value)? == plan_hash;
+            (serde_json::from_value(value).ok(), matches)
+        }
+        Err(_) => (None, false),
+    };
+    let (payload, result_manifest) = super::model::decode_job_evidence(row, payload)?;
     let failure_class_raw: Option<String> = row
         .try_get("failure_class")
         .map_err(|_| ApiError::internal_error())?;
@@ -243,14 +254,13 @@ pub(crate) fn map_generation_job_row(
         idempotency_key: row
             .try_get("idempotency_key")
             .map_err(|_| ApiError::internal_error())?,
-        plan_hash: row
-            .try_get("plan_hash")
-            .map_err(|_| ApiError::internal_error())?,
+        plan_hash,
         request_id: row
             .try_get("request_id")
             .map_err(|_| ApiError::internal_error())?,
         study_revision,
         payload,
+        payload_hash_matches,
         variant_count: u32::try_from(variant_count_raw).map_err(|_| ApiError::internal_error())?,
         source_ref: row
             .try_get("source_ref")
@@ -313,7 +323,9 @@ pub(crate) fn map_generation_job_row(
 pub(crate) fn generation_job_view(
     record: &GenerationJobRecord,
 ) -> ApiResult<DesignGenerationJobView> {
-    let _ = record.study_revision;
+    let plan = record.payload.as_ref().ok_or_else(|| {
+        conflict_error("The stored generation plan is unreadable. Start a new generation.")
+    })?;
     let adapter_versions = record
         .adapter_versions
         .iter()
@@ -346,9 +358,9 @@ pub(crate) fn generation_job_view(
         source_commit: record.source_commit.clone(),
         isolated_ref: record.isolated_ref.clone(),
         isolated_commit: record.isolated_commit.clone(),
-        variants: record.payload.variants.clone(),
-        limits: record.payload.limits.clone(),
-        output_prefix: record.payload.output_prefix.clone(),
+        variants: plan.variants.clone(),
+        limits: plan.limits.clone(),
+        output_prefix: plan.output_prefix.clone(),
         state: contract_job_state(record.state),
         attempt: record.attempt,
         infrastructure_attempts: record.infrastructure_attempts,
@@ -610,19 +622,42 @@ async fn capture_rows(
     Ok((source.is_none() || rows.len() == 1).then_some(rows))
 }
 
-/// A replay may only resolve a selected screenshot while its artifact is available.
+/// Render and rebuild commands never carry screenshot text or media. Recheck
+/// the source under the same lock used for generation, including imported tasks.
+pub(super) async fn capture_available(
+    tx: &mut Transaction<'_, Postgres>,
+    study: &StudyRecord,
+    now: OffsetDateTime,
+) -> Result<bool, sqlx::Error> {
+    if study.source_capture_id.is_none() && study.task_id.is_none() {
+        return Ok(true);
+    }
+    Ok(capture_rows(tx, study, now, false).await?.is_some())
+}
+
 pub(super) async fn check_capture_available(
     tx: &mut Transaction<'_, Postgres>,
     study: &StudyRecord,
     now: OffsetDateTime,
 ) -> ApiResult<()> {
-    if (study.source_capture_id.is_some() || study.task_id.is_some())
-        && capture_rows(tx, study, now, false)
-            .await
-            .map_err(|error| database_error(&error))?
-            .is_none()
+    if !capture_available(tx, study, now)
+        .await
+        .map_err(|error| database_error(&error))?
     {
         return Err(ApiError::not_found());
+    }
+    Ok(())
+}
+
+pub(crate) async fn authorize_render_source(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor<'_>,
+    study: &StudyRecord,
+    now: OffsetDateTime,
+) -> ApiResult<()> {
+    if study.source_capture_id.is_some() || study.task_id.is_some() {
+        authorize_source(tx, actor, study.project_id, study.task_id).await?;
+        check_capture_available(tx, study, now).await?;
     }
     Ok(())
 }
@@ -638,8 +673,11 @@ async fn source_is_current(
     if job.task_id != study.task_id {
         return Ok(false);
     }
+    let Some(plan) = &job.payload else {
+        return Ok(false);
+    };
     if study.source_capture_id.is_none() && study.task_id.is_none() {
-        return Ok(job.payload.visual_evidence.is_empty());
+        return Ok(plan.visual_evidence.is_empty());
     }
     let Some(rows) = capture_rows(tx, study, now, false).await? else {
         return Ok(false);
@@ -648,51 +686,41 @@ async fn source_is_current(
         .iter()
         .map(text_evidence)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(current == job.payload.visual_evidence)
+    Ok(current == plan.visual_evidence)
 }
 
-fn generation_plan_hash(payload: &DesignGenerateCommandPayload) -> ApiResult<String> {
-    let value = serde_json::to_value(payload)
+fn generation_plan_hash(payload: &Value) -> ApiResult<String> {
+    let bytes = serde_json::to_vec(payload)
         .map_err(|error| internal_error("generation plan encoding failed", &error))?;
-    let bytes = serde_json::to_vec(&value)
-        .map_err(|error| internal_error("generation plan encoding failed", &error))?;
-    let digest = Sha256::digest(&bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Ok(hex)
+    Ok(crate::artifacts::sha256_hex(&bytes))
 }
 
 fn generation_request_fingerprint(
     project_id: Uuid,
     study_id: Uuid,
     request: &RequestDesignGenerationRequest,
+    submitter: Option<(Uuid, Option<u64>)>,
 ) -> ApiResult<String> {
-    let value = json!({
+    let mut value = json!({
         "project_id": project_id,
         "study_id": study_id,
         "variant_count": request.variant_count.unwrap_or(3),
     });
-    let bytes = serde_json::to_vec(&value)
-        .map_err(|error| internal_error("generation request encoding failed", &error))?;
-    let digest = Sha256::digest(&bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
+    if let Some((account, if_match)) = submitter {
+        value["account"] = json!(account);
+        value["expected_revision"] = json!(request.expected_revision);
+        value["if_match"] = json!(if_match);
     }
-    Ok(hex)
+    generation_plan_hash(&value)
 }
 
 async fn load_generation_idempotency_key_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     idempotency_key: &str,
-) -> ApiResult<Option<(Uuid, Uuid, String)>> {
+) -> ApiResult<Option<(Uuid, Uuid, String, Option<i64>)>> {
     let row = sqlx::query(
-        "SELECT generation_job_id, study_id, request_hash \
+        "SELECT generation_job_id, study_id, request_hash, response_revision \
          FROM design_generation_idempotency_keys \
          WHERE project_id = $1 AND idempotency_key = $2 FOR UPDATE",
     )
@@ -711,6 +739,8 @@ async fn load_generation_idempotency_key_in_tx(
             .map_err(|_| ApiError::internal_error())?,
         row.try_get("request_hash")
             .map_err(|_| ApiError::internal_error())?,
+        row.try_get("response_revision")
+            .map_err(|_| ApiError::internal_error())?,
     )))
 }
 
@@ -722,12 +752,13 @@ async fn record_generation_idempotency_key_in_tx(
     study_id: Uuid,
     job_id: Uuid,
     request_hash: &str,
+    revision: i64,
     now: OffsetDateTime,
 ) -> ApiResult<()> {
     sqlx::query(
         "INSERT INTO design_generation_idempotency_keys \
-         (project_id, idempotency_key, study_id, generation_job_id, request_hash, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
+         (project_id, idempotency_key, study_id, generation_job_id, request_hash, created_at, response_revision) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT (project_id, idempotency_key) DO NOTHING",
     )
     .bind(project_id)
@@ -736,10 +767,11 @@ async fn record_generation_idempotency_key_in_tx(
     .bind(job_id)
     .bind(request_hash)
     .bind(now)
+    .bind(revision)
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
-    if let Some((stored_job_id, stored_study_id, stored_hash)) =
+    if let Some((stored_job_id, stored_study_id, stored_hash, _)) =
         load_generation_idempotency_key_in_tx(tx, project_id, idempotency_key).await?
         && (stored_job_id != job_id || stored_study_id != study_id || stored_hash != request_hash)
     {
@@ -758,13 +790,13 @@ async fn active_generation_job_in_tx(
     let sql = format!(
         "SELECT {GENERATION_JOB_SELECT} FROM design_generation_jobs \
          WHERE study_id = $1 AND state IN ('queued', 'running') \
-         ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE"
+         ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE NOWAIT"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(study_id)
         .fetch_optional(tx.as_mut())
         .await
-        .map_err(|error| database_error(&error))?;
+        .map_err(super::cancel::design_lock_error)?;
     row.as_ref().map(map_generation_job_row).transpose()
 }
 
@@ -775,7 +807,7 @@ async fn load_generation_job_in_tx(
     job_id: Uuid,
     for_update: bool,
 ) -> ApiResult<Option<GenerationJobRecord>> {
-    let suffix = if for_update { " FOR UPDATE" } else { "" };
+    let suffix = if for_update { " FOR UPDATE NOWAIT" } else { "" };
     let sql = format!(
         "SELECT {GENERATION_JOB_SELECT} FROM design_generation_jobs \
          WHERE id = $1 AND study_id = $2 AND project_id = $3{suffix}"
@@ -786,28 +818,8 @@ async fn load_generation_job_in_tx(
         .bind(project_id)
         .fetch_optional(tx.as_mut())
         .await
-        .map_err(|error| database_error(&error))?;
+        .map_err(super::cancel::design_lock_error)?;
     row.as_ref().map(map_generation_job_row).transpose()
-}
-
-async fn load_study_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-    study_id: Uuid,
-    for_update: bool,
-) -> ApiResult<Option<StudyRecord>> {
-    let suffix = if for_update { " FOR UPDATE" } else { "" };
-    let sql = format!(
-        "SELECT {STUDY_SELECT} FROM design_studies \
-         WHERE id = $1 AND project_id = $2{suffix}"
-    );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(study_id)
-        .bind(project_id)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
-    row.as_ref().map(map_study_row).transpose()
 }
 
 fn generation_event_value(
@@ -856,18 +868,17 @@ fn generation_event_value_with_failure(
     .map_err(|_| QueueError::Internal("generation event encoding"))
 }
 
+pub(super) fn generation_revision_matches(job: &GenerationJobRecord, study: &StudyRecord) -> bool {
+    job.study_id == study.id
+        && job.project_id == study.project_id
+        && study.generation_job_id == Some(job.id)
+        && study.active_round_id == Some(job.round_id)
+        && job.study_revision == study.revision
+}
+
 /// True when a generation job still belongs to the study's current brief/round/revision.
 fn generation_job_matches_study(job: &GenerationJobRecord, study: &StudyRecord) -> bool {
-    if job.study_id != study.id || job.project_id != study.project_id {
-        return false;
-    }
-    if study.generation_job_id != Some(job.id) {
-        return false;
-    }
-    if study.active_round_id != Some(job.round_id) {
-        return false;
-    }
-    if job.study_revision != study.revision {
+    if !generation_revision_matches(job, study) {
         return false;
     }
     let current_brief = study
@@ -876,7 +887,9 @@ fn generation_job_matches_study(job: &GenerationJobRecord, study: &StudyRecord) 
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map_or_default(|value| sanitize_design_text(value, 16_000));
-    current_brief == job.payload.brief
+    job.payload
+        .as_ref()
+        .is_some_and(|plan| plan.brief == current_brief)
 }
 
 /// The loop endpoint already holds the project, loop, study and job rows.
@@ -889,7 +902,7 @@ pub(crate) async fn validate_selection_in_tx(
     selection: atrium_contracts::ops::GenerationSelection,
     now: OffsetDateTime,
 ) -> ApiResult<i32> {
-    let study = load_study_in_tx(tx, project_id, study_id, false)
+    let study = load_study(tx.as_mut(), project_id, study_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
     if study.task_id.is_some() || study.source_capture_id.is_some() {
@@ -902,6 +915,7 @@ pub(crate) async fn validate_selection_in_tx(
     if study.state != DesignStudyState::Generating
         || job.state != CoreJobState::Queued
         || study.revision != selection.study_revision
+        || plan::checked(&job).is_err()
         || !generation_job_matches_study(&job, &study)
         || !source_is_current(tx, &study, &job, now)
             .await
@@ -912,6 +926,31 @@ pub(crate) async fn validate_selection_in_tx(
         ));
     }
     i32::try_from(job.attempt).map_err(|_| ApiError::internal_error())
+}
+
+// Claims, completion and lease recovery lock command -> job -> study. An edit
+// already holding the study must not wait in reverse order. Preserve the lease
+// identity for the worker's late usage report.
+async fn cancel_generation_command(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &GenerationJobRecord,
+    now: OffsetDateTime,
+) -> Result<(), QueueError> {
+    if let Some(command_id) = job.command_id {
+        sqlx::query(
+            "UPDATE worker_commands SET status='cancelled', finished_at=$1, updated_at=$1
+             WHERE id=(SELECT id FROM worker_commands
+               WHERE id=$2 AND project_id=$3 AND kind='design.generate'
+                 AND status IN ('queued','claimed','running') FOR UPDATE NOWAIT)",
+        )
+        .bind(now)
+        .bind(command_id)
+        .bind(job.project_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(super::cancel::design_lock_error)?;
+    }
+    Ok(())
 }
 
 /// Cancels one non-terminal generation job (and any active command) emitting a schema-conformant
@@ -925,16 +964,7 @@ pub(crate) async fn invalidate_generation_job_in_tx(
     actor_worker: Option<Uuid>,
     now: OffsetDateTime,
 ) -> Result<(), QueueError> {
-    if let Some(command_id) = job.command_id {
-        sqlx::query(
-            "UPDATE worker_commands SET status = 'cancelled', finished_at = $1, updated_at = $1 \
-             WHERE id = $2 AND status IN ('queued', 'claimed', 'running')",
-        )
-        .bind(now)
-        .bind(command_id)
-        .execute(tx.as_mut())
-        .await?;
-    }
+    cancel_generation_command(tx, job, now).await?;
     release_design_generation_reservations_in_tx(tx, job.project_id, job.id, "cancelled", now)
         .await
         .map_err(QueueError::from)?;
@@ -993,11 +1023,12 @@ pub(crate) async fn create_generation_job_in_tx(
     actor: QueueActor,
     now: OffsetDateTime,
     variant_count: Option<u8>,
+    agent_timeout_ms: u64,
 ) -> ApiResult<Option<GenerationJobRecord>> {
     if let Some(existing) = active_generation_job_in_tx(tx, study_id).await? {
         return Ok(Some(existing));
     }
-    let study = load_study_in_tx(tx, project_id, study_id, false)
+    let study = load_study(tx.as_mut(), project_id, study_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
     let brief = study
@@ -1010,12 +1041,16 @@ pub(crate) async fn create_generation_job_in_tx(
         return Ok(None);
     }
     let project_row = sqlx::query(
-        "SELECT description, default_branch, repository_url FROM projects WHERE id = $1",
+        "SELECT description, default_branch, repository_url, settings->'agent_timeout_ms' AS agent_timeout \
+         FROM projects WHERE id = $1",
     )
     .bind(project_id)
     .fetch_one(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
+    let project_timeout: Option<Json<Value>> = project_row
+        .try_get("agent_timeout")
+        .map_err(|_| ApiError::internal_error())?;
     let description: Option<String> = project_row
         .try_get("description")
         .map_err(|_| ApiError::internal_error())?;
@@ -1046,7 +1081,15 @@ pub(crate) async fn create_generation_job_in_tx(
         annotations,
         visual_evidence,
         variants,
-        limits: SERVER_RENDER_CAPS.clone(),
+        // Freeze the model session budget in this plan. Static previews share the
+        // output caps with manual rendering, which has its own wall clock.
+        limits: RenderLimits {
+            wall_timeout_ms: crate::config::effective_agent_timeout_ms(
+                agent_timeout_ms,
+                project_timeout.and_then(|ms| ms.as_u64()),
+            ),
+            ..SERVER_RENDER_CAPS
+        },
         output_prefix: format!("design/{study_id}/{round_id}/generation"),
         source_ref: Some(default_branch.clone()),
         source_commit: None,
@@ -1057,11 +1100,11 @@ pub(crate) async fn create_generation_job_in_tx(
     if let Err(issues) = payload.validate() {
         return Err(body_validation_failed(issues));
     }
-    let serialized = serde_json::to_vec(
-        &serde_json::to_value(&payload).map_err(|_| ApiError::internal_error())?,
-    )
-    .map_err(|_| ApiError::internal_error())?;
-    if serialized.len() > MAX_PAYLOAD_BYTES {
+    let value = serde_json::to_value(&payload).map_err(|_| ApiError::internal_error())?;
+    if !fits_command_storage(tx, &value)
+        .await
+        .map_err(|error| database_error(&error))?
+    {
         return Err(body_validation_failed(vec![
             atrium_contracts::validation::ValidationIssue::body(
                 "",
@@ -1070,7 +1113,7 @@ pub(crate) async fn create_generation_job_in_tx(
             ),
         ]));
     }
-    let plan_hash = generation_plan_hash(&payload)?;
+    let plan_hash = generation_plan_hash(&value)?;
     let variant_count_u32 = u32::try_from(payload.variants.len()).unwrap_or(3);
     let idempotency_key = format!("design.generate:{study_id}:{round_id}:{job_id}:{plan_hash}");
     let insert = format!(
@@ -1092,9 +1135,7 @@ pub(crate) async fn create_generation_job_in_tx(
         .bind(&plan_hash)
         .bind(request_id)
         .bind(i64::try_from(study.revision).unwrap_or(i64::MAX))
-        .bind(Json(
-            serde_json::to_value(&payload).map_err(|_| ApiError::internal_error())?,
-        ))
+        .bind(Json(value))
         .bind(i32::try_from(variant_count_u32).unwrap_or(3))
         .bind(payload.source_ref.as_deref())
         .bind(actor_account_id)
@@ -1145,13 +1186,13 @@ pub(crate) async fn cancel_active_generation_in_tx(
         "SELECT {GENERATION_JOB_SELECT} FROM design_generation_jobs \
          WHERE study_id = $1 AND (state IN ('queued', 'running') OR (state = 'failed' AND retryable)) \
          ORDER BY CASE WHEN state IN ('queued', 'running') THEN 0 ELSE 1 END, \
-                  created_at DESC, id DESC FOR UPDATE"
+                  created_at DESC, id DESC FOR UPDATE NOWAIT"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(study_id)
         .fetch_all(tx.as_mut())
         .await
-        .map_err(|error| database_error(&error))?;
+        .map_err(super::cancel::design_lock_error)?;
     if rows.is_empty() {
         return Ok(None);
     }
@@ -1262,6 +1303,8 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
             OR (state = 'failed' AND retryable AND failure_class = 'infrastructure' \
                 AND infrastructure_attempts < $1)) \
            AND EXISTS (SELECT FROM projects p WHERE p.id=j.project_id AND p.status='active' AND p.deleted_at IS NULL) \
+           AND NOT EXISTS (SELECT FROM project_schedules ps WHERE ps.project_id=j.project_id AND ps.enabled \
+             AND NOT atrium_schedule_open(ps.timezone,ps.windows,ps.manual_override_until,$2)) \
            AND NOT EXISTS (SELECT FROM project_loops pl WHERE pl.project_id=j.project_id \
              AND (pl.state <> 'active' OR pl.only_task_id IS NOT NULL OR pl.deadline_at <= $2 \
                OR (pl.only_generation_job_id IS NOT NULL AND (pl.only_generation_job_id<>j.id \
@@ -1290,19 +1333,19 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
         {
             continue;
         }
-        let study_sql = format!(
-            "SELECT {STUDY_SELECT} FROM design_studies WHERE id = $1 AND project_id = $2 FOR UPDATE"
-        );
-        let study_row = sqlx::query(sqlx::AssertSqlSafe(study_sql))
-            .bind(job.study_id)
-            .bind(job.project_id)
-            .fetch_optional(tx.as_mut())
-            .await?;
-        let Some(study_row) = study_row else {
+        let locked = sqlx::query(
+            "SELECT id FROM design_studies WHERE id=$1 AND project_id=$2 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(job.study_id)
+        .bind(job.project_id)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        if locked.is_none() {
             continue;
-        };
-        let study =
-            map_study_row(&study_row).map_err(|_| QueueError::CorruptRow("design_study"))?;
+        }
+        let study = load_study(tx.as_mut(), job.project_id, job.study_id)
+            .await?
+            .ok_or(QueueError::CorruptRow("design_study"))?;
         if matches!(
             study.state,
             DesignStudyState::Approved
@@ -1323,6 +1366,12 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
             .await?;
             continue;
         }
+        if generation_revision_matches(&job, &study)
+            && let Err(problem) = plan::checked(&job)
+        {
+            problem.reject(tx, &job, now).await?;
+            continue;
+        }
         if !generation_job_matches_study(&job, &study) {
             invalidate_generation_job_in_tx(
                 tx,
@@ -1337,11 +1386,9 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
             continue;
         }
         if !source_is_current(tx, &study, &job, now).await? {
-            fail_generation_job_in_tx(
-                tx, &job, "capture_unavailable", Some("configuration"), false,
-                "Screenshot context changed or expired. Start a new study with an available capture or text only.",
-                false, None, now,
-            ).await?;
+            plan::Problem::CaptureUnavailable
+                .reject(tx, &job, now)
+                .await?;
             continue;
         }
         let task_id = job.task_id.or(study.task_id);
@@ -1364,9 +1411,12 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
         let next_attempt = job.attempt.saturating_add(1);
         let command_id = Uuid::now_v7();
         let command_key = format!("design.generate:{}:attempt:{next_attempt}", job.id);
-        let mut command_payload = job.payload.clone();
+        let mut command_payload = job
+            .payload
+            .clone()
+            .ok_or(QueueError::CorruptRow("generation plan"))?;
         command_payload.repository_url =
-            crate::projects::command_repository_url(job.payload.repository_url.as_deref());
+            crate::projects::command_repository_url(command_payload.repository_url.as_deref());
         command_payload.model = selection.full_reference();
         if command_payload.model.is_none()
             && super::availability::requires_explicit_model(
@@ -1382,6 +1432,14 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
         }
         let payload_value = serde_json::to_value(&command_payload)
             .map_err(|_| QueueError::Internal("generation payload encoding"))?;
+        if command_payload.validate().is_err() {
+            plan::Problem::Invalid.reject(tx, &job, now).await?;
+            continue;
+        }
+        if !fits_command_storage(tx, &payload_value).await? {
+            plan::Problem::TooLarge.reject(tx, &job, now).await?;
+            continue;
+        }
         // Reserve the design model-call budget atomically through the shared project/day (and
         // optional linked task) gate before any worker command exists. A waiting/blocked project
         // leaves the generation job queued without a command so a later supervisor tick can
@@ -1396,7 +1454,8 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
         let insert = "INSERT INTO worker_commands \
              (id, project_id, task_id, run_id, kind, status, idempotency_key, payload, priority, \
               created_at, updated_at) \
-             VALUES ($1, $2, $3, NULL, 'design.generate', 'queued', $4, $5, $6, $7, $7)";
+              VALUES ($1, $2, $3, NULL, 'design.generate', 'queued', $4, $5, $6, $7, $7) \
+              ON CONFLICT (idempotency_key) DO NOTHING";
         let result = sqlx::query(insert)
             .bind(command_id)
             .bind(job.project_id)
@@ -1406,21 +1465,12 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
             .bind(900_000_i32)
             .bind(now)
             .execute(tx.as_mut())
-            .await;
-        match result {
-            Ok(_) => {}
-            Err(error) if crate::queue::error::is_unique_violation(&error) => {
-                release_reservation_in_tx(
-                    tx,
-                    &design_generation_reservation_key(job.id, command_id),
-                    "cancelled",
-                    now,
-                )
-                .await
-                .map_err(QueueError::from)?;
-                continue;
-            }
-            Err(error) => return Err(QueueError::Database(error)),
+            .await?;
+        if result.rows_affected() == 0 {
+            // A unique violation would poison the entire PostgreSQL transaction.
+            // Fail closed and release the new reservation without adopting the old command.
+            plan::Problem::Occupied.reject(tx, &job, now).await?;
+            continue;
         }
         let brief = study.brief.clone().unwrap_or_default();
         let new_revision: i64 = sqlx::query_scalar(
@@ -1550,7 +1600,7 @@ async fn lock_command_row(
     let row = sqlx::query(
         "SELECT id, project_id, task_id, kind, status, worker_id, lease_id, \
          command_lease_deadline(lease_expires_at, lease_renewed_at, $2) AS lease_expires_at, \
-         lease_token_hash, attempt, result, finished_at, idempotency_key, payload \
+         lease_token_hash, attempt, result, finished_at, idempotency_key, payload::text AS payload \
          FROM worker_commands WHERE id = $1 FOR UPDATE",
     )
     .bind(command_id)
@@ -1562,7 +1612,7 @@ async fn lock_command_row(
     };
     let kind: String = row.try_get("kind")?;
     let idempotency_key: String = row.try_get("idempotency_key")?;
-    let payload: Json<Value> = row.try_get("payload")?;
+    let payload: String = row.try_get("payload")?;
     let attempt_raw: i32 = row.try_get("attempt")?;
     let result: Option<Json<Value>> = row.try_get("result")?;
     Ok(Some((
@@ -1578,10 +1628,10 @@ async fn lock_command_row(
             attempt: u32::try_from(attempt_raw).unwrap_or(0),
             result: result.map(|value| value.0),
             finished_at: row.try_get("finished_at")?,
-            idempotency_key: idempotency_key.clone(),
+            idempotency_key,
         },
         kind,
-        serde_json::to_string(&payload.0).unwrap_or_default(),
+        payload,
     )))
 }
 
@@ -1692,35 +1742,10 @@ pub(crate) async fn claim_design_generate_if_next(
         return Ok(None);
     }
     let mut tx = state.pool().begin().await?;
-    let worker_row =
-        sqlx::query("SELECT id, capacity_slots, revoked_at FROM workers WHERE id = $1 FOR UPDATE")
-            .bind(worker_id)
-            .fetch_optional(tx.as_mut())
-            .await?;
-    let Some(worker_row) = worker_row else {
-        return Err(QueueError::NotFound("worker"));
-    };
-    let revoked_at: Option<OffsetDateTime> = worker_row.try_get("revoked_at")?;
-    if revoked_at.is_some() {
-        return Err(QueueError::WorkerRevoked);
-    }
-    let capacity_slots: i32 = worker_row.try_get("capacity_slots")?;
-    let capacity_limit = u32::try_from(capacity_slots).unwrap_or(1);
-    if capacity_limit == 0 {
-        tx.rollback().await?;
-        return Ok(None);
-    }
-    let active_leases: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM worker_commands \
-         WHERE worker_id = $1 AND status IN ('claimed', 'running') \
-           AND command_lease_deadline(lease_expires_at, lease_renewed_at, $3) > $2",
-    )
-    .bind(worker_id)
-    .bind(now)
-    .bind(DEFAULT_LEASE_TTL)
-    .fetch_one(tx.as_mut())
-    .await?;
-    if active_leases >= i64::from(capacity_limit) {
+    if super::worker::lock_design_worker(&mut tx, worker_id, "design.generate", now)
+        .await?
+        .is_none()
+    {
         tx.rollback().await?;
         return Ok(None);
     }
@@ -1802,12 +1827,7 @@ pub(crate) async fn claim_design_generate_if_next(
         tx.commit().await?;
         return Ok(None);
     }
-    let study_sql = format!("SELECT {STUDY_SELECT} FROM design_studies WHERE id = $1 FOR UPDATE");
-    let study_row = sqlx::query(sqlx::AssertSqlSafe(study_sql))
-        .bind(job.study_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
-    let Some(study_row) = study_row else {
+    let Some(study) = super::worker::lock_study(&mut tx, job.study_id).await? else {
         sqlx::query(
             "UPDATE worker_commands SET status = 'cancelled', finished_at = $1, updated_at = $1 \
              WHERE id = $2 AND status = 'queued'",
@@ -1819,8 +1839,7 @@ pub(crate) async fn claim_design_generate_if_next(
         tx.commit().await?;
         return Ok(None);
     };
-    let study = map_study_row(&study_row).map_err(|_| QueueError::CorruptRow("design_study"))?;
-    if !generation_job_matches_study(&job, &study) {
+    if !generation_revision_matches(&job, &study) {
         invalidate_generation_job_in_tx(
             &mut tx,
             &job,
@@ -1834,6 +1853,24 @@ pub(crate) async fn claim_design_generate_if_next(
         tx.commit().await?;
         return Ok(None);
     }
+    let payload = match plan::command(&job, &payload_text) {
+        Ok(payload)
+            if generation_job_matches_study(&job, &study)
+                && row.project_id == job.project_id
+                && row.task_id == job.task_id =>
+        {
+            payload
+        }
+        problem => {
+            problem
+                .err()
+                .unwrap_or(plan::Problem::Invalid)
+                .reject(&mut tx, &job, now)
+                .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+    };
     if candidate.try_get::<bool, _>("needs_model")? {
         let age_ms = i64::try_from(state.config().worker_offline_after_ms()).unwrap_or(i64::MAX);
         if super::availability::requires_explicit_model(
@@ -1887,57 +1924,18 @@ pub(crate) async fn claim_design_generate_if_next(
         tx.commit().await?;
         return Ok(None);
     }
-    let payload_value: Value = serde_json::from_str(&payload_text).unwrap_or(Value::Null);
-    let mut payload: DesignGenerateCommandPayload = serde_json::from_value(payload_value)
-        .map_err(|_| QueueError::CorruptRow("design.generate payload"))?;
-    // The generation plan is immutable. Its dispatched command carries the
-    // model snapshot separately so an old reservation cannot switch models.
-    let pin = payload.model.take();
-    // Older plans and already dispatched commands may contain a signed URL.
-    // Accept only the exact stored field or its safe projection. Compare the
-    // rest of the immutable plan unchanged and return only the projection.
-    let safe_url = crate::projects::command_repository_url(job.payload.repository_url.as_deref());
-    if payload.repository_url == safe_url {
-        payload
-            .repository_url
-            .clone_from(&job.payload.repository_url);
-    }
     let selection = designer_model(&mut tx, job.project_id, job.task_id).await?;
-    let changed = selection.is_none_or(|model| model.full_reference() != pin);
-    if row.project_id != job.project_id
-        || row.task_id != job.task_id
-        || payload != job.payload
-        || changed
-        || !source_is_current(&mut tx, &study, &job, now).await?
-    {
-        sqlx::query(
-            "UPDATE worker_commands SET status='cancelled', finished_at=$1, updated_at=$1 WHERE id=$2",
-        )
-        .bind(now)
-        .bind(command_id)
-        .execute(tx.as_mut())
-        .await?;
-        fail_generation_job_in_tx(
-            &mut tx,
-            &job,
-            if changed { "config_invalid" } else { "capture_unavailable" },
-            Some("configuration"),
-            false,
-            if changed {
-                "Designer model settings changed. Check the selection and start a new generation."
-            } else {
-                "Screenshot context changed or expired. Start a new study with an available capture or text only."
-            },
-            false,
-            None,
-            now,
-        )
-        .await?;
+    let changed = selection.is_none_or(|model| model.full_reference() != payload.model);
+    if changed || !source_is_current(&mut tx, &study, &job, now).await? {
+        let problem = if changed {
+            plan::Problem::ModelChanged
+        } else {
+            plan::Problem::CaptureUnavailable
+        };
+        problem.reject(&mut tx, &job, now).await?;
         tx.commit().await?;
         return Ok(None);
     }
-    payload.model = pin;
-    payload.repository_url = safe_url;
     let lease_id = Uuid::now_v7();
     let lease_token = generate_session_token()?;
     let lease_token_hash = hash_secret(&lease_token);
@@ -2082,13 +2080,14 @@ pub(crate) async fn recover_expired_design_generation_jobs(
             break;
         }
         for command_id in ids {
-            let Some((row, kind, _payload)) = lock_command_row(&mut tx, command_id).await? else {
+            let Some((row, kind, payload_text)) = lock_command_row(&mut tx, command_id).await?
+            else {
                 continue;
             };
             if kind != "design.generate" {
                 continue;
             }
-            let Some(mut job) = load_job_by_command(&mut tx, command_id).await? else {
+            let Some(job) = load_job_by_command(&mut tx, command_id).await? else {
                 sqlx::query(
                     "UPDATE worker_commands SET status = 'failed', finished_at = $1, updated_at = $1, \
                      lease_token_hash = NULL WHERE id = $2 AND status IN ('claimed', 'running')",
@@ -2129,6 +2128,11 @@ pub(crate) async fn recover_expired_design_generation_jobs(
             .bind(command_id)
             .execute(tx.as_mut())
             .await?;
+            // The lookup also resolves earlier commands for late usage. Never
+            // release the reservation of a newer attempt on the same job.
+            if job.command_id != Some(command_id) || job.state != CoreJobState::Running {
+                continue;
+            }
             release_design_generation_reservations_in_tx(
                 &mut tx,
                 job.project_id,
@@ -2138,8 +2142,35 @@ pub(crate) async fn recover_expired_design_generation_jobs(
             )
             .await
             .map_err(QueueError::from)?;
+            let study = super::worker::lock_study(&mut tx, job.study_id).await?;
+            let Some(study) = study.filter(|study| generation_revision_matches(&job, study)) else {
+                invalidate_generation_job_in_tx(
+                    &mut tx,
+                    &job,
+                    "cancelled",
+                    "Design generation was superseded by a changed study revision.",
+                    QueueActor::System,
+                    row.worker_id,
+                    now,
+                )
+                .await?;
+                continue;
+            };
+            if let Err(problem) = plan::command(&job, &payload_text).and_then(|_| {
+                generation_job_matches_study(&job, &study)
+                    .then_some(())
+                    .ok_or(plan::Problem::Invalid)
+            }) {
+                problem.reject(&mut tx, &job, now).await?;
+                continue;
+            }
+            if !source_is_current(&mut tx, &study, &job, now).await? {
+                plan::Problem::CaptureUnavailable
+                    .reject(&mut tx, &job, now)
+                    .await?;
+                continue;
+            }
             let message = sanitize_design_text("Generation lease expired on the worker.", 1000);
-            job.command_id = Some(command_id);
             fail_generation_job_in_tx(
                 &mut tx,
                 &job,
@@ -2675,6 +2706,7 @@ fn is_valid_isolated_branch_ref(value: &str) -> bool {
 /// commit that does not advance beyond the reported source commit.
 fn validate_generation_isolated_provenance(
     job: &GenerationJobRecord,
+    plan: &DesignGenerateCommandPayload,
     result: &DesignGenerateResult,
 ) -> Result<(), &'static str> {
     let isolated_ref = result.isolated_ref.as_str();
@@ -2684,7 +2716,7 @@ fn validate_generation_isolated_provenance(
     let short_ref = isolated_ref
         .strip_prefix("refs/heads/")
         .unwrap_or(isolated_ref);
-    let default_branch = job.payload.default_branch.trim();
+    let default_branch = plan.default_branch.trim();
     if is_protected_branch(isolated_ref)
         || is_protected_branch(short_ref)
         || short_ref.eq_ignore_ascii_case(default_branch)
@@ -2715,6 +2747,7 @@ fn validate_generation_isolated_provenance(
 
 fn generation_manifest_render_request(
     job: &GenerationJobRecord,
+    plan: &DesignGenerateCommandPayload,
     manifest: &RenderManifest,
 ) -> RenderRequest {
     RenderRequest {
@@ -2729,8 +2762,8 @@ fn generation_manifest_render_request(
             source_commit: manifest.source_commit.clone(),
         },
         output_dir: "out".to_owned(),
-        variants: job.payload.variants.clone(),
-        limits: job.payload.limits.clone(),
+        variants: plan.variants.clone(),
+        limits: plan.limits.clone(),
     }
 }
 
@@ -2889,7 +2922,8 @@ pub(crate) async fn complete_design_generate_command(
     let stored_result = normalize_json_value(&raw_result, MAX_RESULT_BYTES)?;
     let now = request.now;
     let mut tx = state.pool().begin().await?;
-    let Some((row, kind, _payload)) = lock_command_row(&mut tx, request.command_id).await? else {
+    let Some((row, kind, payload_text)) = lock_command_row(&mut tx, request.command_id).await?
+    else {
         return Err(QueueError::LeaseLost);
     };
     if kind != "design.generate" {
@@ -2998,15 +3032,9 @@ pub(crate) async fn complete_design_generate_command(
             "Generation job is missing for this command.",
         ));
     };
-    let study_sql = format!("SELECT {STUDY_SELECT} FROM design_studies WHERE id = $1 FOR UPDATE");
-    let study_row = sqlx::query(sqlx::AssertSqlSafe(study_sql))
-        .bind(job.study_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
-    let Some(study_row) = study_row else {
+    let Some(study) = super::worker::lock_study(&mut tx, job.study_id).await? else {
         return Err(QueueError::Conflict("Generation study is missing."));
     };
-    let study = map_study_row(&study_row).map_err(|_| QueueError::CorruptRow("design_study"))?;
     let command_attempt = (row.attempt > 0).then_some(row.attempt);
     settle_design_generation_completion_usage_in_tx(
         &mut tx,
@@ -3018,6 +3046,69 @@ pub(crate) async fn complete_design_generate_command(
         now,
     )
     .await?;
+    // A valid lease can finish after the study revision has moved on. Record
+    // incurred usage and the exact reply, without touching the newer study.
+    if job.command_id != Some(row.id) || !generation_revision_matches(&job, &study) {
+        let outcome = finish_generation_completion(
+            &mut tx,
+            request,
+            stored_result,
+            CommandStatus::Cancelled,
+            now,
+        )
+        .await?;
+        if job.command_id == Some(row.id) {
+            invalidate_generation_job_in_tx(
+                &mut tx,
+                &job,
+                "cancelled",
+                "Design generation was superseded by a changed study revision.",
+                QueueActor::System,
+                Some(request.worker_id),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        return Ok(outcome);
+    }
+    // Validate before applying either success or failure. A damaged plan
+    // must not acquire a retry or consume a task attempt from the worker error.
+    let plan = match plan::command(&job, &payload_text) {
+        Ok(plan) if generation_job_matches_study(&job, &study) => plan,
+        problem => {
+            problem
+                .err()
+                .unwrap_or(plan::Problem::Invalid)
+                .reject(&mut tx, &job, now)
+                .await?;
+            let outcome = finish_generation_completion(
+                &mut tx,
+                request,
+                stored_result,
+                CommandStatus::Failed,
+                now,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(outcome);
+        }
+    };
+    if !source_is_current(&mut tx, &study, &job, now).await? {
+        plan::Problem::CaptureUnavailable
+            .reject(&mut tx, &job, now)
+            .await?;
+        let outcome = finish_generation_completion(
+            &mut tx,
+            request,
+            stored_result,
+            CommandStatus::Failed,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(outcome);
+    }
     if matches!(
         request.status,
         CommandCompletionStatus::Failed | CommandCompletionStatus::Cancelled
@@ -3079,7 +3170,9 @@ pub(crate) async fn complete_design_generate_command(
         let generate_result: DesignGenerateResult =
             serde_json::from_value(redacted_result_value)
                 .map_err(|_| QueueError::Validation("Malformed design.generate result payload."))?;
-        let render_request = generation_manifest_render_request(&job, &generate_result.manifest);
+        let plan = &plan;
+        let render_request =
+            generation_manifest_render_request(&job, plan, &generate_result.manifest);
         if generate_result
             .manifest
             .validate_against(&render_request)
@@ -3108,7 +3201,8 @@ pub(crate) async fn complete_design_generate_command(
             tx.commit().await?;
             return Ok(outcome);
         }
-        if let Err(message) = validate_generation_isolated_provenance(&job, &generate_result) {
+        if let Err(message) = validate_generation_isolated_provenance(&job, plan, &generate_result)
+        {
             fail_generation_job_in_tx(
                 &mut tx,
                 &job,
@@ -3150,7 +3244,7 @@ pub(crate) async fn complete_design_generate_command(
             }
             let prefixed_path = format!(
                 "{}/{}",
-                job.payload.output_prefix.trim_end_matches('/'),
+                plan.output_prefix.trim_end_matches('/'),
                 artifact.path
             );
             let Some(manifest_artifact) = manifest.artifacts.iter().find(|candidate| {
@@ -3254,8 +3348,7 @@ pub(crate) async fn complete_design_generate_command(
         let mut all_artifact_refs: Vec<Value> = Vec::new();
         let mut variants_created: Vec<(Uuid, String)> = Vec::new();
         for (position, manifest_variant) in manifest.variants.iter().enumerate() {
-            let requested = job
-                .payload
+            let requested = plan
                 .variants
                 .iter()
                 .find(|variant| variant.id == manifest_variant.id);
@@ -3328,7 +3421,7 @@ pub(crate) async fn complete_design_generate_command(
                 Value::Object(manifest.metadata.clone()),
             );
             metadata.insert("generation_job_id".to_owned(), json!(job.id));
-            metadata.insert("source_ref".to_owned(), json!(job.payload.source_ref));
+            metadata.insert("source_ref".to_owned(), json!(plan.source_ref));
             metadata.insert(
                 "source_commit".to_owned(),
                 json!(
@@ -3397,7 +3490,7 @@ pub(crate) async fn complete_design_generate_command(
         for (key, value) in &generate_result.generation_metadata {
             job_metadata.insert(key.clone(), value.clone());
         }
-        job_metadata.insert("source_ref".to_owned(), json!(job.payload.source_ref));
+        job_metadata.insert("source_ref".to_owned(), json!(plan.source_ref));
         job_metadata.insert(
             "source_commit".to_owned(),
             json!(
@@ -3620,26 +3713,6 @@ async fn audit_generation(
     record_audit_in_tx(tx, context, record).await
 }
 
-async fn lock_project_status(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-) -> ApiResult<String> {
-    let status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
-    )
-    .bind(project_id)
-    .fetch_optional(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    let Some(status) = status else {
-        return Err(ApiError::not_found());
-    };
-    if status == "archived" {
-        return Err(conflict_error("Project is archived."));
-    }
-    Ok(status)
-}
-
 /// Lists generation jobs for a study (cursor paginated, newest first).
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn list_generation_jobs(
@@ -3714,7 +3787,11 @@ pub(crate) async fn list_generation_jobs(
     };
     let mut items = Vec::with_capacity(records.len());
     for record in &records {
-        items.push(generation_job_view(record)?);
+        // The study carries the diagnostic. Do not invent variants or limits
+        // to project an unreadable job, or hide usable plans on this page.
+        if record.payload.is_some() {
+            items.push(generation_job_view(record)?);
+        }
     }
     super::availability::annotate(state, project_id, &mut items).await?;
     Ok(CursorPage::new(items, next_cursor))
@@ -3749,7 +3826,7 @@ async fn load_study_view(
     project_id: Uuid,
     study_id: Uuid,
 ) -> ApiResult<DesignStudyDetailView> {
-    let study = load_study_in_tx(tx, project_id, study_id, false)
+    let study = load_study(tx.as_mut(), project_id, study_id)
         .await?
         .ok_or_else(ApiError::internal_error)?;
     crate::design::model::study_view(&study)
@@ -3781,25 +3858,36 @@ pub(crate) async fn request_generation(
         ]));
     }
     let explicit_key = idempotency_key.map(str::trim);
-    let request_fingerprint = generation_request_fingerprint(project_id, study_id, request)?;
+    let request_fingerprint = generation_request_fingerprint(
+        project_id,
+        study_id,
+        request,
+        Some((actor.account_id, if_match)),
+    )?;
     let now = state.auth().now();
     let mut tx = state
         .pool()
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    lock_project_status(&mut tx, project_id).await?;
-    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let study =
+        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Edit).await?;
     if study.source_capture_id.is_some() || study.task_id.is_some() {
         authorize_source(&mut tx, actor, project_id, study.task_id).await?;
     }
     if let Some(key) = explicit_key
-        && let Some((existing_job_id, existing_study_id, stored_hash)) =
+        && let Some((existing_job_id, existing_study_id, stored_hash, revision)) =
             load_generation_idempotency_key_in_tx(&mut tx, project_id, key).await?
     {
-        if existing_study_id != study_id || stored_hash != request_fingerprint {
+        let matches = if revision.is_some() {
+            stored_hash == request_fingerprint
+        } else {
+            request.expected_revision.is_none()
+                && if_match.is_none()
+                && stored_hash
+                    == generation_request_fingerprint(project_id, study_id, request, None)?
+        };
+        if existing_study_id != study_id || !matches {
             return Err(ApiError::new(
                 ErrorCode::IdempotencyConflict,
                 "Idempotency key was reused with a different generation request.",
@@ -3808,6 +3896,22 @@ pub(crate) async fn request_generation(
         let job = load_generation_job_in_tx(&mut tx, project_id, study_id, existing_job_id, false)
             .await?
             .ok_or_else(ApiError::internal_error)?;
+        // Earlier receipts did not save an account binding. Never return
+        // another submitter's job for a guessed historical key.
+        if revision.is_none() && job.created_by != actor.account_id {
+            return Err(ApiError::new(
+                ErrorCode::IdempotencyConflict,
+                "Generation request belongs to a different submitter.",
+            ));
+        }
+        super::retry::authorize_replay(
+            &mut tx,
+            actor,
+            &study,
+            super::retry::Job::Generation(&job),
+            revision.and_then(|n| u64::try_from(n).ok()),
+        )
+        .await?;
         check_capture_available(&mut tx, &study, now).await?;
         let view = generation_job_view(&job)?;
         let study_view = load_study_view(&mut tx, project_id, study_id).await?;
@@ -3819,8 +3923,25 @@ pub(crate) async fn request_generation(
         });
     }
     check_expected_revision(request.expected_revision, if_match, study.revision)?;
+    // A rebuild uses a manual render slot while the study stays `variants_ready`.
+    // The study lock serializes this check with rebuild admission.
+    if super::service::manual_render_active(&mut tx, study_id).await? {
+        return Err(conflict_error(
+            "A render or preview rebuild is still active.",
+        ));
+    }
     if let Some(existing) = active_generation_job_in_tx(&mut tx, study_id).await? {
         if generation_job_matches_study(&existing, &study) {
+            // A new key joins someone else's submission or an earlier action
+            // by this account. Neither proves possession of the original receipt.
+            super::retry::authorize_replay(
+                &mut tx,
+                actor,
+                &study,
+                super::retry::Job::Generation(&existing),
+                None,
+            )
+            .await?;
             check_capture_available(&mut tx, &study, now).await?;
             if let Some(key) = explicit_key {
                 record_generation_idempotency_key_in_tx(
@@ -3830,6 +3951,7 @@ pub(crate) async fn request_generation(
                     study_id,
                     existing.id,
                     &request_fingerprint,
+                    i64::try_from(study.revision).map_err(|_| ApiError::internal_error())?,
                     now,
                 )
                 .await?;
@@ -3857,7 +3979,10 @@ pub(crate) async fn request_generation(
     }
     if matches!(
         study.state,
-        DesignStudyState::Approved | DesignStudyState::Rejected | DesignStudyState::Archived
+        DesignStudyState::Approved
+            | DesignStudyState::Rejected
+            | DesignStudyState::Archived
+            | DesignStudyState::Rendering
     ) {
         return Err(conflict_error("Study state does not allow generation."));
     }
@@ -3865,9 +3990,13 @@ pub(crate) async fn request_generation(
     let _ = cancel_active_generation_in_tx(&mut tx, study_id, actor.queue_actor(), now).await?;
     let active_round_id = match study.active_round_id {
         Some(id) => id,
-        // Legacy drafts can predate their first round. The study row is locked above;
-        // a rejected brief or failed job creation rolls the round back with the request.
-        None if study.state == DesignStudyState::Draft => {
+        // A legacy draft or interrupted recovery may lack its first round.
+        // Create it only in this explicit, revision-checked user request.
+        None if study.state == DesignStudyState::Draft
+            || (study.state == DesignStudyState::GenerationFailed
+                && study.generation_job_id.is_none()
+                && study.generation_failure_code.as_deref() == Some("generation_plan_invalid")) =>
+        {
             let id = Uuid::now_v7();
             let brief = study.brief.as_deref().unwrap_or_default().trim();
             sqlx::query(
@@ -3950,6 +4079,7 @@ pub(crate) async fn request_generation(
         actor.queue_actor(),
         now,
         request.variant_count,
+        state.config().agent_timeout_ms(),
     )
     .await?
     else {
@@ -4000,6 +4130,7 @@ pub(crate) async fn request_generation(
             study_id,
             updated_job.id,
             &request_fingerprint,
+            new_revision,
             now,
         )
         .await?;
@@ -4031,16 +4162,15 @@ pub(crate) async fn request_generation(
 }
 
 /// Retries a retryable failed generation job by queueing it for supervisor dispatch.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) async fn retry_generation(
+#[allow(clippy::too_many_lines)]
+pub(super) async fn retry_generation(
     state: &AppState,
     actor: &Actor<'_>,
     context: &RequestContext,
     project_id: Uuid,
     study_id: Uuid,
     job_id: Uuid,
-    expected_revision: Option<u64>,
-    if_match: Option<u64>,
+    request: &super::retry::RetryRequest,
 ) -> ApiResult<DesignGenerationResponse> {
     let now = state.auth().now();
     let mut tx = state
@@ -4048,17 +4178,31 @@ pub(crate) async fn retry_generation(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    lock_project_status(&mut tx, project_id).await?;
-    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let study =
+        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Edit).await?;
     if study.source_capture_id.is_some() || study.task_id.is_some() {
         authorize_source(&mut tx, actor, project_id, study.task_id).await?;
     }
-    check_expected_revision(expected_revision, if_match, study.revision)?;
     let job = load_generation_job_in_tx(&mut tx, project_id, study_id, job_id, true)
         .await?
         .ok_or_else(ApiError::not_found)?;
+    let super::retry::Action::Submit(receipt) = request
+        .begin(
+            &mut tx,
+            actor,
+            &study,
+            super::retry::Job::Generation(&job),
+            now,
+        )
+        .await?
+    else {
+        check_capture_available(&mut tx, &study, now).await?;
+        return Ok(DesignGenerationResponse {
+            job: generation_job_view(&job)?,
+            study: crate::design::model::study_view(&study)?,
+            replayed: true,
+        });
+    };
     atrium_core::design::can_retry_generation_job(
         job.state,
         job.failure_class,
@@ -4069,6 +4213,24 @@ pub(crate) async fn retry_generation(
         MAX_GENERATION_TASK_ATTEMPTS,
     )
     .map_err(|_| conflict_error("Generation job cannot be retried."))?;
+    if super::service::manual_render_active(&mut tx, study_id).await? {
+        return Err(conflict_error(
+            "A render or preview rebuild is still active.",
+        ));
+    }
+    if generation_revision_matches(&job, &study)
+        && let Err(problem) = plan::checked(&job)
+    {
+        problem
+            .reject(&mut tx, &job, now)
+            .await
+            .map_err(map_queue_error)?;
+        super::retry::complete(&mut tx, receipt, None).await?;
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        return Err(conflict_error(
+            "The saved generation plan is invalid. Start a new generation.",
+        ));
+    }
     if !generation_job_matches_study(&job, &study) {
         invalidate_generation_job_in_tx(
             &mut tx,
@@ -4081,6 +4243,7 @@ pub(crate) async fn retry_generation(
         )
         .await
         .map_err(map_queue_error)?;
+        super::retry::complete(&mut tx, receipt, None).await?;
         tx.commit().await.map_err(|error| database_error(&error))?;
         return Err(conflict_error(
             "Generation job is stale for the current study revision.",
@@ -4156,6 +4319,7 @@ pub(crate) async fn retry_generation(
         }),
     )
     .await?;
+    super::retry::complete(&mut tx, receipt, Some(study_view.revision)).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     Ok(DesignGenerationResponse {
         job: view,
@@ -4182,10 +4346,8 @@ pub(crate) async fn cancel_generation(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    lock_project_status(&mut tx, project_id).await?;
-    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let study =
+        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Edit).await?;
     check_expected_revision(expected_revision, if_match, study.revision)?;
     let job = load_generation_job_in_tx(&mut tx, project_id, study_id, job_id, true)
         .await?
@@ -4193,17 +4355,12 @@ pub(crate) async fn cancel_generation(
     if job.state.is_terminal() {
         return Err(conflict_error("Generation job is already terminal."));
     }
-    if let Some(command_id) = job.command_id {
-        sqlx::query(
-            "UPDATE worker_commands SET status = 'cancelled', finished_at = $1, updated_at = $1 \
-             WHERE id = $2 AND status IN ('queued', 'claimed', 'running')",
-        )
-        .bind(now)
-        .bind(command_id)
-        .execute(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
+    if !generation_revision_matches(&job, &study) {
+        return Err(conflict_error(
+            "This generation has been superseded by a newer study revision.",
+        ));
     }
+    cancel_generation_command(&mut tx, &job, now).await?;
     release_design_generation_reservations_in_tx(&mut tx, project_id, job.id, "cancelled", now)
         .await
         .map_err(QueueError::from)

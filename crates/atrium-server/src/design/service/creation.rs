@@ -1,6 +1,6 @@
 //! Reuse the visual store's 24-hour key lifetime. Keep only the resource pointer:
 //! Brief text and screenshot notes must not be copied into an idempotency cache.
-use super::{StudyOutcome, load_study_in_tx, study_view};
+use super::{StudyOutcome, load_study, study_view};
 use crate::api::access::{Actor, authorize_project_conn, lock_and_authorize_project};
 use crate::artifacts::content_sha256;
 use crate::authz::Capability;
@@ -88,7 +88,7 @@ impl CreationKey {
             .as_str()
             .and_then(|id| Uuid::parse_str(id).ok())
             .ok_or_else(ApiError::internal_error)?;
-        let study = load_study_in_tx(tx, project_id, id, false)
+        let study = load_study(tx.as_mut(), project_id, id)
             .await?
             .filter(|s| s.created_by == actor.account_id)
             .ok_or_else(ApiError::not_found)?;

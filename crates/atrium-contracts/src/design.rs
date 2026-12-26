@@ -478,6 +478,32 @@ impl Validate for UpdateDesignBriefRequest {
     }
 }
 
+/// Project restrictions that currently prevent a manual renderer claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignRenderGate {
+    /// The project is archived or inactive.
+    ProjectInactive,
+    /// The current time falls outside the project's working hours.
+    OutsideSchedule,
+    /// The loop is stopped, paused, draining or past its deadline.
+    LoopPaused,
+    /// Only one selected task can run.
+    TaskOnly,
+    /// Only one selected generation can run.
+    GenerationOnly,
+}
+
+/// Read-only snapshot for manual previews; no worker identities or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DesignRenderAvailability {
+    /// Compatible adapters registered on live, authorized project workers.
+    pub adapters: Vec<RendererAdapter>,
+    /// Current project gate, independent of adapter availability or busy slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<DesignRenderGate>,
+}
+
 /// Rich design study view (superset of the legacy [`DesignStudyView`] fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DesignStudyDetailView {
@@ -527,6 +553,9 @@ pub struct DesignStudyDetailView {
     /// True when the latest generation failure may be retried.
     #[serde(default)]
     pub generation_retryable: bool,
+    /// Live manual rendering status on individual study GETs. Does not change the study revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_availability: Option<DesignRenderAvailability>,
     /// Creating account.
     pub created_by: AccountId,
     /// Optimistic concurrency revision.
@@ -1565,6 +1594,10 @@ mod tests {
             generation_failure_code: None,
             generation_failure_message: None,
             generation_retryable: false,
+            render_availability: Some(DesignRenderAvailability {
+                adapters: vec![RendererAdapter::StaticHtml],
+                gate: Some(DesignRenderGate::LoopPaused),
+            }),
             created_by: account_id,
             revision: 2,
             created_at: now,

@@ -917,8 +917,7 @@ impl DesignGenerationHandler {
         }
 
         context.events.emit_phase("opencode").await;
-        let timeout_ms = payload.limits.wall_timeout_ms.clamp(1, 600_000);
-        let wall_timeout = Duration::from_millis(timeout_ms);
+        let wall_timeout = Duration::from_millis(payload.limits.wall_timeout_ms);
         let config = session_runtime_config(&context, wall_timeout, None);
         let runtime = match (self.provider)(&config, context.services.runner()) {
             Ok(runtime) => runtime,

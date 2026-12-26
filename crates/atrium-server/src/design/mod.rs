@@ -18,9 +18,11 @@ mod handlers;
 pub(crate) mod live_preview;
 pub(crate) mod live_preview_host;
 pub(crate) mod model;
+mod retry;
 pub(crate) mod service;
 pub(crate) mod worker;
 
+pub(crate) use availability::manual_render;
 pub use live_preview::{
     expire_live_preview_sessions, get_live_preview_status, reap_live_preview_sessions,
     resolve_host_for_state, spawn_live_preview_reaper, start_live_preview_session,

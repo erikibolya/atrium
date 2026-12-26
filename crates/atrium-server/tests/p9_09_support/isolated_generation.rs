@@ -177,6 +177,21 @@ async fn only_the_selected_generation_runs_and_the_project_pauses_after_success(
         availability(&app, &member, &later.body).await["generation"],
         "generation_only"
     );
+    let detail = send_json(
+        &app,
+        Method::GET,
+        &p406::study_url(project, render_id),
+        admin.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        detail.body["render_availability"]["gate"],
+        "generation_only"
+    );
+    let chosen = availability(&app, &member, &selected.body).await;
+    assert_eq!(chosen["selected"], true);
+    assert_eq!(chosen["generation"], "awaiting_claim");
     let later_task = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO tasks (id,project_id,title,role_key,status)
@@ -1106,7 +1121,9 @@ async fn check_schedule_during_preview(minutes: i64) {
     tick_at(&app, now).await;
     let paused = read_loop(&app, project, admin.read_headers()).await;
     assert_eq!(paused["state"], "paused");
-    assert!(availability(&app, &admin, &study.body).await["loop_revision"].is_null());
+    let waiting = availability(&app, &admin, &study.body).await;
+    assert!(waiting["loop_revision"].is_null());
+    assert_eq!(waiting["generation"], "outside_schedule");
     atrium_server::autonomy::tick(&app.pool, now + Duration::minutes(6))
         .await
         .unwrap();

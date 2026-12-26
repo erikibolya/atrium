@@ -19,6 +19,13 @@ use crate::ai::{
 use crate::preview::PreviewConfig;
 use atrium_contracts::preview::LIVE_PREVIEW_PROXY_SECRET_ENV;
 
+/// One project override policy for task agents and the Designer, including recovery.
+pub(crate) fn effective_agent_timeout_ms(server_ms: u64, project_ms: Option<u64>) -> u64 {
+    project_ms
+        .filter(|ms| (1..=MAX_AGENT_TIMEOUT_MS).contains(ms))
+        .unwrap_or(server_ms)
+}
+
 /// Environment variable holding the PostgreSQL connection URL.
 pub const DATABASE_URL_ENV: &str = "DATABASE_URL";
 /// Environment variable holding the server listen address (`IP:port`).
@@ -326,11 +333,11 @@ impl ServerConfig {
     /// per-project override.
     #[must_use]
     pub fn run_task_limits(&self, project_agent_timeout_ms: Option<u64>) -> RunTaskLimits {
-        let agent_timeout_ms = project_agent_timeout_ms
-            .filter(|timeout| (1..=MAX_AGENT_TIMEOUT_MS).contains(timeout))
-            .unwrap_or(self.agent_timeout_ms);
         RunTaskLimits {
-            agent_timeout_ms,
+            agent_timeout_ms: effective_agent_timeout_ms(
+                self.agent_timeout_ms,
+                project_agent_timeout_ms,
+            ),
             ..RunTaskLimits::default()
         }
     }

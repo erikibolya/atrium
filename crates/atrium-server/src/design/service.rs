@@ -36,7 +36,7 @@ use atrium_core::design::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
-use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
+use sqlx::{Postgres, QueryBuilder, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -49,6 +49,7 @@ use crate::api::http::{
 };
 use crate::audit::AuditRecord;
 use crate::auth::{Principal, RequestContext};
+use crate::authz::Capability;
 use crate::brief::lock_brief_in_tx;
 use crate::design::artifacts::load_project_artifact;
 use crate::design::brief_link::{
@@ -63,7 +64,7 @@ use crate::design::model::{
 };
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::{
-    CreateTaskInput, EnqueueRunTaskRequest, NewEvent, QueueActor, TaskTransitionInput,
+    CreateTaskInput, EnqueueRunTaskRequest, NewEvent, QueueActor, QueueError, TaskTransitionInput,
     append_event_in_tx, create_task_in_tx, enqueue_run_task_in_tx, load_task_in_tx,
     transition_task_in_tx,
 };
@@ -163,61 +164,82 @@ fn bounded_validation_issues(error: Vec<ValidationIssue>) -> ApiError {
     body_validation_failed(error)
 }
 
-fn check_project_not_archived(status: &str) -> ApiResult<()> {
-    if status == "archived" {
-        Err(crate::api::http::archived_error())
-    } else {
-        Ok(())
-    }
+pub(crate) enum StudyMutation {
+    Edit,
+    Comment,
+    Decide,
 }
 
-async fn lock_project_status(
+/// Completion and supervisor dispatch take the study before the project
+/// budget lock. Wait for the study first, then yield to an existing project
+/// writer. Decisions can also enqueue a handoff, so take the budget lock
+/// directly instead of upgrading two concurrent shared locks.
+pub(crate) async fn lock_study_for_mutation(
     tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-) -> ApiResult<String> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 FOR UPDATE")
-            .bind(project_id)
-            .fetch_optional(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
-    status.ok_or_else(ApiError::not_found)
-}
-
-async fn load_study_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor<'_>,
     project_id: Uuid,
     study_id: Uuid,
-    for_update: bool,
-) -> ApiResult<Option<StudyRecord>> {
-    let suffix = if for_update { " FOR UPDATE" } else { "" };
-    let sql = format!(
-        "SELECT {STUDY_SELECT} FROM design_studies \
-         WHERE id = $1 AND project_id = $2{suffix}"
-    );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+    mutation: StudyMutation,
+) -> ApiResult<StudyRecord> {
+    sqlx::query("SELECT id FROM design_studies WHERE id=$1 AND project_id=$2 FOR UPDATE")
         .bind(study_id)
         .bind(project_id)
         .fetch_optional(tx.as_mut())
         .await
-        .map_err(|error| database_error(&error))?;
-    row.as_ref().map(map_study_row).transpose()
+        .map_err(|error| database_error(&error))?
+        .ok_or_else(ApiError::not_found)?;
+    let lock = match mutation {
+        StudyMutation::Decide => {
+            "SELECT id FROM projects WHERE id=$1 AND deleted_at IS NULL FOR NO KEY UPDATE NOWAIT"
+        }
+        StudyMutation::Edit | StudyMutation::Comment => {
+            "SELECT id FROM projects WHERE id=$1 AND deleted_at IS NULL FOR SHARE NOWAIT"
+        }
+    };
+    sqlx::query(sqlx::AssertSqlSafe(lock))
+        .bind(project_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(super::cancel::design_lock_error)?
+        .ok_or_else(ApiError::not_found)?;
+    // Both membership and the latest round can change while waiting. Read
+    // them from a fresh statement snapshot after acquiring both locks.
+    let (capability, scope) = match mutation {
+        StudyMutation::Edit => (Capability::DesignWrite, "design:write"),
+        StudyMutation::Comment => (Capability::CommentWrite, "design:write"),
+        StudyMutation::Decide => (Capability::DesignDecide, "design:decide"),
+    };
+    crate::api::access::authorize_project_conn(
+        tx.as_mut(),
+        actor,
+        project_id,
+        capability,
+        &[scope],
+    )
+    .await?;
+    load_study(tx.as_mut(), project_id, study_id)
+        .await?
+        .ok_or_else(ApiError::not_found)
 }
 
-pub(crate) async fn load_study(
-    pool: &PgPool,
+/// For a mutation, acquire the study lock in a *separate* statement first.
+/// The active round is a subquery and needs the snapshot after any lock wait.
+pub(crate) async fn load_study<'a>(
+    executor: impl sqlx::Executor<'a, Database = Postgres>,
     project_id: Uuid,
     study_id: Uuid,
-) -> ApiResult<Option<StudyRecord>> {
+) -> Result<Option<StudyRecord>, QueueError> {
     let sql =
         format!("SELECT {STUDY_SELECT} FROM design_studies WHERE id = $1 AND project_id = $2");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(study_id)
         .bind(project_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| database_error(&error))?;
-    row.as_ref().map(map_study_row).transpose()
+        .fetch_optional(executor)
+        .await?;
+    row.as_ref()
+        .map(map_study_row)
+        .transpose()
+        .map_err(|_| QueueError::CorruptRow("design_study"))
 }
 
 async fn latest_round_in_tx(
@@ -265,7 +287,7 @@ async fn load_job_in_tx(
     job_id: Uuid,
     for_update: bool,
 ) -> ApiResult<Option<crate::design::model::RenderJobRecord>> {
-    let suffix = if for_update { " FOR UPDATE" } else { "" };
+    let suffix = if for_update { " FOR UPDATE NOWAIT" } else { "" };
     let sql = format!(
         "SELECT {JOB_SELECT} FROM design_render_jobs \
          WHERE id = $1 AND study_id = $2 AND project_id = $3{suffix}"
@@ -276,7 +298,7 @@ async fn load_job_in_tx(
         .bind(project_id)
         .fetch_optional(tx.as_mut())
         .await
-        .map_err(|error| database_error(&error))?;
+        .map_err(super::cancel::design_lock_error)?;
     row.as_ref().map(map_job_row).transpose()
 }
 
@@ -347,12 +369,12 @@ pub(crate) async fn cancel_active_auto_generation_in_tx(
     let row = sqlx::query(
         "SELECT id, command_id FROM design_render_jobs \
          WHERE study_id = $1 AND state IN ('queued', 'running') AND auto_generated \
-         ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE",
+         ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE NOWAIT",
     )
     .bind(study_id)
     .fetch_optional(tx.as_mut())
     .await
-    .map_err(|error| database_error(&error))?;
+    .map_err(super::cancel::design_lock_error)?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -363,13 +385,14 @@ pub(crate) async fn cancel_active_auto_generation_in_tx(
     if let Some(command_id) = command_id {
         sqlx::query(
             "UPDATE worker_commands SET status = 'cancelled', finished_at = $1, updated_at = $1, \
-             lease_token_hash = NULL WHERE id = $2 AND status IN ('queued', 'claimed', 'running')",
+             lease_token_hash = NULL WHERE id = (SELECT id FROM worker_commands
+              WHERE id=$2 AND kind='design.render' AND status IN ('queued','claimed','running') FOR UPDATE NOWAIT)",
         )
         .bind(now)
         .bind(command_id)
         .execute(tx.as_mut())
         .await
-        .map_err(|error| database_error(&error))?;
+        .map_err(super::cancel::design_lock_error)?;
     }
     sqlx::query(
         "UPDATE design_render_jobs SET state = 'cancelled', failure_class = 'infrastructure', \
@@ -391,6 +414,7 @@ pub(crate) async fn ensure_generation_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     study: &StudyRecord,
     now: OffsetDateTime,
+    agent_timeout_ms: u64,
 ) -> ApiResult<Option<Uuid>> {
     // Recovery has no initiating credential with which to authorize capture reads.
     if study.state != DesignStudyState::Generating
@@ -410,9 +434,12 @@ pub(crate) async fn ensure_generation_in_tx(
     if active {
         return Ok(None);
     }
-    let round_id = study
-        .active_round_id
-        .ok_or_else(|| conflict_error("Study has no active round."))?;
+    let Some(round_id) = study.active_round_id else {
+        crate::design::generation::reject_recovery(tx, study, now)
+            .await
+            .map_err(map_queue_error)?;
+        return Ok(None);
+    };
     let _ = crate::design::generation::cancel_active_generation_in_tx(
         tx,
         study.id,
@@ -420,7 +447,7 @@ pub(crate) async fn ensure_generation_in_tx(
         now,
     )
     .await?;
-    let Some(job) = crate::design::generation::create_generation_job_in_tx(
+    let generation = crate::design::generation::create_generation_job_in_tx(
         tx,
         study.project_id,
         study.id,
@@ -430,12 +457,19 @@ pub(crate) async fn ensure_generation_in_tx(
         crate::queue::QueueActor::System,
         now,
         None,
+        agent_timeout_ms,
     )
-    .await?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(job.id))
+    .await;
+    match generation {
+        Ok(Some(job)) => return Ok(Some(job.id)),
+        Ok(None) => {}
+        Err(error) if error.code() == ErrorCode::ValidationFailed => {}
+        Err(error) => return Err(error),
+    }
+    crate::design::generation::reject_recovery(tx, study, now)
+        .await
+        .map_err(map_queue_error)?;
+    Ok(None)
 }
 
 struct NewStudyBriefLink {
@@ -499,6 +533,7 @@ async fn persist_created_study(
     origin: StudyOrigin<'_>,
     key: Option<&CreationKey>,
     now: OffsetDateTime,
+    agent_timeout_ms: u64,
 ) -> ApiResult<(StudyOutcome, bool)> {
     let (link, capture) = match origin {
         StudyOrigin::Brief(link) => (Some(link), None),
@@ -587,9 +622,10 @@ async fn persist_created_study(
         actor.queue_actor(),
         now,
         None,
+        agent_timeout_ms,
     )
     .await?;
-    let study = load_study_in_tx(tx, project_id, study_id, false)
+    let study = load_study(tx.as_mut(), project_id, study_id)
         .await?
         .ok_or_else(ApiError::internal_error)?;
     let generation_job_id = generation_job.as_ref().map(|job| job.id);
@@ -778,6 +814,7 @@ pub(crate) async fn create_study(
         StudyOrigin::Studio(request.source_capture),
         key.as_ref(),
         now,
+        state.config().agent_timeout_ms(),
     )
     .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
@@ -889,6 +926,7 @@ pub(crate) async fn create_study_from_brief(
         StudyOrigin::Brief(&link),
         key.as_ref(),
         now,
+        state.config().agent_timeout_ms(),
     )
     .await?;
     let brief_link = resolve_study_brief_link(&mut tx, project_id, outcome.study.id.as_uuid())
@@ -1057,10 +1095,9 @@ pub(crate) async fn get_study(
         .await?
         .ok_or_else(ApiError::not_found)?;
     let revision = study.revision;
-    Ok(StudyOutcome {
-        study: study_view(&study)?,
-        revision,
-    })
+    let mut study = study_view(&study)?;
+    study.render_availability = Some(super::manual_render(state.pool(), state, project_id).await?);
+    Ok(StudyOutcome { study, revision })
 }
 
 /// Updates title/brief, resetting the workflow to draft (requires re-approval).
@@ -1081,11 +1118,8 @@ pub(crate) async fn update_brief(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let project_status = lock_project_status(&mut tx, project_id).await?;
-    check_project_not_archived(&project_status)?;
-    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let study =
+        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Edit).await?;
     check_expected_revision(request.expected_revision, if_match, study.revision)?;
     if let Some(title) = request.title.as_deref()
         && title.trim().is_empty()
@@ -1416,11 +1450,9 @@ pub(crate) async fn record_decision(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let project_status = lock_project_status(&mut tx, project_id).await?;
-    check_project_not_archived(&project_status)?;
-    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let study =
+        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Decide)
+            .await?;
 
     let variant = match variant_id {
         Some(id) => Some(
@@ -1836,7 +1868,7 @@ pub(crate) async fn record_decision(
             }
         }
     }
-    let updated_study = load_study_in_tx(&mut tx, project_id, study_id, false)
+    let updated_study = load_study(tx.as_mut(), project_id, study_id)
         .await?
         .ok_or_else(ApiError::internal_error)?;
     let updated_variant = match variant_id {
@@ -2041,13 +2073,16 @@ pub(crate) async fn record_decision(
     })
 }
 
-fn render_limits_within_caps(limits: &RenderLimits) -> Vec<ValidationIssue> {
+pub(crate) fn render_limits_within_caps(
+    limits: &RenderLimits,
+    wall_cap_ms: u64,
+) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
     let checks = [
         (
             "/limits/wall_timeout_ms",
             limits.wall_timeout_ms,
-            SERVER_RENDER_CAPS.wall_timeout_ms,
+            wall_cap_ms,
         ),
         (
             "/limits/cpu_seconds",
@@ -2097,8 +2132,22 @@ fn render_limits_within_caps(limits: &RenderLimits) -> Vec<ValidationIssue> {
     issues
 }
 
+/// Both design queues measure the bytes in PostgreSQL's JSONB representation.
+/// Compact JSON can omit thousands of spaces that the storage constraint counts.
+pub(crate) async fn fits_command_storage<T: serde::Serialize + Sync>(
+    tx: &mut Transaction<'_, Postgres>,
+    payload: &T,
+) -> Result<bool, sqlx::Error> {
+    let bytes: i32 = sqlx::query_scalar("SELECT octet_length($1::jsonb::text)")
+        .bind(Json(payload))
+        .fetch_one(tx.as_mut())
+        .await?;
+    Ok(usize::try_from(bytes).is_ok_and(|size| size <= crate::queue::model::MAX_PAYLOAD_BYTES))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_render_payload(
+async fn build_render_payload(
+    tx: &mut Transaction<'_, Postgres>,
     request_id: Uuid,
     adapter: RendererAdapter,
     adapter_config: &Metadata,
@@ -2121,11 +2170,10 @@ fn build_render_payload(
     if let Err(issues) = payload.validate() {
         return Err(body_validation_failed(issues));
     }
-    let serialized = serde_json::to_vec(
-        &serde_json::to_value(&payload).map_err(|_| ApiError::internal_error())?,
-    )
-    .map_err(|_| ApiError::internal_error())?;
-    if serialized.len() > 65_536 {
+    if !fits_command_storage(tx, &payload)
+        .await
+        .map_err(|error| database_error(&error))?
+    {
         return Err(body_validation_failed(vec![ValidationIssue::body(
             "",
             "too_long",
@@ -2135,20 +2183,26 @@ fn build_render_payload(
     Ok(payload)
 }
 
-fn render_plan_hash(payload: &DesignRenderCommandPayload) -> ApiResult<String> {
+pub(crate) fn render_plan_hash(payload: &DesignRenderCommandPayload) -> ApiResult<String> {
     let mut plan_payload = payload.clone();
     plan_payload.request_id = None;
     let value = serde_json::to_value(&plan_payload)
         .map_err(|error| internal_error("render plan encoding failed", &error))?;
     let bytes = serde_json::to_vec(&value)
         .map_err(|error| internal_error("render plan encoding failed", &error))?;
-    let digest = Sha256::digest(&bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Ok(hex)
+    Ok(sha256_hex(&bytes))
+}
+
+/// Reconstruct only from the durable job. A queued command must independently
+/// match it, including the request ID (excluded from the plan hash).
+pub(crate) fn checked_render_plan(
+    job: &super::model::RenderJobRecord,
+) -> Option<&DesignRenderCommandPayload> {
+    let plan = job.payload.as_ref()?;
+    (plan.validate().is_ok()
+        && render_limits_within_caps(&plan.limits, SERVER_RENDER_CAPS.wall_timeout_ms).is_empty()
+        && render_plan_hash(plan).ok()? == job.plan_hash)
+        .then_some(plan)
 }
 
 async fn enqueue_design_render_command_in_tx(
@@ -2183,16 +2237,17 @@ async fn enqueue_design_render_command_in_tx(
     }
 }
 
+// The parent study is locked. A worker first locks the command and job, then
+// the same study. Read the committed snapshot for a replay without waiting on
+// that worker or locking an unrelated study's job on a key collision.
 async fn load_job_by_key_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     idempotency_key: &str,
-    for_update: bool,
 ) -> ApiResult<Option<crate::design::model::RenderJobRecord>> {
-    let suffix = if for_update { " FOR UPDATE" } else { "" };
     let sql = format!(
         "SELECT {JOB_SELECT} FROM design_render_jobs \
-         WHERE idempotency_key = $1 AND project_id = $2{suffix}"
+         WHERE idempotency_key = $1 AND project_id = $2"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(idempotency_key)
@@ -2210,7 +2265,7 @@ async fn active_job_in_tx(
     let sql = format!(
         "SELECT {JOB_SELECT} FROM design_render_jobs \
          WHERE study_id = $1 AND state IN ('queued', 'running') \
-         ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE"
+         ORDER BY created_at DESC, id DESC LIMIT 1"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(study_id)
@@ -2218,6 +2273,64 @@ async fn active_job_in_tx(
         .await
         .map_err(|error| database_error(&error))?;
     row.as_ref().map(map_job_row).transpose()
+}
+
+pub(super) async fn manual_render_active(
+    tx: &mut Transaction<'_, Postgres>,
+    study_id: Uuid,
+) -> ApiResult<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM design_render_jobs
+        WHERE study_id=$1 AND NOT auto_generated AND state IN ('queued','running'))",
+    )
+    .bind(study_id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))
+}
+
+async fn validate_render_retry(
+    tx: &mut Transaction<'_, Postgres>,
+    study: &StudyRecord,
+    job: &crate::design::model::RenderJobRecord,
+) -> ApiResult<u32> {
+    let failures = job
+        .infrastructure_attempts
+        .saturating_add(job.task_attempts);
+    if job.auto_generated
+        || job.task_id != study.task_id
+        || study.state != DesignStudyState::BriefApproved
+        || study.active_round_id != Some(job.round_id)
+        || study.brief_approved_at.is_none()
+        || study.brief_approved_by.is_none()
+        || failures == 0
+        || job.attempt > failures
+        || job.revision_after_failures() != Some(study.revision)
+    {
+        return Err(conflict_error(
+            "This render is no longer current. Request a new render.",
+        ));
+    }
+    let current: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM design_rounds r WHERE r.id=$1 AND r.study_id=$2
+          AND r.state='failed' AND r.brief_snapshot=$3)
+          AND NOT EXISTS(SELECT FROM design_generation_jobs WHERE study_id=$2 AND state IN ('queued','running'))
+          AND NOT EXISTS(SELECT FROM design_render_jobs WHERE study_id=$2 AND state IN ('queued','running'))
+          AND NOT EXISTS(SELECT FROM preview_rebuild_jobs WHERE design_render_job_id=$4)"
+    )
+    .bind(job.round_id)
+    .bind(study.id)
+    .bind(study.brief.as_deref())
+    .bind(job.id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    if !current {
+        return Err(conflict_error(
+            "The original render round is no longer available for retry.",
+        ));
+    }
+    Ok(failures.saturating_add(1))
 }
 
 async fn requeue_failed_job_in_tx(
@@ -2237,24 +2350,26 @@ async fn requeue_failed_job_in_tx(
         MAX_RENDER_TASK_ATTEMPTS,
     )
     .map_err(design_rule_error)?;
-    let payload = build_render_payload(
-        job.request_id,
-        job.adapter,
-        &job.adapter_config,
-        job.source_commit.as_deref(),
-        job.source_ref.as_deref(),
-        &job.variants,
-        &job.limits,
-        &job.output_prefix,
-    )?;
-    let next_attempt = job.attempt.saturating_add(1);
+    let next_attempt = validate_render_retry(tx, study, job).await?;
+    let payload = checked_render_plan(job)
+        .ok_or_else(|| conflict_error("The saved render plan is invalid. Request a new render."))?;
+    if !fits_command_storage(tx, payload)
+        .await
+        .map_err(|error| database_error(&error))?
+    {
+        return Err(body_validation_failed(vec![ValidationIssue::body(
+            "",
+            "too_long",
+            "Render command payload exceeds 64 KiB.",
+        )]));
+    }
     let command_key = format!("design.render:{}:attempt:{next_attempt}", job.id);
     let command_id = enqueue_design_render_command_in_tx(
         tx,
         job.project_id,
         job.task_id,
         &command_key,
-        &payload,
+        payload,
         now,
     )
     .await?;
@@ -2340,10 +2455,7 @@ pub(crate) async fn request_render(
         .limits
         .clone()
         .unwrap_or_else(|| SERVER_RENDER_CAPS.clone());
-    if let Some(limits_override) = &request.limits {
-        let _ = limits_override;
-    }
-    let limit_issues = render_limits_within_caps(&limits);
+    let limit_issues = render_limits_within_caps(&limits, SERVER_RENDER_CAPS.wall_timeout_ms);
     if !limit_issues.is_empty() {
         return Err(body_validation_failed(limit_issues));
     }
@@ -2362,21 +2474,34 @@ pub(crate) async fn request_render(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let project_status = lock_project_status(&mut tx, project_id).await?;
-    check_project_not_archived(&project_status)?;
-    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    let latest_round = latest_round_in_tx(&mut tx, study_id, true).await?;
+    let study =
+        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Edit).await?;
+    super::generation::authorize_render_source(&mut tx, actor, &study, now).await?;
+    let fingerprint = sha256_hex(
+        &serde_json::to_vec(&(request, if_match))
+            .map_err(|error| internal_error("render request encoding failed", &error))?,
+    );
+    // An explicit key can outlive its round. Recreate any derived output path
+    // from that job, so a replay still identifies the original plan.
+    let explicit_job = if let Some(key) = idempotency_key {
+        load_job_by_key_in_tx(&mut tx, project_id, key.trim()).await?
+    } else {
+        None
+    };
     let output_prefix = match request.output_prefix.as_deref() {
         Some(prefix) => prefix.trim().to_owned(),
-        None => match &study.active_round_id {
+        None => match explicit_job
+            .as_ref()
+            .map(|job| job.round_id)
+            .or(study.active_round_id)
+        {
             Some(round_id) => format!("design/{study_id}/{round_id}"),
             None => format!("design/{study_id}"),
         },
     };
     let request_id = Uuid::now_v7();
     let payload = build_render_payload(
+        &mut tx,
         request_id,
         request.adapter,
         &request.adapter_config,
@@ -2385,49 +2510,56 @@ pub(crate) async fn request_render(
         &request.variants,
         &limits,
         &output_prefix,
-    )?;
+    )
+    .await?;
     let plan_hash = render_plan_hash(&payload)?;
     let key = idempotency_key.map(str::trim).map_or_else(
         || format!("design.render:{study_id}:{plan_hash}"),
         str::to_owned,
     );
 
-    if let Some(existing) = load_job_by_key_in_tx(&mut tx, project_id, &key, true).await? {
-        if existing.study_id != study_id || existing.plan_hash != plan_hash {
+    let existing = if idempotency_key.is_some() {
+        explicit_job
+    } else {
+        load_job_by_key_in_tx(&mut tx, project_id, &key).await?
+    };
+    if let Some(existing) = existing {
+        let matches_request = match &existing.request_hash {
+            Some(hash) => hash == &fingerprint,
+            None => request.expected_revision.is_none() && if_match.is_none(),
+        };
+        if existing.study_id != study_id
+            || existing.plan_hash != plan_hash
+            || existing.created_by != actor.account_id
+            || !matches_request
+            || existing.auto_generated
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM preview_rebuild_jobs WHERE design_render_job_id=$1)",
+            )
+            .bind(existing.id)
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?
+        {
             return Err(ApiError::new(
                 ErrorCode::IdempotencyConflict,
                 "Idempotency key was reused with a different render plan.",
             ));
         }
-        if existing.state == DesignRenderJobState::Failed {
-            let (requeued, _command_id) =
-                requeue_failed_job_in_tx(&mut tx, &study, &existing, actor, now).await?;
-            let updated_study = load_study_in_tx(&mut tx, project_id, study_id, false)
-                .await?
-                .ok_or_else(ApiError::internal_error)?;
-            audit(
-                &mut tx,
-                context,
-                actor,
-                "design.render.retried",
-                project_id,
-                "design_render_job",
-                requeued.id,
-                json!({
-                    "job_id": requeued.id,
-                    "study_id": study_id,
-                    "round_id": requeued.round_id,
-                    "state": requeued.state.as_str(),
-                }),
-            )
-            .await?;
-            tx.commit().await.map_err(|error| database_error(&error))?;
-            return Ok(RequestDesignRenderResponse {
-                job: job_view(&requeued)?,
-                study: study_view(&updated_study)?,
-                replayed: false,
-            });
-        }
+        // Replaying a lost response must never submit a new attempt.
+        // Only the explicit /retry endpoint may requeue a failed job.
+        let acknowledged = existing
+            .request_hash
+            .as_ref()
+            .and_then(|_| existing.study_revision.checked_add(1));
+        super::retry::authorize_replay(
+            &mut tx,
+            actor,
+            &study,
+            super::retry::Job::Render(&existing),
+            acknowledged,
+        )
+        .await?;
         let view = job_view(&existing)?;
         let study_view = study_view(&study)?;
         tx.commit().await.map_err(|error| database_error(&error))?;
@@ -2439,6 +2571,7 @@ pub(crate) async fn request_render(
     }
 
     check_expected_revision(request.expected_revision, if_match, study.revision)?;
+    let latest_round = latest_round_in_tx(&mut tx, study_id, true).await?;
     let _ = crate::design::generation::cancel_active_generation_in_tx(
         &mut tx,
         study_id,
@@ -2450,12 +2583,9 @@ pub(crate) async fn request_render(
         if active.auto_generated {
             let _ = cancel_active_auto_generation_in_tx(&mut tx, study_id, now).await?;
         } else {
-            tx.commit().await.map_err(|error| database_error(&error))?;
-            return Ok(RequestDesignRenderResponse {
-                job: job_view(&active)?,
-                study: study_view(&study)?,
-                replayed: true,
-            });
+            return Err(conflict_error(
+                "A render or preview rebuild is still active.",
+            ));
         }
     }
     can_request_render(
@@ -2487,9 +2617,9 @@ pub(crate) async fn request_render(
         "INSERT INTO design_render_jobs \
          (id, project_id, study_id, round_id, task_id, idempotency_key, plan_hash, request_id, \
           study_revision, adapter, adapter_config, source_commit, source_ref, variants, limits, \
-          output_prefix, state, attempt, created_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-                 'queued', 0, $17, $18, $18) \
+          output_prefix, state, attempt, created_by, created_at, updated_at, request_hash) \
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+                  'queued', 0, $17, $18, $18, $19) \
          RETURNING {JOB_SELECT}"
     );
     let job_row = sqlx::query(sqlx::AssertSqlSafe(insert_job))
@@ -2515,6 +2645,7 @@ pub(crate) async fn request_render(
         .bind(&output_prefix)
         .bind(actor.account_id)
         .bind(now)
+        .bind(&fingerprint)
         .fetch_one(tx.as_mut())
         .await;
     let job_row = match job_row {
@@ -2582,7 +2713,7 @@ pub(crate) async fn request_render(
     let updated_job = load_job_in_tx(&mut tx, project_id, study_id, job_id, false)
         .await?
         .ok_or_else(ApiError::internal_error)?;
-    let updated_study = load_study_in_tx(&mut tx, project_id, study_id, false)
+    let updated_study = load_study(tx.as_mut(), project_id, study_id)
         .await?
         .ok_or_else(ApiError::internal_error)?;
     let event_payload = serde_json::to_value(DesignRenderJobEventPayload {
@@ -2639,16 +2770,14 @@ pub(crate) async fn request_render(
 }
 
 /// Retries a failed retryable render job by enqueueing a new `design.render` command attempt.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn retry_render(
+pub(super) async fn retry_render(
     state: &AppState,
     actor: &Actor<'_>,
     context: &RequestContext,
     project_id: Uuid,
     study_id: Uuid,
     job_id: Uuid,
-    expected_revision: Option<u64>,
-    if_match: Option<u64>,
+    request: &super::retry::RetryRequest,
 ) -> ApiResult<RequestDesignRenderResponse> {
     let now = state.auth().now();
     let mut tx = state
@@ -2656,18 +2785,25 @@ pub(crate) async fn retry_render(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let project_status = lock_project_status(&mut tx, project_id).await?;
-    check_project_not_archived(&project_status)?;
-    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    check_expected_revision(expected_revision, if_match, study.revision)?;
+    let study =
+        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Edit).await?;
     let job = load_job_in_tx(&mut tx, project_id, study_id, job_id, true)
         .await?
         .ok_or_else(ApiError::not_found)?;
+    super::generation::authorize_render_source(&mut tx, actor, &study, now).await?;
+    let super::retry::Action::Submit(receipt) = request
+        .begin(&mut tx, actor, &study, super::retry::Job::Render(&job), now)
+        .await?
+    else {
+        return Ok(RequestDesignRenderResponse {
+            job: job_view(&job)?,
+            study: study_view(&study)?,
+            replayed: true,
+        });
+    };
     let (requeued, _command_id) =
         requeue_failed_job_in_tx(&mut tx, &study, &job, actor, now).await?;
-    let updated_study = load_study_in_tx(&mut tx, project_id, study_id, false)
+    let updated_study = load_study(tx.as_mut(), project_id, study_id)
         .await?
         .ok_or_else(ApiError::internal_error)?;
     audit(
@@ -2683,9 +2819,12 @@ pub(crate) async fn retry_render(
             "study_id": study_id,
             "round_id": job.round_id,
             "state": requeued.state.as_str(),
+            "attempt": requeued.attempt,
+            "command_id": requeued.command_id,
         }),
     )
     .await?;
+    super::retry::complete(&mut tx, receipt, Some(updated_study.revision)).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     Ok(RequestDesignRenderResponse {
         job: job_view(&requeued)?,
@@ -2765,7 +2904,9 @@ pub(crate) async fn list_render_jobs(
     };
     let mut items = Vec::with_capacity(records.len());
     for record in &records {
-        items.push(job_view(record)?);
+        if record.payload.is_some() {
+            items.push(job_view(record)?);
+        }
     }
     Ok(CursorPage::new(items, next_cursor))
 }
@@ -2815,11 +2956,9 @@ pub(crate) async fn create_comment(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let project_status = lock_project_status(&mut tx, project_id).await?;
-    check_project_not_archived(&project_status)?;
-    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let study =
+        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Comment)
+            .await?;
     if let Some(round_id) = request.round_id {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM design_rounds WHERE id = $1 AND study_id = $2)",
@@ -3777,11 +3916,9 @@ pub(crate) async fn create_handoff(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let project_status = lock_project_status(&mut tx, project_id).await?;
-    check_project_not_archived(&project_status)?;
-    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let study =
+        lock_study_for_mutation(&mut tx, actor, project_id, study_id, StudyMutation::Decide)
+            .await?;
     check_expected_revision(request.expected_revision, if_match, study.revision)?;
     let variant_id = request
         .variant_id
@@ -3844,8 +3981,12 @@ pub(crate) async fn load_activity(
     let sql = "SELECT s.id, s.title, s.state, s.revision, s.updated_at, \
         (SELECT r.id FROM design_rounds r WHERE r.study_id = s.id \
          ORDER BY r.round_number DESC LIMIT 1) AS active_round_id, \
-        j.id AS latest_job_id, j.state AS latest_job_state, j.failure_code, \
-        j.failure_class, COALESCE(j.retryable, false) AS retryable, \
+        j.id AS latest_job_id, j.state AS latest_job_state, \
+        s.state = 'generation_failed' AND s.generation_state = 'failed' \
+          AND s.generation_job_id IS NULL AS recovery_failed, \
+        COALESCE(j.failure_code,s.generation_failure_code) AS failure_code, \
+        COALESCE(j.failure_class,s.generation_failure_class) AS failure_class, \
+        COALESCE(j.retryable, false) AS retryable, \
         COALESCE(j.auto_generated, false) AS auto_generated, \
         COALESCE(v.variant_count, 0) AS variant_count, \
         COALESCE(v.ready_count, 0) AS ready_count, \
@@ -3863,7 +4004,8 @@ pub(crate) async fn load_activity(
                 FROM design_generation_jobs WHERE study_id = s.id \
             ) jobs \
             ORDER BY created_at DESC, id DESC LIMIT 1 \
-        ) j ON true \
+        ) j ON NOT (s.state='generation_failed' AND s.generation_state IS NOT DISTINCT FROM 'failed' \
+             AND s.generation_job_id IS NULL) \
         LEFT JOIN LATERAL ( \
             SELECT count(*)::bigint AS variant_count, \
                 count(*) FILTER (WHERE state = 'ready')::bigint AS ready_count, \
@@ -3920,9 +4062,13 @@ pub(crate) async fn load_activity(
         let raw_retryable: bool = row
             .try_get("retryable")
             .map_err(|_| ApiError::internal_error())?;
-        // Cancelled/superseded generation jobs carry diagnostic failure metadata, but they are
-        // not failures; only an actually failed latest job or a human-rejected study counts.
-        let job_failed = latest_job_state == Some(DesignRenderJobState::Failed);
+        // Recovery can fail before creating a job. Its diagnostic belongs to the
+        // current study; never borrow a superseded command or offer its retry.
+        let recovery_failed = row
+            .try_get::<Option<bool>, _>("recovery_failed")
+            .map_err(|_| ApiError::internal_error())?
+            .unwrap_or_default();
+        let job_failed = recovery_failed || latest_job_state == Some(DesignRenderJobState::Failed);
         let failed = job_failed || matches!(core_state, DesignStudyState::Rejected);
         let (failure_code, failure_class, retryable) = if job_failed {
             (raw_failure_code, raw_failure_class, raw_retryable)
@@ -4050,7 +4196,7 @@ pub(crate) async fn get_handoff(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    load_study_in_tx(&mut tx, project_id, study_id, false)
+    load_study(tx.as_mut(), project_id, study_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
     let record = load_handoff_by_study_in_tx(&mut tx, project_id, study_id)

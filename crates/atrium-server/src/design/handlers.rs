@@ -757,6 +757,7 @@ async fn retry_render_handler(
     )
     .await?;
     let if_match = parse_if_match(request.headers())?;
+    let key = idempotency_key_header(request.headers())?;
     let body: DesignJobActionRequest = read_json_body_or_default(request).await?;
     let response = retry_render(
         &state,
@@ -765,12 +766,18 @@ async fn retry_render_handler(
         project_id,
         study_id,
         job_id,
-        body.expected_revision,
-        if_match,
+        &super::retry::RetryRequest {
+            expected_revision: body.expected_revision,
+            if_match,
+            key,
+        },
     )
     .await?;
     let revision = response.study.revision;
-    json_ok(&response, Some(revision))
+    Ok(with_replay_header(
+        json_ok(&response, Some(revision))?,
+        response.replayed,
+    ))
 }
 
 async fn create_comment_handler(

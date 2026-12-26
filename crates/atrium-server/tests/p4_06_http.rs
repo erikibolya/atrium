@@ -14,6 +14,8 @@
 mod p207;
 #[path = "p4_06_support/mod.rs"]
 mod p406;
+#[path = "p4_06_support/render_readiness.rs"]
+mod render_readiness;
 mod support;
 
 use atrium_contracts::design::{CreateDesignDecisionRequest, DesignDecisionKind};
@@ -2346,11 +2348,29 @@ async fn render_result_with_cross_project_artifact_is_rejected_without_fake_vari
         worker_id,
         &command,
         "succeeded",
-        Some(result),
+        Some(result.clone()),
         None,
     )
     .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    let replay = send_command_result(
+        &app,
+        &token,
+        worker_id,
+        &command,
+        "succeeded",
+        Some(result),
+        None,
+    )
+    .await;
+    assert_eq!(replay.header("x-atrium-idempotent-replay"), Some("true"));
+    let outcome: (String, String) =
+        sqlx::query_as("SELECT status,result->>'status' FROM worker_commands WHERE id=$1")
+            .bind(serde_json::from_value::<Uuid>(command["command_id"].clone()).unwrap())
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(outcome, ("failed".into(), "succeeded".into()));
     let job = send_json(
         &app,
         Method::GET,

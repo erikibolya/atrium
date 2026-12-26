@@ -241,7 +241,7 @@ impl SupervisorService {
             }
         }
 
-        advance_generating_studies_in_tx(&mut tx, now).await?;
+        advance_generating_studies_in_tx(&mut tx, now, self.config.agent_timeout_ms).await?;
         crate::design::generation::dispatch_pending_generation_jobs_in_tx(
             &mut tx,
             now,
@@ -2598,15 +2598,22 @@ fn duration_from_std(value: std::time::Duration) -> Duration {
 async fn advance_generating_studies_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     now: OffsetDateTime,
+    agent_timeout_ms: u64,
 ) -> Result<(), SupervisorError> {
     let study_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM design_studies WHERE state = 'generating' \
+         AND source_capture_id IS NULL AND task_id IS NULL \
+         AND EXISTS (SELECT FROM projects p WHERE p.id=design_studies.project_id \
+             AND p.status='active' AND p.deleted_at IS NULL) \
+         AND NOT EXISTS (SELECT FROM project_schedules ps WHERE ps.project_id=design_studies.project_id \
+             AND ps.enabled AND NOT atrium_schedule_open(ps.timezone,ps.windows,ps.manual_override_until,$1)) \
          AND NOT EXISTS (SELECT FROM project_loops pl WHERE pl.project_id=design_studies.project_id \
-            AND (pl.state<>'active' OR pl.only_task_id IS NOT NULL OR pl.only_generation_job_id IS NOT NULL)) \
+            AND (pl.state<>'active' OR pl.deadline_at <= $1 OR pl.only_task_id IS NOT NULL OR pl.only_generation_job_id IS NOT NULL)) \
          AND NOT EXISTS (SELECT FROM design_generation_jobs j WHERE j.study_id=design_studies.id \
             AND j.state IN ('queued','running')) \
          ORDER BY created_at ASC, id ASC LIMIT 50 FOR UPDATE SKIP LOCKED",
     )
+    .bind(now)
     .fetch_all(tx.as_mut())
     .await?;
     for study_id in study_ids {
@@ -2623,7 +2630,7 @@ async fn advance_generating_studies_in_tx(
         };
         let study = crate::design::model::map_study_row(&row)
             .map_err(|_| SupervisorError::Internal("design study row decode failed"))?;
-        crate::design::service::ensure_generation_in_tx(tx, &study, now)
+        crate::design::service::ensure_generation_in_tx(tx, &study, now, agent_timeout_ms)
             .await
             .map_err(|_| SupervisorError::Internal("design generation trigger failed"))?;
     }

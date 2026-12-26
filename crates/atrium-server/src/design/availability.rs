@@ -1,7 +1,11 @@
 //! Read-only, project-scoped diagnostics. A live probe is advisory: a worker can start
 //! `OpenCode` on demand, and `design.generate` has its own static output verifier.
-use atrium_contracts::design::{DesignGenerationJobState, DesignGenerationJobView};
+use atrium_contracts::design::{
+    DesignGenerationJobState, DesignGenerationJobView, DesignRenderAvailability,
+};
+use atrium_contracts::renderer::RENDERER_PROTOCOL_VERSION;
 use serde_json::json;
+use sqlx::types::Json;
 use sqlx::{Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -14,10 +18,10 @@ use crate::queue::error::QueueError;
 // Design commands are project-wide. A team-limited token must not influence
 // the decision to use a worker default, even on a legacy task-linked study.
 const ELIGIBLE_WORKERS: &str = r"
-    SELECT w.capabilities, w.capability_tags, w.stale_build,
+    SELECT w.capabilities, w.capability_tags,
            NULLIF(w.capabilities->'command_kinds', '[]'::jsonb) AS kinds
     FROM workers w
-    WHERE w.revoked_at IS NULL AND w.status IN ('idle','busy','degraded')
+    WHERE w.revoked_at IS NULL AND NOT w.stale_build AND w.status IN ('idle','busy','degraded')
       AND w.last_heartbeat_at >= $3
       AND EXISTS (
           SELECT 1 FROM agent_tokens t
@@ -27,6 +31,56 @@ const ELIGIBLE_WORKERS: &str = r"
             AND (t.expires_at IS NULL OR t.expires_at > $2)
             AND ('worker:claim' = ANY(t.scopes) OR 'worker:*' = ANY(t.scopes))
       )";
+
+fn heartbeat_threshold(state: &AppState, now: OffsetDateTime) -> OffsetDateTime {
+    let offline_ms = i64::try_from(state.config().worker_offline_after_ms()).unwrap_or(i64::MAX);
+    now.saturating_sub(Duration::milliseconds(offline_ms))
+}
+
+// Keep the project-wide restrictions in step with loop_permits_work_in_tx.
+// The selected generation itself is allowed through the generation-only gate.
+const PROJECT_GATE: &str = r"(SELECT CASE
+    WHEN p.status <> 'active' OR p.deleted_at IS NOT NULL THEN 'project_inactive'
+    WHEN ps.enabled AND NOT atrium_schedule_open(ps.timezone,ps.windows,ps.manual_override_until,$2)
+        THEN 'outside_schedule'
+    WHEN pl.state <> 'active' OR pl.deadline_at <= $2 THEN 'loop_paused'
+    WHEN pl.only_task_id IS NOT NULL THEN 'task_only'
+    WHEN pl.only_generation_job_id IS NOT NULL THEN 'generation_only'
+    END FROM projects p
+    LEFT JOIN project_loops pl ON pl.project_id=p.id
+    LEFT JOIN project_schedules ps ON ps.project_id=p.id
+    WHERE p.id=$1)";
+
+/// Report only the supported names in stable order, regardless of how many
+/// workers advertise the same adapter. A busy worker still supports its adapters.
+pub(crate) async fn manual_render<'a>(
+    executor: impl sqlx::Executor<'a, Database = Postgres>,
+    state: &AppState,
+    project_id: Uuid,
+) -> ApiResult<DesignRenderAvailability> {
+    let now = state.auth().now();
+    let sql = format!(
+        r"WITH eligible AS ({ELIGIBLE_WORKERS})
+          SELECT jsonb_build_object('gate', {PROJECT_GATE}, 'adapters', ARRAY(
+            SELECT a.name FROM unnest(ARRAY['static-html','playwright-web','blazor-static'])
+              WITH ORDINALITY AS a(name, pos)
+            WHERE EXISTS (
+              SELECT 1 FROM eligible w
+               WHERE (w.kinds IS NULL OR w.kinds ? 'design.render')
+                AND w.capabilities->'renderers' @> jsonb_build_array(jsonb_build_object(
+                  'name',a.name,'protocol_versions',jsonb_build_array($4::bigint)))
+            ) ORDER BY a.pos))"
+    );
+    let Json(snapshot) = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(now)
+        .bind(heartbeat_threshold(state, now))
+        .bind(i64::from(RENDERER_PROTOCOL_VERSION))
+        .fetch_one(executor)
+        .await
+        .map_err(|error| database_error(&error))?;
+    Ok(snapshot)
+}
 
 /// No workers is an availability issue, not evidence of a missing model. Older
 /// workers may still supply a configured default, including in a mixed fleet.
@@ -85,8 +139,7 @@ pub(super) async fn annotate(
         return Ok(());
     }
     let now = state.auth().now();
-    let offline_ms = i64::try_from(state.config().worker_offline_after_ms()).unwrap_or(i64::MAX);
-    let threshold = now.saturating_sub(Duration::milliseconds(offline_ms));
+    let threshold = heartbeat_threshold(state, now);
     // Keep claim eligibility aligned with the worker API. An empty command list is the
     // legacy wildcard. Renderer registration additionally requires protocol compatibility.
     let commands: Vec<_> = jobs
@@ -102,12 +155,10 @@ pub(super) async fn annotate(
                  FILTER (WHERE kinds IS NULL OR kinds ? 'design.generate')
                 THEN 'opencode_offline'
             ELSE 'awaiting_claim' END,
-            coalesce(bool_or(NOT stale_build AND (kinds IS NULL OR kinds ? 'design.render')
+            coalesce(bool_or((kinds IS NULL OR kinds ? 'design.render')
                 AND capabilities->'renderers' @> jsonb_build_array(jsonb_build_object(
                     'name','static-html','protocol_versions',jsonb_build_array($4::bigint)))), false),
-            (SELECT CASE WHEN state <> 'active' THEN 'loop_paused'
-                         WHEN only_task_id IS NOT NULL THEN 'task_only' END
-             FROM project_loops WHERE project_id = $1),
+            {PROJECT_GATE},
             (SELECT revision FROM project_loops WHERE project_id=$1
                 AND state IN ('paused','stopped') AND NOT paused_by_schedule
                 AND only_task_id IS NULL),
@@ -125,35 +176,38 @@ pub(super) async fn annotate(
             .bind(project_id)
             .bind(now)
             .bind(threshold)
-            .bind(i64::from(
-                atrium_contracts::renderer::RENDERER_PROTOCOL_VERSION,
-            ))
+            .bind(i64::from(RENDERER_PROTOCOL_VERSION))
             .bind(commands)
             .fetch_one(state.pool())
             .await
             .map_err(|error| database_error(&error))?;
     for job in jobs.iter_mut().filter(|job| relevant(job)) {
         let queued = job.state == DesignGenerationJobState::Queued;
-        let reason = if queued && selected.is_some_and(|id| id != job.id.as_uuid()) {
-            "generation_only"
-        } else if queued {
+        let is_selected =
+            gate.as_deref() == Some("generation_only") && selected == Some(job.id.as_uuid());
+        let reason = if queued {
             let unavailable = generation != "no_generation_worker"
                 && job
                     .command_id
                     .is_some_and(|id| missing.contains(&id.as_uuid()));
-            gate.as_deref().unwrap_or(if unavailable {
-                "designer_model_unavailable"
-            } else {
-                &generation
-            })
+            gate.as_deref()
+                .filter(|_| !is_selected)
+                .unwrap_or(if unavailable {
+                    "designer_model_unavailable"
+                } else {
+                    &generation
+                })
         } else {
             &generation
         };
         let mut availability = json!({"generation": reason, "static_html_renderer": renderer});
-        if queued && let Some(revision) = revision {
+        if queued
+            && reason == "loop_paused"
+            && let Some(revision) = revision
+        {
             availability["loop_revision"] = json!(revision);
         }
-        if queued && selected == Some(job.id.as_uuid()) {
+        if queued && is_selected {
             availability["selected"] = json!(true);
         }
         job.metadata.insert("availability".into(), availability);

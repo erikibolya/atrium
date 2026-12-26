@@ -199,14 +199,14 @@ pub(super) async fn run_prompt_session(
         &mut progress,
         review.as_mut().map(|trace| &mut trace.meter),
     ));
-    // A reviewer correction only receives the balance of the original review deadline.
-    // Bound preflight, prompt, transcript and stats as well as the stream. Cleanup may
-    // still collect usage briefly after expiration; it never submits another prompt.
-    let result = if request.source == "reviewer" {
+    // Both the Designer's frozen budget and the reviewer's remaining budget apply
+    // to the whole session, including preflight, transcript and stats. Cleanup
+    // may collect usage briefly after expiry; it never submits another prompt.
+    let result = if matches!(request.source, "reviewer" | "design.generate") {
         let completed = tokio::select! {
             biased;
-            () = context.cancellation.cancelled() => Err(OpenCodeError::cancelled("reviewer")),
-            () = tokio::time::sleep(request.timeout) => Err(OpenCodeError::timeout("reviewer", request.timeout)),
+            () = context.cancellation.cancelled() => Err(OpenCodeError::cancelled(request.source)),
+            () = tokio::time::sleep(request.timeout) => Err(OpenCodeError::timeout(request.source, request.timeout)),
             result = run => Ok(result),
         };
         match completed {

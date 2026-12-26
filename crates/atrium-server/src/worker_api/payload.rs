@@ -16,10 +16,10 @@ use atrium_contracts::orchestrator::ORCHESTRATOR_ROLE_KEY;
 use atrium_contracts::projects::{OutputLanguage, output_language_from_settings_value};
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{
-    CommandEnvelope, CommandPayload, KnowledgeCitation, MAX_AGENT_TIMEOUT_MS, MergeRunPayload,
-    ProjectRepoContext, PromptCitationScope, PromptPayload, ReviewerTemplate, RunTaskAgentConfig,
-    RunTaskAttachment, RunTaskFeedback, RunTaskModelSource, RunTaskPayload, RunTaskProject,
-    RunTaskTask, WORKER_PROTOCOL_VERSION, WorktreeSpec, is_protected_branch,
+    CommandEnvelope, CommandPayload, KnowledgeCitation, MergeRunPayload, ProjectRepoContext,
+    PromptCitationScope, PromptPayload, ReviewerTemplate, RunTaskAgentConfig, RunTaskAttachment,
+    RunTaskFeedback, RunTaskModelSource, RunTaskPayload, RunTaskProject, RunTaskTask,
+    WORKER_PROTOCOL_VERSION, WorktreeSpec, is_protected_branch,
 };
 use atrium_core::prompt::{
     AgentPromptInput, EvidenceItem, EvidenceKind, PromptCaps, RenderedPrompt, ReviewerPromptInput,
@@ -51,13 +51,6 @@ struct ProjectContext {
     settings: Metadata,
     agent_timeout_ms: Option<u64>,
     output_language: Option<atrium_core::prompt::OutputLanguage>,
-}
-
-fn project_agent_timeout_ms(settings: &Value) -> Option<u64> {
-    settings
-        .get("agent_timeout_ms")
-        .and_then(Value::as_u64)
-        .filter(|timeout| (1..=MAX_AGENT_TIMEOUT_MS).contains(timeout))
 }
 
 fn parse_review_policy(raw: &str) -> ApiResult<WireMergePolicy> {
@@ -114,7 +107,7 @@ async fn load_project_context(state: &AppState, project_id: Uuid) -> ApiResult<P
     let settings: Json<Value> = row
         .try_get("settings")
         .map_err(|_| ApiError::internal_error())?;
-    let agent_timeout_ms = project_agent_timeout_ms(&settings.0);
+    let agent_timeout_ms = settings.get("agent_timeout_ms").and_then(Value::as_u64);
     let output_language =
         output_language_from_settings_value(&settings.0).map(OutputLanguage::to_prompt_language);
     Ok(ProjectContext {

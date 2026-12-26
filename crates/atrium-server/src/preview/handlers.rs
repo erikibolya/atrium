@@ -140,7 +140,15 @@ async fn authorize_rebuild_manager(
         .acquire()
         .await
         .map_err(|error| database_error(&error))?;
-    let Some((status, role)) = load_project_access(&mut conn, project_id, actor.account_id).await?
+    authorize_rebuild_manager_conn(&mut conn, actor, project_id).await
+}
+
+pub(super) async fn authorize_rebuild_manager_conn(
+    conn: &mut sqlx::PgConnection,
+    actor: &crate::api::access::Actor<'_>,
+    project_id: uuid::Uuid,
+) -> ApiResult<()> {
+    let Some((status, role)) = load_project_access(conn, project_id, actor.account_id).await?
     else {
         return Err(ApiError::not_found());
     };
