@@ -24,6 +24,7 @@ use super::limits::{
 use super::redaction::redact_json_value;
 use crate::api::{auth_headers, error_from_response};
 use crate::auth::{Profile, StoredCredential};
+use crate::identity::AccountScope;
 use crate::security::resolve_api_url;
 use crate::BackendState;
 
@@ -470,38 +471,6 @@ pub fn build_upload_envelope(request: &UploadRequest) -> CaptureResult<UploadEnv
     })
 }
 
-fn resolve_profile_and_credential(
-    state: &BackendState,
-    profile_id: Option<&str>,
-) -> CaptureResult<(Profile, StoredCredential)> {
-    let settings = state.settings();
-    let profile = match profile_id {
-        Some(id) => settings.profile(id).cloned(),
-        None => settings.active_profile().cloned(),
-    }
-    .ok_or_else(|| {
-        if profile_id.is_some() {
-            CaptureCommandError::new("profile_not_found", "Server profile was not found.")
-        } else {
-            CaptureCommandError::new(
-                "profile_required",
-                "Add a server profile before signing in.",
-            )
-        }
-    })?;
-    let credential = state.credentials().get(&profile.id)?;
-    let Some(credential) = credential else {
-        return Err(CaptureCommandError::new(
-            "auth_required",
-            "Sign in before calling the Atrium API.",
-        )
-        .with_status(401)
-        .with_retryable(false));
-    };
-    credential.validate()?;
-    Ok((profile, credential))
-}
-
 fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let raw = headers.get("retry-after")?.to_str().ok()?.trim();
     let seconds = raw.parse::<u64>().ok()?;
@@ -585,16 +554,27 @@ async fn send_authorized(
 fn response_to_result(
     app: Option<&AppHandle>,
     state: &BackendState,
-    profile_id: &str,
+    session: (&AccountScope, &Profile, &StoredCredential),
     status: u16,
     body: &[u8],
     retry_after_ms: Option<u64>,
     request_id: Option<String>,
 ) -> CaptureResult<Value> {
+    let (owner, profile, credential) = session;
     if status == 401 {
-        if let Some(app) = app {
-            crate::handle_revocation(app, state, profile_id);
+        let revoked = if let Some(app) = app {
+            crate::handle_revocation(app, state, profile, credential)
+        } else {
+            matches!(
+                state.forget_credential(profile, Some(credential))?,
+                crate::identity::ForgetOutcome::Removed(_)
+            )
+        };
+        if !revoked {
+            return Err(crate::identity::account_changed().into());
         }
+    } else {
+        drop(state.recheck_account(owner, credential)?);
     }
     if (200..300).contains(&status) {
         if body.is_empty() {
@@ -625,11 +605,11 @@ fn response_to_result(
 pub async fn perform_upload(
     app: Option<&AppHandle>,
     state: &BackendState,
-    profile_id: Option<&str>,
+    owner: &AccountScope,
     request: UploadRequest,
 ) -> CaptureResult<Value> {
     let envelope = build_upload_envelope(&request)?;
-    let (profile, credential) = resolve_profile_and_credential(state, profile_id)?;
+    let (profile, credential) = state.authorize_account(owner)?;
     let (status, body, retry_after_ms, request_id) = send_authorized(
         state,
         &profile,
@@ -645,7 +625,7 @@ pub async fn perform_upload(
     response_to_result(
         app,
         state,
-        &profile.id,
+        (owner, &profile, &credential),
         status,
         &body,
         retry_after_ms,
@@ -747,7 +727,7 @@ fn validate_attach_body(request: &Value) -> CaptureResult<()> {
 pub(super) async fn conversation(
     app: Option<&AppHandle>,
     state: &BackendState,
-    profile_id: Option<&str>,
+    owner: &AccountScope,
     project: &str,
     capture: &str,
     request: Option<&Value>,
@@ -766,7 +746,7 @@ pub(super) async fn conversation(
     } else {
         (Method::GET, Vec::new())
     };
-    let (profile, credential) = resolve_profile_and_credential(state, profile_id)?;
+    let (profile, credential) = state.authorize_account(owner)?;
     let path = format!("/api/v1/projects/{project}/captures/{capture}/conversation");
     let (status, body, retry, id) = send_authorized(
         state,
@@ -780,13 +760,21 @@ pub(super) async fn conversation(
         INTAKE_TIMEOUT,
     )
     .await?;
-    response_to_result(app, state, &profile.id, status, &body, retry, id)
+    response_to_result(
+        app,
+        state,
+        (owner, &profile, &credential),
+        status,
+        &body,
+        retry,
+        id,
+    )
 }
 
 async fn perform_intake(
     app: Option<&AppHandle>,
     state: &BackendState,
-    profile_id: Option<&str>,
+    owner: &AccountScope,
     capture_id: &str,
     idempotency_key: &str,
     request: &Value,
@@ -812,7 +800,7 @@ async fn perform_intake(
         )
         .with_status(413));
     }
-    let (profile, credential) = resolve_profile_and_credential(state, profile_id)?;
+    let (profile, credential) = state.authorize_account(owner)?;
     let path = format!("/api/v1/captures/{capture_id}/{action}");
     let (status, response_body, retry_after_ms, request_id) = send_authorized(
         state,
@@ -829,7 +817,7 @@ async fn perform_intake(
     response_to_result(
         app,
         state,
-        &profile.id,
+        (owner, &profile, &credential),
         status,
         &response_body,
         retry_after_ms,
@@ -841,7 +829,7 @@ async fn perform_intake(
 pub async fn perform_create_task(
     app: Option<&AppHandle>,
     state: &BackendState,
-    profile_id: Option<&str>,
+    owner: &AccountScope,
     capture_id: &str,
     idempotency_key: &str,
     request: &Value,
@@ -849,7 +837,7 @@ pub async fn perform_create_task(
     perform_intake(
         app,
         state,
-        profile_id,
+        owner,
         capture_id,
         idempotency_key,
         request,
@@ -862,7 +850,7 @@ pub async fn perform_create_task(
 pub async fn perform_attach_capture(
     app: Option<&AppHandle>,
     state: &BackendState,
-    profile_id: Option<&str>,
+    owner: &AccountScope,
     capture_id: &str,
     idempotency_key: &str,
     request: &Value,
@@ -870,7 +858,7 @@ pub async fn perform_attach_capture(
     perform_intake(
         app,
         state,
-        profile_id,
+        owner,
         capture_id,
         idempotency_key,
         request,
@@ -893,16 +881,21 @@ mod discussion_tests {
             Arc::new(MemoryCredentialBackend::new()),
         );
         let id = "01900000-0000-7000-8000-000000000001";
+        let owner = AccountScope {
+            profile_id: "missing".to_owned(),
+            server_url: "http://127.0.0.1:9".to_owned(),
+            account_id: id.to_owned(),
+        };
         let long = json!({"question":"x".repeat(32768)});
         for (project, capture, request) in
             [("../", id, None), (id, "../", None), (id, id, Some(&long))]
         {
-            let error = conversation(None, &state, None, project, capture, request)
+            let error = conversation(None, &state, &owner, project, capture, request)
                 .await
                 .unwrap_err();
             assert_eq!(error.code, "invalid_request");
         }
-        let error = conversation(None, &state, Some("missing"), id, id, None)
+        let error = conversation(None, &state, &owner, id, id, None)
             .await
             .unwrap_err();
         assert_eq!(error.code, "profile_not_found");

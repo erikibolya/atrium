@@ -4,6 +4,7 @@
  * tests inject a fake `CaptureApi`. Server responses are parsed into typed receipts.
  */
 import { isUuidV7 } from "@atrium/annotations";
+import type { AccountScope } from "../../lib/runtime/types";
 import { CaptureApiError, toCaptureApiError } from "./errors";
 import type {
   AttachCaptureInput,
@@ -135,11 +136,12 @@ function sanitizeRequestBody(request: CreateTaskFromCaptureInput | AttachCapture
  */
 export function createTauriCaptureApi(
   invoke: CaptureInvoke,
-  getProfileId: () => string | null | undefined = () => null,
+  scope: AccountScope,
 ): CaptureApi {
+  const owner = Object.freeze({ ...scope });
   const call = async <T>(command: string, args: Record<string, unknown>): Promise<T> => {
     try {
-      return (await invoke(command, args)) as T;
+      return (await invoke(command, { ...args, owner })) as T;
     } catch (error) {
       throw toCaptureApiError(error);
     }
@@ -147,7 +149,6 @@ export function createTauriCaptureApi(
   return {
     async uploadCapture(request: CaptureUploadRequest) {
       const body = await call<unknown>("capture_upload", {
-        profileId: getProfileId() ?? null,
         request: {
           project_id: request.project_id,
           task_id: request.task_id,
@@ -165,12 +166,11 @@ export function createTauriCaptureApi(
     },
     async conversation(projectId, captureId, request) {
       return call<import("./types").Conversation>("capture_conversation", {
-        profileId: getProfileId() ?? null, projectId, captureId, request: request ?? null,
+        projectId, captureId, request: request ?? null,
       });
     },
     async createTaskFromCapture({ capture_id, idempotency_key, request }) {
       const body = await call<unknown>("capture_intake_create_task", {
-        profileId: getProfileId() ?? null,
         captureId: capture_id,
         idempotencyKey: idempotency_key,
         request: sanitizeRequestBody(request),
@@ -183,7 +183,6 @@ export function createTauriCaptureApi(
     },
     async attachCapture({ capture_id, idempotency_key, request }) {
       const body = await call<unknown>("capture_intake_attach", {
-        profileId: getProfileId() ?? null,
         captureId: capture_id,
         idempotencyKey: idempotency_key,
         request: sanitizeRequestBody(request),

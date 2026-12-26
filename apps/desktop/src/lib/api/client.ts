@@ -7,6 +7,7 @@
  */
 
 import type {
+  AccountScope,
   NativeBridge,
   ProxyMultipart,
   ProxyRequest,
@@ -62,11 +63,12 @@ export interface ApiTransport {
 /** Wraps the native bridge as an API transport with typed errors. */
 export function createBridgeTransport(
   native: Pick<NativeBridge, "apiRequest">,
+  owner?: AccountScope,
 ): ApiTransport {
   return {
     async request(profileId, request) {
       try {
-        return await native.apiRequest(profileId, request);
+        return await native.apiRequest(profileId, request, owner);
       } catch (error) {
         throw toAtriumApiError(error);
       }
@@ -418,8 +420,9 @@ export class AtriumApiClient {
 export function createApiClient(
   native: Pick<NativeBridge, "apiRequest">,
   profileId: () => string | undefined = () => undefined,
+  owner?: AccountScope,
 ): AtriumApiClient {
-  return new AtriumApiClient(createBridgeTransport(native), profileId);
+  return new AtriumApiClient(createBridgeTransport(native, owner), profileId);
 }
 
 export { AtriumApiError, toApiErrorPayload };

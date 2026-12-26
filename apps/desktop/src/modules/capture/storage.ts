@@ -6,6 +6,7 @@
  * Browser web storage is never used.
  */
 import type { DesktopCaptureDraft, CaptureDraftStorage } from "./types";
+import type { AccountScope } from "../../lib/runtime/types";
 import { toCaptureApiError } from "./errors";
 
 export type CaptureInvoke = (
@@ -72,10 +73,11 @@ async function invokeTyped<T>(
 }
 
 /** Tauri-backed draft storage using the P5-05 Rust capture draft store. */
-export function createTauriDraftStorage(invoke: CaptureInvoke): CaptureDraftStorage {
+export function createTauriDraftStorage(invoke: CaptureInvoke, scope: AccountScope): CaptureDraftStorage {
+  const owner = Object.freeze({ ...scope });
   return {
     async list() {
-      const summaries = await invokeTyped<unknown>(invoke, "capture_draft_list");
+      const summaries = await invokeTyped<unknown>(invoke, "capture_draft_list", { owner });
       if (!isDraftSummaryList(summaries)) return [];
       const drafts: DesktopCaptureDraft[] = [];
       for (const summary of summaries) {
@@ -84,7 +86,7 @@ export function createTauriDraftStorage(invoke: CaptureInvoke): CaptureDraftStor
         const loaded = await invokeTyped<DesktopCaptureDraft | null>(
           invoke,
           "capture_draft_load",
-          { draftId: id },
+          { owner, draftId: id },
         );
         if (loaded) drafts.push(loaded);
       }
@@ -94,15 +96,15 @@ export function createTauriDraftStorage(invoke: CaptureInvoke): CaptureDraftStor
       const loaded = await invokeTyped<DesktopCaptureDraft | null>(
         invoke,
         "capture_draft_load",
-        { draftId },
+        { owner, draftId },
       );
       return loaded ?? null;
     },
     async save(draft) {
-      await invokeTyped<unknown>(invoke, "capture_draft_save", { draft });
+      await invokeTyped<unknown>(invoke, "capture_draft_save", { owner, draft });
     },
     async delete(draftId) {
-      await invokeTyped<unknown>(invoke, "capture_draft_delete", { draftId });
+      await invokeTyped<unknown>(invoke, "capture_draft_delete", { owner, draftId });
     },
   };
 }

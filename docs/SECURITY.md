@@ -192,6 +192,21 @@ Mitigations:
   tokens in OS keyring/DPAPI; local drafts/offline queue stored under app data with user-only ACL
   and redacted before upload; deep links validated against allowed origins/actions; updater
   signature verification required.
+- Desktop account changes: native login or `/auth/me` verifies an active account and
+  matching principal. Native operations compare the profile, server origin, account
+  and current credential before use and recheck the initiating credential after
+  authenticated network requests. Session cookies and CSRF stay in the native client.
+  An offline sign-out ticket allows local removal of the checked credential only.
+  Signing out disables native access before contacting the server. An unavailable
+  keyring leaves the credential blocked for this process until the user can retry
+  local removal or explicitly signs in again. Unlock the keyring and finish removal
+  before restarting. A local sign-out can succeed while the server is unreachable or
+  a restricted PAT lacks permission to revoke itself. The login screen warns when
+  the server did not confirm the requested revocation.
+  Capture drafts use `capture/drafts/v2-<owner hash>/<uuid>/` in per-user app data.
+  Older unscoped directories have no reliable owner. They remain on disk and are
+  excluded from listings, recovery, export and upload. The hash separates namespaces;
+  file confidentiality still depends on the operating system account and permissions.
 - Atrium Ops (web): admin-only routes/API; strict CSP, no third-party scripts; served by server
   under the app origin or dedicated origin; token/session admin actions require CSRF + audit.
 - Preview/variant HTML is never rendered directly in the app WebView without sandboxing/CSP

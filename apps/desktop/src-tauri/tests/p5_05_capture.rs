@@ -35,7 +35,16 @@ use atrium_desktop_lib::capture::upload::{
 use atrium_desktop_lib::capture::{format_unix_ms_rfc3339, unix_ms_now};
 use atrium_desktop_lib::BackendState;
 use serde_json::{json, Value};
+use tauri::test::{
+    get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
+};
+use tauri::{
+    ipc::CallbackFn, webview::InvokeRequest, Manager, WebviewWindow, WebviewWindowBuilder,
+};
 use uuid::Uuid;
+
+#[path = "p5_05_capture/accounts.rs"]
+mod accounts;
 
 const PROJECT_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00";
 const TASK_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e44";
@@ -852,35 +861,25 @@ fn capture_thumbnail_validates_source_id_output_bounds_and_errors() {
     );
 }
 
+fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, body: Value) -> Result<Value, Value> {
+    get_ipc_response(
+        window,
+        InvokeRequest {
+            cmd: command.to_owned(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_owned(),
+        },
+    )
+    .map(|body| body.deserialize().unwrap())
+}
+
 #[test]
 fn video_ipc_requires_the_initiating_window_and_current_recording() {
     use atrium_desktop_lib::capture::commands;
-    use tauri::test::{
-        get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
-    };
-    use tauri::{
-        ipc::CallbackFn, webview::InvokeRequest, Manager, WebviewWindow, WebviewWindowBuilder,
-    };
-
-    fn invoke(
-        window: &WebviewWindow<MockRuntime>,
-        command: &str,
-        body: Value,
-    ) -> Result<Value, Value> {
-        get_ipc_response(
-            window,
-            InvokeRequest {
-                cmd: command.to_owned(),
-                callback: CallbackFn(0),
-                error: CallbackFn(1),
-                url: "http://tauri.localhost".parse().unwrap(),
-                body: tauri::ipc::InvokeBody::Json(body),
-                headers: Default::default(),
-                invoke_key: INVOKE_KEY.to_owned(),
-            },
-        )
-        .map(|body| body.deserialize().unwrap())
-    }
 
     let dir = temp_dir("video-ipc");
     let now = Arc::new(AtomicU64::new(1_000));
@@ -1157,6 +1156,162 @@ fn video_session_requires_consent_caps_and_cleans_up() {
         "video_capture_unavailable"
     );
     assert!(unavailable.capabilities().video.max_duration_ms > 0);
+}
+
+#[test]
+fn draft_ipc_isolates_accounts_profiles_and_origins_and_leaves_unowned_files_intact() {
+    use atrium_desktop_lib::capture::commands;
+    use atrium_desktop_lib::commands::compute_auth_status;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir = temp_dir("account-drafts");
+    let legacy = DraftStore::new(dir.clone());
+    let legacy_id = new_draft_id();
+    legacy
+        .save_draft(draft_value(&legacy_id, &tiny_png()))
+        .unwrap();
+    let legacy_before = legacy.load_draft(&legacy_id).unwrap().unwrap();
+    let credentials = Arc::new(MemoryCredentialBackend::new());
+    let app = mock_builder()
+        .manage(BackendState::new(dir.clone(), credentials.clone()))
+        .manage(CaptureState::new(dir.clone()))
+        .invoke_handler(tauri::generate_handler![
+            commands::capture_draft_save,
+            commands::capture_draft_load,
+            commands::capture_draft_list,
+            commands::capture_draft_delete,
+        ])
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = WebviewWindowBuilder::new(&app, "capture", Default::default())
+        .build()
+        .unwrap();
+    let state = app.state::<BackendState>();
+    let a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let authenticate = |listener: &TcpListener, profile_id: &str, account_id: &str| {
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let profile = Profile::with_id(Some(profile_id), "Test profile", &url).unwrap();
+        state
+            .update_settings(|settings| {
+                settings.upsert_profile(profile.clone())?;
+                settings.active_profile_id = Some(profile.id.clone());
+                Ok(())
+            })
+            .unwrap();
+        credentials
+            .set(
+                &profile.id,
+                &StoredCredential::Pat {
+                    token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+                },
+            )
+            .unwrap();
+        let body = json!({
+            "account": {"id": account_id, "status": "active"},
+            "principal": {"kind":"pat", "account_id":account_id},
+        })
+        .to_string();
+        let server = listener.try_clone().unwrap();
+        let response = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut request = [0; 4096];
+            let n = socket.read(&mut request).unwrap();
+            assert!(request[..n].starts_with(b"GET /api/v1/auth/me "));
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let status = tauri::async_runtime::block_on(compute_auth_status(None, &state, &profile));
+        response.join().unwrap();
+        assert_eq!(status.status, "authenticated");
+        json!({"profileId": profile_id, "serverUrl": url, "accountId": account_id})
+    };
+    let first = new_draft_id();
+    let other = new_draft_id();
+    let owner = authenticate(&a, "one", &first);
+    let list = |scope: &Value| invoke(&window, "capture_draft_list", json!({"owner":scope}));
+    assert_eq!(
+        list(&owner).unwrap(),
+        json!([]),
+        "a new account must not inherit legacy drafts"
+    );
+    assert!(invoke(&window, "capture_draft_list", json!({})).is_err());
+    let id = new_draft_id();
+    let mut draft = draft_value(&id, &tiny_png());
+    draft["summary"] = json!("Account-specific queued image");
+    let save = |scope: &Value, value: &Value| {
+        invoke(
+            &window,
+            "capture_draft_save",
+            json!({"owner":scope,"draft":value}),
+        )
+    };
+    let load = |scope: &Value| {
+        invoke(
+            &window,
+            "capture_draft_load",
+            json!({"owner":scope, "draftId":id}),
+        )
+    };
+    let delete = |scope: &Value| {
+        invoke(
+            &window,
+            "capture_draft_delete",
+            json!({"owner":scope, "draftId":id}),
+        )
+    };
+    save(&owner, &draft).unwrap();
+    assert_eq!(list(&owner).unwrap()[0]["upload_state"], "queued");
+    assert_eq!(load(&owner).unwrap()["summary"], draft["summary"]);
+    assert!(invoke(
+        &window,
+        "capture_draft_load",
+        json!({"owner":owner, "draftId":legacy_id})
+    )
+    .unwrap()
+    .is_null());
+    for (server, profile, account) in [
+        (&a, "one", &other),
+        (&a, "two", &first),
+        (&b, "one", &first),
+    ] {
+        let next = authenticate(server, profile, account);
+        assert_eq!(list(&next).unwrap(), json!([]));
+        assert!(load(&next).unwrap().is_null());
+        for result in [
+            list(&owner),
+            load(&owner),
+            save(&owner, &draft),
+            delete(&owner),
+        ] {
+            assert_eq!(result.unwrap_err()["code"], "account_changed");
+        }
+        let mut own_copy = draft.clone();
+        own_copy["summary"] = json!("Independent copy");
+        save(&next, &own_copy).unwrap();
+        assert_eq!(load(&next).unwrap()["summary"], "Independent copy");
+        delete(&next).unwrap();
+        assert!(load(&next).unwrap().is_null());
+    }
+    let returned = authenticate(&a, "one", &first);
+    assert_eq!(load(&returned).unwrap()["summary"], draft["summary"]);
+    credentials
+        .set(
+            "one",
+            &StoredCredential::Pat {
+                token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+            },
+        )
+        .unwrap();
+    assert_eq!(list(&owner).unwrap_err()["code"], "account_changed");
+    credentials.delete("one").unwrap();
+    assert!(load(&owner).is_err());
+    assert!(delete(&owner).is_err());
+    assert_eq!(
+        legacy.load_draft(&legacy_id).unwrap().unwrap(),
+        legacy_before
+    );
+    assert_eq!(legacy.list_drafts().unwrap().len(), 1);
 }
 
 #[test]
@@ -1564,11 +1719,67 @@ fn multipart_upload_envelope_redacts_and_orders_parts() {
 }
 
 #[tokio::test]
+async fn delayed_auth_rejection_cannot_sign_out_the_new_account() {
+    use atrium_desktop_lib::commands::compute_auth_status;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let profile = Profile::with_id(Some("local"), "Local", &url).unwrap();
+    let credentials = Arc::new(MemoryCredentialBackend::new());
+    let state = BackendState::new(temp_dir("auth-switch"), credentials.clone());
+    state
+        .update_settings(|settings| {
+            settings.upsert_profile(profile.clone())?;
+            settings.active_profile_id = Some(profile.id.clone());
+            Ok(())
+        })
+        .unwrap();
+    let replacement = StoredCredential::Pat {
+        token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+    };
+    credentials
+        .set(
+            "local",
+            &StoredCredential::Pat {
+                token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+            },
+        )
+        .unwrap();
+    let keys = credentials.clone();
+    let next = replacement.clone();
+    let response = std::thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        let mut request = [0; 4096];
+        let n = socket.read(&mut request).unwrap();
+        assert!(request[..n].starts_with(b"GET /api/v1/auth/me "));
+        keys.set("local", &next).unwrap();
+        write!(
+            socket,
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    });
+    let result = compute_auth_status(None, &state, &profile).await;
+    response.join().unwrap();
+    assert_ne!(result.status, "authenticated");
+    assert_eq!(result.error.unwrap().code, "account_changed");
+    assert_eq!(credentials.get("local").unwrap(), Some(replacement));
+}
+
+#[tokio::test]
 async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids() {
+    use atrium_desktop_lib::identity::AccountScope;
     let config_dir = temp_dir("backend-config");
     let credentials = Arc::new(MemoryCredentialBackend::new());
     let state = BackendState::new(config_dir, credentials.clone());
     let profile = Profile::with_id(Some("local"), "Local", "http://127.0.0.1:9").unwrap();
+    let owner = AccountScope {
+        profile_id: profile.id.clone(),
+        server_url: profile.server_url.clone(),
+        account_id: new_draft_id(),
+    };
     state
         .update_settings(|settings| {
             settings.upsert_profile(profile.clone())?;
@@ -1578,7 +1789,7 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
         .unwrap();
 
     let request = valid_upload_request();
-    let error = atrium_desktop_lib::capture::upload::perform_upload(None, &state, None, request)
+    let error = atrium_desktop_lib::capture::upload::perform_upload(None, &state, &owner, request)
         .await
         .unwrap_err();
     assert_eq!(error.code, "auth_required");
@@ -1593,11 +1804,21 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
             },
         )
         .unwrap();
+    // A keyring entry alone does not prove which account owns a queued draft.
+    let unverified = atrium_desktop_lib::capture::upload::perform_upload(
+        None,
+        &state,
+        &owner,
+        valid_upload_request(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unverified.code, "account_changed");
     // With a credential present, invalid request payloads still fail before network.
     let mut bad_request = valid_upload_request();
     bad_request.project_id = "not-a-uuid".to_string();
     let error =
-        atrium_desktop_lib::capture::upload::perform_upload(None, &state, None, bad_request)
+        atrium_desktop_lib::capture::upload::perform_upload(None, &state, &owner, bad_request)
             .await
             .unwrap_err();
     assert_eq!(error.code, "invalid_request");
@@ -1605,7 +1826,7 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
     let create_error = atrium_desktop_lib::capture::upload::perform_create_task(
         None,
         &state,
-        None,
+        &owner,
         "../bad",
         "key-1",
         &json!({ "title": "Fix overlap", "kind": "visual_task" }),
@@ -1617,7 +1838,7 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
     let bad_queue = atrium_desktop_lib::capture::upload::perform_create_task(
         None,
         &state,
-        None,
+        &owner,
         CAPTURE_ID,
         "key-queue",
         &json!({ "title": "Fix overlap", "queue": "yes" }),
@@ -1629,7 +1850,7 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
     let attach_error = atrium_desktop_lib::capture::upload::perform_attach_capture(
         None,
         &state,
-        None,
+        &owner,
         CAPTURE_ID,
         "key-2",
         &json!({ "task_id": "bad" }),
@@ -1653,7 +1874,10 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
     let intake = atrium_desktop_lib::capture::upload::perform_create_task(
         None,
         &missing_cred_state,
-        None,
+        &AccountScope {
+            profile_id: profile2.id,
+            ..owner
+        },
         CAPTURE_ID,
         "key-3",
         &json!({

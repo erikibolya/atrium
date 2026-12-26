@@ -239,22 +239,24 @@ describe("desktop auth recovery flows", () => {
       createChannel: <T,>() => ({ onmessage: null }) as never,
     };
     const bridge = createTauriNativeBridge(deps);
-    await bridge.authRequestPasswordReset("profile-1", "owner@example.test");
-    await bridge.authResetPassword("profile-1", RESET_TOKEN, NEW_PASSWORD);
-    await bridge.authAcceptInvite("profile-1", INVITE_TOKEN, "Invitee", NEW_PASSWORD);
+    const serverUrl = "https://recovery.example.test";
+    await bridge.authRequestPasswordReset("profile-1", "owner@example.test", serverUrl);
+    await bridge.authResetPassword("profile-1", RESET_TOKEN, NEW_PASSWORD, serverUrl);
+    await bridge.authAcceptInvite("profile-1", INVITE_TOKEN, "Invitee", NEW_PASSWORD, serverUrl);
 
     expect(calls[0]).toEqual({
       command: "auth_password_forgot",
-      args: { profileId: "profile-1", email: "owner@example.test" },
+      args: { profileId: "profile-1", serverUrl, email: "owner@example.test" },
     });
     expect(calls[1]).toEqual({
       command: "auth_password_reset",
-      args: { profileId: "profile-1", token: RESET_TOKEN, newPassword: NEW_PASSWORD },
+      args: { profileId: "profile-1", serverUrl, token: RESET_TOKEN, newPassword: NEW_PASSWORD },
     });
     expect(calls[2]).toEqual({
       command: "auth_invite_accept",
       args: {
         profileId: "profile-1",
+        serverUrl,
         token: INVITE_TOKEN,
         displayName: "Invitee",
         password: NEW_PASSWORD,
@@ -277,10 +279,10 @@ describe("desktop auth recovery flows", () => {
         };
       }),
     });
-    const rejected = failing.authResetPassword("profile-1", "bad-token", NEW_PASSWORD);
+    const rejected = failing.authResetPassword("profile-1", "bad-token", NEW_PASSWORD, serverUrl);
     await expect(rejected).rejects.toBeInstanceOf(AtriumApiError);
     await expect(
-      failing.authResetPassword("profile-1", "bad-token", NEW_PASSWORD),
+      failing.authResetPassword("profile-1", "bad-token", NEW_PASSWORD, serverUrl),
     ).rejects.toMatchObject({ code: "validation_failed", status: 422 });
   });
 });

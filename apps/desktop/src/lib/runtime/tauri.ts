@@ -12,6 +12,7 @@ import { listen as tauriListen } from "@tauri-apps/api/event";
 import type { WindowLabel } from "../../app/window";
 import { toAtriumApiError } from "../api/errors";
 import type {
+  AccountScope,
   ApiResponse,
   AuthInviteAcceptResult,
   AuthPasswordForgotResult,
@@ -94,55 +95,58 @@ export function createTauriNativeBridge(deps: TauriDeps = defaultDeps()): Native
         profileId: profileId ?? null,
       });
     },
-    async authLoginPat(profileId: string, token: string) {
-      return invoke<AuthStatusView>("auth_login_pat", { profileId, token });
+    async authLoginPat(profileId, token, serverUrl) {
+      return invoke<AuthStatusView>("auth_login_pat", { profileId, serverUrl, token });
     },
-    async authLoginPassword(profileId: string, email: string, password: string) {
+    async authLoginPassword(profileId, email, password, serverUrl) {
       return invoke<AuthStatusView>("auth_login_password", {
         profileId,
+        serverUrl,
         email,
         password,
       });
     },
-    async authLogout(profileId: string | undefined, revoke: boolean) {
+    async authLogout(profileId, revoke, owner, logoutTicket) {
       return invoke<AuthStatusView>("auth_logout", {
         profileId: profileId ?? null,
+        ...(owner && { owner }),
+        ...(logoutTicket && { logoutTicket }),
         revoke,
       });
     },
-    async authRequestPasswordReset(profileId: string, email: string) {
+    async authRequestPasswordReset(profileId, email, serverUrl) {
       return invoke<AuthPasswordForgotResult>("auth_password_forgot", {
         profileId,
+        serverUrl,
         email,
       });
     },
-    async authResetPassword(profileId: string, token: string, newPassword: string) {
+    async authResetPassword(profileId, token, newPassword, serverUrl) {
       return invoke<AuthPasswordResetResult>("auth_password_reset", {
         profileId,
+        serverUrl,
         token,
         newPassword,
       });
     },
-    async authAcceptInvite(
-      profileId: string,
-      token: string,
-      displayName: string,
-      password: string,
-    ) {
+    async authAcceptInvite(profileId, token, displayName, password, serverUrl) {
       return invoke<AuthInviteAcceptResult>("auth_invite_accept", {
         profileId,
+        serverUrl,
         token,
         displayName,
         password,
       });
     },
-    async apiRequest(profileId: string | undefined, request: ProxyRequest) {
+    async apiRequest(profileId: string | undefined, request: ProxyRequest, owner?: AccountScope) {
       return invoke<ApiResponse>("api_request", {
         profileId: profileId ?? null,
+        ...(owner && { owner }),
         request: {
           method: request.method,
           path: request.path,
           ...(request.idempotency_key === undefined ? {} : { idempotency_key: request.idempotency_key }),
+          ...(request.if_match_revision === undefined ? {} : { if_match_revision: request.if_match_revision }),
           ...(request.body === undefined ? {} : { body: request.body }),
           ...(request.multipart === undefined ? {} : { multipart: request.multipart }),
           ...(request.response_binary ? { response_binary: true } : {}),
@@ -152,11 +156,15 @@ export function createTauriNativeBridge(deps: TauriDeps = defaultDeps()): Native
     async eventsOpen(
       request: SseOpenRequest,
       onMessage: (message: SseStreamMessage) => void,
+      owner: AccountScope,
     ): Promise<() => void> {
       const channel = deps.createChannel<SseStreamMessage>();
       channel.onmessage = onMessage;
+      const streamId = request.stream_id;
+      let generation: number;
       try {
-        await invoke("events_open", {
+        generation = await invoke<number>("events_open", {
+          owner,
           request: {
             stream_id: request.stream_id,
             profile_id: request.profile_id,
@@ -172,11 +180,11 @@ export function createTauriNativeBridge(deps: TauriDeps = defaultDeps()): Native
       return () => {
         if (closed) return;
         closed = true;
-        void invoke("events_close", { streamId: request.stream_id }).catch(() => undefined);
+        void invoke("events_close", { streamId, owner, generation }).catch(() => undefined);
       };
     },
-    async eventsCloseAll() {
-      return invoke<number>("events_close_all");
+    async eventsCloseAll(owner) {
+      return invoke<number>("events_close_all", { owner });
     },
     async windowSetTheme(request: NativeThemeRequest) {
       await invoke("window_set_theme", {

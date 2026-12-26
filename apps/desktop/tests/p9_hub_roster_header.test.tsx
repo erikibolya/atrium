@@ -268,6 +268,11 @@ describe("Hub roster panel and merged header", () => {
   });
 
   it("turns the roster into a drawer on narrow widths while keeping the active project in the header", async () => {
+    // jsdom starts at 1024px (the docked breakpoint) and caches matchMedia results.
+    const wide = window.matchMedia("(min-width: 64rem)");
+    const matches = vi.spyOn(wide, "matches", "get").mockReturnValue(false);
+    const match = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation(query => query === wide.media ? wide : match(query));
     const user = userEvent.setup({ delay: null });
     const api = rosterFixtureApi();
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
@@ -289,6 +294,12 @@ describe("Hub roster panel and merged header", () => {
     expect(docked).toHaveAttribute("data-roster-mode", "docked");
     expect(docked).toHaveClass("hidden", "lg:flex");
     expect(screen.getByRole("heading", { name: "Checkout Revamp" })).toBeInTheDocument();
+    await user.click(toggle);
+    expect(await screen.findByRole("dialog", { name: "Team roster" })).toBeVisible();
+    matches.mockReturnValue(true);
+    await act(async () => { wide.dispatchEvent(new Event("change")); });
+    expect(screen.queryByRole("dialog", { name: "Team roster" })).toBeNull();
+    expect(screen.getByRole("complementary", { name: "Team roster" })).toHaveAttribute("data-roster-mode", "docked");
   });
 
 

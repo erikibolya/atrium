@@ -70,6 +70,7 @@ import {
   type NotificationView,
 } from "../../lib/notifications/types";
 import type {
+  AccountScope,
   AuthSessionView,
   DeepLinkAction,
   DesktopRuntime,
@@ -153,6 +154,7 @@ const defaultPreferences: NotificationPreferences = {
 };
 
 export interface RuntimeShellProps {
+  owner: AccountScope;
   windowLabel: WindowLabel;
   runtime: DesktopRuntime;
   queryClient: QueryClient;
@@ -189,7 +191,7 @@ function connectionKey(state: ConnectionState): string {
     case "offline":
       return "connection.offline";
     case "revoked":
-      return "shell.status.revoked";
+      return "shell.status.updatesRestricted";
     case "error":
       return "connection.error";
     default:
@@ -349,6 +351,7 @@ function useWideWorkspace() {
 }
 
 export function RuntimeShell({
+  owner,
   windowLabel,
   runtime,
   queryClient,
@@ -362,18 +365,24 @@ export function RuntimeShell({
   const { toast } = useToast();
   const now = runtime.now ?? systemNow;
 
-  const activeProfileRef = React.useRef(auth.activeProfileId);
-  activeProfileRef.current = auth.activeProfileId;
+  const { profileId, accountId } = owner;
   const localeRef = React.useRef(locale);
   localeRef.current = locale;
   const toastRef = React.useRef(toast);
   toastRef.current = toast;
   const markRevokedRef = React.useRef(auth.markRevoked);
   markRevokedRef.current = auth.markRevoked;
+  // A scoped token can read a workspace without permission to subscribe to
+  // every stream. A forbidden feed stops independently of the login.
+  const onStreamRevoked = React.useCallback((error: { status: number | null; code: string }) => {
+    if (error.status !== 403 && error.code !== "forbidden" && error.code !== "insufficient_scope") {
+      markRevokedRef.current(error.code);
+    }
+  }, []);
 
   const apiClient = React.useMemo(
-    () => createApiClient(runtime.native, () => activeProfileRef.current ?? undefined),
-    [runtime.native],
+    () => createApiClient(runtime.native, () => owner.profileId, owner),
+    [runtime.native, owner],
   );
   const hubApi = React.useMemo(() => createHubApi(createHubBridgeTransport(apiClient)), [apiClient]);
   const modelDefaultsApi = React.useMemo(
@@ -393,8 +402,8 @@ export function RuntimeShell({
     [apiClient],
   );
   const captureBaseDefaults = React.useMemo(
-    () => createCaptureDefaultsForRuntime(runtime, () => activeProfileRef.current),
-    [runtime],
+    () => createCaptureDefaultsForRuntime(runtime, owner),
+    [runtime, owner],
   );
   const watchedCaptureStorage = React.useMemo(
     () => createWatchedCaptureStorage(captureBaseDefaults.storage),
@@ -519,12 +528,10 @@ export function RuntimeShell({
   }, []);
   const notificationsFetchedProjectRef = React.useRef<string | null>(null);
   const profile = auth.profile ?? undefined;
-  const profileId = profile?.id;
   const [activeModule, setActiveModule] = React.useState<ModuleId>(
     () => moduleForWindowLabel(windowLabel).id,
   );
-  const accountId = auth.session?.account.id;
-  const recoveryOwner = profileId && accountId ? JSON.stringify([profileId, profile?.server_url, accountId]) : undefined;
+  const recoveryOwner = JSON.stringify([profileId, owner.serverUrl, accountId]);
   const signInOwner = recoveryOwner && auth.session?.account.global_role === "owner" &&
     auth.session.principal.kind === "session"
     ? JSON.stringify([recoveryOwner, auth.session.session_id])
@@ -769,7 +776,7 @@ export function RuntimeShell({
       profileId,
       path: "/api/v1/me/events",
       fallbackPath: "/api/v1/events",
-      transport: createBridgeSseTransport(runtime.native),
+      transport: createBridgeSseTransport(runtime.native, owner),
       snapshot: {
         fetch: async () => {
           try {
@@ -838,7 +845,7 @@ export function RuntimeShell({
         }
       },
       onStateChange: setAccountConnection,
-      onRevoked: (error) => markRevokedRef.current(error.code),
+      onRevoked: onStreamRevoked,
     });
     accountClientRef.current = client;
     client.start();
@@ -852,6 +859,8 @@ export function RuntimeShell({
     delivery,
     dispatchDesignEvent,
     notificationsStore,
+    onStreamRevoked,
+    owner,
     profileId,
     queryBridge,
     queryClient,
@@ -870,7 +879,7 @@ export function RuntimeShell({
       streamKey: `project:${projectId}`,
       profileId,
       path: `/api/v1/projects/${encodeURIComponent(projectId)}/events`,
-      transport: createBridgeSseTransport(runtime.native),
+      transport: createBridgeSseTransport(runtime.native, owner),
       snapshot: {
         fetch: async () => {
           const response = await apiClient.raw("GET", boardPath);
@@ -898,7 +907,7 @@ export function RuntimeShell({
         dispatchDesignEvent(event);
       },
       onStateChange: setProjectConnection,
-      onRevoked: (error) => markRevokedRef.current(error.code),
+      onRevoked: onStreamRevoked,
     });
     projectClientRef.current = client;
     client.start();
@@ -910,6 +919,8 @@ export function RuntimeShell({
   }, [
     apiClient,
     dispatchDesignEvent,
+    onStreamRevoked,
+    owner,
     profileId,
     queryBridge,
     queryClient,
@@ -926,12 +937,12 @@ export function RuntimeShell({
       notificationsStore.clear();
       delivery.reset();
       void traySyncer.clear();
-      void runtime.native.eventsCloseAll().catch(() => undefined);
+      void runtime.native.eventsCloseAll(owner).catch(() => undefined);
     };
     return () => {
       cleanupRef.current = () => undefined;
     };
-  }, [cleanupRef, delivery, notificationsStore, queryBridge, runtime.native, traySyncer]);
+  }, [cleanupRef, delivery, notificationsStore, owner, queryBridge, runtime.native, traySyncer]);
 
   // Deep links require an authenticated workspace. Updates also work before sign-in.
   React.useEffect(() => {

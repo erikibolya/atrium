@@ -115,6 +115,25 @@ export function LoginScreen() {
       ? undefined
       : auth.profiles.find((profile) => profile.id === effectiveSelectedProfileId);
 
+  // The selected profile can also be edited or removed from another window.
+  // Never carry an entered secret over to its replacement.
+  const destination = selectedProfile
+    ? `${selectedProfile.id}:${selectedProfile.server_url}`
+    : `${NEW_PROFILE}:${serverUrl}`;
+  const priorDestination = React.useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (auth.phase === "loading") return;
+    if (priorDestination.current !== null && priorDestination.current !== destination) {
+      setToken("");
+      setPassword("");
+      setRecoveryToken("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setTestResult(null);
+    }
+    priorDestination.current = destination;
+  }, [auth.phase, destination]);
+
   if (auth.phase === "loading") {
     return (
       <div
@@ -128,8 +147,9 @@ export function LoginScreen() {
   }
 
   if (auth.phase === "offline" || auth.phase === "keyring_unavailable") {
+    const changed = auth.errorCode === "account_changed";
     const title =
-      auth.phase === "offline" ? t("auth.login.offlineTitle") : t("auth.login.title");
+      auth.phase === "offline" && !changed ? t("auth.login.offlineTitle") : t("auth.login.title");
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-canvas p-6 text-primary">
         <div
@@ -144,7 +164,7 @@ export function LoginScreen() {
             <div className="min-w-0">
               <h1 className="text-base font-semibold text-primary">{title}</h1>
               <p className="mt-1 text-xs leading-relaxed text-secondary">
-                {auth.phase === "offline"
+                {auth.phase === "offline" && !changed
                   ? t("auth.login.offlineBody", {
                       profile: auth.profile?.name ?? t("shell.project.none"),
                     })
@@ -161,13 +181,11 @@ export function LoginScreen() {
             <Button variant="primary" size="sm" onClick={() => void auth.refresh()}>
               {t("auth.login.retry")}
             </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void auth.logout(false)}
-            >
-              {t("auth.login.signOut")}
-            </Button>
+            {!changed && (auth.logoutTicket || auth.session) && (
+              <Button variant="secondary" size="sm" onClick={() => void auth.logout(false)}>
+                {t("auth.login.signOut")}
+              </Button>
+            )}
           </div>
         </div>
       </div>
@@ -215,36 +233,27 @@ export function LoginScreen() {
     if (next === "login" || next === "forgot") setRecoveryToken("");
   };
 
-  /** Saves the new-profile form when needed and returns the profile id for a recovery call. */
-  const ensureProfileForRecovery = async (): Promise<string | null> => {
-    let profileId = selectedProfile?.id;
-    if (showNewProfileForm) {
-      const invalid = validateNewProfile();
-      if (invalid) {
-        setFieldError(invalid);
-        return null;
-      }
-      const urlResult = normalizeServerUrl(serverUrl);
-      const saved = await auth.saveProfile({
-        name: profileName.trim(),
-        server_url: urlResult.value!,
-      });
-      const known = new Set(auth.profiles.map((profile) => profile.id));
-      const created =
-        saved.profiles.find((profile) => !known.has(profile.id)) ??
-        saved.profiles[saved.profiles.length - 1];
-      if (!created) {
-        setErrorCode("invalid_server_response");
-        return null;
-      }
-      profileId = created.id;
-      await auth.setActiveProfile(created.id);
-    }
-    if (!profileId) {
-      setErrorCode("profile_required");
+  const ensureSelectedProfile = async (): Promise<Profile | null> => {
+    if (selectedProfile) return selectedProfile;
+    const invalid = validateNewProfile();
+    if (invalid) {
+      setFieldError(invalid);
       return null;
     }
-    return profileId;
+    const origin = normalizeServerUrl(serverUrl).value!;
+    const name = profileName.trim();
+    const saved = await auth.saveProfile({ name, server_url: origin });
+    const known = new Set(auth.profiles.map((profile) => profile.id));
+    const created = saved.profiles.filter(profile => !known.has(profile.id) &&
+      profile.server_url === origin && profile.name === name);
+    if (created.length !== 1) {
+      setErrorCode("account_changed");
+      return null;
+    }
+    const profile = created[0]!;
+    await auth.setActiveProfile(profile.id);
+    setSelectedProfileId(profile.id);
+    return profile;
   };
 
   const submitLogin = async () => {
@@ -257,15 +266,6 @@ export function LoginScreen() {
     // typed codes only and never echo the token/password.
     setToken("");
     setPassword("");
-    let profileId = selectedProfile?.id;
-    if (showNewProfileForm) {
-      const invalid = validateNewProfile();
-      if (invalid) {
-        setFieldError(invalid);
-        return;
-      }
-    }
-    if (!showNewProfileForm && !profileId) return;
     let patValue = tokenCopy;
     if (method === "pat") {
       const validated = validatePatInput(tokenCopy);
@@ -280,31 +280,12 @@ export function LoginScreen() {
     }
     setSubmitting(true);
     try {
-      if (showNewProfileForm) {
-        const urlResult = normalizeServerUrl(serverUrl);
-        const saved = await auth.saveProfile({
-          name: profileName.trim(),
-          server_url: urlResult.value!,
-        });
-        const known = new Set(auth.profiles.map((profile) => profile.id));
-        const created =
-          saved.profiles.find((profile) => !known.has(profile.id)) ??
-          saved.profiles[saved.profiles.length - 1];
-        if (!created) {
-          setErrorCode("invalid_server_response");
-          return;
-        }
-        profileId = created.id;
-        await auth.setActiveProfile(created.id);
-      }
-      if (!profileId) {
-        setErrorCode("invalid_profile");
-        return;
-      }
+      const profile = await ensureSelectedProfile();
+      if (!profile) return;
       if (method === "pat") {
-        await auth.loginPat(profileId, patValue);
+        await auth.loginPat(profile, patValue);
       } else {
-        await auth.loginPassword(profileId, email.trim(), passwordCopy);
+        await auth.loginPassword(profile, email.trim(), passwordCopy);
       }
     } catch (error) {
       const typed = error as { code?: string };
@@ -325,9 +306,9 @@ export function LoginScreen() {
     }
     setSubmitting(true);
     try {
-      const profileId = await ensureProfileForRecovery();
-      if (!profileId) return;
-      await auth.requestPasswordReset(profileId, validated.value!);
+      const profile = await ensureSelectedProfile();
+      if (!profile) return;
+      await auth.requestPasswordReset(profile, validated.value!);
       setSuccessNotice({ key: "auth.recovery.forgotSuccess" });
     } catch (error) {
       const typed = error as { code?: string };
@@ -364,9 +345,9 @@ export function LoginScreen() {
     }
     setSubmitting(true);
     try {
-      const profileId = await ensureProfileForRecovery();
-      if (!profileId) return;
-      await auth.resetPassword(profileId, tokenResult.value!, newPasswordCopy);
+      const profile = await ensureSelectedProfile();
+      if (!profile) return;
+      await auth.resetPassword(profile, tokenResult.value!, newPasswordCopy);
       setFieldError(null);
       setErrorCode(null);
       setMethod("password");
@@ -413,9 +394,9 @@ export function LoginScreen() {
     }
     setSubmitting(true);
     try {
-      const profileId = await ensureProfileForRecovery();
-      if (!profileId) return;
-      const account = await auth.acceptInvite(profileId, tokenResult.value!, nameCopy, passwordCopy);
+      const profile = await ensureSelectedProfile();
+      if (!profile) return;
+      const account = await auth.acceptInvite(profile, tokenResult.value!, nameCopy, passwordCopy);
       setDisplayName("");
       setEmail(account.email);
       setMethod("password");
@@ -436,6 +417,7 @@ export function LoginScreen() {
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (submitting) return;
     if (view === "login") {
       await submitLogin();
     } else if (view === "forgot") {
@@ -505,12 +487,14 @@ export function LoginScreen() {
               role="status"
               className={cn(
                 "rounded-sm border px-2.5 py-2 text-xs",
-                activeNotice === "revoked"
+                activeNotice !== "signed_out"
                   ? "border-warning-border bg-warning-bg text-warning"
                   : "border-subtle bg-panel-raised text-secondary",
               )}
             >
-              {activeNotice === "revoked"
+              {activeNotice === "revocation_unconfirmed"
+                ? t("auth.login.revocationUnconfirmed")
+                : activeNotice === "revoked"
                 ? t("auth.login.revokedNotice")
                 : t("auth.login.signedOutNotice")}
             </p>
@@ -531,6 +515,7 @@ export function LoginScreen() {
             </label>
             <Select
               id="login-profile"
+              disabled={submitting}
               value={effectiveSelectedProfileId}
               onChange={(event) => handleProfileChange(event.target.value)}
               className="w-full"
@@ -567,6 +552,7 @@ export function LoginScreen() {
                 </label>
                 <Input
                   id="login-server-url"
+                  disabled={submitting}
                   value={serverUrl}
                   onChange={(event) => setServerUrl(event.target.value)}
                   placeholder={t("auth.login.serverUrlPlaceholder")}

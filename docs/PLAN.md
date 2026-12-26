@@ -14,6 +14,10 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
   when capture is unavailable. Verify portrait crops and protect unsaved media
   across navigation and account changes. Bind recording controls to the initiating
   window and recording ID. The recording backend remains a test fixture.
+- [x] **Desktop account isolation (local)**: bind Capture drafts, queue, REST and
+  live subscriptions to the verified account, profile and origin. Check a second
+  window during sign-in, offline logout, session rotation and delayed responses.
+  Leave drafts without a verified owner untouched and outside automatic upload.
 - [x] **Design recovery (local)**: catch a missing managed Designer model at dispatch
   and claim, retain the brief and link the failure to the editable role.
 - [x] **[One Design preview](tasks/Design-previews.md) (local)**: recover the

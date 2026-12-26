@@ -1,6 +1,6 @@
 //! User-scoped local draft store under the app data directory.
 //!
-//! Layout: `<app data>/capture/drafts/<uuidv7>/draft.json` (redacted schema v1 metadata incl.
+//! Layout: `<app data>/capture/drafts/v2-<owner hash>/<uuid>/draft.json` (redacted schema v1 metadata incl.
 //! annotations/queue state) + `media.bin` (magic-checked PNG/WebM/MP4). Draft ids are strict
 //! canonical UUIDs (no path components/traversal); files are bounded and never follow symlinks;
 //! directories get user-only permissions on Unix (on Windows the per-user `%APPDATA%` root ACL is
@@ -269,6 +269,19 @@ impl DraftStore {
             root: app_data_dir.join("capture").join("drafts"),
             limits: DraftLimits::default(),
         }
+    }
+
+    /// Old UUID directories have no trustworthy account attribution. They stay
+    /// untouched at the root and are never enumerated by a signed-in account.
+    pub(super) fn for_owner(&self, owner: &crate::identity::AccountScope) -> CaptureResult<Self> {
+        if let Some(parent) = self.root.parent() {
+            check_not_symlink(parent)?;
+        }
+        let root = self
+            .canonical_root()?
+            .join(format!("v2-{}", owner.storage_key()));
+        check_not_symlink(&root)?;
+        Ok(Self::with_limits(root, self.limits.clone()))
     }
 
     /// Creates a store at an explicit root with custom limits (tests/injection).

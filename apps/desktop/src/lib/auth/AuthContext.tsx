@@ -32,9 +32,10 @@ export interface AuthState {
   profile: Profile | null;
   session: AuthSessionView | null;
   credentialKind: "pat" | "session" | null;
+  logoutTicket?: string;
   keyring: string;
   errorCode: string | null;
-  notice: "signed_out" | "revoked" | null;
+  notice: "signed_out" | "revoked" | "revocation_unconfirmed" | null;
 }
 
 export interface AuthContextValue extends AuthState {
@@ -43,13 +44,13 @@ export interface AuthContextValue extends AuthState {
   removeProfile: (profileId: string) => Promise<ProfilesView>;
   setActiveProfile: (profileId: string) => Promise<void>;
   testServer: (serverUrl: string) => Promise<ConnectionTest>;
-  loginPat: (profileId: string, token: string) => Promise<void>;
-  loginPassword: (profileId: string, email: string, password: string) => Promise<void>;
+  loginPat: (profile: Profile, token: string) => Promise<void>;
+  loginPassword: (profile: Profile, email: string, password: string) => Promise<void>;
   logout: (revoke?: boolean) => Promise<void>;
-  requestPasswordReset: (profileId: string, email: string) => Promise<void>;
-  resetPassword: (profileId: string, token: string, newPassword: string) => Promise<void>;
+  requestPasswordReset: (profile: Profile, email: string) => Promise<void>;
+  resetPassword: (profile: Profile, token: string, newPassword: string) => Promise<void>;
   acceptInvite: (
-    profileId: string,
+    profile: Profile,
     token: string,
     displayName: string,
     password: string,
@@ -60,6 +61,15 @@ export interface AuthContextValue extends AuthState {
 }
 
 const AuthContext = React.createContext<AuthContextValue | null>(null);
+
+function belongsToActiveAccount(event: unknown, state: AuthState): boolean {
+  if (!event || typeof event !== "object") return true;
+  return !(
+    ("profile_id" in event && typeof event.profile_id === "string" && event.profile_id !== state.activeProfileId) ||
+    ("server_url" in event && typeof event.server_url === "string" && event.server_url !== state.profile?.server_url) ||
+    ("account_id" in event && typeof event.account_id === "string" && event.account_id !== state.session?.account.id)
+  );
+}
 
 type AuthBridge = Pick<
   NativeBridge,
@@ -99,10 +109,18 @@ function stateFromStatus(
     profile: status.profile ?? profiles.find((profile) => profile.id === activeProfileId) ?? null,
     session: status.session ?? null,
     credentialKind: status.credential_kind ?? null,
+    logoutTicket: status.logout_ticket,
     keyring: status.keyring,
     errorCode: status.error?.code ?? null,
     notice,
   };
+}
+
+function statusMatches(view: ProfilesView, status: AuthStatusView): boolean {
+  if (status.error?.code === "account_changed") return false;
+  const active = view.profiles.find(p => p.id === view.active_profile_id);
+  if (!active) return !view.active_profile_id && status.status === "unconfigured";
+  return status.profile?.id === active.id && status.profile.server_url === active.server_url;
 }
 
 export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderProps) {
@@ -123,29 +141,40 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
     notice: null,
   });
   const operationSeq = React.useRef(0);
+  const stateRef = React.useRef(state);
+  stateRef.current = state;
 
   const refresh = React.useCallback(async () => {
     const operation = ++operationSeq.current;
     try {
-      const profilesView = await bridgeRef.current.profilesList();
-      const status = await bridgeRef.current.authStatus(undefined);
-      if (operationSeq.current !== operation) return;
-      setState((previous) =>
-        stateFromStatus(
-          status,
-          profilesView.profiles,
-          profilesView.active_profile_id,
-          status.status === "signed_out" && previous.phase === "authenticated"
-            ? "signed_out"
-            : previous.notice,
-        ),
-      );
+      // Another window can change the active origin between the two native reads.
+      // Retry the reads once. Never expose a session alongside a stale profile list.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const view = await bridgeRef.current.profilesList();
+        if (operationSeq.current !== operation) return;
+        const status = await bridgeRef.current.authStatus(undefined);
+        if (operationSeq.current !== operation) return;
+        if (statusMatches(view, status)) {
+          setState(previous => stateFromStatus(
+            status, view.profiles, view.active_profile_id,
+            status.status !== "signed_out" ? null
+              : previous.phase === "authenticated" ? "signed_out" : previous.notice,
+          ));
+          return;
+        }
+        if (attempt === 0) clearedRef.current?.();
+        setState(previous => ({
+          ...previous, phase: attempt === 0 ? "loading" : "offline", session: null,
+          credentialKind: null, logoutTicket: undefined, notice: null, errorCode: "account_changed",
+        }));
+      }
     } catch (error) {
       if (operationSeq.current !== operation) return;
       const typed = toAtriumApiError(error);
       setState((previous) => ({
         ...previous,
-        phase: previous.profiles.length > 0 ? "offline" : "unconfigured",
+        phase: "offline",
+        session: null, credentialKind: null, logoutTicket: undefined,
         errorCode: typed.code,
       }));
     }
@@ -168,16 +197,42 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
         })
         .catch(() => undefined);
     };
-    register(SETTINGS_EVENTS.authChanged, () => {
-      // The Rust core emits auth-changed after login/logout/profile switch. A short deferred
-      // refresh lets the initiating command's own state update land first; operationSeq keeps
-      // older responses from overwriting newer state.
+    const hideWorkspace = () => {
+      if (stateRef.current.phase !== "authenticated") return;
+      clearedRef.current?.();
+      setState(previous => ({
+        ...previous, phase: "loading", session: null, credentialKind: null, notice: null,
+      }));
+    };
+    register(SETTINGS_EVENTS.authChanged, (event) => {
+      if (event && typeof event === "object" && "reason" in event && event.reason === "logout_failed") {
+        if (!belongsToActiveAccount(event, stateRef.current)) return;
+        hideWorkspace();
+      } else if (event && typeof event === "object" && "status" in event && event.status === "signed_out") {
+        if (!belongsToActiveAccount(event, stateRef.current)) return;
+        clearedRef.current?.();
+        setState((previous) => ({
+          ...previous, phase: "signed_out", session: null, credentialKind: null, logoutTicket: undefined,
+          notice: "reason" in event && event.reason === "revocation_unconfirmed"
+            ? "revocation_unconfirmed" : "signed_out",
+        }));
+      } else if (event && typeof event === "object" && "reason" in event &&
+          (event.reason === "login" || event.reason === "profile_switch")) {
+        hideWorkspace();
+      }
       void refresh();
     });
-    register(SETTINGS_EVENTS.profilesChanged, () => {
+    register(SETTINGS_EVENTS.profilesChanged, (event) => {
+      if (event && typeof event === "object" && "profiles" in event && Array.isArray(event.profiles)
+        && "active_profile_id" in event) {
+        const active = event.profiles.find((item: Profile) => item?.id === event.active_profile_id);
+        const current = stateRef.current.profile;
+        if (current?.id !== active?.id || current?.server_url !== active?.server_url) hideWorkspace();
+      }
       void refresh();
     });
-    register(SETTINGS_EVENTS.authRevoked, () => {
+    register(SETTINGS_EVENTS.authRevoked, (event) => {
+      if (!belongsToActiveAccount(event, stateRef.current)) return;
       operationSeq.current += 1;
       clearedRef.current?.();
       setState((previous) => ({
@@ -197,21 +252,27 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
   }, [refresh]);
 
   const applyProfiles = React.useCallback((view: ProfilesView) => {
-    setState((previous) => ({
-      ...previous,
-      profiles: view.profiles,
-      activeProfileId: view.active_profile_id,
-      keyring: view.keyring,
-      profile:
-        view.profiles.find((profile) => profile.id === view.active_profile_id) ??
-        previous.profile,
-    }));
+    const profile = view.profiles.find((item) => item.id === view.active_profile_id) ?? null;
+    setState((previous) => {
+      // Never mount a workspace with a new profile and the previous account's session.
+      const changed = previous.session && (previous.profile?.id !== profile?.id ||
+        previous.profile?.server_url !== profile?.server_url);
+      return {
+        ...previous,
+        ...(changed ? { phase: "loading" as const, session: null, credentialKind: null } : {}),
+        profiles: view.profiles,
+        activeProfileId: view.active_profile_id,
+        keyring: view.keyring,
+        profile,
+      };
+    });
   }, []);
 
   const saveProfile = React.useCallback(
     async (input: ProfileInput) => {
+      const operation = ++operationSeq.current;
       const view = await bridgeRef.current.profileSave(input);
-      applyProfiles(view);
+      if (operationSeq.current === operation) applyProfiles(view);
       return view;
     },
     [applyProfiles],
@@ -219,27 +280,27 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
 
   const removeProfile = React.useCallback(
     async (profileId: string) => {
+      const operation = ++operationSeq.current;
       const view = await bridgeRef.current.profileRemove(profileId);
+      if (operationSeq.current !== operation) return view;
       applyProfiles(view);
-      clearedRef.current?.();
-      const status = await bridgeRef.current.authStatus(undefined);
-      setState((previous) => stateFromStatus(status, view.profiles, view.active_profile_id, previous.notice));
+      if (profileId === stateRef.current.activeProfileId) clearedRef.current?.();
+      await refresh();
       return view;
     },
-    [applyProfiles],
+    [applyProfiles, refresh],
   );
 
   const setActiveProfile = React.useCallback(
     async (profileId: string) => {
       const operation = ++operationSeq.current;
-      clearedRef.current?.();
       const view = await bridgeRef.current.profileSetActive(profileId);
-      applyProfiles(view);
-      const status = await bridgeRef.current.authStatus(undefined);
       if (operationSeq.current !== operation) return;
-      setState(stateFromStatus(status, view.profiles, view.active_profile_id, null));
+      clearedRef.current?.();
+      applyProfiles(view);
+      await refresh();
     },
-    [applyProfiles],
+    [applyProfiles, refresh],
   );
 
   const testServer = React.useCallback(async (serverUrl: string) => {
@@ -247,74 +308,84 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
   }, []);
 
   const loginPat = React.useCallback(
-    async (profileId: string, token: string) => {
+    async (profile: Profile, token: string) => {
       const operation = ++operationSeq.current;
       try {
-        const status = await bridgeRef.current.authLoginPat(profileId, token);
+        const status = await bridgeRef.current.authLoginPat(profile.id, token, profile.server_url);
         const view = await bridgeRef.current.profilesList().catch(() => null);
         if (operationSeq.current !== operation) return;
-        const profiles = view?.profiles ?? [];
-        const activeProfileId = view?.active_profile_id ?? profileId;
-        setState(stateFromStatus(status, profiles, activeProfileId, null));
+        if (!view || !statusMatches(view, status)) return refresh();
+        setState(stateFromStatus(status, view.profiles, view.active_profile_id));
       } catch (error) {
         throw toAtriumApiError(error) as AtriumApiError;
       }
     },
-    [],
+    [refresh],
   );
 
   const loginPassword = React.useCallback(
-    async (profileId: string, email: string, password: string) => {
+    async (profile: Profile, email: string, password: string) => {
       const operation = ++operationSeq.current;
       try {
-        const status = await bridgeRef.current.authLoginPassword(profileId, email, password);
+        const status = await bridgeRef.current.authLoginPassword(profile.id, email, password, profile.server_url);
         const view = await bridgeRef.current.profilesList().catch(() => null);
         if (operationSeq.current !== operation) return;
-        const profiles = view?.profiles ?? [];
-        const activeProfileId = view?.active_profile_id ?? profileId;
-        setState(stateFromStatus(status, profiles, activeProfileId, null));
+        if (!view || !statusMatches(view, status)) return refresh();
+        setState(stateFromStatus(status, view.profiles, view.active_profile_id));
       } catch (error) {
         throw toAtriumApiError(error) as AtriumApiError;
       }
     },
-    [],
+    [refresh],
   );
 
   const logout = React.useCallback(
     async (revoke = false) => {
+      const operation = ++operationSeq.current;
+      clearedRef.current?.();
+      setState(previous => ({ ...previous, phase: "loading", notice: null }));
       try {
         const status = await bridgeRef.current.authLogout(
           state.activeProfileId ?? undefined,
           revoke,
+          state.profile && state.session ? {
+            profileId: state.profile.id, serverUrl: state.profile.server_url, accountId: state.session.account.id,
+          } : undefined,
+          state.logoutTicket,
         );
-        clearedRef.current?.();
         const view = await bridgeRef.current.profilesList().catch(() => null);
+        if (operationSeq.current !== operation) return;
+        if (view && !statusMatches(view, status)) return refresh();
         setState(
           stateFromStatus(
             status,
             view?.profiles ?? state.profiles,
             view?.active_profile_id ?? state.activeProfileId,
-            "signed_out",
+            status.error?.code === "revocation_unconfirmed" ? "revocation_unconfirmed" : "signed_out",
           ),
         );
-      } catch {
+      } catch (error) {
+        if (operationSeq.current !== operation) return;
+        if (toAtriumApiError(error).code === "account_changed") {
+          await refresh();
+          return;
+        }
         clearedRef.current?.();
         setState((previous) => ({
           ...previous,
-          phase: "signed_out",
-          session: null,
-          credentialKind: null,
-          notice: "signed_out",
+          phase: "keyring_unavailable",
+          errorCode: "logout_failed",
+          notice: null,
         }));
       }
     },
-    [state.activeProfileId, state.profiles],
+    [refresh, state.activeProfileId, state.profiles, state.profile, state.session, state.logoutTicket],
   );
 
   const requestPasswordReset = React.useCallback(
-    async (profileId: string, email: string) => {
+    async (profile: Profile, email: string) => {
       try {
-        const result = await bridgeRef.current.authRequestPasswordReset(profileId, email);
+        const result = await bridgeRef.current.authRequestPasswordReset(profile.id, email, profile.server_url);
         if (!result || result.accepted !== true) {
           throw new AtriumApiError({
             code: "invalid_server_response",
@@ -332,12 +403,13 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
   );
 
   const resetPassword = React.useCallback(
-    async (profileId: string, token: string, newPassword: string) => {
+    async (profile: Profile, token: string, newPassword: string) => {
       try {
         const result = await bridgeRef.current.authResetPassword(
-          profileId,
+          profile.id,
           token,
           newPassword,
+          profile.server_url,
         );
         if (!result || result.ok !== true) {
           throw new AtriumApiError({
@@ -356,13 +428,14 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
   );
 
   const acceptInvite = React.useCallback(
-    async (profileId: string, token: string, displayName: string, password: string) => {
+    async (profile: Profile, token: string, displayName: string, password: string) => {
       try {
         const result = await bridgeRef.current.authAcceptInvite(
-          profileId,
+          profile.id,
           token,
           displayName,
           password,
+          profile.server_url,
         );
         const account = result?.account;
         if (
@@ -390,7 +463,10 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
 
   const changePassword = React.useCallback(
     async (currentPassword: string, newPassword: string) => {
-      const profileId = state.activeProfileId ?? undefined;
+      const profileId = state.activeProfileId;
+      const accountId = state.session?.account.id;
+      const serverUrl = state.profile?.server_url;
+      if (!profileId || !accountId || !serverUrl) throw new Error("auth_required");
       try {
         const response = await bridgeRef.current.apiRequest(profileId, {
           method: "POST",
@@ -399,7 +475,7 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
             current_password: currentPassword,
             new_password: newPassword,
           },
-        });
+        }, { profileId, accountId, serverUrl });
         if (response.status < 200 || response.status >= 300) {
           throw new AtriumApiError(
             parseErrorEnvelope(response.body, response.status, response.request_id),
@@ -417,7 +493,9 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
         if (nextSession) {
           const updated = nextSession;
           setState((previous) =>
-            previous.phase === "authenticated"
+            previous.phase === "authenticated" && previous.activeProfileId === profileId &&
+              previous.profile?.server_url === serverUrl && previous.session?.account.id === accountId &&
+              updated.account.id === accountId
               ? { ...previous, session: updated, errorCode: null }
               : previous,
           );
@@ -428,10 +506,11 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
         throw toAtriumApiError(error) as AtriumApiError;
       }
     },
-    [refresh, state.activeProfileId],
+    [refresh, state.activeProfileId, state.profile?.server_url, state.session?.account.id],
   );
 
   const markRevoked = React.useCallback((errorCode = "invalid_token") => {
+    operationSeq.current += 1;
     clearedRef.current?.();
     setState((previous) => ({
       ...previous,

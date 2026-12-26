@@ -4,10 +4,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
 use uuid::Uuid;
 
-use super::drafts::{DraftStore, DraftSummaryView};
+use super::drafts::DraftStore;
 use super::error::{CaptureCommandError, CaptureResult};
 use super::hotkey::{HotkeyManager, HotkeyRegistrar, HotkeyStatus, SystemHotkeyRegistrar};
 use super::media::{
@@ -79,9 +78,13 @@ impl CaptureState {
         (self.now_ms)()
     }
 
-    #[must_use]
-    pub fn drafts(&self) -> &DraftStore {
-        &self.drafts
+    pub(super) fn account_drafts(
+        &self,
+        desktop: &crate::BackendState,
+        owner: &crate::identity::AccountScope,
+    ) -> CaptureResult<DraftStore> {
+        desktop.authorize_account(owner)?;
+        self.drafts.for_owner(owner)
     }
 
     /// Merged capture + video capabilities.
@@ -308,21 +311,5 @@ impl CaptureState {
 
     pub fn hotkey_unregister(&self) -> CaptureResult<HotkeyStatus> {
         self.hotkeys.unregister()
-    }
-
-    pub fn save_draft(&self, draft: Value) -> CaptureResult<DraftSummaryView> {
-        self.drafts.save_draft(draft)
-    }
-
-    pub fn load_draft(&self, draft_id: &str) -> CaptureResult<Option<Value>> {
-        self.drafts.load_draft(draft_id)
-    }
-
-    pub fn list_drafts(&self) -> CaptureResult<Vec<DraftSummaryView>> {
-        self.drafts.list_drafts()
-    }
-
-    pub fn delete_draft(&self, draft_id: &str) -> CaptureResult<()> {
-        self.drafts.delete_draft(draft_id)
     }
 }

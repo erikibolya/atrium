@@ -1,0 +1,1114 @@
+//! Real desktop IPC and HTTP on loopback. No local keyring, desktop or external server.
+use super::*;
+use atrium_desktop_lib::auth::CredentialError;
+use atrium_desktop_lib::capture::commands as capture;
+use atrium_desktop_lib::capture::upload::perform_upload;
+use atrium_desktop_lib::commands;
+use atrium_desktop_lib::events;
+use atrium_desktop_lib::identity::AccountScope;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::thread;
+use std::time::Duration;
+
+struct Loopback {
+    address: SocketAddr,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Loopback {
+    fn new(mut respond: impl FnMut(&str, &[u8]) -> (u16, String, Value) + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for connection in listener.incoming() {
+                let mut stream = connection.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut headers = String::new();
+                loop {
+                    if reader.read_line(&mut headers).unwrap() == 0 {
+                        return;
+                    }
+                    if headers.ends_with("\r\n\r\n") {
+                        break;
+                    }
+                    assert!(headers.len() < 16384);
+                }
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':')
+                            .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    })
+                    .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+                assert!(length < 65536);
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let (code, extra, response) = respond(&headers, &body);
+                let json = response.to_string();
+                write!(stream, "HTTP/1.1 {code} Test\r\n{extra}Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{json}", json.len()).unwrap();
+            }
+        });
+        Self {
+            address,
+            handle: Some(handle),
+        }
+    }
+
+    fn profile(&self) -> Profile {
+        Profile::with_id(Some("local"), "Local", &format!("http://{}", self.address)).unwrap()
+    }
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        let _ = TcpStream::connect(self.address);
+        if let Some(handle) = self.handle.take() {
+            let result = handle.join();
+            if !thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+}
+
+fn desktop(
+    profile: &Profile,
+    keys: Arc<dyn CredentialBackend>,
+) -> (tauri::App<MockRuntime>, WebviewWindow<MockRuntime>) {
+    let dir = temp_dir("account-ipc");
+    let state = BackendState::new(dir.clone(), keys);
+    state
+        .update_settings(|s| {
+            s.upsert_profile(profile.clone())?;
+            s.active_profile_id = Some(profile.id.clone());
+            Ok(())
+        })
+        .unwrap();
+    let app = mock_builder()
+        .manage(state)
+        .manage(CaptureState::new(dir))
+        .invoke_handler(tauri::generate_handler![
+            commands::auth_login_password,
+            commands::auth_login_pat,
+            commands::auth_password_forgot,
+            commands::auth_password_reset,
+            commands::auth_invite_accept,
+            commands::auth_logout,
+            commands::api_request,
+            events::events_open,
+            events::events_close,
+            events::events_close_all,
+            capture::capture_draft_list,
+            capture::capture_draft_save,
+            capture::capture_draft_load,
+        ])
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = WebviewWindowBuilder::new(&app, "capture", Default::default())
+        .build()
+        .unwrap();
+    (app, window)
+}
+
+fn session(account: &str, kind: &str) -> Value {
+    json!({
+        "account":{"id":account, "status":"active"},
+        "principal":{"kind":kind, "account_id":account},
+    })
+}
+
+fn owner(profile: &Profile, account: &str) -> Value {
+    json!({"profileId":profile.id, "serverUrl":profile.server_url, "accountId":account})
+}
+
+fn cookies(value: &str) -> String {
+    format!("Set-Cookie: atrium_session=test-{value}; HttpOnly\r\nSet-Cookie: atrium_csrf=test-{value}-csrf\r\n")
+}
+
+fn login(window: &WebviewWindow<MockRuntime>) -> Result<Value, Value> {
+    let profile = window
+        .state::<BackendState>()
+        .settings()
+        .profile("local")
+        .unwrap()
+        .clone();
+    invoke(
+        window,
+        "auth_login_password",
+        json!({
+            "profileId":"local", "serverUrl":profile.server_url, "email":"account@example.test", "password":"fixture",
+        }),
+    )
+}
+
+#[test]
+fn pending_login_cannot_override_a_new_login_logout_or_profile_edit() {
+    use std::sync::mpsc::channel;
+    for action in ["login", "logout", "edit"] {
+        let (seen, arrived) = channel();
+        let (release, resume) = channel();
+        let first_view = session(&new_draft_id(), "session");
+        let first = Loopback::new(move |headers, _| {
+            assert!(headers.starts_with("POST /api/v1/auth/login "));
+            seen.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(8)).unwrap();
+            (200, cookies("old"), first_view.clone())
+        });
+        let second_view = session(&new_draft_id(), "pat");
+        let second = Loopback::new(move |headers, _| {
+            assert!(headers.starts_with("GET /api/v1/auth/me "));
+            (200, String::new(), second_view.clone())
+        });
+        let keys = Arc::new(MemoryCredentialBackend::new());
+        let (app, window) = desktop(&first.profile(), keys.clone());
+        let other = WebviewWindowBuilder::new(&app, "hub", Default::default())
+            .build()
+            .unwrap();
+        let state = app.state::<BackendState>();
+        let second_url = second.profile().server_url;
+        let pending = thread::spawn(move || login(&other));
+        arrived.recv_timeout(Duration::from_secs(8)).unwrap();
+        match action {
+            "login" => {
+                state
+                    .update_settings(|s| {
+                        s.upsert_profile(
+                            Profile::with_id(Some("next"), "Next", &second_url).unwrap(),
+                        )
+                    })
+                    .unwrap();
+                let result = invoke(&window, "auth_login_pat", json!({
+                    "profileId":"next","serverUrl":second_url,"token":format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+                })).unwrap();
+                assert_eq!(result["status"], "authenticated");
+            }
+            "logout" => {
+                invoke(
+                    &window,
+                    "auth_logout",
+                    json!({"profileId":"local","revoke":false}),
+                )
+                .unwrap();
+            }
+            _ => {
+                commands::save_profile(
+                    &state,
+                    commands::ProfileInput {
+                        id: Some("local".into()),
+                        name: "Changed".into(),
+                        server_url: second_url,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        release.send(()).unwrap();
+        let result = pending.join().unwrap();
+        assert!(result.is_err(), "stale login after {action}");
+        assert_eq!(result.unwrap_err()["code"], "account_changed");
+        assert!(keys.get("local").unwrap().is_none());
+        assert_eq!(keys.get("next").unwrap().is_some(), action == "login");
+        assert_eq!(
+            state.settings().active_profile_id.as_deref(),
+            Some(if action == "login" { "next" } else { "local" })
+        );
+    }
+}
+
+#[test]
+fn sign_in_and_recovery_only_submit_to_the_origin_shown_to_the_user() {
+    let requests = Arc::new(AtomicU64::default());
+    let count = requests.clone();
+    let server = Loopback::new(move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        (401, String::new(), json!({}))
+    });
+    let (_app, window) = desktop(&server.profile(), Arc::new(MemoryCredentialBackend::new()));
+    for command in [
+        "auth_login_pat",
+        "auth_login_password",
+        "auth_password_forgot",
+        "auth_password_reset",
+        "auth_invite_accept",
+    ] {
+        let result = invoke(
+            &window,
+            command,
+            json!({
+                "profileId":"local","serverUrl":"https://previous.example.test",
+                "email":"account@example.test","password":"fixture", "displayName":"Fixture",
+                "newPassword":"fixture", "token":format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+            }),
+        );
+        assert_eq!(result.unwrap_err()["code"], "account_changed", "{command}");
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn stale_logout_cannot_revoke_another_account_in_the_same_profile() {
+    let active = new_draft_id();
+    let view = session(&active, "session");
+    let requests = Arc::new(AtomicU64::default());
+    let count = requests.clone();
+    let server = Loopback::new(move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        (200, cookies("current"), view.clone())
+    });
+    let profile = server.profile();
+    let keys = Arc::new(MemoryCredentialBackend::new());
+    let (_app, window) = desktop(&profile, keys.clone());
+    login(&window).unwrap();
+    let result = invoke(
+        &window,
+        "auth_logout",
+        json!({
+            "profileId":"local","owner":owner(&profile, &new_draft_id()), "revoke":true
+        }),
+    );
+    assert_eq!(result.unwrap_err()["code"], "account_changed");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert!(keys.get("local").unwrap().is_some());
+    assert_eq!(
+        invoke(
+            &window,
+            "capture_draft_list",
+            json!({"owner":owner(&profile,&active)})
+        )
+        .unwrap(),
+        json!([])
+    );
+}
+
+#[test]
+fn sse_checks_ownership_before_connecting_and_again_on_receiving_headers() {
+    for status in [200, 401, 403] {
+        let id = new_draft_id();
+        let view = session(&id, "session");
+        let keys = Arc::new(MemoryCredentialBackend::new());
+        let keystore = keys.clone();
+        let replacement = StoredCredential::Pat {
+            token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+        };
+        let next = replacement.clone();
+        let streams = Arc::new(AtomicU64::default());
+        let count = streams.clone();
+        let server = Loopback::new(move |headers, _| {
+            if headers.starts_with("POST /api/v1/auth/login ") {
+                return (200, cookies("login"), view.clone());
+            }
+            assert!(headers.starts_with("GET /api/v1/me/events "));
+            assert!(headers.to_ascii_lowercase().contains("last-event-id: 7"));
+            count.fetch_add(1, Ordering::SeqCst);
+            keystore.set("local", &next).unwrap();
+            (status, String::new(), json!({}))
+        });
+        let profile = server.profile();
+        let (app, window) = desktop(&profile, keys.clone());
+        login(&window).unwrap();
+        let open = |account: &str| {
+            invoke(
+                &window,
+                "events_open",
+                json!({
+                    "onEvent":"__CHANNEL__:17", "owner":owner(&profile,account),
+                    "request":{"profile_id":"local","stream_id":"test:account","path":"/api/v1/me/events","last_event_id":7}
+                }),
+            )
+        };
+        assert_eq!(
+            open(&new_draft_id()).unwrap_err()["code"],
+            "account_changed"
+        );
+        assert_eq!(streams.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            open(&id).unwrap_err()["code"],
+            "account_changed",
+            "late status {status}"
+        );
+        assert!(app.state::<BackendState>().streams().is_empty());
+        assert_eq!(keys.get("local").unwrap(), Some(replacement));
+        assert_eq!(streams.load(Ordering::SeqCst), 1);
+    }
+}
+
+fn pending_stream() -> tokio::task::AbortHandle {
+    tauri::async_runtime::block_on(async {
+        tokio::spawn(std::future::pending::<()>()).abort_handle()
+    })
+}
+
+#[derive(Default)]
+struct LockedRemoval {
+    keys: MemoryCredentialBackend,
+    locked: AtomicBool,
+    unreadable: AtomicBool,
+}
+
+impl CredentialBackend for LockedRemoval {
+    fn kind(&self) -> &'static str {
+        "memory"
+    }
+
+    fn get(&self, id: &str) -> Result<Option<StoredCredential>, CredentialError> {
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Err(CredentialError {
+                code: "keyring_unavailable",
+                message: "Cannot read the test keyring.",
+            });
+        }
+        self.keys.get(id)
+    }
+
+    fn set(&self, id: &str, credential: &StoredCredential) -> Result<(), CredentialError> {
+        self.keys.set(id, credential)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), CredentialError> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(CredentialError {
+                code: "keyring_unavailable",
+                message: "Locked for test.",
+            });
+        }
+        self.keys.delete(id)
+    }
+}
+
+#[test]
+fn unreadable_keyring_cannot_restore_an_account_during_logout_or_revocation() {
+    for stage in ["before", "after", "revoked"] {
+        let keys = Arc::new(LockedRemoval::default());
+        let keyring = keys.clone();
+        let id = new_draft_id();
+        let view = session(&id, "session");
+        let calls = Arc::new(AtomicU64::default());
+        let count = calls.clone();
+        let server = Loopback::new(move |headers, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if headers.starts_with("POST /api/v1/auth/logout ") {
+                keyring.unreadable.store(true, Ordering::SeqCst);
+                return (200, String::new(), json!({"logged_out":true}));
+            }
+            if headers.starts_with("GET /api/v1/projects ") {
+                keyring.unreadable.store(true, Ordering::SeqCst);
+                return (401, String::new(), json!({}));
+            }
+            (200, cookies("local"), view.clone())
+        });
+        let profile = server.profile();
+        let (app, window) = desktop(&profile, keys.clone());
+        login(&window).unwrap();
+        let state = app.state::<BackendState>();
+        state
+            .streams()
+            .insert("test", &profile.id, pending_stream())
+            .unwrap();
+        let owner = owner(&profile, &id);
+        if stage == "revoked" {
+            let result = invoke(&window, "api_request", json!({
+                "owner":owner, "profileId":"local", "request":{"method":"GET","path":"/api/v1/projects"},
+            })).unwrap();
+            assert_eq!(result["status"], 401);
+        } else {
+            keys.unreadable.store(stage == "before", Ordering::SeqCst);
+            let result = invoke(
+                &window,
+                "auth_logout",
+                json!({"profileId":"local","owner":owner,"revoke":false}),
+            );
+            assert_eq!(result.unwrap_err()["code"], "keyring_unavailable");
+        }
+        keys.unreadable.store(false, Ordering::SeqCst);
+        assert!(state.streams().is_empty(), "{stage}: stale subscriptions");
+        let status =
+            tauri::async_runtime::block_on(commands::compute_auth_status(None, &state, &profile));
+        assert_eq!(status.status, "keyring_unavailable", "{stage}");
+        assert_eq!(status.error.unwrap().code, "logout_failed");
+        assert!(invoke(&window, "capture_draft_list", json!({"owner":owner})).is_err());
+        let retry = invoke(
+            &window,
+            "auth_logout",
+            json!({
+                "profileId":"local","logoutTicket":status.logout_ticket.unwrap(),"revoke":false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(retry["status"], "signed_out");
+        assert!(keys.get("local").unwrap().is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            if stage == "before" { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn logout_stops_local_access_before_the_server_responds() {
+    let (seen, arrived) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let id = new_draft_id();
+    let view = session(&id, "session");
+    let server = Loopback::new(move |headers, _| {
+        if headers.starts_with("POST /api/v1/auth/logout ") {
+            seen.send(()).unwrap();
+            let _ = resume.recv_timeout(Duration::from_secs(8));
+            return (200, String::new(), json!({"logged_out":true}));
+        }
+        (200, cookies("local"), view.clone())
+    });
+    let profile = server.profile();
+    let keys = Arc::new(MemoryCredentialBackend::new());
+    let (app, window) = desktop(&profile, keys.clone());
+    let other = WebviewWindowBuilder::new(&app, "hub", Default::default())
+        .build()
+        .unwrap();
+    login(&window).unwrap();
+    let identity = owner(&profile, &id);
+    let args = json!({"owner":identity,"profileId":"local","revoke":true});
+    let pending = thread::spawn(move || invoke(&other, "auth_logout", args));
+    arrived.recv_timeout(Duration::from_secs(8)).unwrap();
+    let list = invoke(&window, "capture_draft_list", json!({"owner":identity}));
+    release.send(()).unwrap();
+    assert_eq!(pending.join().unwrap().unwrap()["status"], "signed_out");
+    assert!(
+        list.is_err(),
+        "another window could read drafts during logout"
+    );
+    assert!(keys.get("local").unwrap().is_none());
+}
+
+#[test]
+fn a_late_auth_status_never_describes_a_replaced_or_inactive_profile() {
+    for (code, switched) in [(200, false), (503, false), (200, true), (503, true)] {
+        let keys = Arc::new(MemoryCredentialBackend::new());
+        let view = session(&new_draft_id(), "pat");
+        let (seen, arrived) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let server = Loopback::new(move |headers, _| {
+            assert!(headers.starts_with("GET /api/v1/auth/me "));
+            seen.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(8)).unwrap();
+            (code, String::new(), view.clone())
+        });
+        let profile = server.profile();
+        let (app, window) = desktop(&profile, keys.clone());
+        let next = || StoredCredential::Pat {
+            token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+        };
+        keys.set("local", &next()).unwrap();
+        let refresh = thread::spawn(move || {
+            tauri::async_runtime::block_on(commands::compute_auth_status(
+                None,
+                &window.state::<BackendState>(),
+                &profile,
+            ))
+        });
+        arrived.recv_timeout(Duration::from_secs(8)).unwrap();
+        if switched {
+            app.state::<BackendState>()
+                .update_settings(|s| {
+                    s.upsert_profile(
+                        Profile::with_id(Some("next"), "Other", "https://other.example.test")
+                            .unwrap(),
+                    )?;
+                    s.active_profile_id = Some("next".into());
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            keys.set("local", &next()).unwrap();
+        }
+        release.send(()).unwrap();
+        let result = refresh.join().unwrap();
+        assert!(result.logout_ticket.is_none() && result.session.is_none());
+        assert_eq!(
+            result.error.unwrap().code,
+            "account_changed",
+            "{code}, switched={switched}"
+        );
+    }
+}
+
+#[test]
+fn logout_requires_confirmation_of_the_exact_revoked_pat() {
+    for case in ["forbidden", "proxy", "another", "no_time", "confirmed"] {
+        let id = new_draft_id();
+        let token_id = new_draft_id();
+        let mut view = session(&id, "pat");
+        view["principal"]["token_id"] = json!(token_id);
+        let requests = Arc::new(AtomicU64::default());
+        let count = requests.clone();
+        let server = Loopback::new(move |headers, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if headers.starts_with("GET /api/v1/auth/me ") {
+                return (200, String::new(), view.clone());
+            }
+            assert!(headers.starts_with(&format!("DELETE /api/v1/me/tokens/{token_id} ")));
+            let mut pat = json!({"id":token_id,"account_id":view["account"]["id"],"revoked_at":"2026-12-01T01:02:03Z"});
+            match case {
+                "forbidden" => return (403, String::new(), json!({})),
+                "proxy" => return (404, String::new(), json!({})),
+                "another" => pat["id"] = json!(new_draft_id()),
+                "no_time" => pat["revoked_at"] = Value::Null,
+                _ => {}
+            }
+            (200, String::new(), json!({"pat":pat}))
+        });
+        let profile = server.profile();
+        let keys = Arc::new(MemoryCredentialBackend::new());
+        let (_app, window) = desktop(&profile, keys.clone());
+        invoke(&window,"auth_login_pat",json!({"profileId":"local","serverUrl":profile.server_url,"token":format!("atr_pat_TEST_{}", Uuid::new_v4().simple())})).unwrap();
+        let logout = invoke(
+            &window,
+            "auth_logout",
+            json!({
+                "profileId":"local","owner":owner(&profile, &id),"revoke":true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(logout["status"], "signed_out");
+        assert!(keys.get("local").unwrap().is_none());
+        if case == "confirmed" {
+            assert!(logout.get("error").is_none());
+        } else {
+            assert_eq!(logout["error"]["code"], "revocation_unconfirmed", "{case}");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn failed_removal_does_not_prevent_a_different_verified_account_from_signing_out() {
+    let first = session(&new_draft_id(), "session");
+    let id = new_draft_id();
+    let other = session(&id, "pat");
+    let server = Loopback::new(move |headers, _| {
+        if headers.starts_with("GET /api/v1/auth/me ") {
+            return (200, String::new(), other.clone());
+        }
+        (200, cookies("local"), first.clone())
+    });
+    let profile = server.profile();
+    let keys = Arc::new(LockedRemoval::default());
+    let (app, window) = desktop(&profile, keys.clone());
+    let logged_in = login(&window).unwrap();
+    let previous = owner(
+        &profile,
+        logged_in["session"]["account"]["id"].as_str().unwrap(),
+    );
+    let logout = |identity: &Value| {
+        invoke(
+            &window,
+            "auth_logout",
+            json!({
+                "owner":identity,"profileId":"local","revoke":false,
+            }),
+        )
+    };
+    keys.locked.store(true, Ordering::SeqCst);
+    assert_eq!(
+        logout(&previous).unwrap_err()["code"],
+        "keyring_unavailable"
+    );
+    keys.locked.store(false, Ordering::SeqCst);
+    keys.set(
+        "local",
+        &StoredCredential::Pat {
+            token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+        },
+    )
+    .unwrap();
+    let state = app.state::<BackendState>();
+    let status =
+        tauri::async_runtime::block_on(commands::compute_auth_status(None, &state, &profile));
+    assert_eq!(status.status, "authenticated");
+    assert_eq!(logout(&previous).unwrap_err()["code"], "account_changed");
+    assert_eq!(
+        logout(&owner(&profile, &id)).unwrap()["status"],
+        "signed_out"
+    );
+    assert!(keys.get("local").unwrap().is_none());
+}
+
+#[test]
+fn retrying_local_removal_preserves_an_unconfirmed_server_logout() {
+    let id = new_draft_id();
+    let view = session(&id, "session");
+    let calls = Arc::new(AtomicU64::default());
+    let count = calls.clone();
+    let server = Loopback::new(move |headers, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        if headers.starts_with("POST /api/v1/auth/logout ") {
+            return (503, String::new(), json!({}));
+        }
+        (200, cookies("local"), view.clone())
+    });
+    let profile = server.profile();
+    let keys = Arc::new(LockedRemoval::default());
+    let (app, window) = desktop(&profile, keys.clone());
+    login(&window).unwrap();
+    keys.locked.store(true, Ordering::SeqCst);
+    let failed = invoke(
+        &window,
+        "auth_logout",
+        json!({
+            "owner":owner(&profile, &id),"profileId":"local","revoke":false,
+        }),
+    );
+    assert_eq!(failed.unwrap_err()["code"], "keyring_unavailable");
+    keys.locked.store(false, Ordering::SeqCst);
+    let state = app.state::<BackendState>();
+    let status =
+        tauri::async_runtime::block_on(commands::compute_auth_status(None, &state, &profile));
+    let retry = invoke(
+        &window,
+        "auth_logout",
+        json!({
+            "logoutTicket":status.logout_ticket.unwrap(),"profileId":"local","revoke":false,
+        }),
+    )
+    .unwrap();
+    assert_eq!(retry["status"], "signed_out");
+    assert_eq!(retry["error"]["code"], "revocation_unconfirmed");
+    assert!(keys.get("local").unwrap().is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn failed_removal_locks_out_the_credential_and_can_be_retried_without_more_http() {
+    for revoked in [false, true] {
+        let id = new_draft_id();
+        let view = session(&id, "session");
+        let requests = Arc::new(AtomicU64::default());
+        let count = requests.clone();
+        let server = Loopback::new(move |headers, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if headers.starts_with("POST /api/v1/auth/logout ") {
+                return (200, String::new(), json!({}));
+            }
+            if revoked && headers.starts_with("GET ") {
+                return (401, String::new(), json!({}));
+            }
+            (200, cookies("login"), view.clone())
+        });
+        let profile = server.profile();
+        let keys = Arc::new(LockedRemoval::default());
+        let (app, window) = desktop(&profile, keys.clone());
+        login(&window).unwrap();
+        let state = app.state::<BackendState>();
+        state
+            .streams()
+            .insert("test", &profile.id, pending_stream())
+            .unwrap();
+        let owner = owner(&profile, &id);
+        let logout = || {
+            invoke(
+                &window,
+                "auth_logout",
+                json!({
+                    "profileId":"local","owner":owner,"revoke":false,
+                }),
+            )
+        };
+        keys.locked.store(true, Ordering::SeqCst);
+        if revoked {
+            let result = invoke(
+                &window,
+                "api_request",
+                json!({
+                    "owner":owner, "profileId":"local",
+                    "request":{"method":"GET","path":"/api/v1/projects"},
+                }),
+            )
+            .unwrap();
+            assert_eq!(result["status"], 401);
+        } else {
+            assert_eq!(logout().unwrap_err()["code"], "keyring_unavailable");
+        }
+        assert!(keys.get("local").unwrap().is_some());
+        assert!(state.streams().is_empty());
+        let list = || invoke(&window, "capture_draft_list", json!({"owner":owner}));
+        assert!(list().is_err());
+        let status =
+            tauri::async_runtime::block_on(commands::compute_auth_status(None, &state, &profile));
+        assert_eq!(status.status, "keyring_unavailable");
+        assert_eq!(status.error.unwrap().code, "logout_failed");
+        assert!(list().is_err());
+        keys.locked.store(false, Ordering::SeqCst);
+        if revoked {
+            let ticket = status.logout_ticket.expect("local removal ticket");
+            let result = invoke(
+                &window,
+                "auth_logout",
+                json!({
+                    "profileId":"local", "logoutTicket":ticket,"revoke":false,
+                }),
+            )
+            .unwrap();
+            assert_eq!(result["status"], "signed_out");
+        } else {
+            assert_eq!(logout().unwrap()["status"], "signed_out");
+        }
+        assert!(keys.get("local").unwrap().is_none());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn closing_old_windows_cannot_cancel_the_new_accounts_streams() {
+    let id = new_draft_id();
+    let view = session(&id, "session");
+    let server = Loopback::new(move |_, _| (200, cookies("login"), view.clone()));
+    let profile = server.profile();
+    let (app, window) = desktop(&profile, Arc::new(MemoryCredentialBackend::new()));
+    login(&window).unwrap();
+    let state = app.state::<BackendState>();
+    state
+        .streams()
+        .insert("current", &profile.id, pending_stream())
+        .unwrap();
+    let close = |account: &str| {
+        invoke(
+            &window,
+            "events_close_all",
+            json!({"owner":owner(&profile,account)}),
+        )
+    };
+    let stale = close(&new_draft_id());
+    assert_eq!(state.streams().len(), 1);
+    assert_eq!(stale.unwrap_err()["code"], "account_changed");
+    assert_eq!(close(&id).unwrap(), 1);
+    assert!(state.streams().is_empty());
+}
+
+#[test]
+fn closing_a_superseded_stream_does_not_cancel_its_reconnection() {
+    let id = new_draft_id();
+    let view = session(&id, "session");
+    let server = Loopback::new(move |_, _| (200, cookies("login"), view.clone()));
+    let profile = server.profile();
+    let (app, window) = desktop(&profile, Arc::new(MemoryCredentialBackend::new()));
+    login(&window).unwrap();
+    let state = app.state::<BackendState>();
+    let register = || {
+        state
+            .streams()
+            .insert("same", &profile.id, pending_stream())
+            .unwrap()
+    };
+    let close = |account: &str, generation: u64| {
+        invoke(
+            &window,
+            "events_close",
+            json!({
+                "owner":owner(&profile, account), "streamId":"same", "generation":generation,
+            }),
+        )
+    };
+    let first = register();
+    assert_eq!(close(&id, first).unwrap(), true);
+    let second = register();
+    assert_eq!(close(&id, first).unwrap(), false);
+    assert_eq!(
+        close(&new_draft_id(), second).unwrap_err()["code"],
+        "account_changed"
+    );
+    assert_eq!(state.streams().len(), 1);
+    assert_eq!(close(&id, second).unwrap(), true);
+    assert!(state.streams().is_empty());
+}
+
+#[test]
+fn offline_sign_out_is_guarded_by_the_credential_seen_by_that_window() {
+    for replace in [false, true] {
+        let id = new_draft_id();
+        let view = session(&id, "session");
+        let server = Loopback::new(move |headers, _| {
+            if headers.starts_with("POST /api/v1/auth/login ") {
+                (200, cookies("current"), view.clone())
+            } else {
+                assert!(headers.starts_with("GET /api/v1/auth/me "));
+                (503, String::new(), json!({}))
+            }
+        });
+        let profile = server.profile();
+        let keys = Arc::new(MemoryCredentialBackend::new());
+        let (app, window) = desktop(&profile, keys.clone());
+        login(&window).unwrap();
+        let state = app.state::<BackendState>();
+        let offline =
+            tauri::async_runtime::block_on(commands::compute_auth_status(None, &state, &profile));
+        let status = serde_json::to_value(offline).unwrap();
+        assert_eq!(status["status"], "offline");
+        assert!(status["logout_ticket"].is_string());
+        assert!(!status.to_string().contains("test-current"));
+        let next = StoredCredential::Pat {
+            token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+        };
+        if replace {
+            keys.set("local", &next).unwrap();
+        }
+        let logout = invoke(
+            &window,
+            "auth_logout",
+            json!({
+                "profileId":"local", "logoutTicket":status["logout_ticket"], "revoke":false,
+            }),
+        );
+        if replace {
+            assert_eq!(logout.unwrap_err()["code"], "account_changed");
+            assert_eq!(keys.get("local").unwrap(), Some(next));
+        } else {
+            assert_eq!(logout.unwrap()["status"], "signed_out");
+            assert!(keys.get("local").unwrap().is_none());
+            assert!(state.streams().is_empty());
+        }
+    }
+}
+
+#[test]
+fn ipc_session_rotation_keeps_drafts_uploads_and_design_bound_to_the_same_account() {
+    let id = new_draft_id();
+    let response = session(&id, "session");
+    let seen = Arc::new(AtomicU64::default());
+    let count = seen.clone();
+    let server = Loopback::new(move |headers, body| {
+        let sequence = count.fetch_add(1, Ordering::SeqCst);
+        let headers = headers.to_ascii_lowercase();
+        if sequence == 0 {
+            assert!(headers.starts_with("post /api/v1/auth/login "));
+            assert!(!headers.contains("cookie:"));
+            let mut view = response.clone();
+            view["csrf_token"] = json!("test-one-csrf");
+            return (200, cookies("one"), view);
+        }
+        if sequence == 1 {
+            assert!(headers.starts_with("post /api/v1/auth/change-password "));
+            assert!(headers.contains("atrium_session=test-one;"));
+            assert!(headers.contains("x-csrf-token: test-one-csrf\r\n"));
+            let mut view = response.clone();
+            view["csrf_token"] = json!("test-two-csrf");
+            return (200, cookies("two"), view);
+        }
+        assert!(headers.contains("atrium_session=test-two;"));
+        assert!(headers.contains("x-csrf-token: test-two-csrf\r\n"));
+        match sequence {
+            2 => {
+                assert!(
+                    headers.starts_with(&format!("post /api/v1/projects/{PROJECT_ID}/captures "))
+                );
+                assert!(headers.contains("idempotency-key: desktop-capture:"));
+                assert!(String::from_utf8_lossy(body).contains("name=\"media\""));
+            }
+            3 => {
+                assert!(headers.starts_with(&format!(
+                    "post /api/v1/projects/{PROJECT_ID}/design/studies "
+                )));
+                assert!(headers.contains("if-match: w/\"7\""));
+                assert_eq!(
+                    serde_json::from_slice::<Value>(body).unwrap(),
+                    json!({"title":"Study"})
+                );
+            }
+            4 => assert!(headers.starts_with("post /api/v1/auth/logout ")),
+            _ => panic!("unexpected request"),
+        }
+        (200, String::new(), json!({"ok":true}))
+    });
+    let profile = server.profile();
+    let keys = Arc::new(MemoryCredentialBackend::new());
+    let (app, window) = desktop(&profile, keys.clone());
+    let owner = owner(&profile, &id);
+    let logged_in = login(&window).unwrap();
+    assert_eq!(logged_in["status"], "authenticated");
+    let draft_id = new_draft_id();
+    invoke(
+        &window,
+        "capture_draft_save",
+        json!({"owner":owner,"draft":draft_value(&draft_id,&tiny_png())}),
+    )
+    .unwrap();
+    let change = invoke(
+        &window,
+        "api_request",
+        json!({
+            "profileId":"local","owner":owner,
+            "request":{"method":"POST","path":"/api/v1/auth/change-password","body":{}}
+        }),
+    )
+    .unwrap();
+    assert_eq!(change["status"], 200);
+    assert!(
+        !logged_in.to_string().contains("test-one") && !change.to_string().contains("test-two"),
+        "login and rotation must keep CSRF credentials in Rust"
+    );
+    let load = || {
+        invoke(
+            &window,
+            "capture_draft_load",
+            json!({"owner":owner,"draftId":draft_id}),
+        )
+    };
+    assert_eq!(load().unwrap()["draft_id"], draft_id);
+    let state = app.state::<BackendState>();
+    let scope: AccountScope = serde_json::from_value(owner.clone()).unwrap();
+    let upload = || {
+        tauri::async_runtime::block_on(perform_upload(None, &state, &scope, valid_upload_request()))
+    };
+    assert_eq!(upload().unwrap()["ok"], true);
+    let request = json!({
+        "method":"POST", "path":format!("/api/v1/projects/{PROJECT_ID}/design/studies"),
+        "if_match_revision":7, "body":{"title":"Study"},
+    });
+    let mut wrong = owner.clone();
+    wrong["accountId"] = json!(new_draft_id());
+    let send = |scope: &Value| {
+        invoke(
+            &window,
+            "api_request",
+            json!({"owner":scope,"profileId":"local","request":request}),
+        )
+    };
+    assert_eq!(send(&wrong).unwrap_err()["code"], "account_changed");
+    assert_eq!(send(&owner).unwrap()["status"], 200);
+    invoke(
+        &window,
+        "auth_logout",
+        json!({"owner":owner,"profileId":"local","revoke":true}),
+    )
+    .unwrap();
+    assert!(keys.get("local").unwrap().is_none());
+    assert!(load().is_err());
+    assert_eq!(upload().unwrap_err().code, "auth_required");
+    assert_eq!(seen.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn ipc_proxy_rejects_missing_owner_and_discards_late_responses() {
+    let id = new_draft_id();
+    let logged_in = session(&id, "session");
+    let keys = Arc::new(MemoryCredentialBackend::new());
+    let keystore = keys.clone();
+    let server = Loopback::new(move |headers, _| {
+        if headers.starts_with("POST /api/v1/auth/login ") {
+            return (200, cookies("login"), logged_in.clone());
+        }
+        if headers.starts_with("GET /api/v1/me/notifications ") {
+            keystore
+                .set(
+                    "local",
+                    &StoredCredential::Pat {
+                        token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+                    },
+                )
+                .unwrap();
+        }
+        (200, String::new(), json!({"private":true}))
+    });
+    let profile = server.profile();
+    let (_app, window) = desktop(&profile, keys);
+    login(&window).unwrap();
+    let unbound = invoke(
+        &window,
+        "api_request",
+        json!({
+            "profileId":"local","request":{"method":"POST","path":format!("/api/v1/projects/{PROJECT_ID}/design/studies"),"body":{}}
+        }),
+    );
+    let stale = invoke(
+        &window,
+        "api_request",
+        json!({
+            "owner":owner(&profile,&id), "profileId":"local","request":{"method":"GET","path":"/api/v1/me/notifications"}
+        }),
+    );
+    assert!(
+        unbound.is_err() && stale.is_err(),
+        "unbound accepted: {}, late response returned: {}",
+        unbound.is_ok(),
+        stale.is_ok()
+    );
+}
+
+#[test]
+fn ipc_rejects_inactive_or_mismatched_login_and_invalid_rotated_identity() {
+    let id = new_draft_id();
+    let active = session(&id, "session");
+    let mut disabled = active.clone();
+    disabled["account"]["status"] = json!("disabled");
+    let mut mismatched = active.clone();
+    mismatched["principal"]["account_id"] = json!(new_draft_id());
+    let mut responses = [
+        disabled,
+        mismatched,
+        active,
+        session(&new_draft_id(), "session"),
+    ]
+    .into_iter();
+    let server = Loopback::new(move |_, _| (200, cookies("login"), responses.next().unwrap()));
+    let keys = Arc::new(MemoryCredentialBackend::new());
+    let profile = server.profile();
+    let (_app, window) = desktop(&profile, keys.clone());
+    let first = login(&window);
+    let second = login(&window);
+    let stored = keys.get("local").unwrap().is_some();
+    login(&window).unwrap();
+    let change = invoke(
+        &window,
+        "api_request",
+        json!({
+            "owner":owner(&profile,&id), "profileId":"local","request":{"method":"POST","path":"/api/v1/auth/change-password","body":{}}
+        }),
+    );
+    assert!(
+        first.is_err() && second.is_err() && !stored,
+        "only active, consistent accounts may sign in"
+    );
+    assert_eq!(change.unwrap_err()["code"], "invalid_server_response");
+}
+
+#[test]
+fn late_upload_results_and_rejections_cannot_rebind_or_revoke_the_next_credential() {
+    for (status, replace) in [(200, true), (401, true), (401, false)] {
+        let id = new_draft_id();
+        let logged_in = session(&id, "pat");
+        let keys = Arc::new(MemoryCredentialBackend::new());
+        let keystore = keys.clone();
+        let replacement = StoredCredential::Pat {
+            token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+        };
+        let next = replacement.clone();
+        let server = Loopback::new(move |headers, _| {
+            if headers.starts_with("GET /api/v1/auth/me ") {
+                return (200, String::new(), logged_in.clone());
+            }
+            assert!(headers.starts_with(&format!("POST /api/v1/projects/{PROJECT_ID}/captures ")));
+            if replace {
+                keystore.set("local", &next).unwrap();
+            }
+            (status, String::new(), json!({"ok":true}))
+        });
+        let profile = server.profile();
+        let (app, window) = desktop(&profile, keys.clone());
+        invoke(&window,"auth_login_pat",json!({"profileId":"local","serverUrl":profile.server_url,"token":format!("atr_pat_TEST_{}", Uuid::new_v4().simple())})).unwrap();
+        let scope = serde_json::from_value(owner(&profile, &id)).unwrap();
+        let error = tauri::async_runtime::block_on(perform_upload(
+            None,
+            &app.state::<BackendState>(),
+            &scope,
+            valid_upload_request(),
+        ))
+        .unwrap_err();
+        assert_eq!(keys.get("local").unwrap(), replace.then_some(replacement));
+        if replace {
+            assert_eq!(error.code, "account_changed");
+        } else {
+            assert_eq!(error.status, Some(401));
+        }
+    }
+}

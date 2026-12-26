@@ -27,6 +27,12 @@ import {
   makeRuntime,
 } from "./p5_05_fakes";
 
+const owner = {
+  profileId: "profile-1",
+  serverUrl: "https://capture.example.test",
+  accountId: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9d02",
+};
+
 interface InvokeCall {
   command: string;
   args: Record<string, unknown> | undefined;
@@ -261,7 +267,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       }
       return null;
     });
-    const api = createTauriCaptureApi(invoke, () => "profile-1");
+    const api = createTauriCaptureApi(invoke, owner);
     const result = await api.uploadCapture(uploadRequest());
     expect(result.receipt).toEqual({
       capture_id: CAPTURE_ID,
@@ -271,7 +277,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     });
     const uploadCall = calls.find((call) => call.command === "capture_upload")!;
     expect(uploadCall.args).toMatchObject({
-      profileId: "profile-1",
+      owner,
       request: {
         project_id: PROJECT_ID,
         task_id: TASK_ID,
@@ -297,7 +303,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     const request = { request_id: ROUND_ID, question: "Why?", draft: true };
     await api.conversation!(PROJECT_ID, CAPTURE_ID, request);
     expect(calls.at(-1)).toEqual({ command: "capture_conversation", args: {
-      profileId: "profile-1", projectId: PROJECT_ID, captureId: CAPTURE_ID, request,
+      owner, projectId: PROJECT_ID, captureId: CAPTURE_ID, request,
     } });
     const approved_draft = { turn_id: ROUND_ID, documentation: "Reviewed", acceptance_criteria: "Verify" };
     const taskResult = await api.createTaskFromCapture({
@@ -320,7 +326,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     });
     const createCall = calls.find((call) => call.command === "capture_intake_create_task")!;
     expect(createCall.args).toEqual({
-      profileId: "profile-1",
+      owner,
       captureId: CAPTURE_ID,
       idempotencyKey: "desktop-task:1",
       request: {
@@ -346,7 +352,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     });
     const attachCall = calls.find((call) => call.command === "capture_intake_attach")!;
     expect(attachCall.args).toEqual({
-      profileId: "profile-1",
+      owner,
       captureId: CAPTURE_ID,
       idempotencyKey: "desktop-attach:1",
       request: { task_id: TASK_ID, kind: "intake", summary: "See attached" },
@@ -364,7 +370,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
         request_id: "req-429",
       };
     });
-    const api = createTauriCaptureApi(failingUpload.invoke, () => null);
+    const api = createTauriCaptureApi(failingUpload.invoke, owner);
     await expect(api.uploadCapture(uploadRequest())).rejects.toMatchObject({
       code: "rate_limited",
       status: 429,
@@ -377,7 +383,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       throw { error: { code: "payload_too_large", message: "Too large", status: 413 } };
     });
     await expect(
-      createTauriCaptureApi(nested.invoke).uploadCapture(uploadRequest()),
+      createTauriCaptureApi(nested.invoke, owner).uploadCapture(uploadRequest()),
     ).rejects.toMatchObject({ code: "payload_too_large", status: 413, retryable: false });
 
     const typed = toCaptureApiError(new Error("boom"));
@@ -443,26 +449,29 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       }
       return null;
     });
-    const storage = createTauriDraftStorage(invoke);
+    const storage = createTauriDraftStorage(invoke, owner);
     const listed = await storage.list();
     expect(listed.map((item) => item.draft_id)).toEqual([draft.draft_id, draft2.draft_id]);
+    expect(calls[0]).toEqual({ command: "capture_draft_list", args: { owner } });
     expect(calls.filter((call) => call.command === "capture_draft_load")[0]!.args).toEqual({
+      owner,
       draftId: draft.draft_id,
     });
     expect(await storage.load("missing")).toBeNull();
     await storage.save(draft);
     const saveCall = calls.find((call) => call.command === "capture_draft_save")!;
-    expect(saveCall.args).toEqual({ draft });
+    expect(saveCall.args).toEqual({ owner, draft });
     expect(JSON.stringify(saveCall.args)).not.toContain("atr_pat_");
     await storage.delete(draft.draft_id);
     expect(calls.find((call) => call.command === "capture_draft_delete")!.args).toEqual({
+      owner,
       draftId: draft.draft_id,
     });
     expect((await storage.list()).some((item) => item.draft_id === draft.draft_id)).toBe(false);
 
     const defaults = createTauriCaptureModuleDefaults({
       invoke,
-      getProfileId: () => "profile-1",
+      owner,
     });
     expect(typeof defaults.provider.capabilities).toBe("function");
     expect(typeof defaults.provider.captureThumbnail).toBe("function");

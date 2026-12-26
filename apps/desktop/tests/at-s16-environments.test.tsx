@@ -177,6 +177,7 @@ describe("AT-S16 Environment Management desktop UI", () => {
     external_run_url: "https://git.example.test/org/repo/actions/runs/318/attempts/2",
     updated_at: "2026-12-26T09:00:00Z",
   } as const;
+  const runLabel = `Run #${observation.run_id} · attempt ${observation.run_attempt}`;
   const observedProvider = {
     provider: "gitea_actions", base_url: "https://git.example.test", repository: "org/repo",
     ref: "dev", workflow: "ci.yml", image_repository: "registry.example.test/org/web",
@@ -259,7 +260,7 @@ describe("AT-S16 Environment Management desktop UI", () => {
     expect(within(section).getByText(/running image does not match/i)).toBeVisible();
     expect(section.textContent).toContain("Alpha");
     expect(section.textContent).toContain("bbbbbbbbbbbb");
-    expect(within(section).getByRole("link", { name: /Run #318/ })).toHaveAttribute("href", observation.external_run_url);
+    expect(within(section).getByRole("link", { name: runLabel })).toHaveAttribute("href", observation.external_run_url);
   });
 
   it.each([
@@ -275,8 +276,8 @@ describe("AT-S16 Environment Management desktop UI", () => {
     const { panel } = await openEnvironments(api);
     const problem = await within(panel).findByText(/NETSDK1152/);
     const card = problem.closest("article") as HTMLElement;
-    expect(within(card).getByText(/Run #318/)).toBeVisible();
-    expect(within(card).queryByRole("link", { name: /Run #318/ })).toBeNull();
+    expect(within(card).getByText(runLabel)).toBeVisible();
+    expect(within(card).queryByRole("link", { name: runLabel })).toBeNull();
     expect(card.innerHTML).not.toContain("PRIVATE_SENTINEL");
   });
 
