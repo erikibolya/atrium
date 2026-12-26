@@ -187,7 +187,10 @@ pub(super) async fn run_prompt_session(
         session_id: None,
         usage: StreamUsage::default(),
     };
-    let run = run_prompt_session_inner(
+    // Keep the HTTP/SSE state machine out of the parent task and the
+    // reviewer's cancellation/deadline select. Moving the full future through
+    // both can exhaust the Windows executable's 1 MiB stack on V2 review.
+    let run = Box::pin(run_prompt_session_inner(
         runtime,
         request,
         cancel,
@@ -195,7 +198,7 @@ pub(super) async fn run_prompt_session(
         redactor,
         &mut progress,
         review.as_mut().map(|trace| &mut trace.meter),
-    );
+    ));
     // A reviewer correction only receives the balance of the original review deadline.
     // Bound preflight, prompt, transcript and stats as well as the stream. Cleanup may
     // still collect usage briefly after expiration; it never submits another prompt.
