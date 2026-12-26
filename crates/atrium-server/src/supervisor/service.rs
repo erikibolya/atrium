@@ -210,6 +210,7 @@ impl SupervisorService {
         crate::design::generation::dispatch_pending_generation_jobs_in_tx(
             &mut tx,
             now,
+            now.saturating_sub(duration_from_std(self.config.worker_offline_after)),
             state.deploy_draining,
         )
         .await

@@ -1416,6 +1416,7 @@ pub fn map_generation_error_reason(code: &str) -> FailureReason {
             FailureReason::Infrastructure
         }
         "opencode_config_invalid"
+        | "designer_model_required"
         | "config_invalid"
         | "validation_failed"
         | "model_unavailable"
@@ -1469,6 +1470,7 @@ pub fn classify_generation_failure(
             | "opencode_cancelled"
             | "opencode_interrupted"
             | "opencode_config_invalid"
+            | "designer_model_required"
             | "model_unavailable"
             | "model_provider_substituted"
             | "model_identity_substituted"

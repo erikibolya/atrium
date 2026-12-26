@@ -1156,12 +1156,42 @@ async fn designer_model(
     }
 }
 
+async fn fail_missing_designer_model(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &GenerationJobRecord,
+    now: OffsetDateTime,
+) -> Result<(), QueueError> {
+    if let Some(command_id) = job.command_id {
+        sqlx::query(
+            "UPDATE worker_commands SET status='cancelled', finished_at=$1, updated_at=$1 \
+             WHERE id=$2 AND status='queued'",
+        )
+        .bind(now)
+        .bind(command_id)
+        .execute(tx.as_mut())
+        .await?;
+    }
+    fail_generation_job_in_tx(
+        tx,
+        job,
+        "designer_model_required",
+        Some("configuration"),
+        false,
+        "Set a provider/model for the Designer role in project settings and start a new generation.",
+        false,
+        None,
+        now,
+    )
+    .await
+}
+
 /// Deterministic supervisor trigger: dispatches queued generation jobs and retries retryable
 /// infrastructure failures on the separate infrastructure budget.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     now: OffsetDateTime,
+    heartbeat_threshold: OffsetDateTime,
     deploy_draining: bool,
 ) -> Result<(), QueueError> {
     if deploy_draining {
@@ -1265,6 +1295,18 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
         let command_key = format!("design.generate:{}:attempt:{next_attempt}", job.id);
         let mut command_payload = job.payload.clone();
         command_payload.model = selection.full_reference();
+        if command_payload.model.is_none()
+            && super::availability::requires_explicit_model(
+                tx,
+                job.project_id,
+                now,
+                heartbeat_threshold,
+            )
+            .await?
+        {
+            fail_missing_designer_model(tx, &job, now).await?;
+            continue;
+        }
         let payload_value = serde_json::to_value(&command_payload)
             .map_err(|_| QueueError::Internal("generation payload encoding"))?;
         // Reserve the design model-call budget atomically through the shared project/day (and
@@ -1609,8 +1651,11 @@ pub(crate) async fn claim_design_generate_if_next(
         tx.rollback().await?;
         return Ok(None);
     }
+    // A worker can appear after dispatch. Prefer commands it can actually
+    // execute so an older job awaiting another worker never blocks them.
     let candidate_sql = format!(
-        "SELECT c.id FROM worker_commands c JOIN workers w ON w.id=$3
+        "SELECT c.id, (c.payload->>'model' IS NULL AND 'explicit-model-required-v1' = ANY(w.capability_tags)) AS needs_model
+         FROM worker_commands c JOIN workers w ON w.id=$3
          WHERE c.status='queued' AND c.project_id=ANY($1)
            AND ($2::uuid[] IS NULL OR EXISTS (SELECT 1 FROM tasks t
                 WHERE t.id=c.task_id AND t.project_id=c.project_id AND t.deleted_at IS NULL
@@ -1619,7 +1664,7 @@ pub(crate) async fn claim_design_generate_if_next(
            AND EXISTS (SELECT 1 FROM projects p WHERE p.id=c.project_id AND p.status='active' AND p.deleted_at IS NULL)
            AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=c.project_id
                AND (pl.state <> 'active' OR pl.only_task_id IS NOT NULL))
-         ORDER BY c.priority DESC, c.created_at ASC, c.id ASC
+         ORDER BY needs_model, c.priority DESC, c.created_at ASC, c.id ASC
          FOR UPDATE OF c SKIP LOCKED LIMIT 1",
         super::availability::OFFERS_DESIGN_MODEL
     );
@@ -1698,6 +1743,23 @@ pub(crate) async fn claim_design_generate_if_next(
         )
         .await?;
         tx.commit().await?;
+        return Ok(None);
+    }
+    if candidate.try_get::<bool, _>("needs_model")? {
+        let age_ms = i64::try_from(state.config().worker_offline_after_ms()).unwrap_or(i64::MAX);
+        if super::availability::requires_explicit_model(
+            &mut tx,
+            job.project_id,
+            now,
+            now.saturating_sub(time::Duration::milliseconds(age_ms)),
+        )
+        .await?
+        {
+            fail_missing_designer_model(&mut tx, &job, now).await?;
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
         return Ok(None);
     }
     if !design_generation_reservation_valid_for_claim_in_tx(

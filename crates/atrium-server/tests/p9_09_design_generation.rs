@@ -60,6 +60,16 @@ async fn register_worker_with_kinds(
     name: &str,
     kinds: &[&str],
 ) -> Uuid {
+    register_labelled_worker(app, token, name, kinds, &[]).await
+}
+
+async fn register_labelled_worker(
+    app: &TestApp,
+    token: &str,
+    name: &str,
+    kinds: &[&str],
+    labels: &[&str],
+) -> Uuid {
     let body = json!({
         "protocol_version": 1,
         "name": name,
@@ -68,6 +78,7 @@ async fn register_worker_with_kinds(
         "os": "linux",
         "arch": "x86_64",
         "capabilities": {
+            "labels": labels,
             "command_kinds": kinds,
             "sandboxes": ["process"],
             "toolchains": [],
@@ -3562,6 +3573,211 @@ async fn register_generation_worker_token(
     .await;
     let worker_id = register_generation_worker(app, &token).await;
     (token, worker_id)
+}
+
+async fn managed_designer(app: &TestApp, manager: Uuid, project: Uuid) -> (String, Uuid) {
+    let token = create_agent_token(
+        &app.pool,
+        manager,
+        project,
+        &[
+            "worker:register",
+            "worker:claim",
+            "worker:lease",
+            "worker:events",
+            "worker:result",
+        ],
+    )
+    .await;
+    let worker = register_labelled_worker(
+        app,
+        &token,
+        "managed-designer",
+        &["design.generate"],
+        &["design-model-v1", "explicit-model-required-v1"],
+    )
+    .await;
+    (token, worker)
+}
+
+#[tokio::test]
+async fn managed_designer_preflight_preserves_the_brief_and_needs_no_attempt_or_reservation() {
+    let Some(db) = migrated_test_db_or_skip("managed_designer").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, other, _, admin, member, _, _) =
+        p406::seed_design_project(&app).await;
+    let (token, worker) = managed_designer(&app, manager, project).await;
+    let response = create_study(
+        &app,
+        &member,
+        project,
+        "Board",
+        Some("Keep the roster on the left."),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    let study = Uuid::parse_str(response.body["id"].as_str().unwrap()).unwrap();
+    tick(&app).await;
+    tick(&app).await;
+    let view = send_json(
+        &app,
+        Method::GET,
+        &study_child_url(project, study, "/generations"),
+        member.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(view.status, StatusCode::OK);
+    let failed = &view.body["items"][0];
+    assert_eq!(failed["failure_code"], "designer_model_required");
+    assert_eq!(failed["failure_class"], "configuration");
+    assert_eq!(failed["retryable"], false);
+    let safe: bool = sqlx::query_scalar(
+        "SELECT s.state='generation_failed' AND s.brief='Keep the roster on the left.' \
+            AND j.command_id IS NULL AND j.attempt=0 AND j.task_attempts=0 AND j.infrastructure_attempts=0 \
+            AND NOT EXISTS (SELECT 1 FROM budget_reservations WHERE design_generation_job_id=j.id) \
+            AND NOT EXISTS (SELECT 1 FROM worker_commands WHERE project_id=s.project_id AND kind='design.generate') \
+         FROM design_studies s JOIN design_generation_jobs j ON j.id=s.generation_job_id WHERE s.id=$1")
+        .bind(study).fetch_one(&app.pool).await.unwrap();
+    assert!(safe);
+    assert_eq!(
+        claim_generation(&app, &token, worker).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let list = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{project}/roles?role_key=designer"),
+        admin.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text);
+    let role = list.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["key"] == "designer" && role["team_id"].is_null())
+        .unwrap();
+    let role_id = role["id"].as_str().unwrap();
+    let change = json!({"expected_revision":role["revision"],"model":"example/designer#high"});
+    let path = format!("/api/v1/projects/{project}/roles/{role_id}");
+    for (url, session) in [
+        (path.clone(), &member),
+        (format!("/api/v1/projects/{other}/roles/{role_id}"), &admin),
+    ] {
+        let denied = send_json(
+            &app,
+            Method::PATCH,
+            &url,
+            session.mutation_headers(),
+            Some(&change),
+        )
+        .await;
+        assert!(matches!(
+            denied.status,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ));
+    }
+    let updated = send_json(
+        &app,
+        Method::PATCH,
+        &path,
+        admin.mutation_headers(),
+        Some(&change),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.text);
+    for field in ["id", "agent_name", "prompt", "permissions", "name"] {
+        assert_eq!(updated.body[field], role[field]);
+    }
+    assert_eq!(updated.body["model"], "example/designer#high");
+    let regenerated = send_json(
+        &app,
+        Method::POST,
+        &study_child_url(project, study, "/generations"),
+        member.mutation_headers(),
+        Some(&json!({"variant_count":2})),
+    )
+    .await;
+    assert_eq!(regenerated.status, StatusCode::OK, "{}", regenerated.text);
+    assert_ne!(regenerated.body["job"]["id"], failed["id"]);
+    tick(&app).await;
+    let (status, body, _) = claim_generation(&app, &token, worker).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["command"]["payload"]["model"], "example/designer#high");
+    assert_eq!(
+        body["command"]["payload"]["brief"],
+        "Keep the roster on the left."
+    );
+    assert_eq!(
+        body["command"]["payload"]["variants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_designer_joining_after_dispatch_cannot_claim_an_unpinned_command() {
+    let Some(db) = migrated_test_db_or_skip("late_designer").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member, _, _) =
+        p406::seed_design_project(&app).await;
+    let created = create_study(
+        &app,
+        &member,
+        project,
+        "Before register",
+        Some("Use the header"),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK);
+    tick(&app).await;
+    let (token, worker) = managed_designer(&app, manager, project).await;
+    assert_eq!(
+        claim_generation(&app, &token, worker).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let safe: bool = sqlx::query_scalar(
+        "SELECT c.status='cancelled' AND c.worker_id IS NULL AND j.attempt=0 AND j.state='failed' \
+           AND j.failure_code='designer_model_required' AND j.task_attempts=0 AND j.infrastructure_attempts=0 \
+           AND NOT EXISTS (SELECT 1 FROM budget_reservations WHERE design_generation_job_id=j.id AND status='active') \
+         FROM design_generation_jobs j JOIN worker_commands c ON c.id=j.command_id WHERE j.project_id=$1")
+        .bind(project).fetch_one(&app.pool).await.unwrap();
+    assert!(safe);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_designer_defers_to_an_eligible_worker_with_a_default() {
+    let Some(db) = migrated_test_db_or_skip("mixed_designers").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member, _, _) =
+        p406::seed_design_project(&app).await;
+    let (managed, worker) = managed_designer(&app, manager, project).await;
+    let (regular, other) = register_generation_worker_token(&app, manager, project).await;
+    assert_ne!(worker, other);
+    let response = create_study(&app, &member, project, "Mixed", Some("Use the header")).await;
+    assert_eq!(response.status, StatusCode::OK);
+    tick(&app).await;
+    assert_eq!(
+        claim_generation(&app, &managed, worker).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, body, _) = claim_generation(&app, &regular, other).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["command"]["payload"]["study_id"], response.body["id"]);
+    assert!(body["command"]["payload"]["model"].is_null());
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]

@@ -3213,6 +3213,17 @@ fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
         shell: Some(if cfg!(windows) { "cmd" } else { "sh" }.to_owned()),
         labels: {
             let mut labels = config.capability_tags().to_vec();
+            // Managed login picks a provider profile before starting OpenCode. A
+            // catalogue alone does not select a model. Advertise the constraint,
+            // never the user's profile, credentials or configured default.
+            if config.openai_oauth
+                && config.opencode_default_model().is_none()
+                && !labels
+                    .iter()
+                    .any(|label| label == "explicit-model-required-v1")
+            {
+                labels.push("explicit-model-required-v1".to_owned());
+            }
             for label in [
                 "verify-existing-v1",
                 "design-model-v1",

@@ -2,12 +2,51 @@
 //! `OpenCode` on demand, and `design.generate` has its own static output verifier.
 use atrium_contracts::design::{DesignGenerationJobState, DesignGenerationJobView};
 use serde_json::json;
-use time::Duration;
+use sqlx::{Postgres, Transaction};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::http::database_error;
 use crate::error::ApiResult;
+use crate::queue::error::QueueError;
+
+// Design commands are project-wide. A team-limited token must not influence
+// the decision to use a worker default, even on a legacy task-linked study.
+const ELIGIBLE_WORKERS: &str = r"
+    SELECT w.capabilities, w.capability_tags, w.stale_build,
+           NULLIF(w.capabilities->'command_kinds', '[]'::jsonb) AS kinds
+    FROM workers w
+    WHERE w.revoked_at IS NULL AND w.status IN ('idle','busy','degraded')
+      AND w.last_heartbeat_at >= $3
+      AND EXISTS (
+          SELECT 1 FROM agent_tokens t
+          JOIN agent_token_projects tp ON tp.token_id = t.id
+          WHERE t.worker_id = w.id AND tp.project_id = $1 AND t.revoked_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM agent_token_teams tt WHERE tt.token_id = t.id)
+            AND (t.expires_at IS NULL OR t.expires_at > $2)
+            AND ('worker:claim' = ANY(t.scopes) OR 'worker:*' = ANY(t.scopes))
+      )";
+
+/// No workers is an availability issue, not evidence of a missing model. Older
+/// workers may still supply a configured default, including in a mixed fleet.
+pub(super) async fn requires_explicit_model(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    now: OffsetDateTime,
+    threshold: OffsetDateTime,
+) -> Result<bool, QueueError> {
+    let sql = format!(
+        "SELECT coalesce(bool_and('explicit-model-required-v1' = ANY(capability_tags)),false)
+         FROM ({ELIGIBLE_WORKERS}) w WHERE kinds IS NULL OR kinds ? 'design.generate'"
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(now)
+        .bind(threshold)
+        .fetch_one(tx.as_mut())
+        .await?)
+}
 
 // Shared between claim selection and the read-only queue diagnostic. Use aliases
 // `c` (command) and `w` (worker). An omitted catalogue is unknown; an empty one
@@ -46,21 +85,7 @@ pub(super) async fn annotate(
         .filter_map(|job| job.command_id.map(atrium_contracts::CommandId::as_uuid))
         .collect();
     let sql = format!(
-        r"WITH eligible AS (
-            SELECT w.capabilities, w.capability_tags, w.stale_build,
-                   NULLIF(w.capabilities->'command_kinds', '[]'::jsonb) AS kinds
-            FROM workers w
-            WHERE w.revoked_at IS NULL AND w.status IN ('idle','busy','degraded')
-              AND w.last_heartbeat_at >= $3
-              AND EXISTS (
-                  SELECT 1 FROM agent_tokens t
-                  JOIN agent_token_projects tp ON tp.token_id = t.id
-                  WHERE t.worker_id = w.id AND tp.project_id = $1 AND t.revoked_at IS NULL
-                    AND NOT EXISTS (SELECT 1 FROM agent_token_teams tt WHERE tt.token_id = t.id)
-                    AND (t.expires_at IS NULL OR t.expires_at > $2)
-                    AND ('worker:claim' = ANY(t.scopes) OR 'worker:*' = ANY(t.scopes))
-              )
-        )
+        r"WITH eligible AS ({ELIGIBLE_WORKERS})
         SELECT CASE
             WHEN count(*) FILTER (WHERE kinds IS NULL OR kinds ? 'design.generate') = 0
                 THEN 'no_generation_worker'

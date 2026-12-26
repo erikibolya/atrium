@@ -27,6 +27,18 @@ when it reports a model catalog, an exact match or the corresponding unqualified
 `designer_model_unavailable` means that no eligible generation worker can use this
 selection. Check the worker registration before starting another study.
 
+Managed sign-in workers without a default advertise `explicit-model-required-v1`.
+If all eligible workers require an explicit choice and the role has none, the server
+reports `designer_model_required` before reserving budget. A worker joining later
+also checks the command before claim. A compatible worker with a default can still
+claim an unpinned job. Missing configuration consumes neither a generation attempt
+nor an infrastructure retry. The study keeps the original brief.
+
+In the desktop, a project manager can open **Configure Designer** from the failure,
+save the appropriate role's provider/model and return to **Generate again** in the
+same study. Older `opencode_config_invalid` messages for missing managed models
+offer the same recovery. A member can ask a manager to make the change.
+
 The server checks the selection again before issuing the lease. A changed selection
 requires a new generation. A rejected preflight creates no usage record when the worker
 confirms that no session started and reports no conflicting evidence. Usage already
