@@ -61,6 +61,15 @@ pub(super) const OFFERS_DESIGN_MODEL: &str = r"(
     )
 )";
 
+type Availability = (
+    String,
+    bool,
+    Option<String>,
+    Option<i64>,
+    Option<Uuid>,
+    Vec<Uuid>,
+);
+
 pub(super) async fn annotate(
     state: &AppState,
     project_id: Uuid,
@@ -99,6 +108,10 @@ pub(super) async fn annotate(
             (SELECT CASE WHEN state <> 'active' THEN 'loop_paused'
                          WHEN only_task_id IS NOT NULL THEN 'task_only' END
              FROM project_loops WHERE project_id = $1),
+            (SELECT revision FROM project_loops WHERE project_id=$1
+                AND state IN ('paused','stopped') AND NOT paused_by_schedule
+                AND only_task_id IS NULL),
+            (SELECT only_generation_job_id FROM project_loops WHERE project_id=$1 AND state='active'),
             ARRAY(SELECT c.id FROM worker_commands c
                   WHERE c.project_id=$1 AND c.id=ANY($5) AND c.status='queued'
                     AND c.payload->>'model' IS NOT NULL AND NOT EXISTS (
@@ -107,7 +120,7 @@ pub(super) async fn annotate(
                          AND {OFFERS_DESIGN_MODEL}))
         FROM eligible"
     );
-    let (generation, renderer, gate, missing): (String, bool, Option<String>, Vec<Uuid>) =
+    let (generation, renderer, gate, revision, selected, missing): Availability =
         sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(project_id)
             .bind(now)
@@ -120,7 +133,10 @@ pub(super) async fn annotate(
             .await
             .map_err(|error| database_error(&error))?;
     for job in jobs.iter_mut().filter(|job| relevant(job)) {
-        let reason = if job.state == DesignGenerationJobState::Queued {
+        let queued = job.state == DesignGenerationJobState::Queued;
+        let reason = if queued && selected.is_some_and(|id| id != job.id.as_uuid()) {
+            "generation_only"
+        } else if queued {
             let unavailable = generation != "no_generation_worker"
                 && job
                     .command_id
@@ -133,10 +149,14 @@ pub(super) async fn annotate(
         } else {
             &generation
         };
-        job.metadata.insert(
-            "availability".into(),
-            json!({"generation": reason, "static_html_renderer": renderer}),
-        );
+        let mut availability = json!({"generation": reason, "static_html_renderer": renderer});
+        if queued && let Some(revision) = revision {
+            availability["loop_revision"] = json!(revision);
+        }
+        if queued && selected == Some(job.id.as_uuid()) {
+            availability["selected"] = json!(true);
+        }
+        job.metadata.insert("availability".into(), availability);
     }
     Ok(())
 }

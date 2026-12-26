@@ -694,6 +694,10 @@ pub struct ProjectLoopRecord {
     pub project_id: Uuid,
     /// When present, only this task may run or merge.
     pub only_task_id: Option<Uuid>,
+    /// When present, only this design job may start.
+    pub only_generation_job_id: Option<Uuid>,
+    /// Job attempt count before the selected claim. A retry needs fresh approval.
+    pub generation_attempts_used: Option<i32>,
     /// Claim-gating state.
     pub state: ProjectLoopState,
     /// Machine-readable reason when the loop was automatically paused by configuration/auth.
@@ -1314,6 +1318,8 @@ pub enum LoopSelection {
     Preserve,
     /// Restrict the loop to a single task.
     Only(Uuid),
+    /// Allow a single claim on a queued generation at its observed attempt count.
+    Generation(Uuid, i32),
     /// Resume normal project scheduling.
     All,
 }

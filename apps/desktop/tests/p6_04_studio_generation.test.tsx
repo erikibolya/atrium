@@ -66,6 +66,70 @@ function renderLive(api: FakeStudioApi, emitBridge: ReturnType<typeof eventBridg
 }
 
 describe("Studio automatic generation, live updates and human-approved handoff", () => {
+  it("runs just the reviewed preview after confirmation and preserves the queued study across reopen", async () => {
+    const user = userEvent.setup();
+    const job = makeGenerationJob({ state: "queued", metadata: {
+      availability: { generation: "loop_paused", loop_revision: 23 },
+    } });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generating", generation_state: "queued", generation_job_id: job.id }),
+      generationJobs: [job], variants: [],
+    });
+    api.state.session.available_projects[0]!.role = "manager";
+    const props = { api, locale: "cs" as const, initialStudyId: STUDIO_STUDY_ID,
+      runtime: { session: api.state.session, projects: api.state.projects } };
+    const mount = render(<StudioModule {...props} />);
+    const run = await screen.findByRole("button", { name: "Spustit jen tento návrh" });
+    await user.click(run);
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText(/Ostatní úkoly/)).toBeVisible();
+    expect(dialog.getByText(/15 minut/)).toBeVisible();
+    await user.click(dialog.getByRole("button", { name: "Zrušit" }));
+    expect(api.calls.some(c => c.method === "runOnlyGeneration")).toBe(false);
+    await user.click(run);
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Spustit návrh" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.calls.filter(c => c.method === "runOnlyGeneration").map(c => c.args)).toEqual([
+      [STUDIO_PROJECT_ID, job.id, 5, 23],
+    ]);
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]).toHaveLength(1);
+    mount.unmount();
+    render(<StudioModule {...props} />);
+    expect(await screen.findByText(/Spustí se jen tento návrh/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Spustit jen tento návrh" })).toBeNull();
+  });
+
+  it.each(["member", "pat", "stale", "old-server", "restricted"])("keeps isolated preview authority scoped: %s", async (mode) => {
+    const user = userEvent.setup();
+    const job = makeGenerationJob({ state: "queued", metadata: { availability: {
+      generation: mode === "restricted" ? "task_only" : "loop_paused",
+      ...(mode === "old-server" ? {} : { loop_revision: 23 }),
+    } } });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generating", generation_state: "queued", generation_job_id: job.id }),
+      generationJobs: [job], variants: [],
+    });
+    if (mode !== "member") api.state.session.available_projects[0]!.role = "manager";
+    if (mode === "pat") Object.assign(api.state.session.principal, {
+      kind: "pat", scopes: ["design:*", "project:*", "task:*", "capture:*", "artifact:*"],
+    });
+    const bridge = eventBridge();
+    renderLive(api, bridge);
+    await screen.findByRole("progressbar");
+    const name = "Run this preview only";
+    if (mode === "stale") {
+      await user.click(await screen.findByRole("button", { name }));
+      const dialog = within(await screen.findByRole("dialog"));
+      job.metadata = { availability: { generation: "loop_paused", loop_revision: 25 } };
+      await act(async () => bridge.emit({ type: "design.generation_requested", project_id: STUDIO_PROJECT_ID,
+        payload: { study_id: STUDIO_STUDY_ID, job_id: job.id } }));
+      await waitFor(() => expect(dialog.getByRole("button", { name: "Run preview" })).toBeDisabled());
+    } else {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    expect(api.calls.some(c => c.method === "runOnlyGeneration")).toBe(false);
+  });
+
   it.each([
     ["draft", "en", "Generate variants", "Candidate variants"],
     ["brief_approved", "cs", "Vygenerovat varianty", "Kandidátní varianty"],

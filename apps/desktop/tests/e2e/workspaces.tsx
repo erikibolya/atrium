@@ -12,6 +12,9 @@ const query = new URLSearchParams(location.search);
 const locale = query.get("locale") === "cs" ? "cs" : "en";
 const theme = query.get("theme") ?? "atrium-light";
 const session = makeRuntimeSession();
+const credentialKind = query.has("pat") ? "pat" : "session";
+// The shell uses the native snapshot; Hub also fetches /auth/session.
+session.principal.kind = credentialKind;
 if (query.has("member")) {
   session.account.global_role = "member";
   session.principal.global_role = "member";
@@ -38,10 +41,26 @@ const parent: TaskView = {
   created_at: RUNTIME_TIME, updated_at: RUNTIME_TIME,
 };
 const tasks = [parent];
+const waiting = query.has("waiting");
+if (waiting) {
+  const prerequisite: TaskView = { ...parent, id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ea3",
+    title: "Připravit data pro pokladnu", status: "cancelled", needs_attention_reason: undefined };
+  Object.assign(parent, { status: "ready", needs_attention_reason: undefined, depends_on_task_ids: [prerequisite.id] });
+  tasks.push(prerequisite);
+}
 const finding = {
   file: "src/checkout.ts", line: 42, severity: "major", message: "Opravit pořadí klávesy Tab",
 };
-if (query.has("generation")) {
+if (query.has("queued")) {
+  handle({ method: "POST", path: studies, body: { title: "Simplify checkout", brief: "Retain the order summary." } });
+  const job = server.designGenerationJobs.get(RUNTIME_STUDY_ID)![0]!;
+  Object.assign(job, {
+    state: "queued", metadata: { availability: { generation: "loop_paused", loop_revision: 7 } },
+  });
+  Object.assign(server.designStudies.get(RUNTIME_STUDY_ID)!, {
+    generation_job_id: job.id, generation_state: "queued", state: "generating", revision: 5,
+  });
+} else if (query.has("generation")) {
   // An old managed sign-in failure, saved before the worker learned to preflight.
   handle({ method: "POST", path: studies, body: { title: "Simplify checkout", brief: "Retain the order summary." } });
   Object.assign(server.designStudies.get(RUNTIME_STUDY_ID)!, {
@@ -59,7 +78,7 @@ server.handler = (request) => {
     status: 200, body: JSON.stringify(value), content_type: "application/json",
   });
   const list = (items: unknown[]) => reply({ project_id, items, has_more: false, next_cursor: null });
-  if ((recovery || activity) && url.pathname.startsWith("/api/v1/tasks/")) {
+  if ((recovery || activity || waiting) && url.pathname.startsWith("/api/v1/tasks/")) {
     const task = tasks.find(item => url.pathname.split("/")[4] === item.id);
     if (!task) return handle(request);
     if (request.method === "GET") {
@@ -68,7 +87,7 @@ server.handler = (request) => {
           return reply({
             task_id: task.id, project_id: task.project_id, task_status: task.status, task_revision: task.revision,
             retry_guidance: task.retry_guidance, max_infrastructure_attempts: 5,
-            decisions: { has_more: false, items: task.id === parent.id ? [{
+            decisions: { has_more: false, items: !waiting && task.id === parent.id ? [{
               id: "review", task_id: task.id, run_id: "run", source: "reviewer_agent", verdict: "reject",
               findings: [finding, { ...finding, line: 55, message: "Doplnit popisek tlačítka" }],
               created_at: RUNTIME_TIME, policy_snapshot: {},
@@ -116,11 +135,25 @@ server.handler = (request) => {
     const jobs = server.designGenerationJobs.get(RUNTIME_STUDY_ID)!;
     const job = {
       ...jobs[0], id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f99", state: "queued",
+      metadata: { availability: { generation: "loop_paused", loop_revision: 7 } },
       failure_class: undefined, failure_code: undefined, failure_message: undefined,
     };
     jobs.unshift(job);
     Object.assign(study, { generation_job_id: job.id, generation_state: "queued", state: "generating", revision: 5 });
     return reply({ study, job, replayed: false });
+  }
+  if (request.method === "POST" && url.pathname === `/api/v1/projects/${RUNTIME_PROJECT_ID}/loop/resume`) {
+    const body = request.body as Record<string, unknown>;
+    const selected = body.only_generation as Record<string, unknown>;
+    const job = server.designGenerationJobs.get(RUNTIME_STUDY_ID)![0]!;
+    const timeLeft = Date.parse(String(body.deadline_at)) - Date.now();
+    if (query.has("member") || query.has("pat") || body.expected_revision !== 7 || selected?.job_id !== job.id ||
+      selected.study_revision !== 5 || !(timeLeft > 14 * 60_000 && timeLeft <= 15 * 60_000) ||
+      Object.keys(body).some(k => !["only_generation", "expected_revision", "deadline_at"].includes(k))) {
+      return handle(request);
+    }
+    job.metadata = { availability: { generation: "awaiting_claim", selected: true } };
+    return reply({ project_id, state: "active", revision: 8, deadline_at: body.deadline_at, only_generation_job_id: job.id });
   }
   if (request.method === "GET" && url.pathname === "/api/v1/me/preferences") {
     return reply({ ...JSON.parse(handle(request).body), theme_id: theme });
@@ -155,23 +188,31 @@ server.handler = (request) => {
           role_key: "qa", role_name: "QA", worker_name: "Build host", required_model: "local/check",
           reason: "agent_model_not_offered", status: "active", created_at: RUNTIME_TIME, updated_at: RUNTIME_TIME,
         }] : []);
-      case "tasks": return list(recovery && project_id === parent.project_id ? tasks : []);
+      case "tasks": return list((recovery || waiting) && project_id === parent.project_id ? tasks : []);
       case "runs":
         return list(activity ? [{ id: "run", task_id: parent.id, agent_id: "agent-0", status: "running",
           agent_model: "local/strong", agent_model_source: "escalation", agent_team_id: team_id }] : []);
       case "artifacts":
         return list([]);
       case "supervisor":
+        if (waiting && parent.project_id === project_id && url.pathname.endsWith("/ready-wait")) {
+          return reply({ project_id, state: "waiting", cause: "dependencies", alert: false, total_ready_count: 1,
+            primary_task_count: 1, long_waiting_count: 1, primary_oldest_wait_ms: 540_000,
+            summary: "One task is waiting.", explanation: "There is an open prerequisite.",
+            recommendation: "Complete or replace the prerequisite.", task_ids: [parent.id] });
+        }
         return reply({ project_id, state: "healthy" });
       case "budgets":
         return reply({ project_id, decision: "allow", waits: [] });
       case "board":
-        if (recovery && parent.project_id === project_id) {
+        if ((recovery || waiting) && parent.project_id === project_id) {
           const blocked = parent.status === "blocked";
+          const children = tasks.filter(task => task.parent_id === parent.id);
           return reply({ project_id, revision: parent.revision, as_of_seq: 0, server_time: RUNTIME_TIME,
             counts: { backlog: 0, queued: +!blocked, in_progress: 0, failed: +blocked, done: 0, cancelled: 0, total: 1 },
             total_count: 1, items: [{ ...parent, tab: blocked ? "failed" : "queued", needs_attention: blocked,
-              is_goal: tasks.length > 1, children: tasks.slice(1), expanded: false, child_count: tasks.length - 1 }],
+              pending_dependency_count: waiting ? 1 : 0,
+              is_goal: children.length > 0, children, expanded: false, child_count: children.length }],
             has_more: false });
         }
         return reply({ project_id, revision: 1, as_of_seq: 0, server_time: RUNTIME_TIME,
@@ -181,7 +222,9 @@ server.handler = (request) => {
   }
   return handle(request);
 };
-const { fake, runtime } = createRuntimeForTest({ server, locale, withCaptureInvoke: true });
+const { fake, runtime } = createRuntimeForTest({
+  server, locale, withCaptureInvoke: true, credentialKind,
+});
 fake.state.settings.theme_preference = theme;
 createRoot(document.getElementById("root")!).render(
   <App runtime={runtime} initialSettings={fake.state.settings} />,

@@ -489,7 +489,8 @@ async fn collect_generation_context_in_tx(
     }
     let visual_rows = capture_rows(tx, study, now, true)
         .await
-        .map_err(|error| database_error(&error))?;
+        .map_err(|error| database_error(&error))?
+        .ok_or_else(ApiError::not_found)?;
     let mut capture_notes = Vec::new();
     for row in visual_rows {
         let summary: Option<String> = row
@@ -512,9 +513,6 @@ async fn collect_generation_context_in_tx(
             }
         }
         evidence.push(text_evidence(&row).map_err(|error| database_error(&error))?);
-    }
-    if study.source_capture_id.is_some() && evidence.len() != 1 {
-        return Err(ApiError::not_found());
     }
     // Reserve room for the fixed instructions, variants, title and separators
     // in the worker's 24k prompt. Never silently drop selected notes.
@@ -549,13 +547,40 @@ fn text_evidence(
     })
 }
 
+/// `None` means a selected source is unavailable. A task without a selected
+/// source can instead return an empty list. Keep that distinction on replay,
+/// dispatch and claim, even for an old job with an empty evidence snapshot.
 async fn capture_rows(
     tx: &mut Transaction<'_, Postgres>,
     study: &StudyRecord,
     now: OffsetDateTime,
     include_notes: bool,
-) -> Result<Vec<sqlx::postgres::PgRow>, sqlx::Error> {
-    sqlx::query(
+) -> Result<Option<Vec<sqlx::postgres::PgRow>>, sqlx::Error> {
+    let mut source = study.source_capture_id.zip(study.source_round_id);
+    if source.is_none()
+        && let Some(task) = study.task_id
+    {
+        // Creating a task from Capture copies the artifact into a new intake
+        // round. Its annotations belong to the capture's original round. Only
+        // the immutable created_task link selects that source, never a later
+        // attachment, an ID in the brief, or another screenshot on the task.
+        let links: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+            "SELECT c.id, c.round_id, EXISTS (
+                 SELECT FROM visual_round_artifacts a
+                 WHERE a.round_id=l.round_id AND a.kind='screenshot' AND a.artifact_id=c.media_artifact_id)
+             FROM visual_task_links l JOIN visual_captures c
+               ON c.id=l.capture_id AND c.project_id=l.project_id
+             WHERE l.project_id=$1 AND l.task_id=$2 AND l.kind='created_task' AND c.kind='screenshot'
+             LIMIT 2",
+        )
+        .bind(study.project_id).bind(task).fetch_all(tx.as_mut()).await?;
+        match links.as_slice() {
+            [] => {}
+            [(capture, round, true)] => source = Some((*capture, *round)),
+            _ => return Ok(None),
+        }
+    }
+    let rows = sqlx::query(
         "SELECT CASE WHEN $6 THEN c.summary END AS summary, c.media_artifact_id, a.mime, \
                 CASE WHEN $6 THEN ARRAY(SELECT va.note FROM visual_annotations va \
                       WHERE va.capture_id = c.id AND va.round_id = r.id AND va.note IS NOT NULL \
@@ -576,12 +601,13 @@ async fn capture_rows(
          ORDER BY c.created_at DESC, c.id DESC LIMIT 16 FOR SHARE OF a",
     )
     .bind(study.project_id)
-    .bind(study.source_capture_id)
-    .bind(study.source_round_id)
+    .bind(source.map(|(capture, _)| capture))
+    .bind(source.map(|(_, round)| round))
     .bind(study.task_id)
     .bind(now)
     .bind(include_notes)
-    .fetch_all(tx.as_mut()).await
+    .fetch_all(tx.as_mut()).await?;
+    Ok((source.is_none() || rows.len() == 1).then_some(rows))
 }
 
 /// A replay may only resolve a selected screenshot while its artifact is available.
@@ -590,12 +616,11 @@ pub(super) async fn check_capture_available(
     study: &StudyRecord,
     now: OffsetDateTime,
 ) -> ApiResult<()> {
-    if study.source_capture_id.is_some()
+    if (study.source_capture_id.is_some() || study.task_id.is_some())
         && capture_rows(tx, study, now, false)
             .await
             .map_err(|error| database_error(&error))?
-            .len()
-            != 1
+            .is_none()
     {
         return Err(ApiError::not_found());
     }
@@ -616,13 +641,14 @@ async fn source_is_current(
     if study.source_capture_id.is_none() && study.task_id.is_none() {
         return Ok(job.payload.visual_evidence.is_empty());
     }
-    let rows = capture_rows(tx, study, now, false).await?;
+    let Some(rows) = capture_rows(tx, study, now, false).await? else {
+        return Ok(false);
+    };
     let current = rows
         .iter()
         .map(text_evidence)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((study.source_capture_id.is_none() || current.len() == 1)
-        && current == job.payload.visual_evidence)
+    Ok(current == job.payload.visual_evidence)
 }
 
 fn generation_plan_hash(payload: &DesignGenerateCommandPayload) -> ApiResult<String> {
@@ -851,6 +877,41 @@ fn generation_job_matches_study(job: &GenerationJobRecord, study: &StudyRecord) 
         .filter(|value| !value.is_empty())
         .map_or_default(|value| sanitize_design_text(value, 16_000));
     current_brief == job.payload.brief
+}
+
+/// The loop endpoint already holds the project, loop, study and job rows.
+/// Check the same round, brief and source snapshot used when issuing a lease.
+pub(crate) async fn validate_selection_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor<'_>,
+    project_id: Uuid,
+    study_id: Uuid,
+    selection: atrium_contracts::ops::GenerationSelection,
+    now: OffsetDateTime,
+) -> ApiResult<i32> {
+    let study = load_study_in_tx(tx, project_id, study_id, false)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    if study.task_id.is_some() || study.source_capture_id.is_some() {
+        authorize_source(tx, actor, project_id, study.task_id).await?;
+    }
+    let job =
+        load_generation_job_in_tx(tx, project_id, study_id, selection.job_id.as_uuid(), false)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+    if study.state != DesignStudyState::Generating
+        || job.state != CoreJobState::Queued
+        || study.revision != selection.study_revision
+        || !generation_job_matches_study(&job, &study)
+        || !source_is_current(tx, &study, &job, now)
+            .await
+            .map_err(|error| database_error(&error))?
+    {
+        return Err(conflict_error(
+            "Reload the study and select its current queued generation.",
+        ));
+    }
+    i32::try_from(job.attempt).map_err(|_| ApiError::internal_error())
 }
 
 /// Cancels one non-terminal generation job (and any active command) emitting a schema-conformant
@@ -1198,33 +1259,37 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
         return Ok(());
     }
     let sql = format!(
-        "SELECT {GENERATION_JOB_SELECT} FROM design_generation_jobs \
-         WHERE (state = 'queued' AND command_id IS NULL) \
+        "SELECT {GENERATION_JOB_SELECT} FROM design_generation_jobs j \
+         WHERE ((state = 'queued' AND command_id IS NULL) \
             OR (state = 'failed' AND retryable AND failure_class = 'infrastructure' \
-                AND infrastructure_attempts < $1) \
-         ORDER BY created_at ASC, id ASC LIMIT 50 FOR UPDATE SKIP LOCKED"
+                AND infrastructure_attempts < $1)) \
+           AND EXISTS (SELECT FROM projects p WHERE p.id=j.project_id AND p.status='active' AND p.deleted_at IS NULL) \
+           AND NOT EXISTS (SELECT FROM project_loops pl WHERE pl.project_id=j.project_id \
+             AND (pl.state <> 'active' OR pl.only_task_id IS NOT NULL OR pl.deadline_at <= $2 \
+               OR (pl.only_generation_job_id IS NOT NULL AND (pl.only_generation_job_id<>j.id \
+                 OR pl.generation_attempts_used<>j.attempt OR j.state<>'queued' OR pl.deadline_at IS NULL)))) \
+         ORDER BY EXISTS (SELECT FROM project_loops pl WHERE pl.project_id=j.project_id \
+             AND pl.only_generation_job_id=j.id) DESC, created_at ASC, id ASC LIMIT 50 FOR UPDATE SKIP LOCKED"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(i32::try_from(MAX_GENERATION_INFRA_ATTEMPTS).unwrap_or(i32::MAX))
+        .bind(now)
         .fetch_all(tx.as_mut())
         .await?;
     for row in rows {
         let mut job = map_generation_job_row(&row)
             .map_err(|_| QueueError::CorruptRow("design_generation_job"))?;
-        let project_row = sqlx::query(
-            "SELECT status, COALESCE(pl.state, 'active') AS loop_state \
-             FROM projects p LEFT JOIN project_loops pl ON pl.project_id = p.id \
-             WHERE p.id = $1 AND p.deleted_at IS NULL AND pl.only_task_id IS NULL",
+        // Filter before LIMIT so a paused queue cannot starve the selected job.
+        // Lock and recheck before resolving a model or reserving any money.
+        if !crate::queue::tx::loop_permits_generation_in_tx(
+            tx,
+            job.project_id,
+            job.id,
+            job.attempt,
+            now,
         )
-        .bind(job.project_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
-        let Some(project_row) = project_row else {
-            continue;
-        };
-        let project_status: String = project_row.try_get("status")?;
-        let loop_state: String = project_row.try_get("loop_state")?;
-        if project_status != "active" || loop_state != "active" {
+        .await?
+        {
             continue;
         }
         let study_sql = format!(
@@ -1271,6 +1336,14 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
                 now,
             )
             .await?;
+            continue;
+        }
+        if !source_is_current(tx, &study, &job, now).await? {
+            fail_generation_job_in_tx(
+                tx, &job, "capture_unavailable", Some("configuration"), false,
+                "Screenshot context changed or expired. Start a new study with an available capture or text only.",
+                false, None, now,
+            ).await?;
             continue;
         }
         let task_id = job.task_id.or(study.task_id);
@@ -1663,7 +1736,13 @@ pub(crate) async fn claim_design_generate_if_next(
            AND c.kind='design.generate' AND {}
            AND EXISTS (SELECT 1 FROM projects p WHERE p.id=c.project_id AND p.status='active' AND p.deleted_at IS NULL)
            AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=c.project_id
-               AND (pl.state <> 'active' OR pl.only_task_id IS NOT NULL))
+               AND (pl.state <> 'active' OR pl.only_task_id IS NOT NULL OR pl.deadline_at <= $4
+                 OR (pl.only_generation_job_id IS NOT NULL AND NOT EXISTS (
+                    SELECT FROM design_generation_jobs j WHERE j.project_id=pl.project_id
+                    AND j.id=pl.only_generation_job_id AND j.command_id=c.id AND j.state='queued'
+                    AND j.attempt=pl.generation_attempts_used AND pl.deadline_at IS NOT NULL))))
+           AND NOT EXISTS (SELECT FROM project_schedules ps WHERE ps.project_id=c.project_id AND ps.enabled
+               AND NOT atrium_schedule_open(ps.timezone,ps.windows,ps.manual_override_until,$4))
          ORDER BY needs_model, c.priority DESC, c.created_at ASC, c.id ASC
          FOR UPDATE OF c SKIP LOCKED LIMIT 1",
         super::availability::OFFERS_DESIGN_MODEL
@@ -1672,6 +1751,7 @@ pub(crate) async fn claim_design_generate_if_next(
         .bind(allowed_project_ids)
         .bind(allowed_team_ids)
         .bind(worker_id)
+        .bind(now)
         .fetch_optional(tx.as_mut())
         .await?;
     let Some(candidate) = candidate else {
@@ -1682,10 +1762,7 @@ pub(crate) async fn claim_design_generate_if_next(
     let (row, kind, payload_text) = lock_command_row(&mut tx, command_id)
         .await?
         .ok_or_else(|| QueueError::Internal("command reload"))?;
-    if kind != "design.generate"
-        || row.status != "queued"
-        || !crate::queue::tx::loop_permits_claim_in_tx(&mut tx, row.project_id, None, now).await?
-    {
+    if kind != "design.generate" || row.status != "queued" {
         tx.rollback().await?;
         return Ok(None);
     }
@@ -1701,7 +1778,19 @@ pub(crate) async fn claim_design_generate_if_next(
         tx.commit().await?;
         return Ok(None);
     };
-    if job.state != CoreJobState::Queued {
+    if !crate::queue::tx::loop_permits_generation_in_tx(
+        &mut tx,
+        row.project_id,
+        job.id,
+        job.attempt,
+        now,
+    )
+    .await?
+    {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    if job.state != CoreJobState::Queued || job.command_id != Some(command_id) {
         sqlx::query(
             "UPDATE worker_commands SET status = 'cancelled', finished_at = $1, updated_at = $1 \
              WHERE id = $2 AND status = 'queued'",
@@ -3709,6 +3798,7 @@ pub(crate) async fn request_generation(
         let job = load_generation_job_in_tx(&mut tx, project_id, study_id, existing_job_id, false)
             .await?
             .ok_or_else(ApiError::internal_error)?;
+        check_capture_available(&mut tx, &study, now).await?;
         let view = generation_job_view(&job)?;
         let study_view = load_study_view(&mut tx, project_id, study_id).await?;
         tx.commit().await.map_err(|error| database_error(&error))?;
@@ -3721,6 +3811,7 @@ pub(crate) async fn request_generation(
     check_expected_revision(request.expected_revision, if_match, study.revision)?;
     if let Some(existing) = active_generation_job_in_tx(&mut tx, study_id).await? {
         if generation_job_matches_study(&existing, &study) {
+            check_capture_available(&mut tx, &study, now).await?;
             if let Some(key) = explicit_key {
                 record_generation_idempotency_key_in_tx(
                     &mut tx,

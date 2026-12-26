@@ -235,7 +235,8 @@ pub(super) async fn claim(
         JOIN capture_conversations h ON h.id=t.conversation_id AND h.project_id=c.project_id JOIN projects p ON p.id=c.project_id
         WHERE c.kind='capture.chat' AND c.status='queued' AND c.project_id=ANY($1) AND c.created_at>$2-interval '3 minutes' AND p.status='active' AND p.deleted_at IS NULL
         AND NOT EXISTS (SELECT FROM project_loops pl WHERE pl.project_id=p.id
-                        AND (pl.state<>'active' OR pl.only_task_id IS NOT NULL))
+                        AND (pl.state<>'active' OR pl.only_task_id IS NOT NULL
+                            OR pl.only_generation_job_id IS NOT NULL OR pl.deadline_at <= $2))
         AND NOT EXISTS (SELECT FROM project_schedules ps WHERE ps.project_id=p.id AND ps.enabled
                         AND NOT atrium_schedule_open(ps.timezone,ps.windows,ps.manual_override_until,$2))
         ORDER BY c.created_at,c.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED")

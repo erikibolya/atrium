@@ -403,6 +403,25 @@ async fn browser_scenario() {
     .await
     .unwrap();
     assert_eq!(counts, (1, 2, 6, 0));
+    let isolated: bool = sqlx::query_scalar(
+        "SELECT pl.state='active' AND pl.only_generation_job_id IS NULL AND pl.only_task_id IS NULL \
+            AND pl.generation_attempts_used IS NULL AND j.attempt=1 AND pl.deadline_at IS NOT NULL \
+            AND EXISTS (SELECT FROM audit_events a WHERE a.project_id=pl.project_id AND a.action='loop.updated' \
+                AND a.metadata->>'state'='paused' AND a.metadata->>'only_generation_job_id'=j.id::text \
+                AND a.metadata->>'generation_attempts_used'='0' AND (a.metadata->>'revision')::bigint=pl.revision-1) \
+            AND (SELECT count(*) FROM audit_events a WHERE a.project_id=pl.project_id AND a.action='loop.updated' \
+                AND a.metadata->>'state'='active' AND a.metadata->>'previous_only_generation_job_id'=j.id::text)=1 \
+            AND j.state='succeeded' AND s.generation_job_id=j.id AND s.selected_variant_id IS NULL \
+            AND NOT EXISTS (SELECT FROM worker_commands WHERE kind='run_task') \
+         FROM project_loops pl JOIN design_generation_jobs j ON j.project_id=pl.project_id \
+            JOIN design_studies s ON j.study_id=s.id AND s.generation_job_id=j.id \
+         WHERE pl.project_id=$1",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(isolated);
     drop(server);
     db.cleanup().await.unwrap();
 }

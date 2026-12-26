@@ -159,6 +159,9 @@ impl BoardTabCounts {
 pub struct BoardChildView {
     /// Child task id.
     pub id: TaskId,
+    /// Direct prerequisites visible to this reader whose status is not `done`.
+    #[serde(default)]
+    pub pending_dependency_count: u32,
     /// Creator's current display name, omitted for system tasks or when unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_name: Option<String>,
@@ -194,6 +197,9 @@ pub struct BoardChildView {
 pub struct BoardCardView {
     /// Root task id.
     pub id: TaskId,
+    /// Direct prerequisites of this task, excluding children and hidden teams.
+    #[serde(default)]
+    pub pending_dependency_count: u32,
     /// Creator's current display name, omitted for system tasks or when unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_name: Option<String>,

@@ -31,14 +31,16 @@ test("Studio recovers a lost creation response, retries generation and reopens b
   try {
     // Drop the reply *after* the real server commits. Both submissions must reach
     // the same study; the Rust fixture also counts worker calls, rounds and variants.
-    let committed: { key: string | null; id: string } | undefined;
+    let committed: { key: string | null; id: string; project: string } | undefined;
     await page.route("**/design/studies", async (route) => {
       if (committed || route.request().method() !== "POST") return route.continue();
       const response = await route.fetch();
       expect(response.status()).toBe(200);
+      const study = await response.json();
       committed = {
         key: await route.request().headerValue("idempotency-key"),
-        id: (await response.json()).id,
+        id: study.id,
+        project: study.project_id,
       };
       await route.abort("connectionreset");
     });
@@ -94,8 +96,40 @@ test("Studio recovers a lost creation response, retries generation and reopens b
     await check(1, "Guided checkout", 36);
     await variants.nth(2).click();
     await check(1, "Order summary", 41);
+    // Reproduce a stopped project on the real server. Only a manager's explicit
+    // confirmation may allow this next round to start.
+    const loop = `/api/v1/projects/${committed!.project}/loop`;
+    const stopped = await page.evaluate(async path => {
+      const { csrf_token } = await (await fetch("/api/v1/auth/session")).json();
+      const { revision } = await (await fetch(path)).json();
+      const response = await fetch(`${path}/stop`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf_token },
+        body: JSON.stringify({ expected_revision: revision }),
+      });
+      return (await response.json()).state;
+    }, loop);
+    expect(stopped).toBe("stopped");
     await page.getByRole("button", { name: "Generate again" }).click();
+    const run = page.getByRole("button", { name: "Run this preview only" });
+    await run.click();
+    await expect(dialog).toContainText("Checkout preview");
+    await expect(dialog).toContainText("15 minutes");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    const readLoop = async () => (await page.request.get(`${url}${loop}`)).json();
+    expect((await readLoop()).state).toBe("stopped");
+    await run.click();
+    const resumed = page.waitForResponse(response => response.url().endsWith("/loop/resume"));
+    await dialog.getByRole("button", { name: "Run preview" }).click();
+    const result = await resumed;
+    expect(result.status()).toBe(200);
+    const approved = await result.json();
+    expect(approved.only_generation_job_id).toBeTruthy();
+    expect(approved.only_task_id).toBeUndefined();
+    expect(approved.state).toBe("active");
     await check(2, "Compact order", 31);
+    await expect.poll(async () => (await readLoop()).state).toBe("paused");
+    expect((await readLoop()).only_generation_job_id).toBe(approved.only_generation_job_id);
     await expect.soft(page.locator('[data-studio-notice="studio.generation.requested"]')).toHaveCount(0, { timeout: 1000 });
     await expect.soft(page.locator("[data-generation-variants-ready]")).toHaveText("3 generated variants ready", { timeout: 1000 });
     const second = await variants.first().getAttribute("data-variant-id");
@@ -114,6 +148,51 @@ test("Studio recovers a lost creation response, retries generation and reopens b
     expect(await variants.first().getAttribute("data-variant-id")).toEqual(first);
     await page.getByRole("button", { name: "Compare grid" }).click();
     await expect(page.locator('[data-preview-state="loaded"] iframe')).toHaveCount(3);
+
+    // The test project has no implementation tasks. Even with an empty queue
+    // the restriction must stay visible and require a new, interactive decision.
+    await page.setViewportSize({ width: 680, height: 640 });
+    await page.goto(`${url}/?hub`);
+    const hold = page.locator('[data-ready-wait-cause="preview_paused"]');
+    await hold.locator("summary").click();
+    const resumeQueue = hold.getByRole("button", { name: "Resume project queue…" });
+    await resumeQueue.click();
+    const minutes = dialog.getByRole("spinbutton");
+    const confirm = dialog.getByRole("button", { name: "Resume all eligible work" });
+    await expect(confirm).toBeDisabled();
+    await minutes.fill("5");
+    await expect(confirm).toBeEnabled();
+    expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    await page.keyboard.press("Escape");
+    await expect(resumeQueue).toBeFocused();
+    const held = await readLoop();
+    expect(held.state).toBe("paused");
+    expect(held.only_generation_job_id).toBe(approved.only_generation_job_id);
+    await resumeQueue.click();
+    await expect(minutes).toHaveValue("");
+    await minutes.fill("5");
+    let posts = 0;
+    let deadline: string | undefined;
+    await page.route("**/loop/resume", async route => {
+      posts++;
+      const request = route.request().postDataJSON();
+      deadline = request.deadline_at;
+      expect(request).toEqual({ expected_revision: held.revision, resume_all_tasks: true, deadline_at: deadline });
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      await route.abort("connectionreset");
+    });
+    await confirm.click();
+    await expect(hold).toHaveCount(0);
+    await expect(dialog).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByRole("region", { name: "Board" })).toBeVisible();
+    await expect(hold).toHaveCount(0);
+    expect(posts).toBe(1);
+    const restored = await readLoop();
+    expect(restored).toMatchObject({ state: "active", revision: held.revision + 1, deadline_at: deadline });
+    expect(restored.only_generation_job_id).toBeUndefined();
+    expect(restored.only_task_id).toBeUndefined();
     completed = true;
   } finally {
     const response = await page.request.post(`${url}/finish`, { headers: { "X-Studio-Fixture": "1" } });

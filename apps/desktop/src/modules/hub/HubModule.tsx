@@ -660,8 +660,12 @@ function HubShell({
           ) : null}
           {selectedProject ? (
             <ReadyWaitNotice
+              key={selectedProject.id}
               api={api}
               projectId={selectedProject.id}
+              projectName={showProjectSlug ? `${selectedProject.name} (${selectedProject.slug})` : selectedProject.name}
+              canResume={permissions.canManageSettings && session?.principal.kind === "session" &&
+                selectedProject.status === "active"}
             />
           ) : null}
 

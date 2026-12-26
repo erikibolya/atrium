@@ -255,7 +255,8 @@ pub(crate) async fn claim_design_render_if_next(
         "'protocol_versions',jsonb_build_array($4::bigint)))) ",
         "AND EXISTS (SELECT 1 FROM projects p WHERE p.id = c.project_id AND p.status = 'active') ",
         "AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id = c.project_id ",
-        " AND (pl.state <> 'active' OR pl.only_task_id IS NOT NULL)) ",
+        " AND (pl.state <> 'active' OR pl.only_task_id IS NOT NULL OR pl.only_generation_job_id IS NOT NULL ",
+        " OR pl.deadline_at <= $5)) ",
         "ORDER BY c.priority DESC, c.created_at ASC, c.id ASC ",
         "FOR UPDATE OF c SKIP LOCKED LIMIT 1"
     );
@@ -266,6 +267,7 @@ pub(crate) async fn claim_design_render_if_next(
         .bind(i64::from(
             atrium_contracts::renderer::RENDERER_PROTOCOL_VERSION,
         ))
+        .bind(now)
         .fetch_optional(tx.as_mut())
         .await?;
     let Some(candidate) = candidate else {

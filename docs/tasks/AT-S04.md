@@ -69,7 +69,7 @@ rows; the diagnostics `GET` read path is strictly read-only (no incident/event/a
   rows or work. `crates/atrium-contracts/src/supervisor.rs` defines the wire views; OpenAPI and
   event schema exports are updated.
 - Hub UI: `apps/desktop/src/modules/hub/ReadyWaitNotice.tsx` renders the alert/waiting/suppressed
-  explanation and recommendation with semantic tokens, hides healthy state, displays the
+  explanation and recommendation with semantic tokens, hides healthy state without a hold, displays the
   cause-scoped `primary_task_count` and `primary_oldest_wait_ms` so alerts match their actionable
   cause rather than aggregate legitimate waits, and stays fresh from
   `supervisor.ready_incident_*` realtime events through `RealtimeQueryBridge`. Because diagnostics
@@ -78,6 +78,24 @@ rows; the diagnostics `GET` read path is strictly read-only (no incident/event/a
   project's `ready-wait` query on every project-scoped non-incident event and the notice polls every
   15 seconds (`READY_WAIT_REFRESH_MS`).
 - Configuration: `ATRIUM_SUPERVISOR_READY_WAIT_MS` (default 300000 ms) sets the wait threshold.
+
+## Selected work, prerequisites and holds
+
+The check evaluates only work allowed by the current loop selection. A stopped
+loop or elapsed deadline suppresses a worker alarm. Direct `task_dependencies`
+and Brief dependencies are evaluated together. A cancelled prerequisite still
+blocks the dependent task; only a completed prerequisite satisfies it.
+Board snapshots return `pending_dependency_count` for cards and children in
+the caller's team scope. Older snapshots default to zero. The task detail
+links to accessible prerequisites and explains cancelled ones.
+
+The read-only `ready-wait` response can include a separate `hold` even when
+there is no incident. Its `ready_count` is the project count, independent of
+the incident threshold. The reasons are `deadline`, `preview_only`,
+`preview_paused` and `working_hours`. An eligible paused preview includes a
+loop revision for a new manager decision. The view omits job identifiers.
+The client pins the displayed count, project and revision while confirming.
+See [the Design runbook](Design-previews.md) for the scope of a full resume.
 
 ## Acceptance mapping
 
@@ -190,7 +208,7 @@ Acceptance scenarios:
   realtime event is emitted` advances controlled timers past `READY_WAIT_REFRESH_MS` with no event
   at all and asserts the diagnostics refetch and render the new cause/explanation.
 
-## Verification evidence
+## Original verification evidence
 
 Run in this worktree against a shared disposable PostgreSQL 17.12 server
 (`TEST_DATABASE_URL`/`DATABASE_URL` set; database fixture creates/drops isolated databases):

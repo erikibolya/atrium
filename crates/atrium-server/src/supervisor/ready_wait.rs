@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use atrium_contracts::ids::{ProjectId, TaskId};
 use atrium_contracts::supervisor::{
-    ReadyWaitCause as WireCause, ReadyWaitIncidentStatus, ReadyWaitIncidentView,
-    ReadyWaitResolution, ReadyWaitSeverity, ReadyWaitState as WireState, ReadyWaitView,
+    ReadyHoldReason, ReadyHoldView, ReadyWaitCause as WireCause, ReadyWaitIncidentStatus,
+    ReadyWaitIncidentView, ReadyWaitResolution, ReadyWaitSeverity, ReadyWaitState as WireState,
+    ReadyWaitView,
 };
 use atrium_core::ready_wait::{
     ReadyWaitCause, ReadyWaitEvaluation, ReadyWaitInput, ReadyWaitProjectState, ReadyWaitState,
@@ -79,7 +80,8 @@ fn parse_loop_state(raw: &str) -> ReadyWaitProjectState {
     match ProjectLoopState::parse(raw) {
         Some(ProjectLoopState::Paused) => ReadyWaitProjectState::Paused,
         Some(ProjectLoopState::Draining) => ReadyWaitProjectState::Draining,
-        _ => ReadyWaitProjectState::Active,
+        Some(ProjectLoopState::Active) => ReadyWaitProjectState::Active,
+        Some(ProjectLoopState::Stopped) | None => ReadyWaitProjectState::Stopped,
     }
 }
 
@@ -271,7 +273,7 @@ async fn load_project_context_in_tx(
 ) -> Result<Option<ProjectContext>, SupervisorError> {
     let row = sqlx::query(
         "SELECT p.id, p.status, p.settings, \
-                COALESCE(pl.state, 'active') AS loop_state, \
+                CASE WHEN pl.deadline_at <= $2 THEN 'stopped' ELSE COALESCE(pl.state, 'active') END AS loop_state, \
                 COALESCE(pl.paused_by_schedule, false) AS paused_by_schedule, \
                 CASE WHEN COALESCE(ps.enabled, false) \
                      THEN atrium_schedule_open(ps.timezone, ps.windows, ps.manual_override_until, $2) \
@@ -383,14 +385,20 @@ async fn load_ready_tasks_in_tx(
                     SELECT 1 FROM budget_waits bw \
                     WHERE bw.task_id = t.id AND bw.cleared_at IS NULL \
                 ) AS has_budget_wait, \
-                EXISTS( \
+                (EXISTS( \
                     SELECT 1 FROM tasks c \
                     WHERE c.parent_id = t.id AND c.deleted_at IS NULL \
                       AND c.status NOT IN ('done', 'cancelled') \
-                ) AS has_open_child \
+                ) OR EXISTS( \
+                    SELECT 1 FROM task_dependencies td \
+                    LEFT JOIN tasks dep ON dep.id=td.depends_on_task_id AND dep.deleted_at IS NULL \
+                    WHERE td.task_id=t.id AND (dep.id IS NULL OR dep.status <> 'done') \
+                )) AS has_open_dependency \
          FROM tasks t \
          WHERE t.project_id = $1 AND t.deleted_at IS NULL AND t.status = 'ready' \
            AND t.kind <> 'design_study' \
+           AND NOT EXISTS (SELECT FROM project_loops pl WHERE pl.project_id=t.project_id \
+             AND (pl.only_generation_job_id IS NOT NULL OR pl.only_task_id <> t.id)) \
          ORDER BY ready_since ASC, t.id ASC",
     )
     .bind(project_id)
@@ -433,8 +441,7 @@ async fn load_ready_tasks_in_tx(
         let description: String = row.try_get("description")?;
         let ready_since: OffsetDateTime = row.try_get("ready_since")?;
         let has_budget_wait: bool = row.try_get("has_budget_wait")?;
-        let has_open_child: bool = row.try_get("has_open_child")?;
-        let has_open_dependency = has_open_child
+        let has_open_dependency = row.try_get::<bool, _>("has_open_dependency")?
             || has_open_brief_dependency(task_id, &description, &origins_by_task, &links_by_scope);
         tasks.push((
             ReadyWaitTask {
@@ -1203,6 +1210,64 @@ async fn reconcile_incident_in_tx(
     Ok(Vec::new())
 }
 
+// Only the read model counts work outside the current selection. The incident
+// evaluator and the planner must continue to consider eligible work alone.
+async fn queue_hold(
+    tx: &mut Transaction<'_, Postgres>,
+    context: &ProjectContext,
+    now: OffsetDateTime,
+    draining: bool,
+) -> Result<Option<ReadyHoldView>, SupervisorError> {
+    if context.status != "active" {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT pl.state, pl.revision, pl.only_generation_job_id IS NOT NULL AS preview,
+                (SELECT count(*) FROM tasks t WHERE t.project_id=pl.project_id
+                 AND t.status='ready' AND t.deleted_at IS NULL AND t.kind<>'design_study') AS ready_count
+         FROM project_loops pl WHERE pl.project_id=$1
+           AND (pl.only_generation_job_id IS NOT NULL OR pl.stop_reason='deadline'
+             OR (pl.state='active' AND pl.deadline_at <= $2))"
+    ).bind(context.project_id).bind(now).fetch_optional(tx.as_mut()).await?;
+    let Some(row) = row else { return Ok(None) };
+    let preview = row.try_get::<bool, _>("preview")?;
+    let ready_count = u32::try_from(row.try_get::<i64, _>("ready_count")?).unwrap_or(u32::MAX);
+    if !preview && ready_count == 0 {
+        return Ok(None);
+    }
+    let state = parse_loop_state(row.try_get("state")?);
+    let reason = if !preview
+        || (state == ReadyWaitProjectState::Active
+            && context.loop_state == ReadyWaitProjectState::Stopped)
+    {
+        ReadyHoldReason::Deadline
+    } else if context.paused_by_schedule {
+        ReadyHoldReason::WorkingHours
+    } else if state == ReadyWaitProjectState::Active {
+        ReadyHoldReason::PreviewOnly
+    } else {
+        ReadyHoldReason::PreviewPaused
+    };
+    let preview_revision = if reason == ReadyHoldReason::PreviewPaused
+        && !draining
+        && matches!(
+            state,
+            ReadyWaitProjectState::Paused | ReadyWaitProjectState::Stopped
+        ) {
+        Some(
+            u64::try_from(row.try_get::<i64, _>("revision")?)
+                .map_err(|_| SupervisorError::Internal("invalid selection revision"))?,
+        )
+    } else {
+        None
+    };
+    Ok(Some(ReadyHoldView {
+        reason,
+        ready_count,
+        preview_revision,
+    }))
+}
+
 /// Reads the live Ready-wait diagnostics for one project inside an existing transaction.
 ///
 /// This path is strictly read-only: it evaluates the current snapshot and loads persisted
@@ -1246,6 +1311,7 @@ pub(crate) async fn read_project_in_tx(
     let oldest_ready_at = evaluation.oldest_ready_at_ms.map(timestamp).transpose()?;
     Ok(ReadyWaitView {
         project_id: ProjectId::from_uuid(project_id),
+        hold: queue_hold(tx, &context, now, deploy_draining).await?,
         evaluated_at,
         threshold_ms: config.ready_wait_threshold_ms(),
         state: parse_state(evaluation.state),

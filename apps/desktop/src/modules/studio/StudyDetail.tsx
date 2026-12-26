@@ -939,6 +939,14 @@ export function StudyDetail({
             permissions={permissions}
             onRetryGeneration={retryGeneration}
             onRequestGeneration={requestGeneration}
+            onRunOnlyGeneration={async (jobId, studyRevision, loopRevision) => {
+              try {
+                await api.runOnlyGeneration(projectId, jobId, studyRevision, loopRevision);
+              } finally {
+                // A lost response can follow a committed selection. Re-read before any further action.
+                await loadAll({ silent: true });
+              }
+            }}
             configureDesigner={configureDesigner}
           />
           <VariantStage

@@ -168,6 +168,11 @@ impl SupervisorService {
         now: OffsetDateTime,
     ) -> Result<atrium_contracts::supervisor::ReadyWaitView, SupervisorError> {
         let mut tx = self.pool.begin().await?;
+        // The selection, held count and incident history describe the same point in time,
+        // even when a manager changes the selection during this read.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(tx.as_mut())
+            .await?;
         let view = crate::supervisor::ready_wait::read_project_in_tx(
             &mut tx,
             project_id,
@@ -206,16 +211,6 @@ impl SupervisorService {
         crate::autonomy::apply_autonomy_in_tx(&mut tx, now)
             .await
             .map_err(|_| SupervisorError::Internal("autonomy scheduler tick failed"))?;
-        advance_generating_studies_in_tx(&mut tx, now).await?;
-        crate::design::generation::dispatch_pending_generation_jobs_in_tx(
-            &mut tx,
-            now,
-            now.saturating_sub(duration_from_std(self.config.worker_offline_after)),
-            state.deploy_draining,
-        )
-        .await
-        .map_err(|_| SupervisorError::Internal("design generation dispatch failed"))?;
-
         // Evaluate deterministic loop safety gates (deadline, budget, repeated task-attributable
         // failures) before building the plan so a stopped loop cannot be scheduled in the same
         // tick. Each stop is a conditional update guarded by the observed loop revision; a
@@ -245,6 +240,16 @@ impl SupervisorService {
                 Err(error) => return Err(error),
             }
         }
+
+        advance_generating_studies_in_tx(&mut tx, now).await?;
+        crate::design::generation::dispatch_pending_generation_jobs_in_tx(
+            &mut tx,
+            now,
+            now.saturating_sub(duration_from_std(self.config.worker_offline_after)),
+            state.deploy_draining,
+        )
+        .await
+        .map_err(|_| SupervisorError::Internal("design generation dispatch failed"))?;
 
         let worker_snapshot =
             load_worker_capacity_in_tx(&mut tx, now, self.config.worker_offline_after).await?;
@@ -1853,11 +1858,16 @@ async fn pause_finished_selections_in_tx(
 ) -> Result<(), SupervisorError> {
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT pl.project_id, pl.revision FROM project_loops pl \
-         WHERE pl.state='active' AND pl.only_task_id IS NOT NULL AND NOT EXISTS ( \
+         WHERE pl.state='active' AND ((pl.only_task_id IS NOT NULL AND NOT EXISTS ( \
              SELECT 1 FROM tasks t WHERE t.project_id=pl.project_id AND t.id=pl.only_task_id \
              AND t.deleted_at IS NULL AND t.kind='implementation' \
              AND COALESCE(t.role_key,'programmer') IN ('programmer','qa') \
-             AND t.status IN ('ready','running','review')) \
+             AND t.status IN ('ready','running','review'))) \
+           OR (pl.only_generation_job_id IS NOT NULL AND NOT EXISTS ( \
+             SELECT 1 FROM design_generation_jobs j WHERE j.project_id=pl.project_id \
+             AND j.id=pl.only_generation_job_id AND ( \
+                (j.state='queued' AND j.attempt=pl.generation_attempts_used) OR \
+                (j.state='running' AND j.attempt::bigint=pl.generation_attempts_used::bigint+1))))) \
          ORDER BY pl.project_id FOR UPDATE OF pl SKIP LOCKED",
     )
     .fetch_all(tx.as_mut())
@@ -1901,7 +1911,7 @@ async fn load_ready_snapshot_locked_in_tx(
                 "SELECT id, project_id, team_id, role_key, kind, priority, created_at FROM tasks \
                  WHERE status = 'ready' AND deleted_at IS NULL AND kind <> 'design_study' AND project_id = ANY($1) \
                    AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=tasks.project_id \
-                       AND pl.only_task_id IS NOT NULL AND pl.only_task_id <> tasks.id) \
+                       AND (pl.only_generation_job_id IS NOT NULL OR pl.only_task_id <> tasks.id)) \
                    AND NOT EXISTS ( \
                        SELECT 1 FROM task_dependencies td \
                        LEFT JOIN tasks dep ON dep.id = td.depends_on_task_id AND dep.deleted_at IS NULL AND kind <> 'design_study' \
@@ -2012,8 +2022,10 @@ async fn load_ready_snapshot_locked_in_tx(
                 FROM worker_commands wc \
                 WHERE wc.status IN ('queued', 'claimed', 'running') \
                   AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=wc.project_id \
-                    AND wc.status='queued' AND pl.only_task_id IS NOT NULL AND \
+                    AND wc.status='queued' AND ((pl.only_task_id IS NOT NULL AND \
                     (pl.only_task_id IS DISTINCT FROM wc.task_id OR wc.kind NOT IN ('run_task','merge_run'))) \
+                    OR (pl.only_generation_job_id IS NOT NULL AND NOT EXISTS (SELECT FROM design_generation_jobs j \
+                        WHERE j.id=pl.only_generation_job_id AND j.command_id=wc.id AND j.project_id=pl.project_id)))) \
                 UNION ALL \
                 SELECT r.id AS lane_id, t.project_id \
                 FROM runs r JOIN tasks t ON t.id = r.task_id \
@@ -2044,8 +2056,10 @@ async fn load_ready_snapshot_locked_in_tx(
                     FROM worker_commands wc \
                     WHERE wc.status IN ('queued', 'claimed', 'running') \
                       AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=wc.project_id \
-                        AND wc.status='queued' AND pl.only_task_id IS NOT NULL AND \
+                        AND wc.status='queued' AND ((pl.only_task_id IS NOT NULL AND \
                         (pl.only_task_id IS DISTINCT FROM wc.task_id OR wc.kind NOT IN ('run_task','merge_run'))) \
+                        OR (pl.only_generation_job_id IS NOT NULL AND NOT EXISTS (SELECT FROM design_generation_jobs j \
+                            WHERE j.id=pl.only_generation_job_id AND j.command_id=wc.id AND j.project_id=pl.project_id)))) \
                     UNION ALL \
                     SELECT r.id AS lane_id, r.task_id \
                     FROM runs r \
@@ -2156,8 +2170,8 @@ async fn load_project_agent_capacity_in_tx(
              SELECT wc.task_id FROM worker_commands wc \
              WHERE wc.kind = 'run_task' AND wc.status IN ('queued', 'claimed', 'running') \
                AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=wc.project_id \
-                 AND wc.status='queued' AND pl.only_task_id IS NOT NULL \
-                 AND pl.only_task_id IS DISTINCT FROM wc.task_id) \
+                 AND wc.status='queued' AND (pl.only_generation_job_id IS NOT NULL OR \
+                    (pl.only_task_id IS NOT NULL AND pl.only_task_id IS DISTINCT FROM wc.task_id))) \
          ) \
          SELECT t.project_id, t.team_id, t.role_key, COUNT(*)::bigint AS active \
          FROM work JOIN tasks t ON t.id = work.task_id AND t.deleted_at IS NULL \
@@ -2587,6 +2601,10 @@ async fn advance_generating_studies_in_tx(
 ) -> Result<(), SupervisorError> {
     let study_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM design_studies WHERE state = 'generating' \
+         AND NOT EXISTS (SELECT FROM project_loops pl WHERE pl.project_id=design_studies.project_id \
+            AND (pl.state<>'active' OR pl.only_task_id IS NOT NULL OR pl.only_generation_job_id IS NOT NULL)) \
+         AND NOT EXISTS (SELECT FROM design_generation_jobs j WHERE j.study_id=design_studies.id \
+            AND j.state IN ('queued','running')) \
          ORDER BY created_at ASC, id ASC LIMIT 50 FOR UPDATE SKIP LOCKED",
     )
     .fetch_all(tx.as_mut())

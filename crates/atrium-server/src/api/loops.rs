@@ -9,8 +9,8 @@
 
 use atrium_contracts::ids::{AccountId, ProjectId, TaskId};
 use atrium_contracts::ops::{
-    LoopActionRequest, LoopCounts, LoopStopRequest, ProjectLoopState as WireProjectLoopState,
-    ProjectLoopStopReason, ProjectLoopView,
+    GenerationSelection, LoopActionRequest, LoopCounts, LoopStopRequest,
+    ProjectLoopState as WireProjectLoopState, ProjectLoopStopReason, ProjectLoopView,
 };
 use atrium_core::{TaskKind, TaskStatus};
 use axum::Router;
@@ -120,6 +120,14 @@ fn loop_view(
                         .is_ok()
             })
             .map(TaskId::from_uuid),
+        only_generation_job_id: record
+            .only_generation_job_id
+            .filter(|_| {
+                principal.team_ids.is_empty()
+                    && check_pat_project(principal, record.project_id, &["design:read"], false)
+                        .is_ok()
+            })
+            .map(atrium_contracts::design::DesignGenerationJobId::from_uuid),
         state: loop_state_view(record.state),
         counts,
         pause_reason: record.pause_reason.clone(),
@@ -169,6 +177,83 @@ async fn get_loop(
     )
 }
 
+async fn select_generation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &super::access::Actor<'_>,
+    project_id: Uuid,
+    selection: GenerationSelection,
+    now: time::OffsetDateTime,
+) -> ApiResult<LoopSelection> {
+    if actor.principal.session_id().is_none() || !actor.principal.team_ids.is_empty() {
+        return Err(forbidden_error());
+    }
+    authorize_project_conn(
+        tx.as_mut(),
+        actor,
+        project_id,
+        Capability::DesignWrite,
+        &["design:write"],
+    )
+    .await?;
+    let id = selection.job_id.as_uuid();
+    // Lock both the current study and its immutable generation plan. Fail fast
+    // when dispatch or an edit holds either row in the opposite lock order.
+    let study_id: Uuid = sqlx::query_scalar(
+        "SELECT j.study_id \
+         FROM design_generation_jobs j JOIN design_studies s ON s.id=j.study_id AND s.project_id=j.project_id \
+         WHERE j.project_id=$1 AND j.id=$2 FOR UPDATE OF j,s NOWAIT",
+    )
+    .bind(project_id).bind(id)
+    .fetch_optional(tx.as_mut()).await
+    .map_err(|error| super::http::lock_error(&error))?
+    .ok_or_else(ApiError::not_found)?;
+    let attempts = crate::design::generation::validate_selection_in_tx(
+        tx, actor, project_id, study_id, selection, now,
+    )
+    .await?;
+    Ok(LoopSelection::Generation(id, attempts))
+}
+
+async fn select_task(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &super::access::Actor<'_>,
+    current: &ProjectLoopRecord,
+    task_id: Uuid,
+    verify_existing: bool,
+) -> ApiResult<crate::queue::TaskRecord> {
+    let project_id = current.project_id;
+    let task = if verify_existing {
+        super::verify_existing::lock_target(tx, actor, task_id, Some(project_id)).await?
+    } else {
+        sqlx::query("SELECT id FROM tasks WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL FOR UPDATE NOWAIT")
+            .bind(task_id)
+            .bind(project_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|error| super::http::lock_error(&error))?
+            .ok_or_else(ApiError::not_found)?;
+        crate::queue::tx::load_task_in_tx(tx, task_id)
+            .await
+            .map_err(map_queue_error)?
+            .filter(|task| task.project_id == project_id)
+            .ok_or_else(ApiError::not_found)?
+    };
+    // Approval leaves the task in Review until its merge finishes. Only the
+    // current selection can renew that window, without a new admission.
+    let renew_review = task.status == TaskStatus::Review
+        && current.only_task_id == Some(task_id)
+        && !verify_existing;
+    if (task.status != TaskStatus::Ready && !renew_review)
+        || task.kind != TaskKind::Implementation
+        || !matches!(task.role_key.as_deref(), None | Some("programmer" | "qa"))
+    {
+        return Err(conflict_error(
+            "Select a ready implementation task for a programmer or QA agent.",
+        ));
+    }
+    Ok(task)
+}
+
 async fn resume_options(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     actor: &super::access::Actor<'_>,
@@ -186,11 +271,29 @@ async fn resume_options(
         (ProjectLoopState::Active, Some(value)) => Some(datetime_from_timestamp(value)?),
         _ => None,
     };
-    let selection = match (body.only_task_id, body.resume_all_tasks) {
-        (None, false) => LoopSelection::Preserve,
-        (Some(task), false) => LoopSelection::Only(task.as_uuid()),
-        (None, true) => LoopSelection::All,
-        (Some(_), true) => return Err(conflict_error("Choose a single task or all tasks.")),
+    if (body.only_task_id.is_some() || body.only_generation.is_some())
+        && !deadline_at.is_some_and(|until| until > now && until <= now + time::Duration::days(1))
+    {
+        return Err(conflict_error(
+            "Set a future deadline within 24 hours for the selection.",
+        ));
+    }
+    let selection = match (
+        body.only_task_id,
+        body.only_generation,
+        body.resume_all_tasks,
+    ) {
+        (None, None, false) => LoopSelection::Preserve,
+        (Some(task), None, false) => LoopSelection::Only(task.as_uuid()),
+        (None, None, true) => LoopSelection::All,
+        (None, Some(generation), false) => {
+            select_generation(tx, actor, project_id, generation, now).await?
+        }
+        _ => {
+            return Err(conflict_error(
+                "Choose one task, one generation or all tasks.",
+            ));
+        }
     };
     if body.verify_existing.is_some() && !matches!(selection, LoopSelection::Only(_)) {
         return Err(conflict_error(
@@ -209,7 +312,9 @@ async fn resume_options(
                 "Pause or stop the loop first and resume with the current revision.",
             ));
         }
-        if !actor.principal.team_ids.is_empty() {
+        if !actor.principal.team_ids.is_empty()
+            || (current.only_generation_job_id.is_some() && actor.principal.session_id().is_none())
+        {
             return Err(forbidden_error());
         }
         authorize_project_conn(
@@ -222,41 +327,7 @@ async fn resume_options(
         .await?;
     }
     let selected = if let LoopSelection::Only(task_id) = selection {
-        if !deadline_at.is_some_and(|until| until > now && until <= now + time::Duration::days(1)) {
-            return Err(conflict_error(
-                "Set a future deadline within 24 hours for the selected task.",
-            ));
-        }
-        let task = if body.verify_existing.is_some() {
-            super::verify_existing::lock_target(tx, actor, task_id, Some(project_id)).await?
-        } else {
-            sqlx::query("SELECT id FROM tasks WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL FOR UPDATE NOWAIT")
-                .bind(task_id)
-                .bind(project_id)
-                .fetch_optional(tx.as_mut())
-                .await
-                .map_err(|error| super::http::lock_error(&error))?
-                .ok_or_else(ApiError::not_found)?;
-            crate::queue::tx::load_task_in_tx(tx, task_id)
-                .await
-                .map_err(map_queue_error)?
-                .filter(|task| task.project_id == project_id)
-                .ok_or_else(ApiError::not_found)?
-        };
-        // Approval leaves the task in Review until its merge finishes. Only the
-        // current selection can renew that window, without a new admission.
-        let renew_review = task.status == TaskStatus::Review
-            && current.only_task_id == Some(task_id)
-            && body.verify_existing.is_none();
-        if (task.status != TaskStatus::Ready && !renew_review)
-            || task.kind != TaskKind::Implementation
-            || !matches!(task.role_key.as_deref(), None | Some("programmer" | "qa"))
-        {
-            return Err(conflict_error(
-                "Select a ready implementation task for a programmer or QA agent.",
-            ));
-        }
-        Some(task)
+        Some(select_task(tx, actor, current, task_id, body.verify_existing.is_some()).await?)
     } else {
         None
     };

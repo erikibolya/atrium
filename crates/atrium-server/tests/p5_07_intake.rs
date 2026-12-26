@@ -1386,9 +1386,37 @@ async fn capture_claim_obeys_operator_scope_before_reserving_or_sending_the_imag
     .unwrap();
     assert_eq!(state, ("queued".to_owned(), 0, true, 0));
     transition("pause", json!({"expected_revision":3})).await;
+    let study = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/design/studies"),
+        user.mutation_headers(),
+        Some(&json!({"title":"Preview","brief":"Keep chat on hold."})),
+    )
+    .await;
+    assert_eq!(study.status, StatusCode::OK, "{}", study.text);
+    transition("resume",json!({
+        "expected_revision":4,"deadline_at":deadline,
+        "only_generation":{"job_id":study.body["generation_job_id"],"study_revision":study.body["revision"]}
+    })).await;
+    assert!(
+        claim().await.is_null(),
+        "preview selection dispatched a private image"
+    );
+    let held: bool = sqlx::query_scalar(
+        "SELECT status='queued' AND attempt=0 AND worker_id IS NULL AND
+         NOT EXISTS (SELECT FROM budget_reservations WHERE capture_command_id=$1)
+         FROM worker_commands WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(held);
+    transition("pause", json!({"expected_revision":5})).await;
     transition(
         "resume",
-        json!({"expected_revision":4,"resume_all_tasks":true}),
+        json!({"expected_revision":6,"resume_all_tasks":true,"deadline_at":deadline}),
     )
     .await;
     let mut operator = pool.begin().await.unwrap();

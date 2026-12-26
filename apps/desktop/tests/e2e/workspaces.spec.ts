@@ -93,6 +93,40 @@ test("the roster distinguishes one escalated run, the inherited next model and a
   expect(await roster.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
 });
 
+test("a waiting task links to its cancelled prerequisite and keeps the board usable at 125%", async ({ page }) => {
+  await page.setViewportSize({ width: 680, height: 640 });
+  await page.goto("/tests/e2e/workspaces.html?locale=cs&waiting&theme=atrium-high-contrast");
+  await page.locator("html").evaluate(el => { el.style.fontSize = "125%"; });
+  const hub = page.locator("[data-hub-module]");
+  const status = hub.locator('[data-hub-ready-wait="waiting"]');
+  const summary = status.locator("summary");
+  await expect(summary).toHaveText("Čeká se na předchozí úkoly1 úkolNejdelší čekání: 9 minPodrobnosti");
+  await expect(status).toHaveAttribute("role", "status");
+  const card = hub.getByRole("button", { name: /^Klávesnice v pokladně/ });
+  await expect(card).toContainText("Čeká na 1 úkol");
+  await expect(card).toBeInViewport({ ratio: 0.9 });
+  const compact = await box(status);
+  expect(compact.height).toBeLessThan(85);
+  await summary.focus();
+  await page.keyboard.press("Enter");
+  await expect(status.getByText(/V detailu úkolu otevřete/)).toBeVisible();
+  expect((await box(status)).height).toBeGreaterThan(compact.height);
+  expect(await status.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await summary.click();
+  await card.click();
+  const list = hub.getByRole("list", { name: "Závislosti" });
+  await expect(list).toContainText("Zrušeno");
+  await expect(list).toContainText("tuto závislost odeberte nebo nahraďte");
+  const dependency = list.getByRole("button", { name: "Připravit data pro pokladnu" });
+  await dependency.focus();
+  await page.keyboard.press("Enter");
+  await expect(hub.getByRole("heading", { name: "Připravit data pro pokladnu" })).toBeVisible();
+  await expect(hub.locator("[data-task-status]")).toHaveAttribute("data-task-status", "cancelled");
+  await hub.getByRole("button", { name: "Zpět na tabuli" }).click();
+  await expect(card).toContainText("Čeká na 1 úkol");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(680);
+});
+
 for (const mode of ["scope", "evidence"]) {
   test(`Czech task recovery: ${mode}, narrow window, reopen saved result`, async ({ page }) => {
     await page.setViewportSize({ width: 680, height: 640 });
@@ -173,6 +207,18 @@ test("a manager can fix the Designer model and request a new generation in the o
   await expect(page.getByText("Retain the order summary.")).toBeVisible();
   await study.click();
   await expect(panel).toHaveAttribute("data-generation-state", "queued");
+  await panel.getByRole("button", { name: "Run this preview only" }).click();
+  const approval = page.getByRole("dialog", { name: "Run this preview only?" });
+  await expect(approval).toContainText("15 minutes");
+  await expect(approval).toContainText("Simplify checkout");
+  await approval.getByRole("button", { name: "Run preview" }).click();
+  await expect(approval).not.toBeVisible();
+  await expect(panel).toContainText("Only this preview can start");
+  await rail.getByRole("button", { name: "Brief", exact: true }).click();
+  await rail.getByRole("button", { name: "Design", exact: true }).click();
+  await study.click();
+  await expect(panel).toContainText("Only this preview can start");
+  await expect(panel.getByRole("button", { name: "Run this preview only" })).toHaveCount(0);
 });
 
 test("a member sees how to get help without a privileged Designer settings action", async ({ page }) => {
@@ -182,6 +228,21 @@ test("a member sees how to get help without a privileged Designer settings actio
   const panel = page.locator("[data-generation-panel]");
   await expect(panel).toContainText("Ask a project manager");
   await expect(panel.getByRole("button", { name: "Configure Designer" })).toHaveCount(0);
+});
+
+test("a manager using a PAT can see the pause but cannot authorize a preview or a protected recovery", async ({ page }) => {
+  await page.goto("/tests/e2e/workspaces.html?pat&queued&recovery=evidence&locale=cs");
+  const board = page.locator("[data-hub-module]");
+  await board.getByRole("tab", { name: "Blokované: 1" }).click();
+  await board.getByRole("button", { name: /^Klávesnice v pokladně/ }).click();
+  await expect(board.locator("[data-task-attention-reason]")).toBeVisible();
+  await expect(board.getByRole("button", { name: "Doplnit podklady" })).toHaveCount(0);
+  await page.goto("/tests/e2e/workspaces.html?pat&queued");
+  await page.getByRole("navigation", { name: "Workspace modules" }).getByRole("button", { name: "Design" }).click();
+  await page.getByRole("button", { name: "Open study Simplify checkout" }).click();
+  const panel = page.locator("[data-generation-panel]");
+  await expect(panel).toContainText("The project loop is paused");
+  await expect(panel.getByRole("button", { name: "Run this preview only" })).toHaveCount(0);
 });
 
 test("a narrow Capture editor keeps room for the image and reopens the saved pin after switching modes", async ({ page }) => {

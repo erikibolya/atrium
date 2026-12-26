@@ -2706,15 +2706,44 @@ pub(crate) async fn loop_permits_claim_in_tx(
     task: Option<Uuid>,
     now: OffsetDateTime,
 ) -> Result<bool, QueueError> {
+    loop_permits_work_in_tx(tx, project_id, task, None, now).await
+}
+
+/// A task link on a preview grants no permission to run the task, or vice versa.
+pub(crate) async fn loop_permits_generation_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    job_id: Uuid,
+    attempts_used: u32,
+    now: OffsetDateTime,
+) -> Result<bool, QueueError> {
+    loop_permits_work_in_tx(tx, project_id, None, Some((job_id, attempts_used)), now).await
+}
+
+async fn loop_permits_work_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    task: Option<Uuid>,
+    generation: Option<(Uuid, u32)>,
+    now: OffsetDateTime,
+) -> Result<bool, QueueError> {
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM projects WHERE id=$1 AND status='active' \
-           AND deleted_at IS NULL FOR KEY SHARE SKIP LOCKED) AND COALESCE( \
-           (SELECT state = 'active' AND (only_task_id IS NULL OR \
-             (only_task_id = $2 AND $2 IS NOT NULL AND deadline_at IS NOT NULL AND deadline_at > $3)) \
+           AND deleted_at IS NULL FOR KEY SHARE SKIP LOCKED) \
+           AND NOT EXISTS (SELECT FROM project_schedules ps WHERE ps.project_id=$1 AND ps.enabled \
+             AND NOT atrium_schedule_open(ps.timezone,ps.windows,ps.manual_override_until,$3)) \
+           AND COALESCE( \
+           (SELECT state = 'active' AND (deadline_at IS NULL OR deadline_at > $3) \
+             AND (only_task_id IS NULL OR (only_task_id = $2 AND $2 IS NOT NULL AND deadline_at IS NOT NULL)) \
+             AND (only_generation_job_id IS NULL OR (only_generation_job_id = $4 AND $4 IS NOT NULL \
+               AND generation_attempts_used::bigint = $5 AND deadline_at IS NOT NULL)) \
             FROM project_loops WHERE project_id = $1 FOR SHARE SKIP LOCKED), \
            NOT EXISTS(SELECT 1 FROM project_loops WHERE project_id = $1))",
     )
-    .bind(project_id).bind(task).bind(now).fetch_one(tx.as_mut()).await?;
+    .bind(project_id).bind(task).bind(now)
+    .bind(generation.map(|(job, _)| job))
+    .bind(generation.map(|(_, used)| i64::from(used)))
+    .fetch_one(tx.as_mut()).await?;
     Ok(allowed)
 }
 
@@ -2827,8 +2856,9 @@ pub async fn apply_project_loop_transition_in_tx(
             current: current.revision,
         });
     }
-    let locked_sql =
-        format!("SELECT {LOOP_COLUMNS} FROM project_loops WHERE project_id = $1 FOR UPDATE");
+    let locked_sql = format!(
+        "SELECT {LOOP_COLUMNS}, paused_by_schedule FROM project_loops WHERE project_id = $1 FOR UPDATE"
+    );
     let row = sqlx::query(sqlx::AssertSqlSafe(locked_sql))
         .bind(project_id)
         .fetch_optional(tx.as_mut())
@@ -2843,21 +2873,53 @@ pub async fn apply_project_loop_transition_in_tx(
         });
     }
 
-    let only_task_id = match options.selection {
-        LoopSelection::Preserve => locked.only_task_id,
-        LoopSelection::Only(id) => Some(id),
-        LoopSelection::All => None,
+    let (only_task_id, only_generation_job_id, generation_attempts_used) = match options.selection {
+        LoopSelection::Preserve => (
+            locked.only_task_id,
+            locked.only_generation_job_id,
+            locked.generation_attempts_used,
+        ),
+        LoopSelection::Only(id) => (Some(id), None, None),
+        LoopSelection::Generation(id, used) => (None, Some(id), Some(used)),
+        LoopSelection::All => (None, None, None),
     };
-    if locked.only_task_id.is_some()
+    let restricted = only_task_id.is_some() || only_generation_job_id.is_some();
+    if state == ProjectLoopState::Active
+        && only_generation_job_id.is_some()
+        && options.selection == LoopSelection::Preserve
+    {
+        // A generic resume (including Ops) cannot authorize a preview after
+        // the operator stopped it. A schedule may lift only its own pause,
+        // keeping the original absolute deadline and attempt limit.
+        let schedule_resume = actor_account_id.is_none()
+            && locked.state == ProjectLoopState::Paused
+            && row.try_get::<bool, _>("paused_by_schedule")?;
+        if !schedule_resume {
+            return Err(QueueError::Conflict(
+                "Choose the current preview again, select a task, or explicitly resume all work.",
+            ));
+        }
+    }
+    if restricted
         && options.selection == LoopSelection::Preserve
         && options.deadline_at.is_some()
         && options.deadline_at != locked.deadline_at
     {
         return Err(QueueError::Conflict(
-            "Changing a restricted deadline requires selecting the task again with the current revision.",
+            "Changing a restricted deadline requires a new selection with the current revision.",
         ));
     }
     if options.selection != LoopSelection::Preserve {
+        if locked.only_generation_job_id.is_some()
+            && options.selection == LoopSelection::All
+            && !options
+                .deadline_at
+                .is_some_and(|until| until > now && until <= now + time::Duration::hours(1))
+        {
+            return Err(QueueError::Conflict(
+                "Resuming all work after a preview requires an explicit deadline within one hour.",
+            ));
+        }
         if state != ProjectLoopState::Active
             || actor_account_id.is_none()
             || expected_revision.is_none()
@@ -2872,8 +2934,9 @@ pub async fn apply_project_loop_transition_in_tx(
         }
         let busy: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM worker_commands WHERE project_id=$1 AND status IN ('claimed','running')) \
-             OR EXISTS(SELECT 1 FROM autonomy_sessions WHERE project_id=$1 AND state IN ('starting','running','finalizing'))",
-        ).bind(project_id).fetch_one(tx.as_mut()).await?;
+             OR EXISTS(SELECT 1 FROM autonomy_sessions WHERE project_id=$1 AND state IN ('starting','running','finalizing')) \
+             OR ($2 AND EXISTS(SELECT FROM checkout_sync_jobs WHERE project_id=$1 AND status='running'))",
+        ).bind(project_id).bind(only_generation_job_id.is_some()).fetch_one(tx.as_mut()).await?;
         if busy {
             return Err(QueueError::Conflict(
                 "Wait for the project's active work to finish before changing scope.",
@@ -2911,8 +2974,8 @@ pub async fn apply_project_loop_transition_in_tx(
         ProjectLoopState::Active => {
             if let Some(explicit) = options.deadline_at {
                 Some(explicit)
-            } else if only_task_id.is_some() {
-                // The operator authorized one task until an absolute time. A pause
+            } else if restricted {
+                // The operator authorized one selection until an absolute time. A pause
                 // (manual or scheduled) never grants extra time or clears this limit.
                 locked.deadline_at
             } else {
@@ -2934,7 +2997,7 @@ pub async fn apply_project_loop_transition_in_tx(
     };
 
     if state == ProjectLoopState::Active
-        && only_task_id.is_some()
+        && restricted
         && !next_deadline_at
             .is_some_and(|until| until > now && until <= now + time::Duration::days(1))
     {
@@ -2955,6 +3018,7 @@ pub async fn apply_project_loop_transition_in_tx(
         "UPDATE project_loops SET state = $1, pause_reason = NULL, pause_detail = NULL, consecutive_configuration_failures = 0, revision = revision + 1, updated_by = $2, \
          paused_by_schedule = false, stop_reason = $3, stop_detail = $4, stopped_at = $5, \
          stopped_by = $6, deadline_at = $7, started_at = $8, updated_at = $9, only_task_id = $12, \
+         only_generation_job_id = $13, generation_attempts_used = $14, \
          active_autonomy_session_id = CASE WHEN $1 = 'active' \
              THEN active_autonomy_session_id ELSE NULL END \
          WHERE project_id = $10 AND revision = $11 \
@@ -2973,6 +3037,8 @@ pub async fn apply_project_loop_transition_in_tx(
         .bind(project_id)
         .bind(locking_revision)
         .bind(only_task_id)
+        .bind(only_generation_job_id)
+        .bind(generation_attempts_used)
         .fetch_optional(tx.as_mut())
         .await?;
     let Some(row) = row else {
@@ -2985,6 +3051,7 @@ pub async fn apply_project_loop_transition_in_tx(
     let mut payload = json!({
         "state": updated.state.as_str(),
         "task_restricted": updated.only_task_id.is_some(),
+        "generation_restricted": updated.only_generation_job_id.is_some(),
         "pause_reason": updated.pause_reason,
         "pause_detail": updated.pause_detail,
         "previous_state": locked.state.as_str(),
@@ -3036,6 +3103,9 @@ pub async fn apply_project_loop_transition_in_tx(
         "state": updated.state.as_str(),
         "only_task_id": updated.only_task_id,
         "previous_only_task_id": locked.only_task_id,
+        "only_generation_job_id": updated.only_generation_job_id,
+        "generation_attempts_used": updated.generation_attempts_used,
+        "previous_only_generation_job_id": locked.only_generation_job_id,
         "previous_state": locked.state.as_str(),
         "revision": updated.revision,
     });

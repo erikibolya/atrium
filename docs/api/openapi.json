@@ -1641,6 +1641,13 @@
             ],
             "description": "Account designated to approve this submission before queueing."
           },
+          "pending_dependency_count": {
+            "default": 0,
+            "description": "Direct prerequisites of this task, excluding children and hidden teams.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "priority": {
             "description": "Root priority.",
             "format": "int32",
@@ -1809,6 +1816,13 @@
               }
             ],
             "description": "Account designated to approve this submission before queueing."
+          },
+          "pending_dependency_count": {
+            "default": 0,
+            "description": "Direct prerequisites visible to this reader whose status is not `done`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           },
           "priority": {
             "description": "Child priority.",
@@ -8203,6 +8217,27 @@
         ],
         "type": "object"
       },
+      "GenerationSelection": {
+        "additionalProperties": false,
+        "description": "One pending preview at the study revision the operator reviewed.",
+        "properties": {
+          "job_id": {
+            "$ref": "#/components/schemas/DesignGenerationJobId",
+            "description": "The current queued job, never a project, task or study wildcard."
+          },
+          "study_revision": {
+            "description": "Required revision of the associated study.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "job_id",
+          "study_revision"
+        ],
+        "type": "object"
+      },
       "GitAction": {
         "description": "Git command action (facts only; server owns merge/review policy).",
         "oneOf": [
@@ -9328,6 +9363,10 @@
               "null"
             ]
           },
+          "only_generation": {
+            "$ref": "#/components/schemas/GenerationSelection",
+            "description": "A versioned, interactive resume for a single preview. Null cannot remove a restriction."
+          },
           "only_task_id": {
             "anyOf": [
               {
@@ -9340,7 +9379,7 @@
             "description": "Limit a paused or stopped loop to one ready implementation and its merge."
           },
           "resume_all_tasks": {
-            "description": "Explicitly clear a prior task restriction when resuming the project.",
+            "description": "Explicitly clear a prior restriction when resuming the project. After a preview\nthis requires an interactive manager and a new deadline within one hour.",
             "type": "boolean"
           },
           "verify_existing": {
@@ -11969,6 +12008,17 @@
             ],
             "description": "Optional wall-clock deadline for the active loop."
           },
+          "only_generation_job_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DesignGenerationJobId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Persistent preview restriction, visible only with Design read permission."
+          },
           "only_task_id": {
             "anyOf": [
               {
@@ -12308,6 +12358,60 @@
           }
         ]
       },
+      "ReadyHoldReason": {
+        "description": "A project-wide limit independent of individual incident thresholds.",
+        "oneOf": [
+          {
+            "const": "deadline",
+            "description": "The project reached its time limit.",
+            "type": "string"
+          },
+          {
+            "const": "preview_only",
+            "description": "Only one Design preview has permission to start.",
+            "type": "string"
+          },
+          {
+            "const": "preview_paused",
+            "description": "The preview scope remains in place until an explicit operator decision.",
+            "type": "string"
+          },
+          {
+            "const": "working_hours",
+            "description": "Working hours have temporarily paused the selected preview.",
+            "type": "string"
+          }
+        ]
+      },
+      "ReadyHoldView": {
+        "description": "The number of Ready tasks on hold, without exposing restricted resource identifiers.",
+        "properties": {
+          "preview_revision": {
+            "description": "Revision for an explicit change of scope after a preview, when applicable.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ready_count": {
+            "description": "Count across the project before any single-job filter.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/ReadyHoldReason",
+            "description": "Which project gate is holding the queue."
+          }
+        },
+        "required": [
+          "ready_count",
+          "reason"
+        ],
+        "type": "object"
+      },
       "ReadyWaitCause": {
         "description": "Why long-waiting Ready work is not being picked up.",
         "oneOf": [
@@ -12556,6 +12660,17 @@
             "description": "Human-readable explanation shown in the Hub.",
             "type": "string"
           },
+          "hold": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReadyHoldView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Independent of the waiting threshold; a healthy incident check can coexist with a hold."
+          },
           "incidents": {
             "description": "Recent incident history for the project (newest first, bounded).",
             "items": {
@@ -12656,7 +12771,7 @@
             "type": "integer"
           },
           "total_ready_count": {
-            "description": "Total Ready tasks observed in the project.",
+            "description": "Ready tasks in the current selection, excluding work outside the selected scope.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"

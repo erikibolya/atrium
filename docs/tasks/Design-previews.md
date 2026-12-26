@@ -18,6 +18,48 @@ missing, and queues one generation job in the same transaction. Opening a draft 
 generation. A paused or single-task loop holds the job without a worker command or budget
 reservation. Resuming all tasks also permits unrelated work in that project.
 
+## Authorize one preview on a stopped project
+
+1. Keep the queue paused or stopped. Check the original brief, capture notes,
+   Designer role and model. Wait for active commands, autonomous sessions and
+   checkout synchronization to finish. A deploy drain still prevents dispatch.
+2. Queue the current study, then choose **Run this preview only**. The desktop
+   allows 15 minutes to start. The manager must confirm the study in a signed-in
+   session. Cancelling leaves the loop unchanged. A stale selection needs a reload.
+3. Check the resulting variants in Design. One authorization covers one claim,
+   even after an infrastructure failure. The supervisor pauses again when this
+   attempt ends or the job disappears. A retry requires a fresh decision.
+   The start deadline does not cancel a running lease. Selection of a variant
+   and any later handoff remain separate human actions.
+4. Leave the project on hold unless the owner wants the other work to proceed.
+   The Hub notice shows how many Ready tasks are waiting. **Resume project queue…**
+   asks for a new duration of 1–60 minutes. This permits all eligible project
+   work including publication of reviewed changes. Pausing an unrestricted
+   queue can extend its deadline; work in progress can finish afterwards.
+
+The loop resume endpoint accepts `only_generation: { job_id, study_revision }`
+with `expected_revision` and an absolute future `deadline_at` within 24 hours.
+The selection excludes `only_task_id`, `verify_existing` and `resume_all_tasks`.
+Migration 0089 stores the job and its pre-claim attempt counter together. A lost
+response calls for a fresh read of the loop and generation. A generic resume,
+a PAT or a scheduled session cannot broaden the selection. Working hours may
+lift a pause they imposed within the original time limit. Scheduling, claims,
+checkout publication and Capture chat all respect the restriction. Use a new
+interactive `resume_all_tasks: true` request with the current revision and a
+deadline within an hour to remove it.
+
+### Older studies linked through a task
+
+For a screenshot that created a task, the copied intake round proves the
+artifact link. The notes still belong to the capture's original round.
+Only that creation link can select the original screenshot. The server
+rechecks the selected source on replay, authorization, dispatch and claim.
+An expired source can prevent generation or cancel an unclaimed command;
+it must never cause a silent switch to a different screenshot. A cancelled
+task stays cancelled. The model receives the brief and selected notes as
+text. The worker removes generated capture metadata, source URLs and
+duplicate note lines; it does not fetch or send the private image.
+
 ## Designer model selection
 
 The supervisor resolves the Designer model from the linked task's team role, then the
@@ -101,6 +143,14 @@ then starts an Axum listener on loopback, fetches the descriptor, compares the
 sanitized HTML and PNG bytes, and verifies both routes return 404 to another project.
 The worker suite runs independently with a scripted OpenCode runtime and a local test
 adapter. No paid generation or live worker configuration is part of these tests.
+
+`npm run test:studio --prefix apps/desktop` needs Chrome, Rust and an isolated
+`TEST_DATABASE_URL` with database creation rights. It starts the real HTTP
+server and worker with a scripted model, recovers a lost creation response,
+checks both saved preview rounds, opens Hub at 680 px and discards the reply
+after a successful queue resume. The database assertions require an intervening
+pause, exactly one resumption, no automatic task run and no selected variant.
+This does not certify the historical live study or a production renderer.
 
 ```sh
 cargo test -j 2 -p atrium-server --test design_team_scope -- --test-threads=2

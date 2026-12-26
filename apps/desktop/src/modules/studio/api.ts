@@ -553,6 +553,27 @@ export function createStudioApi(
       return data;
     },
 
+    async runOnlyGeneration(projectId, jobId, studyRevision, loopRevision) {
+      const deadline = new Date(Date.now() + 15 * 60_000).toISOString();
+      const { data } = await send<{
+        project_id: string; only_generation_job_id: string; only_task_id?: string;
+        revision: number; state: string; deadline_at: string;
+      }>(transport, {
+        method: "POST",
+        path: `${base}/${encodeURIComponent(projectId)}/loop/resume`,
+        ifMatch: `W/"${loopRevision}"`,
+        body: {
+          expected_revision: loopRevision, deadline_at: deadline,
+          only_generation: { job_id: jobId, study_revision: studyRevision },
+        },
+      });
+      if (data?.project_id !== projectId || data.only_generation_job_id !== jobId ||
+          data.only_task_id != null || data.revision !== loopRevision + 1 ||
+          data.state !== "active" || Date.parse(data.deadline_at) !== Date.parse(deadline)) {
+        throw new StudioApiError(409, { code: "revision_conflict" });
+      }
+    },
+
     async requestGeneration(
       projectId: string,
       studyId: string,

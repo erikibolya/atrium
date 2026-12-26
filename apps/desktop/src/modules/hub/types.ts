@@ -121,6 +121,7 @@ export interface SubmissionInfo {
 }
 
 export interface BoardChildView extends SubmissionInfo {
+  pending_dependency_count?: number;
   id: string;
   parent_id?: string;
   title: string;
@@ -135,6 +136,7 @@ export interface BoardChildView extends SubmissionInfo {
 }
 
 export interface BoardCardView extends SubmissionInfo {
+  pending_dependency_count?: number;
   id: string;
   title: string;
   description?: string;
@@ -1750,8 +1752,15 @@ export interface ReadyWaitIncidentView {
   resolution?: "picked_up" | "legitimate_wait" | "cleared";
 }
 
+export interface ReadyHoldView {
+  reason: "deadline" | "preview_only" | "preview_paused" | "working_hours";
+  ready_count: number;
+  preview_revision?: number;
+}
+
 export interface ReadyWaitView {
   project_id: string;
+  hold?: ReadyHoldView;
   evaluated_at: string;
   threshold_ms: number;
   state: ReadyWaitState;
@@ -2255,6 +2264,7 @@ export interface HubApi {
     input: PutProjectScheduleInput,
   ): Promise<ProjectScheduleView>;
   getReadyWait(projectId: string): Promise<ReadyWaitView>;
+  resumeProjectQueue(projectId: string, revision: number, deadline: string): Promise<void>;
   listAutonomySchedules(
     projectId: string,
     query?: { state?: string; cadence?: string },

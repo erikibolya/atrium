@@ -302,6 +302,16 @@ async fn board_and_children_filter_before_counts_expansion_and_pagination() {
         .unwrap();
     assert_eq!(card["child_count"], 1);
     assert_eq!(card["children"][0]["id"], f.child.to_string());
+    let linked = board["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(f.linked))
+        .unwrap();
+    assert_eq!(
+        linked["pending_dependency_count"], 1,
+        "the second dependency belongs to another team"
+    );
     let page = f
         .get(&format!("/api/v1/tasks/{}/children?limit=1", f.root))
         .await;

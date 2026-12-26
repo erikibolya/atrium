@@ -165,6 +165,28 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     expect(screen.getByText("Missing input")).toBeVisible();
   });
 
+  it.each([
+    ["en", "Waiting for 2 tasks", "Waiting for 1 task", /^In progress/],
+    ["cs", "Čeká na 2 úkoly", "Čeká na 1 úkol", /^Probíhá/],
+  ] as const)("explains pending work on queued cards and nested tasks without raising an alert (%s)", async (locale, rootWait, childWait, tab) => {
+    const user = userEvent.setup({ delay: null });
+    const board = loadBoardFixture();
+    const task = board.items.find(item => item.tab === "queued")!;
+    const goal = board.items.find(item => item.is_goal)!;
+    const child = goal.children[0]!;
+    Object.assign(task, { status: "ready", pending_dependency_count: 2 });
+    Object.assign(child, { status: "ready", pending_dependency_count: 1 });
+    const api = createFakeHubApi({ state: { board, preferences: makePreferences({ locale, revision: 1 }) } });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    expect(await screen.findByText(rootWait)).toBeVisible();
+    expect(screen.getByText(rootWait).closest("[data-board-card]")).toHaveAttribute("data-tab", "queued");
+    expect(screen.queryByRole("alert")).toBeNull();
+    await user.click(screen.getByRole("tab", { name: tab }));
+    expect((await screen.findByText(childWait)).closest("[data-board-child]")).toHaveAttribute("data-board-child", child.id);
+    expect(api.state.board.items.find(item => item.id === task.id)?.status).toBe("ready");
+    expect(api.calls.some(call => call.method === "listProjectTasks")).toBe(false);
+  });
+
   it("opens a child directly and returns to the expanded goal and its summary", async () => {
     const user = userEvent.setup({ delay: null });
     const board = loadBoardFixture();

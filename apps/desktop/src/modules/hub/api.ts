@@ -1059,7 +1059,32 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "GET",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/supervisor/ready-wait`,
       });
+      if (data?.project_id !== projectId || (data.hold != null &&
+        (!Number.isSafeInteger(data.hold.ready_count) || data.hold.ready_count < 0 ||
+          !["deadline", "preview_only", "preview_paused", "working_hours"].includes(data.hold.reason)))) {
+        throw new HubApiError(502, {
+          code: "invalid_server_response", message: "Invalid queue status for the selected project.",
+        });
+      }
       return data;
+    },
+
+    async resumeProjectQueue(projectId, revision, deadline) {
+      const { data } = await send<{
+        project_id: string; revision: number; state: string; deadline_at: string;
+        only_task_id?: string; only_generation_job_id?: string;
+      }>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/loop/resume`,
+        body: { expected_revision: revision, resume_all_tasks: true, deadline_at: deadline },
+      });
+      if (data?.project_id !== projectId || data.state !== "active" || data.revision !== revision + 1 ||
+          data.only_task_id != null || data.only_generation_job_id != null ||
+          Date.parse(data.deadline_at) !== Date.parse(deadline)) {
+        throw new HubApiError(502, {
+          code: "invalid_server_response", message: "The project queue could not be confirmed.",
+        });
+      }
     },
 
     async listAutonomySchedules(projectId, query): Promise<AutonomyScheduleView[]> {

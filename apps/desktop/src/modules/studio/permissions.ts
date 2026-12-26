@@ -15,6 +15,7 @@ export interface StudioPermissions {
   canDecideDesign: boolean;
   canComment: boolean;
   canRebuild: boolean;
+  canRunOnlyGeneration: boolean;
   decideDeniedReason:
     | "unauthenticated"
     | "agent_token"
@@ -42,6 +43,7 @@ const EMPTY_PERMISSIONS: StudioPermissions = {
   canDecideDesign: false,
   canComment: false,
   canRebuild: false,
+  canRunOnlyGeneration: false,
   decideDeniedReason: "unauthenticated",
   writeDeniedReason: "unauthenticated",
 };
@@ -142,6 +144,7 @@ export function deriveStudioPermissions(
     canDecideDesign,
     canComment,
     canRebuild,
+    canRunOnlyGeneration: humanSession && isManagerPlus && canWriteDesign && project?.status === "active",
     decideDeniedReason: canDecideDesign ? null : decideDeniedReason,
     writeDeniedReason: canWriteDesign ? null : writeDeniedReason,
   };

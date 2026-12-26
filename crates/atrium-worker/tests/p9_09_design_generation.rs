@@ -458,7 +458,12 @@ async fn fake_opencode_generates_variants_uploads_previews_and_leaves_default_br
     assert!(prompt.contains("Make the checkout cleaner"));
     assert!(prompt.contains("Primary button contrast is too low"));
     assert!(prompt.contains("Checkout screenshot"));
-    assert!(prompt.contains(SCREENSHOT_ARTIFACT_ID));
+    // The server and worker retain the evidence binding. The model needs its text only.
+    assert_eq!(
+        payload.visual_evidence[0].artifact_id.unwrap().to_string(),
+        SCREENSHOT_ARTIFACT_ID
+    );
+    assert!(!prompt.contains(SCREENSHOT_ARTIFACT_ID));
     assert!(!prompt.contains("data:image/"));
     assert!(!prompt.contains("iVBORw0KGgo"));
     assert!(prompt.contains("Annotated screenshot shows cramped spacing"));
@@ -575,6 +580,77 @@ async fn fake_opencode_generates_variants_uploads_previews_and_leaves_default_br
             !serialized_result.contains(secret),
             "result leaked secret {secret}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_capture_brief_sends_the_notes_once_without_intake_metadata_or_source_url() {
+    let env = TestEnv::new("p909legacy");
+    let _repo = env.init_repo(PROJECT_ID);
+    let services = env.services();
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![generation_script()]));
+    let (handler, _) = build_handler(fake.clone(), RecordingUploader::new(false));
+    let mut payload = generation_payload(3);
+    payload.brief = format!(
+        "Visual intake capture {STUDY_ID} (round {ROUND_ID}).\n\
+         Summary: Zjednodušit tabuli\n\
+         Source URL: https://private.example.test/board\n\
+         Annotation 1 (rectangle): Posunout seznam nahoru.\nVedle navigace.\n\
+         Annotation 2 (arrow): Přesunout navigaci.\n\
+         Annotation 3 (pin): Odstranit druhý nadpis.\n\
+         Evidence artifacts: media {SCREENSHOT_ARTIFACT_ID} (sha256 sha256:{}), round {ROUND_ID}.\n\n\
+         Preserve the separately approved text.\nApproved capture documentation (turn {GENERATION_JOB_ID}):\n\
+         Schválený popis:\n- první řádek\n- druhý řádek",
+        "b".repeat(64)
+    );
+    payload.annotations = vec![
+        "Zjednodušit tabuli".into(),
+        "Posunout seznam nahoru.\nVedle navigace.".into(),
+        "Přesunout navigaci.".into(),
+        "Odstranit druhý nadpis.".into(),
+        "Keep the filters.".into(),
+    ];
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::DesignGenerate(payload),
+        Cancellation::new(),
+    );
+    let execution = handler.handle(context).await;
+    let _events = drain_events(&mut receiver);
+    assert_eq!(
+        execution.status,
+        CommandResultStatus::Succeeded,
+        "{:?}",
+        execution.error
+    );
+    let recorded = fake.recorded();
+    assert_eq!(recorded.prompts.len(), 1);
+    let prompt = &recorded.prompts[0];
+    for private in [
+        STUDY_ID,
+        ROUND_ID,
+        GENERATION_JOB_ID,
+        SCREENSHOT_ARTIFACT_ID,
+        "private.example.test",
+        "Evidence artifacts:",
+        "Visual intake capture",
+        "sha256:",
+    ] {
+        assert!(
+            !prompt.contains(private),
+            "private intake metadata: {private}"
+        );
+    }
+    for note in [
+        "Zjednodušit tabuli",
+        "Posunout seznam nahoru.\nVedle navigace.",
+        "Přesunout navigaci.",
+        "Schválený popis:\n- první řádek\n- druhý řádek",
+        "Odstranit druhý nadpis.",
+        "Keep the filters.",
+        "Preserve the separately approved text.",
+    ] {
+        assert_eq!(prompt.matches(note).count(), 1, "{note}");
     }
 }
 

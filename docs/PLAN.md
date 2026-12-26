@@ -11,6 +11,14 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
   Verify narrow windows, larger text, keyboard navigation and a saved Capture pin.
 - [x] **Design recovery (local)**: catch a missing managed Designer model at dispatch
   and claim, retain the brief and link the failure to the editable role.
+- [x] **[One Design preview](tasks/Design-previews.md) (local)**: recover the
+  original Capture notes, allow one authorized claim, pause and require a new
+  manager decision before reopening the queue. Check saved previews, role
+  restrictions and lost responses with Chrome, HTTP and PostgreSQL.
+- [x] **[Waiting work](tasks/AT-S04.md) (local)**: show the current hold,
+  scoped prerequisite counts and links. Keep stopped work out of worker alerts.
+- [x] **[Windows reviewer](tasks/AT-S15.md) (local)**: verify the independent
+  reviewer on a 1 MiB stack and through the pinned CLI with a loopback provider.
 - [x] **Review recovery (local)**: surface the required human input, split current
   findings into Backlog and reject stale dialogs. See [AT-S17](tasks/AT-S17.md).
 - [x] **Regression checks (local)**: reconcile distinct same-phase

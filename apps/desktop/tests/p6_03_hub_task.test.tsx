@@ -803,6 +803,24 @@ describe("Hub task detail, evidence and human review", () => {
     expect(api.state.task).toMatchObject({ status: "review", attempts_used: 1 });
   });
 
+  it("opens a cancelled prerequisite and explains why its successor is still waiting", async () => {
+    const user = userEvent.setup({ delay: null });
+    const task = makeTask({ status: "ready", depends_on_task_ids: [SECOND_TASK_ID] });
+    const dependency = makeTask({ id: SECOND_TASK_ID, title: "Check source data", status: "cancelled" });
+    const api = createFakeHubApi({ state: { task, projectTasks: [task, dependency] } });
+    const getTask = api.getTask;
+    api.getTask = async id => id === dependency.id ? dependency : getTask(id);
+    const detail = await openTask(api, user);
+    const list = await within(detail).findByRole("list", { name: "Dependencies" });
+    expect(list).toHaveTextContent("Cancelled");
+    expect(list).toHaveTextContent("Remove or replace this dependency to continue.");
+    expect(list).not.toHaveTextContent(SECOND_TASK_ID);
+    await user.click(within(list).getByRole("button", { name: dependency.title }));
+    expect(await screen.findByRole("heading", { name: dependency.title })).toBeVisible();
+    expect(api.state.task.depends_on_task_ids).toEqual([SECOND_TASK_ID]);
+    expect(api.state.task.status).toBe("ready");
+  });
+
   it("shows task dependencies with status and edits them in the task dialog", async () => {
     const user = userEvent.setup();
     const pendingDependencyId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e46";

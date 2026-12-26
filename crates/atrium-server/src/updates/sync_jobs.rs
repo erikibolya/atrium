@@ -179,6 +179,24 @@ impl CheckoutSyncRow {
     }
 }
 
+/// Sync has its own lifecycle after a reviewed merge. An explicit preview
+/// restriction keeps it on hold even when the preview finishes or is stopped.
+async fn checkout_permitted_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM projects WHERE id=$1 AND deleted_at IS NULL \
+                        FOR KEY SHARE SKIP LOCKED) \
+         AND COALESCE((SELECT only_generation_job_id IS NULL FROM project_loops \
+                       WHERE project_id=$1 FOR SHARE SKIP LOCKED), \
+                      NOT EXISTS(SELECT FROM project_loops WHERE project_id=$1))",
+    )
+    .bind(project_id)
+    .fetch_one(tx.as_mut())
+    .await
+}
+
 /// Input to record a checkout sync job for a reviewed merge commit inside a transaction.
 #[derive(Debug, Clone)]
 pub struct RecordCheckoutSyncInput {
@@ -685,9 +703,12 @@ impl CheckoutSyncService {
         let _ = self.recover_expired_in_tx(&mut tx, request.now).await?;
         let select_sql = format!(
             "SELECT {SYNC_COLUMNS} FROM checkout_sync_jobs \
-             WHERE status = 'queued' AND next_attempt_at <= $1 \
-               AND project_id = ANY($2) \
-             ORDER BY created_at ASC, id ASC \
+              WHERE status = 'queued' AND next_attempt_at <= $1 \
+                AND project_id = ANY($2) \
+                AND NOT EXISTS (SELECT FROM project_loops pl \
+                    WHERE pl.project_id=checkout_sync_jobs.project_id \
+                    AND pl.only_generation_job_id IS NOT NULL) \
+              ORDER BY created_at ASC, id ASC \
              LIMIT 1 FOR UPDATE SKIP LOCKED"
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(select_sql))
@@ -700,6 +721,13 @@ impl CheckoutSyncService {
             return Ok(None);
         };
         let job = CheckoutSyncRow::from_row(&row)?;
+        // A checkout lease can publish an earlier merge outside the command
+        // queue. Serialize it with preview selection, including the first
+        // transition of a project that does not yet have a loop row.
+        if !checkout_permitted_in_tx(&mut tx, job.project_id).await? {
+            tx.commit().await?;
+            return Ok(None);
+        }
         let lease_id = Uuid::now_v7();
         let lease_token = generate_session_token().map_err(|error| {
             tracing::error!(

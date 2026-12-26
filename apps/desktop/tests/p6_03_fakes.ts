@@ -2878,6 +2878,15 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       }
       return clone({ ...state.readyWait, project_id: projectId });
     },
+    async resumeProjectQueue(projectId, revision, deadline) {
+      calls.push({ method: "resumeProjectQueue", args: [projectId, revision, deadline] });
+      const hold = state.readyWait.hold;
+      if (projectId !== state.readyWait.project_id || hold?.reason !== "preview_paused" ||
+          revision !== hold.preview_revision) {
+        throw new HubApiError(409, { code: "revision_conflict" });
+      }
+      state.readyWait = makeReadyWait({ project_id: projectId, total_ready_count: hold.ready_count });
+    },
     async putSchedule(projectId, input) {
       calls.push({ method: "putSchedule", args: [projectId, clone(input)] });
       if (input.expected_revision !== undefined && input.expected_revision !== state.schedule.revision) {

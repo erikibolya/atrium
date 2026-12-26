@@ -444,6 +444,7 @@ export function makeRuntimeServer(options: {
 
 export function createRuntimeForTest(options: {
   server?: ReturnType<typeof makeRuntimeServer>;
+  credentialKind?: "session" | "pat";
   locale?: "en" | "cs";
   initialLabel?: "hub" | "studio" | "capture" | "brief";
   withCaptureInvoke?: boolean;
@@ -452,6 +453,7 @@ export function createRuntimeForTest(options: {
   const server = options.server ?? makeRuntimeServer();
   const fake = createFakeRuntime({
     initialAuth: "authenticated",
+    credentialKind: options.credentialKind,
     apiHandler: server.handler,
     session: {
       account: server.session.account,

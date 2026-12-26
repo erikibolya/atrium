@@ -645,6 +645,15 @@ interface BoardCardProps {
   onToggleGoal: () => void;
 }
 
+function DependencyWait({ task }: { task: BoardCardView | BoardChildView }) {
+  const { t, formatNumber, locale } = useHubI18n();
+  const count = task.pending_dependency_count;
+  if (task.status !== "ready" || !count || count < 1) return null;
+  const label = count === 1 ? "board.waitingOne"
+    : locale === "cs" && count <= 4 ? "board.waitingFew" : "board.waitingOther";
+  return <Badge variant="outline">{t(label, { count: formatNumber(count) })}</Badge>;
+}
+
 function attentionReasonText(
   t: (key: HubMessageKey, params?: Record<string, string | number>) => string,
   reasons: string[] | undefined,
@@ -714,6 +723,7 @@ function BoardCard({
           </span>
           <span className="mt-1 flex flex-wrap items-center gap-1">
             <Badge variant={statusTone[item.status]}>{t(`status.${item.status}`)}</Badge>
+            <DependencyWait task={item} />
             <Badge variant="outline">{t(`kind.${item.kind}`)}</Badge>
             <Badge variant={item.priority >= 5 ? "warning" : "neutral"}>
               {t("board.priorityValue", { priority: item.priority })}
@@ -916,6 +926,7 @@ function BoardChild({
       </button>
       <Submission task={child} account={account} />
       <Badge variant={statusTone[child.status]}>{t(`status.${child.status}`)}</Badge>
+      <DependencyWait task={child} />
       {child.priority !== 0 ? (
         <Badge variant="outline">{t("board.priorityValue", { priority: child.priority })}</Badge>
       ) : null}

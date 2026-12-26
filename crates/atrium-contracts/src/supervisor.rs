@@ -157,11 +157,40 @@ pub struct ReadyWaitIncidentView {
     pub resolution: Option<ReadyWaitResolution>,
 }
 
+/// A project-wide limit independent of individual incident thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadyHoldReason {
+    /// The project reached its time limit.
+    Deadline,
+    /// Only one Design preview has permission to start.
+    PreviewOnly,
+    /// The preview scope remains in place until an explicit operator decision.
+    PreviewPaused,
+    /// Working hours have temporarily paused the selected preview.
+    WorkingHours,
+}
+
+/// The number of Ready tasks on hold, without exposing restricted resource identifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadyHoldView {
+    /// Which project gate is holding the queue.
+    pub reason: ReadyHoldReason,
+    /// Count across the project before any single-job filter.
+    pub ready_count: u32,
+    /// Revision for an explicit change of scope after a preview, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_revision: Option<u64>,
+}
+
 /// `GET /api/v1/projects/{project_id}/supervisor/ready-wait` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReadyWaitView {
     /// Owning project.
     pub project_id: ProjectId,
+    /// Independent of the waiting threshold; a healthy incident check can coexist with a hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<ReadyHoldView>,
     /// Explicit evaluation time.
     pub evaluated_at: Timestamp,
     /// Configured long-wait threshold in milliseconds.
@@ -173,7 +202,7 @@ pub struct ReadyWaitView {
     pub cause: Option<ReadyWaitCause>,
     /// True when an incident alert is currently open for this project.
     pub alert: bool,
-    /// Total Ready tasks observed in the project.
+    /// Ready tasks in the current selection, excluding work outside the selected scope.
     pub total_ready_count: u32,
     /// Number of Ready tasks that exceeded the threshold.
     pub long_waiting_count: u32,

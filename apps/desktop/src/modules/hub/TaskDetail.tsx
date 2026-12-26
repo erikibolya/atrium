@@ -870,9 +870,9 @@ export function TaskDetail({
           )}
           {taskDependencies.length > 0 && (
             <PanelSection title={t("task.section.dependencies")}>
-              <ul className="grid gap-1.5" data-task-dependencies="true">
+              <ul aria-label={t("task.section.dependencies")} className="grid gap-1.5" data-task-dependencies="true">
                 {taskDependencies.map((dependencyId) => {
-                  const dependency = projectTasks.find(
+                  const dependency = related.find(
                     (candidate) => candidate.id === dependencyId,
                   );
                   const done = dependency?.status === "done";
@@ -883,23 +883,28 @@ export function TaskDetail({
                       data-dependency-state={done ? "done" : "pending"}
                       className="flex flex-wrap items-center gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-xs"
                     >
-                      <span className="min-w-0 break-all text-primary">
-                        {dependency?.title ?? t("task.dependency.unknown", { id: dependencyId })}
-                      </span>
-                      <span className="font-mono text-xs text-muted">{dependencyId}</span>
                       {dependency ? (
                         <Badge variant={taskStatusTone[dependency.status]}>
                           {t(`status.${dependency.status}`)}
                         </Badge>
                       ) : null}
-                      <span
-                        className={cn(
-                          "ml-auto text-xs",
-                          done ? "text-success" : "text-warning",
-                        )}
-                      >
-                        {done ? t("task.dependency.done") : t("task.dependency.pending")}
-                      </span>
+                      {dependency && onSelectTask ? (
+                        <button type="button" onClick={() => onSelectTask(dependency.id)} disabled={working}
+                          className="min-w-0 text-left text-primary underline [overflow-wrap:anywhere]">
+                          {dependency.title}
+                        </button>
+                      ) : (
+                        <span className="min-w-0 text-primary [overflow-wrap:anywhere]">
+                          {dependency?.title ?? t("task.dependency.unknown")}
+                        </span>
+                      )}
+                      {!done && (
+                        <span className="ml-auto text-xs text-secondary">
+                          {dependency?.status === "cancelled"
+                            ? t(canEdit ? "task.dependency.replace" : "task.dependency.ask")
+                            : t("task.dependency.pending")}
+                        </span>
+                      )}
                     </li>
                   );
                 })}

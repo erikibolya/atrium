@@ -826,6 +826,8 @@ export interface StudioApi {
   getRenderJob(projectId: string, studyId: string, jobId: string): Promise<DesignRenderJobView>;
   /** Lists automatic/explicit AI generation jobs for a study (newest first). */
   listGenerationJobs(projectId: string, studyId: string): Promise<DesignGenerationJobView[]>;
+  /** Authorize one queued preview for a bounded window without admitting any other work. */
+  runOnlyGeneration(projectId: string, jobId: string, studyRevision: number, loopRevision: number): Promise<void>;
   /** Fetches one generation job snapshot. */
   getGenerationJob(
     projectId: string,

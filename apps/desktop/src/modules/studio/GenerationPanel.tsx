@@ -2,6 +2,7 @@ import * as React from "react";
 import { AlertTriangle, Boxes, Clock, RotateCw } from "lucide-react";
 import { Badge, Button, Select, cn } from "@atrium/ui";
 import { localizedError } from "./errors";
+import { GenerationQueue } from "./GenerationQueue";
 import { canGenerateFromBrief, generationStateBadge, shortId, writeDeniedMessage } from "./helpers";
 import { useStudioI18n } from "./i18n";
 import type { StudioPermissions } from "./permissions";
@@ -20,6 +21,7 @@ export interface GenerationPanelProps {
   permissions: StudioPermissions;
   onRetryGeneration: (jobId: string) => Promise<DesignGenerationResponse>;
   onRequestGeneration: (variantCount: 2 | 3) => Promise<DesignGenerationResponse>;
+  onRunOnlyGeneration: (jobId: string, studyRevision: number, loopRevision: number) => Promise<void>;
   configureDesigner?: (() => void) | null;
 }
 
@@ -57,6 +59,7 @@ export function GenerationPanel({
   permissions,
   onRetryGeneration,
   onRequestGeneration,
+  onRunOnlyGeneration,
   configureDesigner,
 }: GenerationPanelProps) {
   const i18n = useStudioI18n();
@@ -139,7 +142,7 @@ export function GenerationPanel({
       data-generation-state={state ?? "idle"}
       role="region"
       aria-label={t("studio.generation.region")}
-      className="shrink-0 border-b border-subtle bg-panel px-2.5 py-1.5"
+      className="max-h-[45vh] shrink-0 overflow-y-auto border-b border-subtle bg-panel px-2.5 py-1.5 [overflow-wrap:anywhere]"
     >
       <div className="flex flex-wrap items-center gap-1.5">
         <h3 className="inline-flex items-center gap-1 text-xs font-semibold uppercase tracking-wide text-secondary">
@@ -281,12 +284,12 @@ export function GenerationPanel({
           <p className="text-xs text-muted">{t("studio.generation.reviewHint")}</p>
         ) : null}
         {state === "queued" && latestJob ? (
-          <p role="status" className="text-xs text-secondary">
-            {waitingFor === "loop_paused" ? t("studio.generation.paused")
-              : waitingFor === "task_only" ? t("studio.generation.restricted")
-              : waitingFor === "designer_model_unavailable" ? t("studio.generation.missingModel")
-              : latestJob.command_id ? t("studio.generation.claim") : t("studio.generation.dispatch")}
-          </p>
+          <GenerationQueue
+            study={study}
+            job={latestJob}
+            canSelect={permissions.canRunOnlyGeneration}
+            onSelect={onRunOnlyGeneration}
+          />
         ) : null}
         {(state === "queued" || failed) && availability ? (
           <div role="status" className="text-xs text-warning">

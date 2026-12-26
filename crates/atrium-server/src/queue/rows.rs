@@ -53,7 +53,7 @@ pub(crate) const EVENT_COLUMNS: &str = concat!(
 
 pub(crate) const LOOP_COLUMNS: &str = concat!(
     "project_id, state, pause_reason, pause_detail, consecutive_configuration_failures, revision, updated_by, updated_at, stop_reason, stop_detail, ",
-    "stopped_at, stopped_by, deadline_at, started_at, only_task_id"
+    "stopped_at, stopped_by, deadline_at, started_at, only_task_id, only_generation_job_id, generation_attempts_used"
 );
 
 pub(crate) const WORKER_COLUMNS: &str = concat!(
@@ -274,6 +274,8 @@ pub(crate) fn map_loop_row(row: &PgRow) -> Result<ProjectLoopRecord, QueueError>
     Ok(ProjectLoopRecord {
         project_id: row.try_get("project_id")?,
         only_task_id: row.try_get("only_task_id")?,
+        only_generation_job_id: row.try_get("only_generation_job_id")?,
+        generation_attempts_used: row.try_get("generation_attempts_used")?,
         state: ProjectLoopState::parse(&state).ok_or(QueueError::CorruptRow(message()))?,
         pause_reason: row.try_get("pause_reason")?,
         pause_detail: row.try_get("pause_detail")?,

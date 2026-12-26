@@ -18,6 +18,8 @@ use p207 as p2_07_support;
 mod cancel_capture;
 #[path = "p5_02_support/mod.rs"]
 mod capture;
+#[path = "p9_09_support/isolated_generation.rs"]
+mod isolated_generation;
 #[path = "p4_06_support/mod.rs"]
 mod p406;
 mod support;

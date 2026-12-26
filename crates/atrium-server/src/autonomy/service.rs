@@ -4183,10 +4183,10 @@ pub async fn apply_autonomy_in_tx(
         // an active session. Keep the loop locked until the decision commits.
         let project_policy_row = sqlx::query(
             "WITH locked_loop AS MATERIALIZED ( \
-                 SELECT project_id, state, only_task_id FROM project_loops \
+                 SELECT project_id, state, only_task_id, only_generation_job_id FROM project_loops \
                  WHERE project_id = $1 FOR UPDATE \
              ) SELECT p.status, p.review_policy, p.deleted_at, COALESCE(pl.state, 'active') AS loop_state, \
-                    pl.only_task_id IS NOT NULL AS task_restricted \
+                    (pl.only_task_id IS NOT NULL OR pl.only_generation_job_id IS NOT NULL) AS task_restricted \
              FROM projects p LEFT JOIN locked_loop pl ON pl.project_id = p.id \
              WHERE p.id = $1",
         )
@@ -4232,7 +4232,7 @@ pub async fn apply_autonomy_in_tx(
             {
                 Some((
                     "supervisor_busy",
-                    "The project is restricted to a selected task.",
+                    "The project is restricted to a selected task or design preview.",
                 ))
             } else if active_session_exists {
                 Some((

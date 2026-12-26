@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{ActorRef, CursorPage, Metadata};
+use crate::design::DesignGenerationJobId;
 use crate::ids::{AccountId, AuditEventId, ProjectId, RequestId};
 use crate::time::Timestamp;
 use crate::validation::{
@@ -152,6 +153,9 @@ pub struct ProjectLoopView {
     /// Persistent task restriction, when visible to this credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_task_id: Option<TaskId>,
+    /// Persistent preview restriction, visible only with Design read permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_generation_job_id: Option<DesignGenerationJobId>,
     /// Persisted loop state.
     pub state: ProjectLoopState,
     /// Queue/task counts from the same snapshot query.
@@ -186,6 +190,16 @@ pub struct ProjectLoopView {
     pub deadline_at: Option<Timestamp>,
 }
 
+/// One pending preview at the study revision the operator reviewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationSelection {
+    /// The current queued job, never a project, task or study wildcard.
+    pub job_id: DesignGenerationJobId,
+    /// Required revision of the associated study.
+    pub study_revision: u64,
+}
+
 /// `POST /api/v1/projects/{project_id}/loop/pause|resume|drain|start` request body.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -193,6 +207,14 @@ pub struct LoopActionRequest {
     /// Limit a paused or stopped loop to one ready implementation and its merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_task_id: Option<TaskId>,
+    /// A versioned, interactive resume for a single preview. Null cannot remove a restriction.
+    #[serde(
+        default,
+        deserialize_with = "present_generation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "GenerationSelection")]
+    pub only_generation: Option<GenerationSelection>,
     /// On a versioned single-task resume, verify this exact commit without a builder.
     /// Omit the field for normal dispatch. An explicit null is rejected.
     #[serde(
@@ -202,7 +224,8 @@ pub struct LoopActionRequest {
     )]
     #[schemars(with = "crate::tasks::VerifyExistingRequest")]
     pub verify_existing: Option<crate::tasks::VerifyExistingRequest>,
-    /// Explicitly clear a prior task restriction when resuming the project.
+    /// Explicitly clear a prior restriction when resuming the project. After a preview
+    /// this requires an interactive manager and a new deadline within one hour.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_all_tasks: bool,
     /// Expected current revision (alternative to `If-Match`).
@@ -211,6 +234,12 @@ pub struct LoopActionRequest {
     /// Optional deadline applied by resume/start (`deadline` accepted as an alias).
     #[serde(default, alias = "deadline", skip_serializing_if = "Option::is_none")]
     pub deadline_at: Option<Timestamp>,
+}
+
+fn present_generation<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<GenerationSelection>, D::Error> {
+    GenerationSelection::deserialize(deserializer).map(Some)
 }
 
 fn present_verification<'de, D: serde::Deserializer<'de>>(

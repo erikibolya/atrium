@@ -2876,6 +2876,13 @@
                 ],
                 "description": "Account designated to approve this submission before queueing."
               },
+              "pending_dependency_count": {
+                "default": 0,
+                "description": "Direct prerequisites of this task, excluding children and hidden teams.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "priority": {
                 "description": "Root priority.",
                 "format": "int32",
@@ -2980,6 +2987,13 @@
                   }
                 ],
                 "description": "Account designated to approve this submission before queueing."
+              },
+              "pending_dependency_count": {
+                "default": 0,
+                "description": "Direct prerequisites visible to this reader whose status is not `done`.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               },
               "priority": {
                 "description": "Child priority.",
