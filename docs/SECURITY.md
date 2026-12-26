@@ -353,6 +353,11 @@ Mitigations:
   read-only source/toolchain, writable output only, no network by default) or Docker (non-root,
   `--network none`, `--read-only`, cap-drop, no-new-privileges, cgroup limits); process mode is
   explicitly dev-only and not a security boundary.
+- The Bubblewrap probe and adapter launch use the same required namespace
+  flags and read-only system directories. The probe mounts neither the host
+  root nor a project. A failed namespace, mount or shell check makes the
+  sandbox unavailable. Keep the requested isolation mode and repair the host
+  before retrying. A skipped containment test leaves deployment verification open.
 - Resource limits: CPU seconds, wall timeout, memory, pids/processes, file descriptors, file size,
   artifact count/total bytes, output bytes. Do **not** set a low per-UID `RLIMIT_NPROC` with
   bubblewrap user namespaces; provide sufficient virtual address space for .NET GC; resolve
