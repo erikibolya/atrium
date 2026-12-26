@@ -103,6 +103,8 @@ immediately and starts saving a recovery copy on the first edit.
   observed revision. Restore rereads storage. **Save a copy** preserves edits
   on conflict. Offline import always assigns fresh local IDs and upload keys.
   If a batch fails, rollback only removes the revisions created by that import.
+  Offline bundles are limited to 50 drafts and 96 × 1024 × 1024 JSON characters,
+  including media repeated in `annotations.json`. Oversized exports leave drafts intact.
 - A window reserves one saved revision before upload. Changing text or the
   destination before transfer cancels the queued send. Editing an in-flight
   or completed capture makes a separate draft. The original keeps its receipt.
@@ -167,6 +169,19 @@ PNG, and opens the result as a normal local screenshot draft ready for annotatio
 export and upload. Manual import works even when the native screen-capture backend is
 unavailable.
 
+## Video playback
+
+Restore a local WebM or MP4 draft, including a draft from an offline bundle.
+Playback depends on WebView codec support. Press **Play video** or seek using the
+slider. Starting a drawing pauses playback and saves the media time in integer
+milliseconds. Selecting a timed note jumps to the first frame of its range.
+Ranges include both endpoints. Point markers are visible within 150 ms of their
+timestamp. Seeking cancels an unfinished stroke. If decoding or the dimensions
+or duration check fails, the original and the notes remain available locally.
+
+The preview plays muted. Any original audio remains in the exported or uploaded
+clip. Opening or playing a draft does not start a screen recording.
+
 ## Capture → Design Studio
 
 The editor exposes **Create design study**: the shell injects `createDesignStudy` (wired
@@ -174,8 +189,10 @@ to the Studio `POST .../design/studies` auto-start generation API) and `onOpenDe
 study title defaults to the captured page title or the summary for native display captures.
 For screenshots the brief includes the bounded summary and page title. A typed
 `source_capture` holds the upload receipt's capture and visual round IDs. The server
-checks access and adds the selected screenshot's notes to generation. No image, trace
-or URL is attached by this action. Start directly in Studio for an independent text study.
+checks access and adds the selected screenshot's notes to generation. A video
+study uses a text brief with timed notes. The original media is uploaded to the
+project; the generator receives no clip, image, trace or source URL from Capture.
+Start directly in Studio for an independent text study.
 The study has no `DesignStudy` backing task. Success shows a primary **Open design study**
 deep link (`atrium://open?window=studio&project_id=...&study_id=...`) to the Studio study detail
 for human variant review/approval. Failures are localized with idempotent retry keys, and the

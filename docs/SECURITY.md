@@ -212,6 +212,12 @@ Mitigations:
   Metadata is replaced atomically. Cleanup recognizes only private staging names
   and refuses links, Windows reparse points and unexpected files. Automatic recovery
   copies stay local. Bundles create new drafts and cannot replace a local receipt.
+- Video preview: the desktop CSP limits media to `blob:`. The editor builds a local
+  object URL from the draft bytes, disables remote playback and picture-in-picture,
+  pauses when hidden and revokes the URL on close or replacement. The editor checks
+  decoded dimensions and duration before enabling drawing or submission. Muting the
+  preview leaves any original audio in the clip, including exports and uploads.
+  Creating a video-based study sends the generator text and timed notes only.
 - Capture uploads: the initiating window reserves one revision. Native code compares
   the target, redacted metadata, annotations and media/trace hashes before sending.
   The timeout includes reading the bounded response body. Both server records must

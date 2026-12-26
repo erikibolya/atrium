@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { getBuiltInTheme, DEFAULT_THEME_ID } from "@atrium/tokens";
 import {
   CaptureDraftValidationError,
@@ -551,6 +551,30 @@ describe("P5-05 desktop drafts, redaction, upload metadata and offline bundles",
     expect(forked.draft.receipt).toBeNull();
     expect(forked.draft.summary).toBe("Follow-up edit");
     expect(uploaded.summary).toBe(""); // original submitted capture stays immutable
+  });
+
+  it("checks base64 lengths without allocating the whole clip when reading draft metadata", () => {
+    const data = `data:video/webm;base64,${"ABCD".repeat(90_000)}AA==`;
+    const decode = vi.spyOn(globalThis, "atob");
+    try {
+      expect(parseMediaDataUrl(data)?.decodedBytes).toBe(270_001);
+      expect(decode.mock.calls.every(([encoded]) => encoded.length <= 4)).toBe(true);
+      expect(parseMediaDataUrl(`${data}more`)).toBeNull();
+      expect(parseMediaDataUrl("data:video/webm;base64,AAAA==")).toBeNull();
+      expect(parseMediaDataUrl("data:video/webm;base64,AA?=")).toBeNull();
+      expect(parseMediaDataUrl("data:video/webm;base64,AB==")).toBeNull();
+    } finally {
+      decode.mockRestore();
+    }
+  });
+
+  it("rejects oversized exports before duplicating media or silently dropping drafts", () => {
+    const draft = makeDraft();
+    expect(() => buildOfflineBundle(Array(51).fill(draft))).toThrow(/too large/i);
+    // The v1 bundle contains the original data twice. Preflight its size
+    // without materializing either JSON representation.
+    const clip = { ...draft, media_data_url: "A".repeat(49 * 1024 * 1024) };
+    expect(() => buildOfflineBundle([clip])).toThrow(/too large/i);
   });
 
   it("exports deterministic redacted offline bundles and imports them strictly", () => {

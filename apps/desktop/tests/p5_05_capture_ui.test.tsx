@@ -1524,6 +1524,20 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
     expect(await offline.storage.list()).toMatchObject([{ upload_state: "local", project_id: PROJECT_ID }]);
   });
 
+  it("shows a visible warning instead of producing an incomplete offline export", async () => {
+    const drafts = Array.from({ length: 51 }, (_, n) =>
+      makeDraft({ draft_id: `${DRAFT_ID.slice(0, -3)}${String(n).padStart(3, "0")}` }));
+    const storage = createFakeStorage(drafts);
+    const downloadBundle = vi.fn();
+    renderModule({ storage, downloadBundle });
+    await screen.findByText("51 drafts");
+    fireEvent.click(screen.getByRole("button", { name: "Export offline bundle" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent(/too large/i);
+    expect(downloadBundle).not.toHaveBeenCalled();
+    expect(storage.snapshot()).toEqual(drafts);
+  });
+
   it("exports and imports redacted offline bundles through the dialog without native file dialogs", async () => {
     const provider = createFakeProvider();
     const api = createFakeApi();

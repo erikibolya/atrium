@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import {
   MAX_NOTE_LENGTH,
+  annotationTimeSpan,
+  formatTimecode,
   isUuidV7,
   newUuidV7,
   type Annotation,
@@ -50,6 +52,7 @@ import {
 import { CaptureDiscussion } from "./CaptureDiscussion";
 import { WorkspaceHeader } from "../WorkspaceHeader";
 import { CaptureEditor } from "./CaptureEditor";
+import type { VideoNavigation } from "./VideoPreview";
 import { CaptureSetup } from "./CaptureSetup";
 import { CaptureI18nProvider, useCaptureI18n } from "./i18n";
 import type { CaptureMessageKey, CaptureMessageParams } from "./catalog";
@@ -73,6 +76,7 @@ import {
   toCaptureApiError,
 } from "./errors";
 import {
+  OfflineBundleLimitError,
   buildOfflineBundle,
   importedCopy,
   importedDraftsFromBundle,
@@ -430,6 +434,13 @@ function CaptureModuleInner({
 
   // Working draft / editor state.
   const [workingDraft, setWorkingDraft] = React.useState<DesktopCaptureDraft | null>(null);
+  const [editorSession, setEditorSession] = React.useState(0);
+  const viewportRef = React.useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    viewportRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [editorSession]);
+  const [player, setPlayer] = React.useState<VideoNavigation | null>(null);
+  const waitingForVideo = workingDraft?.kind === "video" && !player;
   const [unsavedMedia, setUnsavedMedia] = React.useState(false);
   const [editorState, setEditorState] = React.useState<AnnotationEditorState>(() =>
     createEditorState(),
@@ -543,6 +554,9 @@ function CaptureModuleInner({
 
   const openDraftInEditor = React.useCallback(
     (draft: DesktopCaptureDraft, restored: boolean) => {
+      // Reopening, even under the same ID, releases the old player and drag.
+      // Ordinary saves and copies retain the current paused frame.
+      setEditorSession(session => session + 1);
       setRecovered(false);
       setUnsavedMedia(!restored);
       setVideoConsent(false);
@@ -819,7 +833,7 @@ function CaptureModuleInner({
   };
 
   const handleCreateFromCapture = async (action: "task" | "design_study" | "chat") => {
-    if (!workingDraft || actionBusy) return;
+    if (!workingDraft || actionBusy || waitingForVideo) return;
     setStudyError(false);
     setActionError(null);
     setActionResult(null);
@@ -904,7 +918,7 @@ function CaptureModuleInner({
             title,
             // The server resolves screenshot notes from the authorized receipt.
             brief: buildCaptureDesignStudyBrief(draft.kind === "screenshot"
-              ? { ...draft, url: "", annotations: [] }
+              ? { ...draft, annotations: [] }
               : draft),
           };
           const input = JSON.stringify([draft.draft_id, request]);
@@ -959,8 +973,6 @@ function CaptureModuleInner({
     (nextState: AnnotationEditorState, nextSummary: string) => {
       setEditorState(nextState);
       setSummary(nextSummary);
-      setActionResult(null);
-      setActionError(null);
       if (!workingDraft || (nextState.annotations === editorState.annotations && nextSummary === summary)) return;
       invalidateAction();
       // React can still be showing the local badge while native storage is
@@ -1005,8 +1017,11 @@ function CaptureModuleInner({
     }
   };
 
-  const handleSelectAnnotation = (annotationId: string) => {
-    setEditorState(selectAnnotation(editorState, annotationId));
+  const handleSelectAnnotation = (annotation: Annotation) => {
+    const span = annotationTimeSpan(annotation);
+    if (span && !player?.seek(span.startMs)) return;
+    setEditorState(selectAnnotation(editorState, annotation.id));
+    viewportRef.current?.scrollIntoView?.({ block: "nearest" });
   };
 
   const restoreDraft = async (id: string) => {
@@ -1083,7 +1098,10 @@ function CaptureModuleInner({
       setBundleImportText("");
       setBundleDialog({ mode: "export", json });
     } catch (error) {
-      setBundleError(toCaptureApiError(error));
+      setNotice({
+        key: error instanceof OfflineBundleLimitError ? "capture.offline.exportLimit" : "capture.offline.exportFailed",
+        tone: "danger",
+      });
     }
   };
 
@@ -1204,7 +1222,7 @@ function CaptureModuleInner({
       <div className={cn(
         "grid min-h-0 min-w-0 flex-1 grid-cols-1 overflow-y-auto",
         workingDraft
-          ? "grid-rows-[minmax(24rem,1fr)_auto_auto] md:grid-cols-[minmax(0,1fr)_17rem] md:grid-rows-[minmax(24rem,1fr)_auto] lg:grid-cols-[16rem_minmax(0,1fr)_18rem] lg:grid-rows-[minmax(0,1fr)]"
+          ? "grid-rows-[minmax(24rem,1fr)_max-content_auto] md:grid-cols-[minmax(0,1fr)_17rem] md:grid-rows-[minmax(24rem,1fr)_auto] lg:grid-cols-[16rem_minmax(0,1fr)_18rem] lg:grid-rows-[minmax(0,1fr)]"
           : "grid-rows-[minmax(24rem,1fr)_auto] md:grid-cols-[16rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]",
       )}>
         <Panel
@@ -1392,7 +1410,10 @@ function CaptureModuleInner({
         <main className="flex min-h-0 min-w-0 flex-1 flex-col">
           {workingDraft ? (
             <CaptureEditor
+              key={editorSession}
               draft={workingDraft}
+              viewportRef={viewportRef}
+              onVideoNavigation={setPlayer}
               editorState={editorState}
               onEditorChange={(next) => handleEditorMutation(next, summary)}
               summary={summary}
@@ -1464,6 +1485,7 @@ function CaptureModuleInner({
                 {selectedAnnotations.map((annotation: Annotation) => {
                   const name = annotationDisplayName(annotation, t);
                   const selected = annotation.id === editorState.selectedId;
+                  const span = annotationTimeSpan(annotation);
                   return (
                     <li
                       key={annotation.id}
@@ -1476,8 +1498,9 @@ function CaptureModuleInner({
                       <button
                         type="button"
                         aria-pressed={selected}
-                        onClick={() => handleSelectAnnotation(annotation.id)}
-                        className="mb-1 flex w-full items-center justify-between gap-1 rounded-sm text-left text-xs font-medium text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                        disabled={waitingForVideo}
+                        onClick={() => handleSelectAnnotation(annotation)}
+                        className="mb-1 flex w-full flex-wrap items-center justify-between gap-1 rounded-sm text-left text-xs font-medium text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                       >
                         <span className="truncate">{name}</span>
                         <span
@@ -1485,6 +1508,10 @@ function CaptureModuleInner({
                           className="size-2.5 shrink-0 rounded-full border border-default"
                           style={{ backgroundColor: annotation.style.color }}
                         />
+                        {span && <span className="basis-full font-mono text-xs tabular-nums text-brand">
+                          {formatTimecode(span.startMs)}
+                          {span.endMs !== span.startMs && ` – ${formatTimecode(span.endMs)}`}
+                        </span>}
                       </button>
                       <Textarea
                         aria-label={t("capture.editor.note.label", { name })}
@@ -1547,6 +1574,11 @@ function CaptureModuleInner({
                   </Badge>
                 ) : null}
               </div>
+              {workingDraft.kind === "video" && (
+                <p id="capture-video-privacy" className="text-xs text-secondary">
+                  {t("capture.video.privacy")}
+                </p>
+              )}
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button
                   variant="secondary"
@@ -1565,7 +1597,8 @@ function CaptureModuleInner({
                 <Button
                   variant="primary"
                   size="xs"
-                  disabled={!workingDraft || actionBusy !== null || saveBusy}
+                  disabled={!workingDraft || actionBusy !== null || saveBusy || waitingForVideo}
+                  aria-describedby={workingDraft.kind === "video" ? "capture-video-privacy" : undefined}
                   onClick={() => void handleCreateFromCapture("task")}
                   data-testid="capture-create-task"
                 >
@@ -1581,9 +1614,9 @@ function CaptureModuleInner({
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={!workingDraft || actionBusy !== null || saveBusy || !(createDesignStudy ?? api.createDesignStudy)}
+                  disabled={!workingDraft || actionBusy !== null || saveBusy || waitingForVideo || !(createDesignStudy ?? api.createDesignStudy)}
                   onClick={() => void handleCreateFromCapture("design_study")}
-                  aria-describedby={workingDraft?.kind === "screenshot" ? "capture-study-context" : undefined}
+                  aria-describedby={workingDraft.kind === "screenshot" ? "capture-study-context" : "capture-video-privacy"}
                   data-testid="capture-create-study"
                 >
                   {actionBusy === "design_study" ? (

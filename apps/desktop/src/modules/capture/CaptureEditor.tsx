@@ -16,6 +16,7 @@ import {
 import {
   MAX_NOTE_LENGTH,
   PIN_RADIUS_FRACTION,
+  annotationVisibleAt,
   buildRenderPlan,
   hitTestAnnotations,
   type Annotation,
@@ -40,7 +41,6 @@ import {
   toolForKey,
   toolShortcut,
   undo,
-  updateAnnotationNote,
   addShape,
   zoomIn,
   zoomOut,
@@ -49,6 +49,7 @@ import {
 } from "./annotation-state";
 import type { CaptureMessageKey } from "./catalog";
 import { useCaptureI18n } from "./i18n";
+import { VideoControls, useVideoPreview, type VideoNavigation } from "./VideoPreview";
 import type { CaptureTool, DesktopCaptureDraft } from "./types";
 
 export interface CaptureEditorProps {
@@ -64,10 +65,12 @@ export interface CaptureEditorProps {
   zoom: number;
   onZoomChange: (zoom: number) => void;
   onNotice?: (key: CaptureMessageKey) => void;
+  onVideoNavigation?: (player: VideoNavigation | null) => void;
+  viewportRef?: React.Ref<HTMLDivElement>;
 }
 
 type DragState =
-  | { kind: "draw"; start: Point; current: Point; points: Point[] }
+  | { kind: "draw"; start: Point; current: Point; points: Point[]; time?: Annotation["time"] }
   | {
       kind: "pan";
       clientX: number;
@@ -133,6 +136,8 @@ export function CaptureEditor({
   zoom,
   onZoomChange,
   onNotice,
+  onVideoNavigation,
+  viewportRef,
 }: CaptureEditorProps) {
   const { t, formatBytes, formatDate } = useCaptureI18n();
   const surfaceRef = React.useRef<HTMLDivElement | null>(null);
@@ -142,6 +147,13 @@ export function CaptureEditor({
   dragRef.current = drag;
   const editorStateRef = React.useRef(editorState);
   editorStateRef.current = editorState;
+  const isVideo = draft.kind === "video";
+  const cancelDraw = React.useCallback(() => {
+    dragRef.current = null;
+    setDrag(null);
+  }, []);
+  const player = useVideoPreview(draft, cancelDraw, onVideoNavigation);
+  const frameReady = !isVideo || player.ready;
 
   React.useEffect(() => {
     setPan({ x: 0, y: 0 });
@@ -163,7 +175,7 @@ export function CaptureEditor({
           id: PREVIEW_ID,
           kind: draft.kind,
           durationMs: draft.media.duration_ms,
-          time: draft.kind === "video" ? { at_ms: 0 } : undefined,
+          time: drag.time,
         },
         editorState.annotations,
       );
@@ -188,6 +200,16 @@ export function CaptureEditor({
       }),
     [allAnnotations, box.height, box.width],
   );
+  // Keep the natural-pixel geometry stable during playback. Visibility,
+  // selection and pointer hit testing use the same marker/range semantics.
+  const annotationsById = React.useMemo(
+    () => new Map(allAnnotations.map(item => [item.id, item])), [allAnnotations],
+  );
+  const visible = (item: Annotation) => frameReady && annotationVisibleAt(item, player.position);
+  const selected = editorState.annotations.find(item => item.id === editorState.selectedId && visible(item)) ?? null;
+  React.useLayoutEffect(() => {
+    if (editorState.selectedId && !selected) onEditorChange(selectAnnotation(editorState, null));
+  }, [editorState, onEditorChange, selected]);
 
   const commit = React.useCallback(
     (next: AnnotationEditorState) => {
@@ -211,6 +233,9 @@ export function CaptureEditor({
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.button !== 1) return;
+    const atMs = isVideo ? player.pauseAtFrame() : 0;
+    if (atMs === null) return;
+    const time = isVideo ? { at_ms: atMs } : undefined;
     const point = pointFromEvent(event.clientX, event.clientY);
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -218,7 +243,10 @@ export function CaptureEditor({
       // jsdom/pointer capture may be unavailable; drawing still works via bubbling.
     }
     if (tool === "select") {
-      const hit = hitTestAnnotations(editorState.annotations, point, 0.02);
+      const candidates = isVideo
+        ? editorState.annotations.filter(item => annotationVisibleAt(item, atMs))
+        : editorState.annotations;
+      const hit = hitTestAnnotations(candidates, point, 0.02);
       if (hit) {
         commit(selectAnnotation(editorState, hit.id));
         setDrag(null);
@@ -248,7 +276,7 @@ export function CaptureEditor({
           style: defaultAnnotationStyle(colorKey),
           kind: draft.kind,
           durationMs: draft.media.duration_ms,
-          time: draft.kind === "video" ? { at_ms: 0 } : undefined,
+          time,
         });
         commit(result.state);
       } catch {
@@ -256,7 +284,7 @@ export function CaptureEditor({
       }
       return;
     }
-    setDrag({ kind: "draw", start: point, current: point, points: [point] });
+    setDrag({ kind: "draw", start: point, current: point, points: [point], time });
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -308,7 +336,7 @@ export function CaptureEditor({
           style: defaultAnnotationStyle(colorKey),
           kind: draft.kind,
           durationMs: draft.media.duration_ms,
-          time: draft.kind === "video" ? { at_ms: 0 } : undefined,
+          time: active.time,
         });
         commit(result.state);
       } catch {
@@ -329,7 +357,7 @@ export function CaptureEditor({
         style: defaultAnnotationStyle(colorKey),
         kind: draft.kind,
         durationMs: draft.media.duration_ms,
-        time: draft.kind === "video" ? { at_ms: 0 } : undefined,
+        time: active.time,
       });
       commit(result.state);
     } catch {
@@ -398,7 +426,6 @@ export function CaptureEditor({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [onEditorChange, onToolChange, onZoomChange, zoom]);
 
-  const selected = editorState.annotations.find((item) => item.id === editorState.selectedId) ?? null;
   const scale = zoom;
   const selectedBounds = selected
     ? (() => {
@@ -485,6 +512,7 @@ export function CaptureEditor({
                 variant={active ? "secondary" : "ghost"}
                 size="md"
                 aria-pressed={active}
+                disabled={!frameReady}
                 data-tool={item.tool}
                 className={cn(
                   "relative",
@@ -551,7 +579,7 @@ export function CaptureEditor({
               title={`${t("capture.editor.delete")} (Delete)`}
               variant="ghost"
               size="md"
-              disabled={!editorState.selectedId}
+              disabled={!selected}
               onClick={() => commit(deleteAnnotation(editorState))}
             >
               <Trash2 aria-hidden="true" />
@@ -599,6 +627,7 @@ export function CaptureEditor({
             </span>
           </div>
 
+          <div ref={viewportRef} className="flex min-h-0 flex-1 flex-col">
           <div
             className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto bg-canvas p-4 [container-type:size]"
             data-testid="capture-stage"
@@ -626,29 +655,38 @@ export function CaptureEditor({
                 onPointerUp={handlePointerUp}
                 onPointerCancel={() => setDrag(null)}
               >
-                <img
-                  data-testid="capture-frozen-image"
-                  src={draft.media_data_url}
-                  alt={t("capture.canvas.scrim")}
-                  draggable={false}
-                  className="pointer-events-none absolute inset-0 h-full w-full select-none object-contain"
-                />
+                {isVideo ? (
+                  <video
+                    {...player.videoProps}
+                    hidden={player.failed}
+                    data-testid="capture-video-preview"
+                    aria-label={t("capture.video.preview")}
+                    className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                  />
+                ) : (
+                  <img
+                    data-testid="capture-frozen-image"
+                    src={draft.media_data_url}
+                    alt={t("capture.canvas.scrim")}
+                    draggable={false}
+                    className="pointer-events-none absolute inset-0 h-full w-full select-none object-contain"
+                  />
+                )}
                 <svg
                   role="img"
-                  aria-label={t("capture.canvas.aria")}
+                  aria-label={t(isVideo ? "capture.video.overlay" : "capture.canvas.aria")}
                   viewBox={`0 0 ${box.width} ${box.height}`}
                   preserveAspectRatio="none"
                   className="absolute inset-0 h-full w-full touch-none"
                 >
                   {plan.ops.map((op) => {
                     const isPreview = op.id === PREVIEW_ID;
-                    const annotation = isPreview
-                      ? previewAnnotation
-                      : editorState.annotations.find((item) => item.id === op.id) ?? null;
+                    const annotation = annotationsById.get(op.id);
+                    if (!annotation || !visible(annotation)) return null;
                     const selectedAnnotation = !isPreview && op.id === editorState.selectedId;
                     const shared = {
                       "data-annotation-id": isPreview ? undefined : op.id,
-                      "data-annotation-type": annotation?.type,
+                      "data-annotation-type": annotation.type,
                       "data-selected": selectedAnnotation ? "true" : undefined,
                       "data-preview": isPreview ? "true" : undefined,
                       className: "pointer-events-none",
@@ -730,7 +768,7 @@ export function CaptureEditor({
                               y={op.y}
                               textAnchor="middle"
                               dominantBaseline="central"
-                              style={{ fontSize: Math.max(12, op.radius * 1.2) }}
+                              style={{ fontSize: op.radius * 1.2 }}
                               fill="var(--atrium-on-brand)"
                               fontWeight={700}
                             >
@@ -757,6 +795,8 @@ export function CaptureEditor({
                 </svg>
               </div>
             </div>
+          </div>
+          {isVideo && <VideoControls player={player} />}
           </div>
         </div>
       </div>

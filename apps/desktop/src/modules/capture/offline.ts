@@ -57,6 +57,12 @@ export class OfflineBundleError extends Error {
   }
 }
 
+export class OfflineBundleLimitError extends OfflineBundleError {
+  constructor() {
+    super("Offline bundle is too large to import.");
+  }
+}
+
 export interface OfflineBundleOptions {
   now?: Date;
   version?: string;
@@ -179,11 +185,17 @@ export function buildOfflineBundle(
   drafts: readonly DesktopCaptureDraft[],
   options: OfflineBundleOptions = {},
 ): DesktopOfflineBundle {
+  // The v1 format repeats the evidence in annotations.json. Reject a bundle
+  // we cannot restore before allocating either copy of a large recording.
+  const minChars = drafts.reduce((total, draft) =>
+    total + 2 * (draft.media_data_url.length + (draft.trace_json?.length ?? 0)), 0);
+  if (drafts.length > MAX_BUNDLE_DRAFTS || minChars > MAX_OFFLINE_BUNDLE_CHARS) {
+    throw new OfflineBundleLimitError();
+  }
   const redactedDrafts: DesktopCaptureDraft[] = [];
   for (const draft of drafts) {
     const clean = assertValidDesktopDraft(redactDesktopDraft(draft));
     redactedDrafts.push(clean);
-    if (redactedDrafts.length >= MAX_BUNDLE_DRAFTS) break;
   }
   const evidences = redactedDrafts.map(draftToEvidence);
   const exportedAt = iso(options.now ?? new Date());
@@ -203,7 +215,9 @@ export function buildOfflineBundle(
 }
 
 export function serializeOfflineBundle(bundle: DesktopOfflineBundle): string {
-  return `${stableStringify(bundle, { pretty: true })}\n`;
+  const json = `${stableStringify(bundle, { pretty: true })}\n`;
+  if (json.length > MAX_OFFLINE_BUNDLE_CHARS) throw new OfflineBundleLimitError();
+  return json;
 }
 
 export function offlineBundleFilename(now: Date = new Date()): string {
@@ -385,8 +399,11 @@ export function parseOfflineBundle(json: string): DesktopOfflineBundle {
         `Offline bundle draft is invalid: ${issues[0]!.path} ${issues[0]!.message}`,
       );
     }
-    const redacted = redactJsonValue(item) as Record<string, unknown>;
-    const evidence = redacted as unknown as DesktopDraftEvidence;
+    // Keep base64 out of the free-text redactor. evidenceToDraft validates
+    // its MIME, alphabet, padding and size separately.
+    const { media_data_url, ...metadata } = item;
+    const redacted = redactJsonValue(metadata) as Record<string, unknown>;
+    const evidence = { ...redacted, media_data_url } as DesktopDraftEvidence;
     if (seen.has(evidence.draft_id)) {
       throw new OfflineBundleError("Offline bundle has duplicate draft ids.");
     }

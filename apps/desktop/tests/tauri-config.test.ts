@@ -53,6 +53,12 @@ describe("Tauri v2 desktop configuration", () => {
     expect(config.app.security.csp).toContain("script-src 'self'");
   });
 
+  it("plays private video previews only from local blob URLs", () => {
+    const directives = config.app.security.csp.split(";").map(item => item.trim());
+    expect(directives.filter(item => item.startsWith("media-src"))).toEqual(["media-src blob:"]);
+    expect(directives).toContain("connect-src 'self' ipc: http://ipc.localhost");
+  });
+
   it("declares the primary hub window", () => {
     const hub = config.app.windows.find((window) => window.label === "hub");
     expect(hub).toBeDefined();
