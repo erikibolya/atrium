@@ -102,6 +102,8 @@ immediately and starts saving a recovery copy on the first edit.
 - Every save returns a new revision. Updating and deleting require the last
   observed revision. Restore rereads storage. **Save a copy** preserves edits
   on conflict. Offline import always assigns fresh local IDs and upload keys.
+  While saving, the editor accepts more edits. When the write finishes, those edits
+  remain unsaved on the same local copy. Restoring a draft locks media acquisition.
   If a batch fails, rollback only removes the revisions created by that import.
   Offline bundles are limited to 50 drafts and 96 × 1024 × 1024 JSON characters,
   including media repeated in `annotations.json`. Oversized exports leave drafts intact.

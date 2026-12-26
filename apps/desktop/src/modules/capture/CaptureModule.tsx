@@ -617,7 +617,7 @@ function CaptureModuleInner({
   };
 
   const handleCapture = async () => {
-    if (setupBusy || capabilitiesLoading || sourcesLoading) return;
+    if (mediaBusy || capabilitiesLoading || sourcesLoading) return;
     setCaptureError(null);
     if (!capabilities || !capabilities.screenshots) {
       setCaptureError(
@@ -675,7 +675,7 @@ function CaptureModuleInner({
 
   const handleImportFile = React.useCallback(
     async (file: File, filename?: string) => {
-      if (setupBusy) return;
+      if (mediaBusy) return;
       setImportBusy(true);
       setImportError(null);
       try {
@@ -703,7 +703,7 @@ function CaptureModuleInner({
         setImportBusy(false);
       }
     },
-    [setupBusy, now, openDraftInEditor, requestReplacement, selectedProjectId],
+    [mediaBusy, now, openDraftInEditor, requestReplacement, selectedProjectId],
   );
 
   // The paste listener must reflect the editor and its locks on the first
@@ -727,7 +727,7 @@ function CaptureModuleInner({
   }, [actionBusy, bundleDialog, deleteTargetId, handleImportFile, setupBusy, pendingReplacement, saveBusy, t]);
 
   const handleStartVideo = async () => {
-    if (setupBusy || !videoConsent || !selectedSource || mode === "region" ||
+    if (mediaBusy || !videoConsent || !selectedSource || mode === "region" ||
       !capabilities?.video.available || capabilitiesLoading || sourcesLoading) return;
     setVideoConsent(false);
     await video.start(provider, selectedSource, selectedProjectId, capabilities.video.max_duration_ms);
@@ -740,6 +740,16 @@ function CaptureModuleInner({
       setNotice({ key: "capture.video.finished", tone: "success" });
     }
   };
+
+  // While the local write runs, the editor stays editable but cannot be
+  // replaced. Even if typing withdraws a send, the saved copy is now the
+  // baseline. Never overwrite newer text, selection or destination with it.
+  const acceptSavedBase = React.useCallback((saved: DesktopCaptureDraft) => {
+    setRecovered(false);
+    setUnsavedMedia(false);
+    setWorkingDraft(saved);
+    setBaselineProjectId(saved.project_id);
+  }, []);
 
   const persistCurrentDraft = React.useCallback(
     async (surface: "save" | "action" | "copy" = "save", version = actionVersion.current): Promise<DesktopCaptureDraft | null> => {
@@ -787,13 +797,10 @@ function CaptureModuleInner({
           const edited = applyDraftEdits(workingDraft, patch, now());
           result = { draft: await queue.saveLocal(edited.draft), forked: false };
         }
+        acceptSavedBase(result.draft);
         if (version !== actionVersion.current) return null;
-        setRecovered(false);
-        setUnsavedMedia(false);
-        setWorkingDraft(result.draft);
         setEditorState(createEditorState(result.draft.annotations));
         setSummary(result.draft.summary);
-        setBaselineProjectId(result.draft.project_id);
         if (result.forked) {
           setNotice({ key: "capture.submit.editForked", tone: "info" });
           setActionResult(null);
@@ -806,6 +813,7 @@ function CaptureModuleInner({
       }
     },
     [
+      acceptSavedBase,
       dirty,
       unsavedMedia,
       editorState.annotations,
@@ -818,6 +826,7 @@ function CaptureModuleInner({
   );
 
   const handleSaveDraft = async (copy = false) => {
+    if (mediaBusy || actionBusy) return;
     setSaveBusy(true);
     setSaveError(null);
     setNotice(null);
@@ -833,7 +842,7 @@ function CaptureModuleInner({
   };
 
   const handleCreateFromCapture = async (action: "task" | "design_study" | "chat") => {
-    if (!workingDraft || actionBusy || waitingForVideo) return;
+    if (!workingDraft || mediaBusy || actionBusy || waitingForVideo) return;
     setStudyError(false);
     setActionError(null);
     setActionResult(null);
@@ -863,7 +872,8 @@ function CaptureModuleInner({
     const current = () => version === actionVersion.current;
     setActionBusy(action);
     try {
-      let draft = await persistCurrentDraft("action", version);
+      setSaveBusy(true);
+      let draft = await persistCurrentDraft("action", version).finally(() => setSaveBusy(false));
       if (!draft || !current()) return;
       if (waitingReason === "offline" || captureWaitingReason(runtimeRef.current) !== null) {
         throw new CaptureApiError({ code: "network_error", message: "The server is unreachable." });
@@ -984,28 +994,31 @@ function CaptureModuleInner({
       if (existing.upload_state === "uploaded") {
         // An automatic fork in the regular list would expose unsaved changes
         // outside this identity. Scoped editors fork on explicit save instead.
-        if (scope || saveBusy) return;
+        if (scope || mediaBusy) return;
         const version = actionVersion.current;
+        setSaveBusy(true);
         void (async () => {
           try {
             const result = await queue.editDraft(existing.draft_id, {
               annotations: nextState.annotations,
               summary: nextSummary,
+              project_id: selectedProjectId,
             });
-            if (version !== actionVersion.current) return;
-            setWorkingDraft(result.draft);
-            if (result.forked) {
+            acceptSavedBase(result.draft);
+            if (version === actionVersion.current && result.forked) {
               setNotice({ key: "capture.submit.editForked", tone: "info" });
             }
           } catch (error) {
             if (version === actionVersion.current) setActionError(toCaptureApiError(error));
+          } finally {
+            setSaveBusy(false);
           }
         })();
       } else if (existing.upload_state === "queued" || existing.upload_state === "uploading") {
         void queue.cancel(existing.draft_id).catch(setSaveError);
       }
     },
-    [editorState.annotations, invalidateAction, queue, saveBusy, scope, summary, workingDraft],
+    [acceptSavedBase, editorState.annotations, invalidateAction, mediaBusy, queue, scope, selectedProjectId, summary, workingDraft],
   );
 
   const handleAnnotationNoteChange = (annotationId: string, note: string) => {
@@ -1441,6 +1454,7 @@ function CaptureModuleInner({
               onSelectSource={setSelectedSourceId}
               onRetrySources={() => void loadSources()}
               captureBusy={captureBusy}
+              draftBusy={saveBusy}
               captureError={captureError}
               onCapture={() => void handleCapture()}
               importBusy={importBusy}
@@ -1560,7 +1574,7 @@ function CaptureModuleInner({
                 projectName={runtime.projects.find(p => p.id === selectedProjectId)?.name ?? selectedProjectId}
                 image={workingDraft.media_data_url} onApprove={setApproval} onClose={() => setChatId(null)} />
             ) : (
-              <Button size="xs" variant="secondary" disabled={actionBusy !== null || saveBusy}
+              <Button size="xs" variant="secondary" disabled={actionBusy !== null || mediaBusy}
                 onClick={() => void handleCreateFromCapture("chat")}>{t("chat.open")}</Button>
             ))}
             <section aria-label={t("capture.actions.title")} className="space-y-1.5 border-t border-subtle pt-2">
@@ -1583,7 +1597,7 @@ function CaptureModuleInner({
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={!workingDraft || saveBusy || actionBusy !== null}
+                  disabled={!workingDraft || mediaBusy || actionBusy !== null}
                   onClick={() => void handleSaveDraft(queue.errorFor(workingDraft.draft_id)?.code === "draft_changed")}
                   data-testid="capture-save-draft"
                 >
@@ -1597,7 +1611,7 @@ function CaptureModuleInner({
                 <Button
                   variant="primary"
                   size="xs"
-                  disabled={!workingDraft || actionBusy !== null || saveBusy || waitingForVideo}
+                  disabled={!workingDraft || actionBusy !== null || mediaBusy || waitingForVideo}
                   aria-describedby={workingDraft.kind === "video" ? "capture-video-privacy" : undefined}
                   onClick={() => void handleCreateFromCapture("task")}
                   data-testid="capture-create-task"
@@ -1614,7 +1628,7 @@ function CaptureModuleInner({
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={!workingDraft || actionBusy !== null || saveBusy || waitingForVideo || !(createDesignStudy ?? api.createDesignStudy)}
+                  disabled={!workingDraft || actionBusy !== null || mediaBusy || waitingForVideo || !(createDesignStudy ?? api.createDesignStudy)}
                   onClick={() => void handleCreateFromCapture("design_study")}
                   aria-describedby={workingDraft.kind === "screenshot" ? "capture-study-context" : "capture-video-privacy"}
                   data-testid="capture-create-study"

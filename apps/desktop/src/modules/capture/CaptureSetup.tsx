@@ -104,6 +104,7 @@ export interface CaptureSetupProps {
   onSelectSource: (id: string) => void;
   onRetrySources: () => void;
   captureBusy: boolean;
+  draftBusy?: boolean;
   captureError: unknown;
   onCapture: () => void;
   importBusy?: boolean;
@@ -149,6 +150,7 @@ export function CaptureSetup({
   onSelectSource,
   onRetrySources,
   captureBusy,
+  draftBusy = false,
   captureError,
   onCapture,
   importBusy = false,
@@ -200,7 +202,7 @@ export function CaptureSetup({
     : false;
   const unavailable = Boolean(capabilities && !capabilities.screenshots);
   const canRecord = capabilities?.video.available === true;
-  const setupBusy = videoBusy || captureBusy || importBusy;
+  const setupBusy = videoBusy || captureBusy || importBusy || draftBusy;
   const modes = (["screen", "window", "region"] as const).filter(item =>
     item === "screen" || (item === "window" ? capabilities?.windows : capabilities?.screenshots && capabilities.regions)
   );
