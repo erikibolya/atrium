@@ -34,6 +34,13 @@ per-brief deduplication for journey previews.
   workspace byte limit still applies. Source positions are indexed once per save.
   Import rechecks membership and brief state after receiving the body. Responses use
   `no-store`; the UI does not maintain a persistent download cache.
+- If an upload supplies byte-identical PNGs for `file` and `preview`, the server encodes
+  the preview independently so loss of one blob leaves the other readable. This path
+  accepts static PNGs up to 4,194,304 pixels, limits the decoder to 16 MiB and permits
+  two concurrent encoders. Larger images need a separate thumbnail. Re-importing the
+  exact original with a preview can fill a missing preview on a legacy attachment.
+  The attachment keeps its ID, title and annotations. The first repair advances its
+  revision once, even with concurrent imports.
 - Original and preview downloads require both Brief read access and `ArtifactRead`.
   A PAT needs `task:read` or `project:read` plus `artifact:read`. Uploads require
   `TaskWrite` and `ArtifactWrite` and both `task:write` and `artifact:write` on a

@@ -963,6 +963,226 @@ async fn original_references_reject_wrong_brief_project_or_index() {
 }
 
 #[tokio::test]
+async fn identical_small_png_preview_survives_original_loss_on_another_client() {
+    let Some(db) = migrated_test_db_or_skip("s06_identical_preview").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 16 * 1024 * 1024);
+    let owner = seed_account(&app.pool, "preview-owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "identical-preview", owner).await;
+    let reader = seed_account(&app.pool, "preview-reader@example.test", "member").await;
+    add_membership(&app.pool, project, reader, "viewer", owner).await;
+    let first = login(&app, "preview-owner@example.test").await;
+    let second = login(&app, "preview-reader@example.test").await;
+    let brief = create_brief(&app, project, &first, "Small screenshots").await;
+    let base = format!("/api/v1/projects/{project}/briefs/{brief}/images");
+    for (width, height) in [(120, 80), (1, 1), (512, 512)] {
+        let png = if width == 1 {
+            // Same encoder and settings as the server, including transparency.
+            let mut canonical = Vec::new();
+            let mut encoder = png::Encoder::new(&mut canonical, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[3, 5, 7, 127]).unwrap();
+            writer.finish().unwrap();
+            canonical
+        } else {
+            synthetic_png(width, height, b"canvas")
+        };
+        let parts = [
+            text_part("regions", &regions_json()),
+            file_part("file", Some("shot.png"), Some("image/png"), &png),
+            file_part("preview", Some("preview.png"), Some("image/png"), &png),
+        ];
+        let imported = upload_image(&app, project, &brief, &first, &parts).await;
+        assert_eq!(imported.status, StatusCode::CREATED, "{}", imported.text);
+        let image = &imported.body["image"];
+        assert_eq!(image["preview_available"], true);
+        let id = Uuid::parse_str(image["id"].as_str().unwrap()).unwrap();
+        let again = upload_image(&app, project, &brief, &first, &parts).await;
+        assert_eq!(again.status, StatusCode::OK);
+        assert_eq!(again.body["deduplicated"], true);
+        assert_eq!(again.body["image"], *image);
+        let (original, preview): (String, String) = sqlx::query_as(
+            "SELECT o.storage_key, p.storage_key FROM brief_images b
+             JOIN artifacts o ON o.id=b.artifact_id JOIN artifacts p ON p.id=b.preview_artifact_id
+             WHERE b.id=$1 AND b.project_id=$2",
+        )
+        .bind(id)
+        .bind(project)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        assert_ne!(original, preview);
+        let path = app
+            .state
+            .artifact_store()
+            .open_blob_path(&original)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        std::fs::remove_file(path).expect("simulate loss inside the isolated test store");
+        let detail = send(
+            &app,
+            Method::GET,
+            &format!("{base}/{id}"),
+            second.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(detail.status, StatusCode::OK);
+        assert_eq!(detail.body["available"], false);
+        assert_eq!(detail.body["preview_available"], true);
+        assert_eq!(detail.body["regions"], image["regions"]);
+        let fallback = send(
+            &app,
+            Method::GET,
+            &format!("{base}/{id}/preview"),
+            second.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(fallback.status, StatusCode::OK);
+        assert_eq!(fallback.header("content-type"), Some("image/png"));
+        assert_ne!(fallback.bytes, png);
+        let decode = |bytes: &[u8]| {
+            let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            let frame = reader.next_frame(&mut pixels).unwrap();
+            assert_eq!((frame.width, frame.height), (width, height));
+            reader.finish().unwrap();
+            (frame.color_type, pixels)
+        };
+        assert_eq!(decode(&fallback.bytes), decode(&png));
+    }
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM brief_images WHERE project_id=$1),
+                (SELECT count(*) FROM artifacts WHERE project_id=$1),
+                (SELECT count(*) FROM brief_image_regions WHERE project_id=$1)",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (3, 6, 6));
+}
+
+#[tokio::test]
+async fn reimport_can_repair_a_missing_png_preview_without_replacing_annotations() {
+    let Some(db) = migrated_test_db_or_skip("s06_preview_repair").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 16 * 1024 * 1024);
+    let owner = seed_account(&app.pool, "repair@example.test", "owner").await;
+    let project = seed_project(&app.pool, "preview-repair", owner).await;
+    let session = login(&app, "repair@example.test").await;
+    let brief = create_brief(&app, project, &session, "Recovery").await;
+    let png = synthetic_png(24, 16, b"repair");
+    let upload = || file_part("file", Some("shot.png"), Some("image/png"), &png);
+    let imported = upload_image(
+        &app,
+        project,
+        &brief,
+        &session,
+        &[
+            upload(),
+            text_part("regions", &regions_json()),
+            text_part("title", "Keep"),
+        ],
+    )
+    .await;
+    assert_eq!(imported.status, StatusCode::CREATED);
+    let image = &imported.body["image"];
+    assert_eq!(image["preview_available"], false);
+    let parts = [
+        upload(),
+        file_part("preview", Some("shot.png"), Some("image/png"), &png),
+        text_part("title", "Overwrite"),
+        text_part("regions", "[]"),
+    ];
+    let (a, b) = tokio::join!(
+        upload_image(&app, project, &brief, &session, &parts),
+        upload_image(&app, project, &brief, &session, &parts),
+    );
+    for result in [a, b] {
+        assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+        assert_eq!(result.body["deduplicated"], true);
+        let updated = &result.body["image"];
+        assert_eq!(updated["preview_available"], true);
+        assert_eq!(updated["id"], image["id"]);
+        assert_eq!(updated["title"], "Keep");
+        assert_eq!(updated["regions"], image["regions"]);
+        assert_eq!(updated["revision"], 2);
+    }
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM artifacts WHERE project_id=$1),
+                (SELECT count(*) FROM events WHERE project_id=$1 AND type='brief.image_updated'),
+                (SELECT count(*) FROM audit_events WHERE action='brief.image_updated')",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (2, 1, 1));
+    assert_eq!(app.state.artifact_store().count_temp_files().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn identical_broken_or_oversized_png_preview_cannot_create_an_attachment() {
+    let Some(db) = migrated_test_db_or_skip("s06_preview_invalid").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 16 * 1024 * 1024);
+    let owner = seed_account(&app.pool, "invalid@example.test", "owner").await;
+    let project = seed_project(&app.pool, "preview-invalid", owner).await;
+    let session = login(&app, "invalid@example.test").await;
+    let brief = create_brief(&app, project, &session, "Validation").await;
+    let mut broken = synthetic_png(12, 8, b"broken");
+    broken.truncate(51);
+    let mut oversize = broken[..8].to_vec();
+    let mut ihdr = broken[16..29].to_vec();
+    ihdr[..4].copy_from_slice(&4096u32.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&4096u32.to_be_bytes());
+    push_png_chunk(&mut oversize, *b"IHDR", &ihdr);
+    for input in [broken, oversize] {
+        let response = upload_image(
+            &app,
+            project,
+            &brief,
+            &session,
+            &[
+                file_part("file", Some("shot.png"), Some("image/png"), &input),
+                file_part("preview", Some("preview.png"), Some("image/png"), &input),
+            ],
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            response.text
+        );
+    }
+    assert_eq!(
+        app.state
+            .artifact_store()
+            .scan_stored_blobs()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(app.state.artifact_store().count_temp_files().unwrap(), 0);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM brief_images WHERE project_id=$1")
+        .bind(project)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
 async fn full_resolution_journey_upload_exceeds_axum_default_and_needs_no_preview_part() {
     let Some(db) = migrated_test_db_or_skip("at_s06_large_original").await else {
         return;

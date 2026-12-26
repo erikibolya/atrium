@@ -54,6 +54,8 @@ use crate::brief::{
 };
 use crate::error::{ApiError, ApiResult, ErrorCode};
 
+mod preview;
+
 const READ_SCOPES: &[&str] = &["task:read", "project:read"];
 const WRITE_SCOPES: &[&str] = &["task:write"];
 const IMAGE_COLUMNS: &str = concat!(
@@ -870,6 +872,7 @@ async fn import_image(
     // Validate the optional preview before ingesting the original so invalid previews leave no
     // orphan artifact behind.
     let mut preview_staged: Option<(StagedUpload, String, String)> = None;
+    let mut generated_preview = false;
     if let Some(mut preview) = upload.preview {
         preview.finish().map_err(|error| storage_failure(&error))?;
         let preview_inspected = state
@@ -882,10 +885,12 @@ async fn import_image(
                 "Unsupported preview media type.",
             ));
         }
+        if preview.content_hash() == sha256 && preview_inspected.mime == "image/png" {
+            preview = preview::independent_png(state.artifact_store().clone(), preview).await?;
+            generated_preview = true;
+        }
         let preview_sha = preview.content_hash();
-        if preview_sha == sha256 {
-            drop(preview);
-        } else {
+        if preview_sha != sha256 {
             let extension = image_extension_for_mime(preview_inspected.mime);
             let source_name = upload
                 .filename
@@ -955,8 +960,62 @@ async fn import_image(
 
     // Repeated import of identical bytes returns the existing attachment without creating any
     // duplicate artifact/attachment/region rows, even when the requests arrive concurrently.
-    if let Some(existing) = existing_brief_image(tx.as_mut(), project_id, brief_id, &sha256).await?
+    if let Some(mut existing) =
+        existing_brief_image(tx.as_mut(), project_id, brief_id, &sha256).await?
     {
+        // A pre-fix upload may lack a preview. Only repair it from the exact
+        // original bytes, never by substituting an arbitrary reimport's image.
+        if generated_preview
+            && existing.preview_artifact_id.is_none()
+            && let Some((preview, name, hash)) = preview_staged
+        {
+            let preview_id = resolve_uploaded_artifact(
+                &state,
+                &mut tx,
+                preview,
+                &name,
+                "brief_image_preview",
+                "brief_image_preview",
+                project_id,
+                &actor,
+                &context,
+                now,
+                &hash,
+            )
+            .await?;
+            let sql = format!(
+                "UPDATE brief_images SET preview_artifact_id=$1, revision=revision+1, updated_at=$2
+                 WHERE id=$3 AND preview_artifact_id IS NULL RETURNING {IMAGE_COLUMNS}"
+            );
+            let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(preview_id)
+                .bind(now)
+                .bind(existing.id)
+                .fetch_one(tx.as_mut())
+                .await
+                .map_err(|error| database_error(&error))?;
+            existing = map_image_row(&row)?;
+            append_brief_event_in_tx(
+                &mut tx,
+                brief_events::BRIEF_IMAGE_UPDATED,
+                project_id,
+                brief_id,
+                brief.revision,
+                actor.queue_actor(),
+                json!({
+                    "revision": brief.revision, "image_id": existing.id,
+                    "image_revision": existing.revision, "preview_added": true,
+                }),
+                now,
+            )
+            .await?;
+            audit_brief_in_tx(
+                &mut tx, &context, project_id, &actor, "brief.image_updated", "brief_image",
+                existing.id, json!({
+                    "brief_id": brief_id, "image_revision": existing.revision, "preview_added": true,
+                }),
+            ).await?;
+        }
         tx.commit().await.map_err(|error| database_error(&error))?;
         let view = build_image_view(&state, &existing, now, true).await?;
         return json_ok(

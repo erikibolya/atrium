@@ -208,26 +208,42 @@ describe("AT-S07 Design study Brief link and return to original selection", () =
 
   it("restores an older round and its exact variant from a Studio deep link, then allows round changes", async () => {
     const user = userEvent.setup();
+    const openBrief = vi.fn();
     const older = makeRound();
     const latest = makeRound({ id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fac", round_number: 2 });
+    const latestVariantId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fad";
     const api = createFakeStudioApi({
       study: makeStudy({ active_round_id: latest.id }),
+      briefLink: {
+        project_id: STUDIO_PROJECT_ID, study_id: STUDIO_STUDY_ID, brief_id: BRIEF_ID,
+        brief_revision: 1, node_id: "task", screen: "brief_editor", state: {},
+        node_title: "Build checkout", variant_id: STUDIO_VARIANT_A_ID,
+        revision_changed: false, node_present_at_revision: true, node_present_current: true,
+        broken: false, target_available: true, target_state: "available",
+      },
       rounds: [older, latest],
       variants: [makeVariant(), makeSecondVariant(), makeVariant({
-        id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fad", round_id: latest.id, name: "Latest desktop",
+        id: latestVariantId, round_id: latest.id, name: "Latest desktop",
       })],
     });
     const url = designStudyDeepLink({projectId: STUDIO_PROJECT_ID, studyId: STUDIO_STUDY_ID, variantId: STUDIO_VARIANT_B_ID});
     const route = parseStudioRouteParams(new URL(url).search);
     render(<StudioModule api={api} locale="en" initialProjectId={route.projectId}
       initialStudyId={route.studyId} initialVariantId={route.variantId}
-      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+      runtime={{ session: api.state.session, projects: api.state.projects, openBrief }} />);
     const round = (id: string) => document.querySelector<HTMLElement>(`[data-round-history] [data-round-id="${id}"]`)!;
     await waitFor(() => expect(round(older.id)).toHaveAttribute("data-round-selected", "true"));
     expect(document.querySelector(`[data-variant-id="${STUDIO_VARIANT_B_ID}"]`)).toHaveAttribute("data-variant-selected", "true");
+    const back = await screen.findByRole("link", { name: /Back to Brief step: Build checkout/ });
+    expect(new URL(back.getAttribute("href")!).searchParams.get("variant_id")).toBe(STUDIO_VARIANT_B_ID);
     await user.click(round(latest.id));
     expect(round(latest.id)).toHaveAttribute("data-round-selected", "true");
     expect(document.querySelector(`[data-variant-id="${STUDIO_VARIANT_B_ID}"]`)).toBeNull();
+    expect(new URL(back.getAttribute("href")!).searchParams.get("variant_id")).toBe(latestVariantId);
+    await user.click(back);
+    expect(openBrief).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: STUDIO_PROJECT_ID, briefId: BRIEF_ID, nodeId: "task", variantId: latestVariantId,
+    }));
   });
 
   it("rejects a foreign persisted link without rendering its title or opening that project", async () => {

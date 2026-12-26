@@ -35,12 +35,49 @@ const workspace: BriefWorkspaceView = {
 };
 const api = createFakeBriefApi({ workspace });
 const requests: string[] = [];
+const smallOriginal = new URLSearchParams(location.search).has("small");
+let original: string | null = null;
+if (smallOriginal) {
+  canvas.width = 44;
+  canvas.height = 32;
+  context.fillRect(10, 4, 20, 12);
+  original = canvas.toDataURL("image/png");
+  const imageId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6da001";
+  const uploads: string[] = [];
+  const preview = workspace.journey_previews![0]!;
+  Object.assign(api, {
+    async importBriefImage(project: string, brief: string, input: { file: Blob }) {
+      if (project !== PROJECT_ID || brief !== BRIEF_ID || input.file.type !== "image/png") throw new Error();
+      const bytes = await input.file.arrayBuffer();
+      if (btoa(String.fromCharCode(...new Uint8Array(bytes))) !== original?.split(",")[1]) throw new Error();
+      const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+        byte => byte.toString(16).padStart(2, "0")).join("");
+      uploads.push(hash);
+      return { image: {id:imageId,project_id:project,brief_id:brief,available:true,sha256:`sha256:${hash}`} };
+    },
+    async loadBriefImageAsset(project: string, brief: string, id: string, type: string) {
+      requests.push(`${project}/${brief}/${id}/${type}`);
+      if (project !== PROJECT_ID || brief !== BRIEF_ID || id !== imageId || !original) throw { status: 404 };
+      return original;
+    },
+  });
+  Object.assign(window, {
+    loseOriginal() {
+      const saved = api.state.briefs.get(BRIEF_ID)!.workspace!;
+      const valid = uploads.length === 1 && saved.journey_original_ids?.[0] === imageId &&
+        saved.journey_original_sha256?.[0] === `sha256:${uploads[0]}` &&
+        saved.journey_previews?.[0] === preview && !JSON.stringify(saved).includes(original!.split(",")[1]!);
+      original = null;
+      return valid;
+    },
+  });
+}
 Object.assign(window, {
   __TAURI_INTERNALS__: {
     invoke: async (name: string, args: { imageKey: string }) => {
       if (name !== "brief_original") throw new Error(name);
       requests.push(args.imageKey);
-      return null;
+      return args.imageKey === "screen-0" ? original : null;
     },
   },
   inspectBrief() {
