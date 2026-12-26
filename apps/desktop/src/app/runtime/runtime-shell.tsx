@@ -89,6 +89,7 @@ import {
 } from "../../modules/brief";
 import {
   CaptureModule,
+  createCaptureDesignStudy,
   type CaptureCreateDesignStudyRequest,
   type CaptureDesignStudyResult,
   type CaptureNavigationLock,
@@ -1179,35 +1180,9 @@ export function RuntimeShell({
 
   const handleCreateDesignStudyFromCapture = React.useCallback(
     async (request: CaptureCreateDesignStudyRequest): Promise<CaptureDesignStudyResult> => {
-      // Auto-start generation API: server auto-approves the brief and queues 2-3 variants.
-      if (request.kind === "screenshot" && !request.round_id) {
-        throw new Error("Missing screenshot round.");
-      }
-      const snapshot = await studioApi.createStudy(
-        request.project_id,
-        {
-          title: request.title, brief: request.brief,
-          source_capture: request.kind === "screenshot" && request.round_id
-            ? { capture_id: request.capture_id, round_id: request.round_id }
-            : undefined,
-        },
-        request.idempotency_key,
-      );
+      const result = await createCaptureDesignStudy(studioApi, request);
       void queryClient.invalidateQueries({ queryKey: queryKeys.designActivity(request.project_id) });
-      return {
-        project_id: snapshot.study.project_id,
-        study_id: snapshot.study.id,
-        title: snapshot.study.title,
-        state: snapshot.study.state,
-        status: snapshot.study.status,
-        revision: snapshot.revision,
-        generation_started:
-          snapshot.study.state === "generating" || Boolean(snapshot.study.generation_job_id),
-        deep_link: designStudyDeepLink({
-          projectId: request.project_id,
-          studyId: snapshot.study.id,
-        }),
-      };
+      return result;
     },
     [studioApi, queryClient],
   );

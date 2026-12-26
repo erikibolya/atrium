@@ -1,14 +1,16 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
-test("Studio recovers a lost creation response, retries generation and reopens both preview rounds", async ({ page }) => {
+async function withStudioServer(
+  page: Page, scenario: "1" | "capture", perform: (url: string) => Promise<void>,
+) {
   const binary = process.env.ATRIUM_STUDIO_TEST_BINARY;
   if (!binary) throw new Error("Studio fixture was not built");
   const server = spawn(binary, ["studio_worker_uploads", "--nocapture", "--test-threads=1"], {
     cwd: fileURLToPath(new URL("../../../../crates/atrium-server/", import.meta.url)),
-    env: { ...process.env, ATRIUM_STUDIO_BROWSER: "1" },
+    env: { ...process.env, ATRIUM_STUDIO_BROWSER: scenario },
     stdio: ["ignore", "pipe", "inherit"],
   });
   const closed = new Promise<number | null>((resolve, reject) => {
@@ -29,6 +31,21 @@ test("Studio recovers a lost creation response, retries generation and reopens b
   });
   let completed = false;
   try {
+    await perform(url);
+    completed = true;
+  } finally {
+    const response = await page.request.post(`${url}/finish`, { headers: { "X-Studio-Fixture": "1" } });
+    const exit = await closed;
+    if (!completed) console.error("Studio fixture exit", exit, "HTTP failures:", errors.slice(-12));
+    else {
+      expect(response.status()).toBe(204);
+      expect(exit).toBe(0);
+    }
+  }
+}
+
+test("Studio recovers a lost creation response, retries generation and reopens both preview rounds", async ({ page }) => {
+  await withStudioServer(page, "1", async url => {
     // Drop the reply *after* the real server commits. Both submissions must reach
     // the same study; the Rust fixture also counts worker calls, rounds and variants.
     let committed: { key: string | null; id: string; project: string } | undefined;
@@ -193,14 +210,97 @@ test("Studio recovers a lost creation response, retries generation and reopens b
     expect(restored).toMatchObject({ state: "active", revision: held.revision + 1, deadline_at: deadline });
     expect(restored.only_generation_job_id).toBeUndefined();
     expect(restored.only_task_id).toBeUndefined();
-    completed = true;
-  } finally {
-    const response = await page.request.post(`${url}/finish`, { headers: { "X-Studio-Fixture": "1" } });
-    const exit = await closed;
-    if (!completed) console.error("Studio fixture exit", exit, "HTTP failures:", errors.slice(-12));
-    else {
-      expect(response.status()).toBe(204);
-      expect(exit).toBe(0);
-    }
-  }
+  });
+});
+
+test("Capture reopens a submitted screenshot, recovers one held task and opens the generated study", async ({ page }) => {
+  await withStudioServer(page, "capture", async url => {
+    await page.goto(`${url}/?capture`);
+    const png = await page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 700;
+      canvas.height = 400;
+      canvas.getContext("2d")!.fillRect(0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL().split(",")[1]!;
+    });
+    await page.getByTestId("capture-import-input").setInputFiles({
+      name: "Layout.png", mimeType: "image/png", buffer: Buffer.from(png, "base64"),
+    });
+    const surface = page.getByTestId("capture-surface");
+    await page.locator('[data-tool="pin"]').click();
+    await surface.click({ position: { x: 180, y: 120 } });
+    const note = page.getByLabel("Note for Pin 1");
+    await note.fill("Align the heading with the order list");
+    await page.getByLabel("Summary", { exact: true }).fill("Checkout layout");
+    const posts = new Map<string, number>();
+    page.on("request", request => {
+      if (request.method() !== "POST") return;
+      const path = new URL(request.url()).pathname;
+      posts.set(path, (posts.get(path) ?? 0) + 1);
+    });
+    const restore = async () => {
+      await page.getByRole("button", { name: "New capture" }).click();
+      await expect(surface).toHaveCount(0);
+      await page.getByRole("button", { name: /^Restore:/ }).click();
+      await expect(note).toHaveValue("Align the heading with the order list");
+      await expect(page.getByTestId("capture-status-badge")).toHaveText("Uploaded");
+    };
+    const dropResponse = (pattern: string) => page.route(pattern, async route => {
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      await route.abort("connectionreset");
+    }, { times: 1 });
+    const replay = async (path: string, button: string) => {
+      const pending = page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith(path));
+      await page.getByTestId(button).click();
+      const response = await pending;
+      expect(response.status()).toBe(200);
+      expect(await response.headerValue("x-atrium-idempotent-replay")).toBe("true");
+      return response.json();
+    };
+    await dropResponse("**/captures/*/task");
+    const upload = page.waitForResponse(r => r.url().endsWith("/captures") && r.request().method() === "POST");
+    await page.getByTestId("capture-create-task").click();
+    const receipt = await upload;
+    expect(receipt.status()).toBe(200);
+    const { capture, round } = await receipt.json();
+    expect(capture.source).toBe("desktop");
+    expect(capture.round_id).toBe(round.id);
+    await expect(page.getByTestId("capture-action-error")).toBeVisible();
+    await restore();
+    const task = await replay(`/captures/${capture.id}/task`, "capture-create-task");
+    expect(task.task.status).toBe("backlog");
+    expect(task.link.round_id).not.toBe(round.id);
+    await expect(page.getByTestId("capture-action-result")).toContainText(task.task.id);
+    await expect(page.getByTestId("capture-notice")).toHaveText("Task saved. Awaiting approval.");
+
+    await dropResponse("**/design/studies");
+    const studyPost = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/design/studies"));
+    await page.getByTestId("capture-create-study").click();
+    const body = (await studyPost).postDataJSON();
+    expect(body.source_capture).toEqual({ capture_id: capture.id, round_id: round.id });
+    expect(body.brief).not.toContain("Align the heading");
+    expect(JSON.stringify(body)).not.toContain(png.slice(0, 32));
+    await expect(page.getByTestId("capture-action-error")).toContainText("retry creating the design study");
+    const project = `/api/v1/projects/${capture.project_id}`;
+    await expect.poll(async () => {
+      const list = await (await page.request.get(`${url}${project}/design/studies`)).json();
+      return list.items.map((study: { state: string }) => study.state);
+    }).toEqual(["variants_ready"]);
+    await restore();
+    const study = await replay("/design/studies", "capture-create-study");
+    const result = page.getByTestId("capture-design-study-result");
+    await expect(result).toHaveAttribute("data-study-id", study.id);
+    await expect(result).toContainText("Variants ready");
+    await expect(result).not.toContainText("Generating variants");
+    await page.getByTestId("capture-open-design-study").click();
+    await expect(page.locator('[data-study-detail="loaded"]')).toBeVisible();
+    await expect(page.locator("[data-variant-strip] [data-variant-id]")).toHaveCount(3);
+    await expect(page.frameLocator("iframe[data-preview-frame]").locator("h1")).toHaveText("Compact order");
+    expect(Object.fromEntries(posts)).toEqual({
+      [`${project}/captures`]: 1,
+      [`/api/v1/captures/${capture.id}/task`]: 2,
+      [`${project}/design/studies`]: 2,
+    });
+  });
 });

@@ -30,6 +30,7 @@ import type {
   CaptureUploadResult,
   DesktopCaptureDraft,
   SavedCaptureDraft,
+  StudyRequest,
 } from "./types";
 
 export const DEFAULT_BACKOFF_BASE_MS = 1_000;
@@ -167,6 +168,7 @@ export class CaptureQueue {
   private writes = Promise.resolve();
   private readonly problems = new Map<string, { error: CaptureApiError; retry: boolean; read: boolean }>();
   private readonly pending = new Map<string, PendingWrite>();
+  private readonly studyConfirmations = new Map<string, StudyRequest>();
   private preparing: { id: string; interrupted: boolean } | null = null;
   private snapshot: CaptureQueueSnapshot = {
     drafts: [],
@@ -419,9 +421,57 @@ export class CaptureQueue {
       }
       this.records.delete(draftId);
       this.pending.delete(draftId);
+      this.studyConfirmations.delete(draftId);
       this.problems.delete(draftId);
       this.emit();
     });
+  }
+
+  /** Only a saved receipt may start a study. The native write checks the
+   * revision even when two editors still show the same upload. */
+  beginStudy(draft: DesktopCaptureDraft, replaceExpired: boolean): Promise<StudyRequest> {
+    return this.write(async () => {
+      const id = draft.draft_id;
+      const entry = this.records.get(id);
+      if (entry?.draft !== draft || draft.upload_state !== "uploaded" || !draft.receipt ||
+          this.studyConfirmations.has(id)) {
+        throw new CaptureApiError({ code: "draft_changed", message: "Restore the uploaded draft." });
+      }
+      const request = await this.storage.studyRequest(id, draft.receipt.capture_id, entry.revision,
+        { kind: replaceExpired ? "replace_expired" : "begin" });
+      this.records.set(id, { ...entry, revision: request.revision });
+      return request;
+    });
+  }
+
+  confirmStudy(id: string, request: StudyRequest) {
+    return this.write(() => this.finishStudy(id, request));
+  }
+
+  // The HTTP result is already available. A failed disk write must keep the
+  // link visible and retry only the local acknowledgement.
+  private async finishStudy(id: string, request: StudyRequest): Promise<void> {
+    const entry = this.records.get(id);
+    if (entry?.revision !== request.revision || !entry.draft.receipt) {
+      this.studyConfirmations.delete(id);
+      return;
+    }
+    try {
+      const saved = await this.storage.studyRequest(id, entry.draft.receipt.capture_id,
+        request.revision, { kind: "confirm", request_id: request.request_id });
+      this.records.set(id, { ...entry, revision: saved.revision });
+      this.studyConfirmations.delete(id);
+      this.problems.delete(id);
+      this.emit();
+    } catch (error) {
+      const stale = toCaptureApiError(error).code === "draft_changed";
+      if (stale) this.studyConfirmations.delete(id);
+      else this.studyConfirmations.set(id, request);
+      this.problem(id, new CaptureApiError({
+        code: stale ? "draft_study_changed" : "draft_study_pending",
+        message: "Study confirmation could not be saved.",
+      }), !stale);
+    }
   }
 
   /** Applies edits via draft immutability rules (forking uploaded drafts). */
@@ -522,7 +572,10 @@ export class CaptureQueue {
   }
 
   async retryStorage(): Promise<void> {
-    await this.write(() => this.loadRecords());
+    await this.write(async () => {
+      for (const [id, request] of this.studyConfirmations) await this.finishStudy(id, request);
+      await this.loadRecords();
+    });
     await this.flush();
   }
 
@@ -726,6 +779,11 @@ export class CaptureQueue {
     return this.write(async () => {
       const pending = this.pending.get(id);
       if (pending) await this.settle(pending.previous, pending.next);
+      const study = this.studyConfirmations.get(id);
+      if (study) {
+        await this.finishStudy(id, study);
+        if (this.studyConfirmations.has(id)) throw this.errorFor(id);
+      }
       if (!current()) return null;
       await this.loadOne(id, undefined, true, current);
       if (!current()) return null;

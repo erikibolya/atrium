@@ -493,6 +493,28 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     expect(attachFallback.round_id).toBe(ROUND_ID_2);
   });
 
+  it("refuses an invalid private key, an unchanged acknowledgement or a different confirmed key", async () => {
+    const id = crypto.randomUUID();
+    const responses = [
+      null, { revision: "", request_id: id }, { revision: "start", request_id: CAPTURE_ID },
+      { revision: "start", request_id: `${id} ` }, { revision: "start", request_id: id },
+      { revision: "start", request_id: id }, { revision: "end", request_id: crypto.randomUUID() },
+    ];
+    const { invoke, calls } = createFakeInvoke(() => responses.shift());
+    const storage = createTauriDraftStorage(invoke, owner);
+    const begin = () => storage.studyRequest(DRAFT_ID, CAPTURE_ID, "saved", { kind: "begin" });
+    for (let n = 0; n < 4; n++) await expect(begin()).rejects.toMatchObject({ code: "storage_error" });
+    const started = await begin();
+    expect(started).toEqual({ revision: "start", request_id: id });
+    const confirm = () => storage.studyRequest(DRAFT_ID, CAPTURE_ID, started.revision,
+      { kind: "confirm", request_id: id });
+    await expect(confirm()).rejects.toMatchObject({ code: "storage_error" });
+    await expect(confirm()).rejects.toMatchObject({ code: "storage_error" });
+    expect(calls.at(-1)).toEqual({ command: "capture_draft_study", args: {
+      owner, draftId: DRAFT_ID, captureId: CAPTURE_ID, expectedRevision: "start", operation: { kind: "confirm", request_id: id },
+    } });
+  });
+
   it("maps draft storage commands and module defaults without tokens", async () => {
     const draft = makeDraft();
     const draft2 = makeDraft({ draft_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9d02" });

@@ -280,7 +280,10 @@ describe("Capture video playback and timed annotations", () => {
       id: DRAFT_ID_2, style: defaultAnnotationStyle(), type: "pin", number: 1,
       x: 0.8, y: 0.1, time: { at_ms: 500 }, note: "Keep the navigation above the tabs",
     });
-    const createDesignStudy = vi.fn().mockResolvedValue({ project_id: PROJECT_ID, study_id: DRAFT_ID_2 });
+    const createDesignStudy = vi.fn().mockResolvedValue({
+      project_id: PROJECT_ID, study_id: DRAFT_ID_2, title: "Check the header",
+      state: "generating", generation_started: true, revision: 1, deep_link: "",
+    });
     const { props, rerender } = open([draft]);
     rerender(<CaptureModule {...props} createDesignStudy={createDesignStudy} />);
     await loadFrame();

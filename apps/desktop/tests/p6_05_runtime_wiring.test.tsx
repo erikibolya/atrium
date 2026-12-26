@@ -1083,6 +1083,15 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(commands.some(c => c.command.startsWith("capture_intake"))).toBe(false);
     const studyPost = fake.calls.api.find(r => r.method === "POST" && r.path.endsWith("/design/studies"));
     expect(studyPost?.body).toMatchObject({ brief: expect.stringContaining(draft.summary) });
+    const attempt = commands.filter(c => c.command === "capture_draft_study").map(c => c.args);
+    expect(attempt).toEqual([
+      expect.objectContaining({ draftId: draft.draft_id, expectedRevision: "4", operation: { kind: "begin" } }),
+      expect.objectContaining({ draftId: draft.draft_id, expectedRevision: "5", operation: {
+        kind: "confirm", request_id: studyPost?.idempotency_key?.split(":")[1],
+      } }),
+    ]);
+    expect(attempt[0]?.owner).toEqual(saves[0]?.args?.owner);
+    expect(JSON.stringify(attempt)).not.toContain(draft.summary);
     expect(JSON.stringify(studyPost?.body)).not.toContain(draft.media_data_url.split(",")[1]);
     expect(fake.calls.api.filter(r => r.method === "POST" && r.path.endsWith("/design/studies"))).toEqual([
       expect.objectContaining({

@@ -26,6 +26,8 @@ export function createWatchedCaptureStorage(storage: CaptureDraftStorage): Watch
     storage: {
       list: () => storage.list(),
       load: id => storage.load(id),
+      // These private revisions never change the rail's queued/failed counts.
+      studyRequest: (...args) => storage.studyRequest(...args),
       async save(draft, expectedRevision) {
         const result = await storage.save(draft, expectedRevision);
         notify();

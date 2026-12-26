@@ -373,6 +373,7 @@ pub fn run() {
             capture::commands::capture_draft_save,
             capture::commands::capture_draft_load,
             capture::commands::capture_draft_list,
+            capture::commands::capture_draft_study,
             capture::commands::capture_draft_delete,
             capture::commands::capture_upload,
             capture::commands::capture_conversation,

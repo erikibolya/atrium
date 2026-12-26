@@ -494,6 +494,9 @@ export function createRuntimeForTest(options: {
         return drafts.load(String(args?.draftId));
       case "capture_draft_save":
         return drafts.save(args?.draft as DesktopCaptureDraft, args?.expectedRevision as string | null);
+      case "capture_draft_study":
+        return drafts.studyRequest(String(args?.draftId), String(args?.captureId), String(args?.expectedRevision),
+          args?.operation as Parameters<typeof drafts.studyRequest>[3]);
       case "capture_draft_delete":
         return drafts.delete(String(args?.draftId), String(args?.expectedRevision));
       case "capture_hotkey_unregister":

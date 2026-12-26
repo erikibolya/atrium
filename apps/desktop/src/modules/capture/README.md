@@ -155,6 +155,9 @@ immediately and starts saving a recovery copy on the first edit.
   or errors.
 - `capture_intake_create_task`, `capture_intake_attach` — idempotent JSON intake calls to
   `POST /api/v1/captures/{capture_id}/task|attach` with keyring credentials.
+- `capture_draft_study` reserves and confirms the local request ID for a saved
+  upload. It checks the account, draft revision and capture ID inside the store.
+  The private request ID and start time stay outside the exported evidence.
 
 **Save draft** keeps the capture local. **Create task** uploads it and requests a
 queued implementation goal. When approval is required, the task stays in Backlog.
@@ -199,6 +202,18 @@ The study has no `DesignStudy` backing task. Success shows a primary **Open desi
 deep link (`atrium://open?window=studio&project_id=...&study_id=...`) to the Studio study detail
 for human variant review/approval. Failures are localized with idempotent retry keys, and the
 section has EN/CS labels plus status/alert regions.
+
+If the reply is lost, restore the same draft and choose **Create design study**
+again. The desktop reuses `desktop-design_study:<request_id>` and shows the
+study's current state. An untitled capture uses a stable UTC timestamp even if
+the desktop language changes. The server retains keys for 24 hours. After
+23 hours 55 minutes, or if the clock moves behind the saved start, check Studio
+for an existing study before explicitly requesting a new one.
+
+When Studio has returned a valid study and the local acknowledgement fails,
+**Open design study** still works. **Retry storage** writes only the local
+confirmation for that study. Restore the draft if another window changed it.
+After confirmation, another **Create design study** starts a separate study.
 
 ## Local verification
 

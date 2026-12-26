@@ -10,7 +10,7 @@
 use serde_json::Value;
 use tauri::{AppHandle, Runtime, State, WebviewWindow};
 
-use super::drafts::{DraftSummaryView, SavedDraftView};
+use super::drafts::{DraftSummaryView, SavedDraftView, StudyOperation, StudyRequestView};
 use super::error::CaptureResult;
 use super::hotkey::HotkeyStatus;
 use super::media::{
@@ -141,6 +141,28 @@ pub fn capture_draft_list(
     let result = state.account_drafts(&desktop, &owner)?.list_drafts()?;
     desktop.authorize_account(&owner)?;
     Ok(result)
+}
+
+#[tauri::command(async)]
+pub fn capture_draft_study(
+    state: State<'_, CaptureState>,
+    desktop: State<'_, BackendState>,
+    owner: AccountScope,
+    draft_id: String,
+    capture_id: String,
+    expected_revision: String,
+    operation: StudyOperation,
+) -> CaptureResult<StudyRequestView> {
+    let _work = desktop.updates.begin_work()?;
+    let request = state.account_drafts(&desktop, &owner)?.study_request(
+        &draft_id,
+        &capture_id,
+        &expected_revision,
+        operation,
+        super::unix_ms_now(),
+    )?;
+    desktop.authorize_account(&owner)?;
+    Ok(request)
 }
 
 #[tauri::command(async)]

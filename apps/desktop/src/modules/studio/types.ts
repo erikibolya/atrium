@@ -71,17 +71,11 @@ export type DesignStudyStatus =
   | "rejected"
   | "failed";
 
-export type DesignStudyState =
-  | "draft"
-  | "brief_approved"
-  | "generating"
-  | "rendering"
-  | "variants_ready"
-  | "revision_requested"
-  | "approved"
-  | "rejected"
-  | "generation_failed"
-  | "archived";
+export const DESIGN_STUDY_STATES = [
+  "draft", "brief_approved", "generating", "rendering", "variants_ready",
+  "revision_requested", "approved", "rejected", "generation_failed", "archived",
+] as const;
+export type DesignStudyState = (typeof DESIGN_STUDY_STATES)[number];
 
 export type DesignRoundState =
   | "draft"

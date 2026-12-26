@@ -209,6 +209,9 @@ Tasks:
   editor, private versioned drafts, offline queue, verified upload and intake receipts.
   - [x] Play a local video draft, draw at the paused frame and return to it from a saved note.
     Chrome verifies decoded pixels and the overlay after restoring an offline WebM.
+  - [x] Recover a lost study creation response from the original draft and open
+    the saved variants. Local Chrome and PostgreSQL checks include an approval hold
+    on the separate task. Native tests cover restart, expiry and account isolation.
   - [ ] Windows recording backend and clean-profile smoke for tray, hotkey, recording and
     reconnect. Recording stays unavailable until a bounded, consent-aware backend is linked.
 - [x] **P5-06 Visual proof in runs/review**: agent prompt receives annotations; worker uploads

@@ -68,6 +68,7 @@ import {
   buildCaptureDesignStudyBrief,
   captureDesignStudyDeepLink,
   defaultCaptureDesignStudyTitle,
+  validCaptureStudy,
 } from "./design-study";
 import {
   CaptureApiError,
@@ -118,6 +119,16 @@ interface CaptureNotice {
   key: CaptureMessageKey;
   params?: CaptureMessageParams;
   tone: NoticeTone;
+}
+
+// A replay returns the current study. Its generation may already be finished.
+function studyStatus(state: string): CaptureNotice {
+  switch (state) {
+    case "generating": return { key: "capture.designStudy.generating", tone: "info" };
+    case "variants_ready": return { key: "capture.designStudy.ready", tone: "success" };
+    case "generation_failed": return { key: "capture.designStudy.failed", tone: "danger" };
+    default: return { key: "capture.designStudy.saved", tone: "info" };
+  }
 }
 
 const NOTICE_CLASSES: Record<NoticeTone, string> = {
@@ -192,14 +203,17 @@ function firstTitleLine(text: string | null | undefined): string {
     .map((part) => part.trim())
     .find((part) => part.length > 0);
   if (!line) return "";
-  const collapsed = line.replace(/\s+/g, " ");
-  return collapsed.length > 160 ? `${collapsed.slice(0, 157)}…` : collapsed;
+  const characters = [...line.replace(/\s+/g, " ")];
+  return characters.length > 160 ? `${characters.slice(0, 157).join("")}…` : characters.join("");
 }
 
-function deriveCaptureActionTitle(
-  draft: DesktopCaptureDraft,
-  fallback: string,
-): string {
+// A replay may run with a different locale or time zone. The server requires
+// the original request body, including a title when the capture has no text.
+function untitledCapture(draft: DesktopCaptureDraft): string {
+  return `Atrium Capture · ${draft.created_at.slice(0, 19).replace("T", " ")} UTC`;
+}
+
+function deriveCaptureActionTitle(draft: DesktopCaptureDraft): string {
   const summary = firstTitleLine(draft.summary);
   if (summary) return summary;
   for (const annotation of draft.annotations) {
@@ -208,7 +222,7 @@ function deriveCaptureActionTitle(
   }
   const pageTitle = firstTitleLine(draft.page_title);
   if (pageTitle) return pageTitle;
-  return fallback;
+  return untitledCapture(draft);
 }
 
 export interface CaptureModuleProps {
@@ -509,8 +523,10 @@ function CaptureModuleInner({
     | null
   >(null);
   const activeDesignStudy = actionResult?.kind === "design_study" ? actionResult.study : null;
+  const studyBadge = activeDesignStudy && studyStatus(activeDesignStudy.state);
   const [studyError, setStudyError] = React.useState(false);
-  const studyAttempt = React.useRef<{ input: string; key: string } | null>(null);
+  const studyExpired = studyError && actionError instanceof CaptureApiError && actionError.code === "study_replay_expired";
+  const waitingForStudySave = workingDraft && !dirty && queue.errorFor(workingDraft.draft_id)?.code.startsWith("draft_study_");
   const actionVersion = React.useRef(0);
   React.useLayoutEffect(() => () => { ++actionVersion.current; }, []);
   const invalidateAction = React.useCallback(() => {
@@ -544,14 +560,6 @@ function CaptureModuleInner({
   const failedCount = queueSnapshot.drafts.filter((draft) => draft.upload_state === "failed").length;
   const draftCount = queueSnapshot.drafts.length;
 
-  const resetTransientMessages = () => {
-    setNotice(null);
-    setImportError(null);
-    setSaveError(null);
-    invalidateAction();
-    studyAttempt.current = null;
-  };
-
   const openDraftInEditor = React.useCallback(
     (draft: DesktopCaptureDraft, restored: boolean) => {
       // Reopening, even under the same ID, releases the old player and drag.
@@ -573,15 +581,12 @@ function CaptureModuleInner({
       setBaselineProjectId(projectId);
       setTool("select");
       setZoom(1);
-      if (!restored) resetTransientMessages();
-      else {
-        setNotice(null);
-        setImportError(null);
-        setSaveError(null);
-        invalidateAction();
-      }
+      setNotice(null);
+      setImportError(null);
+      setSaveError(null);
+      invalidateAction();
     },
-    [],
+    [invalidateAction],
   );
 
   const initialRestoredRef = React.useRef(false);
@@ -609,7 +614,6 @@ function CaptureModuleInner({
     setZoom(1);
     setSaveError(null);
     invalidateAction();
-    studyAttempt.current = null;
     setNotice(null);
     setCaptureError(null);
     setImportError(null);
@@ -841,8 +845,9 @@ function CaptureModuleInner({
     }
   };
 
-  const handleCreateFromCapture = async (action: "task" | "design_study" | "chat") => {
+  const handleCreateFromCapture = async (action: "task" | "design_study" | "chat", replaceExpired = false) => {
     if (!workingDraft || mediaBusy || actionBusy || waitingForVideo) return;
+    if (action === "design_study" && (waitingForStudySave || studyExpired !== replaceExpired)) return;
     setStudyError(false);
     setActionError(null);
     setActionResult(null);
@@ -918,7 +923,7 @@ function CaptureModuleInner({
         if (!startStudy) throw new CaptureApiError({
           code: "design_study_unavailable", message: "Studio unavailable.",
         });
-        const title = defaultCaptureDesignStudyTitle(draft) || t("capture.actions.defaultStudyTitle");
+        const title = defaultCaptureDesignStudyTitle(draft) || untitledCapture(draft);
         try {
           const request = {
             kind: draft.kind,
@@ -931,21 +936,25 @@ function CaptureModuleInner({
               ? { ...draft, annotations: [] }
               : draft),
           };
-          const input = JSON.stringify([draft.draft_id, request]);
-          if (studyAttempt.current?.input !== input) {
-            studyAttempt.current = { input, key: `desktop-design_study:${newUuidV7(now().getTime())}` };
-          }
-          const study = await startStudy({ ...request, idempotency_key: studyAttempt.current.key });
+          const attempt = await queue.beginStudy(draft, replaceExpired);
           if (!current()) return;
-          if (study.project_id !== selectedProjectId || !isUuidV7(study.study_id)) {
-            throw new CaptureApiError({ code: "invalid_response", message: "Invalid study." });
+          if (captureWaitingReason(runtimeRef.current) !== null) {
+            throw new CaptureApiError({ code: "network_error", message: "The server is unreachable." });
           }
-          studyAttempt.current = null;
+          const study = await startStudy({ ...request, idempotency_key: `desktop-design_study:${attempt.request_id}` });
+          if (!current()) return;
+          if (!validCaptureStudy(study, selectedProjectId)) {
+            throw new CaptureApiError({ code: "invalid_server_response", message: "Invalid study." });
+          }
+          await queue.confirmStudy(draft.draft_id, attempt);
+          if (!current()) return;
           setActionResult({ kind: action, study: {
             ...study,
             deep_link: captureDesignStudyDeepLink(selectedProjectId, study.study_id),
           } });
-          setNotice({ key: "capture.designStudy.created", tone: "success" });
+          setNotice(study.state === "generating"
+            ? { key: "capture.designStudy.created", tone: "success" }
+            : studyStatus(study.state));
         } catch (error) {
           if (current()) setStudyError(true);
           throw error;
@@ -959,7 +968,7 @@ function CaptureModuleInner({
         // A changed request under the same key is rejected by the server.
         idempotency_key: `desktop-task:${captureId}`,
         request: {
-          title: deriveCaptureActionTitle(draft, t("capture.actions.defaultTaskTitle")),
+          title: deriveCaptureActionTitle(draft),
           kind: "implementation",
           role_key: "orchestrator",
           ...(chatOpen && approval && captureId === chatId ? { approved_draft: approval } : {}),
@@ -1628,7 +1637,8 @@ function CaptureModuleInner({
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={!workingDraft || actionBusy !== null || mediaBusy || waitingForVideo || !(createDesignStudy ?? api.createDesignStudy)}
+                  disabled={actionBusy !== null || mediaBusy || waitingForVideo || studyExpired ||
+                    Boolean(waitingForStudySave) || !(createDesignStudy ?? api.createDesignStudy)}
                   onClick={() => void handleCreateFromCapture("design_study")}
                   aria-describedby={workingDraft.kind === "screenshot" ? "capture-study-context" : "capture-video-privacy"}
                   data-testid="capture-create-study"
@@ -1658,6 +1668,13 @@ function CaptureModuleInner({
                   {studyError ? designStudyErrorLabel(t, actionError) : captureErrorLabel(t, actionError)}
                 </p>
               ) : null}
+              {studyExpired && (
+                <Button variant="secondary" size="xs" className="h-auto whitespace-normal py-1"
+                  disabled={actionBusy !== null || mediaBusy || waitingForVideo}
+                  onClick={() => void handleCreateFromCapture("design_study", true)}>
+                  {t("capture.designStudy.replaceExpired")}
+                </Button>
+              )}
               {statusError && statusDraft?.upload_state === "failed" ? (
                 <p role="alert" data-testid="capture-status-error" className="text-xs text-danger">
                   {captureErrorLabel(t, statusError)}
@@ -1669,18 +1686,18 @@ function CaptureModuleInner({
               {statusDraft?.upload_state === "queued" && waiting === "auth" ? (
                 <p className="text-xs text-warning">{t("capture.status.authBanner")}</p>
               ) : null}
-              {activeDesignStudy ? (
+              {activeDesignStudy && studyBadge ? (
                 <div
                   role="status"
                   aria-live="polite"
                   data-testid="capture-design-study-result"
                   data-study-id={activeDesignStudy.study_id}
                   data-project-id={activeDesignStudy.project_id}
-                  className="space-y-1.5 rounded-sm border border-success-border bg-panel p-1.5 text-xs"
+                  className="space-y-1.5 rounded-sm border border-default bg-panel p-1.5 text-xs"
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge variant="success">
-                      {t("capture.designStudy.generating")}
+                    <Badge variant={studyBadge.tone}>
+                      {t(studyBadge.key)}
                     </Badge>
                     <span
                       className="truncate font-medium text-primary"
@@ -1689,12 +1706,12 @@ function CaptureModuleInner({
                       {activeDesignStudy.title}
                     </span>
                   </div>
-                  <p
+                  {activeDesignStudy.state === "generating" && <p
                     data-design-study-created="true"
                     className="text-xs font-medium text-success"
                   >
                     {t("capture.designStudy.created")}
-                  </p>
+                  </p>}
                   <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
                     <dt className="text-muted">{t("capture.designStudy.studyId")}</dt>
                     <dd

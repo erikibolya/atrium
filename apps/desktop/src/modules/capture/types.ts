@@ -270,11 +270,22 @@ export type CaptureDraftSummary = Omit<SavedCaptureDraft, "draft"> &
   Pick<DesktopCaptureDraft, "draft_id" | "project_id" | "upload_state">;
 export type DraftWrite = Omit<DesktopCaptureDraft, "media_data_url"> & { media_data_url?: string };
 
+export type StudyOperation =
+  | { kind: "begin" | "replace_expired" }
+  | { kind: "confirm"; request_id: string };
+
+export interface StudyRequest {
+  revision: string;
+  request_id: string;
+}
+
 export interface CaptureDraftStorage {
   list(): Promise<CaptureDraftSummary[]>;
   load(draftId: string): Promise<SavedCaptureDraft | null>;
   /** Omit media bytes for a metadata-only update. Null revision means create-only. */
   save(draft: DraftWrite, expectedRevision: string | null): Promise<CaptureDraftSummary>;
+  /** Private replay state. The uploaded evidence and its receipt stay immutable. */
+  studyRequest(draftId: string, captureId: string, expectedRevision: string, operation: StudyOperation): Promise<StudyRequest>;
   delete(draftId: string, expectedRevision: string): Promise<void>;
 }
 

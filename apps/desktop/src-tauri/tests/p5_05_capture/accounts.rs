@@ -105,6 +105,7 @@ fn desktop(
             capture::capture_draft_list,
             capture::capture_draft_save,
             capture::capture_draft_load,
+            capture::capture_draft_study,
             capture::capture_draft_delete,
             capture::capture_upload,
         ])
@@ -345,11 +346,79 @@ fn upload_requires_a_current_once_only_reservation_in_the_originating_window() {
     assert_eq!(persisted["draft"]["receipt"], completed["receipt"]);
     assert_eq!(persisted["revision"], saved["revision"]);
     assert_eq!(persisted["upload_active"], false);
+    // The creation request survives an ambiguous response. Its private
+    // metadata cannot be edited through the draft schema or copied to exports.
+    let study = |owner: &Value, capture: &str, rev: &Value, operation: Value| {
+        invoke(
+            &other,
+            "capture_draft_study",
+            json!({
+                "owner":owner, "draftId":draft_id, "captureId":capture,
+                "expectedRevision":rev, "operation":operation,
+            }),
+        )
+    };
+    let begin = || json!({"kind":"begin"});
+    let initial = &saved["revision"];
+    let wrong = owner(&profile, &new_draft_id());
+    assert_eq!(
+        study(&wrong, CAPTURE_ID, initial, begin()).unwrap_err()["code"],
+        "account_changed"
+    );
+    assert_eq!(
+        study(&identity, &new_draft_id(), initial, begin()).unwrap_err()["code"],
+        "draft_changed"
+    );
+    let started = study(&identity, CAPTURE_ID, initial, begin()).unwrap();
+    assert_ne!(started["revision"], *initial);
+    let pending = &started["revision"];
+    assert_eq!(
+        study(&identity, CAPTURE_ID, initial, begin()).unwrap_err()["code"],
+        "draft_changed"
+    );
+    assert_eq!(
+        study(&identity, CAPTURE_ID, pending, begin()).unwrap(),
+        started
+    );
+    for operation in [
+        json!({"kind":"replace_expired"}),
+        json!({"kind":"confirm","request_id":new_draft_id()}),
+    ] {
+        assert_eq!(
+            study(&identity, CAPTURE_ID, pending, operation).unwrap_err()["code"],
+            "draft_changed"
+        );
+    }
+    let reload = || {
+        invoke(
+            &first,
+            "capture_draft_load",
+            json!({"owner":identity,"draftId":draft_id}),
+        )
+        .unwrap()
+    };
+    let outstanding = reload();
+    assert_eq!(outstanding["revision"], *pending);
+    assert_eq!(outstanding["draft"], persisted["draft"]);
+    assert!(!outstanding
+        .to_string()
+        .contains(started["request_id"].as_str().unwrap()));
+    let confirmed = study(
+        &identity,
+        CAPTURE_ID,
+        pending,
+        json!({"kind":"confirm","request_id":started["request_id"]}),
+    )
+    .unwrap();
+    assert_ne!(confirmed["revision"], *pending);
+    let next = study(&identity, CAPTURE_ID, &confirmed["revision"], begin()).unwrap();
+    assert_ne!(next["request_id"], started["request_id"]);
+    assert_eq!(reload()["draft"], persisted["draft"]);
     invoke(
         &first,
         "capture_draft_delete",
         json!({
-            "owner":identity, "draftId":draft_id, "expectedRevision":saved["revision"],
+            "owner":identity, "draftId":draft_id, "expectedRevision":next["revision"],
         }),
     )
     .unwrap();
@@ -401,6 +470,15 @@ fn draft_mutations_require_the_saved_revision_even_with_identical_timestamps() {
         )
     };
     let saved = save(&first, &original, &Value::Null).unwrap();
+    let study = invoke(
+        &first,
+        "capture_draft_study",
+        json!({
+            "owner":identity, "draftId":draft_id, "captureId":CAPTURE_ID,
+            "expectedRevision":saved["revision"], "operation":{"kind":"begin"},
+        }),
+    );
+    assert_eq!(study.unwrap_err()["code"], "draft_changed");
     let mut next = original.clone();
     next["summary"] = json!("Second window");
     assert_eq!(

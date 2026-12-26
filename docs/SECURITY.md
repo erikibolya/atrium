@@ -226,6 +226,12 @@ Mitigations:
   `uploaded`. A local retry can persist the receipt without sending the media again.
   Process loss before persistence uses server idempotency, which expires after 24 hours.
   Check existing captures and tasks before retrying an ambiguous older submission.
+- Capture to Studio: the account's private draft metadata holds a random request ID
+  and start time until confirmation. Every transition checks the exact stored
+  revision and uploaded capture. Confirming also requires the reserved ID. A lost
+  response can be replayed for 23 h 55 min. A clock rollback past the start or an
+  expired request requires an explicit check in Studio before replacement. The
+  server rechecks access and source availability. Exports omit this private state.
 - Atrium Ops (web): admin-only routes/API; strict CSP, no third-party scripts; served by server
   under the app origin or dedicated origin; token/session admin actions require CSRF + audit.
 - Preview/variant HTML is never rendered directly in the app WebView without sandboxing/CSP

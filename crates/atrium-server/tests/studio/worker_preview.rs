@@ -304,14 +304,74 @@ async fn studio_worker_uploads_sanitized_relative_assets_and_preserves_three_pre
     );
     drop(server);
     db.cleanup().await.unwrap();
-    if std::env::var("ATRIUM_STUDIO_BROWSER").as_deref() == Ok("1") {
-        browser_scenario().await;
+    match std::env::var("ATRIUM_STUDIO_BROWSER").as_deref() {
+        Ok("1") => browser_scenario(false).await,
+        Ok("capture") => browser_scenario(true).await,
+        _ => {}
     }
+}
+
+// Exercise the real membership approval gate before giving the browser a session.
+async fn capture_member(
+    app: &TestApp,
+    project: Uuid,
+    manager_email: &str,
+    owner: Uuid,
+) -> p3_04_support::Session {
+    let email = "capture-browser@atrium.test";
+    let member = seed_account(&app.pool, email, "member").await;
+    add_membership(&app.pool, project, member, "tester", owner).await;
+    let manager = login(app, manager_email).await;
+    let response = send_json(
+        app,
+        Method::PATCH,
+        &format!("/api/v1/projects/{project}/memberships/{member}"),
+        manager.mutation_headers(),
+        Some(&json!({"role":"member","require_task_approval":true})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body["task_approver_id"], owner.to_string());
+    login(app, email).await
+}
+
+async fn check_capture_result(pool: &PgPool, project: Uuid, owner: Uuid, fake: &FakeRuntime) {
+    let counts: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM visual_captures), (SELECT count(*) FROM tasks),
+                (SELECT count(*) FROM design_studies), (SELECT count(*) FROM design_generation_jobs),
+                (SELECT count(*) FROM design_variants WHERE state='ready'),
+                (SELECT count(*) FROM worker_commands WHERE kind IN ('run_task','merge_run'))",
+    ).fetch_one(pool).await.unwrap();
+    assert_eq!(counts, (1, 1, 1, 1, 3, 0));
+    let (capture, round, media): (Uuid, Uuid, Uuid) = sqlx::query_as(
+        "SELECT c.id, c.round_id, c.media_artifact_id FROM visual_captures c
+         JOIN visual_task_links l ON l.capture_id=c.id AND l.kind='created_task' AND l.round_id<>c.round_id
+         JOIN tasks t ON t.id=l.task_id AND t.project_id=c.project_id
+         JOIN design_studies s ON s.source_capture_id=c.id AND s.source_round_id=c.round_id
+         WHERE c.project_id=$1 AND t.status='backlog' AND t.pending_approver_id=$2
+           AND s.project_id=c.project_id AND s.state='variants_ready' AND s.task_id IS NULL
+           AND s.selected_variant_id IS NULL",
+    ).bind(project).bind(owner).fetch_one(pool).await.unwrap();
+    let recorded = fake.recorded();
+    assert_eq!(recorded.sessions.len(), 1);
+    assert_eq!(recorded.prompts.len(), 1);
+    let prompt = &recorded.prompts[0];
+    assert_eq!(
+        prompt
+            .matches("Align the heading with the order list")
+            .count(),
+        1
+    );
+    assert!(prompt.contains("Checkout layout"));
+    for id in [capture, round, media] {
+        assert!(!prompt.contains(&id.to_string()));
+    }
+    assert!(!prompt.contains("iVBORw0KGgo"));
 }
 
 // Only this test binary has the fixture routes, on a dedicated loopback address so local
 // development sessions on localhost or 127.0.0.1 are never replaced.
-async fn browser_scenario() {
+async fn browser_scenario(capture: bool) {
     use axum::http::{HeaderMap, header};
     use axum::response::Html;
     use axum::routing::{get, post};
@@ -325,7 +385,11 @@ async fn browser_scenario() {
     let project = seed_project(pool, "studio-preview", owner).await;
     add_membership(pool, project, owner, "manager", owner).await;
     let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
-    let session = login(&app, email).await;
+    let session = if capture {
+        capture_member(&app, project, email, owner).await
+    } else {
+        login(&app, email).await
+    };
     let mut headers = HeaderMap::new();
     for pair in session.cookie.split("; ") {
         headers.append(
@@ -363,11 +427,16 @@ async fn browser_scenario() {
         handle: tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
     };
     let fixture = WorkerFixture::new(project, &token);
-    let fake = Arc::new(FakeRuntime::with_scripts(vec![
-        FakeScript::success("Incomplete first draft").with_usage(10, 4, 7),
-        concepts(1),
-        concepts(2),
-    ]));
+    let scripts = if capture {
+        vec![concepts(1)]
+    } else {
+        vec![
+            FakeScript::success("Incomplete first draft").with_usage(10, 4, 7),
+            concepts(1),
+            concepts(2),
+        ]
+    };
+    let fake = Arc::new(FakeRuntime::with_scripts(scripts));
     let runtime = studio_runtime(&fixture, &server, &fake);
     let stop = Cancellation::new();
     let shutdown = stop.clone();
@@ -393,6 +462,16 @@ async fn browser_scenario() {
         .unwrap()
         .unwrap()
         .unwrap();
+    if capture {
+        check_capture_result(pool, project, owner, &fake).await;
+    } else {
+        check_studio_result(pool, project, &fake).await;
+    }
+    drop(server);
+    db.cleanup().await.unwrap();
+}
+
+async fn check_studio_result(pool: &PgPool, project: Uuid, fake: &FakeRuntime) {
     assert_eq!(fake.recorded().sessions.len(), 3);
     let counts: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM design_studies WHERE state='variants_ready'), \
@@ -422,6 +501,4 @@ async fn browser_scenario() {
     .await
     .unwrap();
     assert!(isolated);
-    drop(server);
-    db.cleanup().await.unwrap();
 }

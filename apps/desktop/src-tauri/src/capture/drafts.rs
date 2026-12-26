@@ -1,7 +1,7 @@
 //! User-scoped local draft store under the app data directory.
 //!
-//! Layout: `<app data>/capture/drafts/v2-<owner hash>/<uuid>/draft.json` (revision, media digest
-//! and redacted v1 annotations/queue state) + immutable `media.bin`. Draft ids are strict
+//! Layout: `<app data>/capture/drafts/v2-<owner hash>/<uuid>/draft.json` (revision, media digest,
+//! pending study request and redacted v1 annotations/queue state) + immutable `media.bin`. Draft ids are strict
 //! canonical UUIDs (no path components/traversal); files are bounded and never follow symlinks;
 //! directories get user-only permissions on Unix (on Windows the per-user `%APPDATA%` root ACL is
 //! inherited; explicit DACL tightening is a documented manual follow-up). Secrets are redacted
@@ -113,12 +113,38 @@ pub struct SavedDraftView {
     pub upload_active: bool,
 }
 
+// Leave time for the HTTP exchange before the server forgets a key at 24 h.
+const STUDY_REPLAY_MS: u64 = (24 * 60 - 5) * 60 * 1000;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingStudy {
+    request_id: String,
+    started_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StudyOperation {
+    Begin,
+    ReplaceExpired,
+    Confirm { request_id: String },
+}
+
+#[derive(Debug, Serialize)]
+pub struct StudyRequestView {
+    pub revision: String,
+    pub request_id: String,
+}
+
 // Keep storage-only fields out of shared v1 evidence, bundles and HTTP requests.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredDraft {
     revision: String,
     media_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_study: Option<PendingStudy>,
     draft: Value,
 }
 
@@ -782,6 +808,10 @@ impl DraftStore {
         if saved.draft["draft_id"].as_str() != dir.file_name().and_then(|id| id.to_str())
             || object.contains_key("media_data_url")
             || validate_draft_id(&saved.revision).is_err()
+            || saved.pending_study.as_ref().is_some_and(|study| {
+                saved.draft["upload_state"] != "uploaded"
+                    || validate_draft_id(&study.request_id).is_err()
+            })
             || saved.media_sha256.len() != 64
             || !saved.media_sha256.bytes().all(|c| c.is_ascii_hexdigit())
         {
@@ -905,6 +935,7 @@ impl DraftStore {
         let record = StoredDraft {
             revision: Uuid::new_v4().to_string(),
             media_sha256,
+            pending_study: None,
             draft,
         };
         let metadata = self.encode_record(&record)?;
@@ -927,6 +958,80 @@ impl DraftStore {
             uploads.remove(&dir);
         }
         Ok(record.summary(uploading))
+    }
+
+    /// Reserve a single key before starting the POST. Only its confirmation or
+    /// explicit replacement after expiry can retire it. The uploaded evidence,
+    /// receipt and media never pass through an editor-supplied update.
+    pub(super) fn study_request(
+        &self,
+        draft_id: &str,
+        capture_id: &str,
+        expected: &str,
+        operation: StudyOperation,
+        now_ms: u64,
+    ) -> CaptureResult<StudyRequestView> {
+        let _access = self.access()?;
+        let dir = self.draft_dir(draft_id)?;
+        if !dir.try_exists().map_err(|_| storage_error())? {
+            return Err(changed());
+        }
+        let mut saved = self.read_metadata(&dir)?;
+        if saved.revision != expected
+            || saved.draft["upload_state"] != "uploaded"
+            || saved.draft["receipt"]["capture_id"] != capture_id
+        {
+            return Err(changed());
+        }
+        let request_id = match operation {
+            StudyOperation::Confirm { request_id } => {
+                if saved
+                    .pending_study
+                    .take()
+                    .is_none_or(|p| p.request_id != request_id)
+                {
+                    return Err(changed());
+                }
+                request_id
+            }
+            StudyOperation::Begin | StudyOperation::ReplaceExpired => {
+                let replace = matches!(operation, StudyOperation::ReplaceExpired);
+                if let Some(pending) = &saved.pending_study {
+                    let fresh = now_ms
+                        .checked_sub(pending.started_ms)
+                        .is_some_and(|age| age < STUDY_REPLAY_MS);
+                    if fresh && !replace {
+                        return Ok(StudyRequestView {
+                            revision: saved.revision,
+                            request_id: pending.request_id.clone(),
+                        });
+                    }
+                    if !replace {
+                        return Err(CaptureCommandError::new(
+                            "study_replay_expired",
+                            "Check Studio before creating a new study.",
+                        ));
+                    }
+                    if fresh {
+                        return Err(changed());
+                    }
+                } else if replace {
+                    return Err(changed());
+                }
+                let id = Uuid::new_v4().to_string();
+                saved.pending_study = Some(PendingStudy {
+                    request_id: id.clone(),
+                    started_ms: now_ms,
+                });
+                id
+            }
+        };
+        saved.revision = Uuid::new_v4().to_string();
+        write_private_file(&dir, DRAFT_FILE, &self.encode_record(&saved)?)?;
+        Ok(StudyRequestView {
+            revision: saved.revision,
+            request_id,
+        })
     }
 
     fn encode_record(&self, record: &StoredDraft) -> CaptureResult<Vec<u8>> {
@@ -1126,6 +1231,91 @@ impl DraftStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pending_study_survives_restart_refuses_unsafe_replay_and_preserves_a_failed_write() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("study-{}", Uuid::new_v4()));
+        let store = DraftStore::with_limits(root.clone(), DraftLimits::default());
+        let id = Uuid::new_v4().to_string();
+        let capture = Uuid::new_v4().to_string();
+        let media = b"\x89PNG\r\n\x1a\n";
+        let original = StoredDraft {
+            revision: Uuid::new_v4().to_string(),
+            media_sha256: sha256_hex(media),
+            pending_study: None,
+            draft: json!({
+                "schema_version":1,"draft_id":id,"kind":"screenshot","source":"desktop",
+                "media":{"mime":"image/png","size_bytes":8,"width":1,"height":1},
+                "project_id":Uuid::new_v4(),"annotations":[],"upload_state":"uploaded",
+                "idempotency_key":format!("desktop-capture:{id}"),
+                "receipt":{"capture_id":capture, "round_id":Uuid::new_v4()},
+            }),
+        };
+        let dir = store.draft_dir(&id).unwrap();
+        let encoded = store.encode_record(&original).unwrap();
+        store.create_record(&dir, media, &encoded).unwrap();
+        let mut constrained = store.clone();
+        constrained.limits.max_metadata_bytes = encoded.len();
+        let start = 1_000;
+        assert_eq!(
+            constrained
+                .study_request(
+                    &id,
+                    &capture,
+                    &original.revision,
+                    StudyOperation::Begin,
+                    start
+                )
+                .unwrap_err()
+                .code,
+            "draft_too_large"
+        );
+        assert_eq!(fs::read(dir.join(DRAFT_FILE)).unwrap(), encoded);
+        let first = store
+            .study_request(
+                &id,
+                &capture,
+                &original.revision,
+                StudyOperation::Begin,
+                start,
+            )
+            .unwrap();
+        drop(store);
+        let reopened = DraftStore::with_limits(root.clone(), DraftLimits::default());
+        let attempt = |op, now| reopened.study_request(&id, &capture, &first.revision, op, now);
+        let boundary = start + STUDY_REPLAY_MS;
+        let replay = attempt(StudyOperation::Begin, boundary - 1).unwrap();
+        assert_eq!(replay.request_id, first.request_id);
+        assert_eq!(replay.revision, first.revision);
+        for now in [start - 1, boundary, boundary + 86_400_000] {
+            assert_eq!(
+                attempt(StudyOperation::Begin, now).unwrap_err().code,
+                "study_replay_expired"
+            );
+        }
+        let next = attempt(StudyOperation::ReplaceExpired, boundary).unwrap();
+        assert_ne!(next.request_id, first.request_id);
+        assert_ne!(next.revision, first.revision);
+        assert_eq!(
+            attempt(
+                StudyOperation::Confirm {
+                    request_id: first.request_id
+                },
+                boundary
+            )
+            .unwrap_err()
+            .code,
+            "draft_changed"
+        );
+        assert_eq!(reopened.read_metadata(&dir).unwrap().draft, original.draft);
+        assert_eq!(fs::read(dir.join(MEDIA_FILE)).unwrap(), media);
+        reopened
+            .delete_draft("hub", &id, Some(&next.revision))
+            .unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn a_verified_receipt_survives_expired_handoff_and_reopens_without_requeueing() {

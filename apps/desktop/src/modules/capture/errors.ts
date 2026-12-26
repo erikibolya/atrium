@@ -259,6 +259,10 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
       return "capture.error.offlineBundle";
     case "draft_changed":
       return "capture.error.draftChanged";
+    case "draft_study_changed":
+      return "capture.designStudy.restore";
+    case "draft_study_pending":
+      return "capture.designStudy.pending";
     case "draft_busy":
       return "capture.error.draftBusy";
     case "draft_media_changed":
@@ -299,6 +303,12 @@ export function captureErrorLabel(
 /** Context-specific error label for the Capture → design-study create action. */
 export function designStudyErrorKey(error: unknown): CaptureMessageKey {
   const typed = toCaptureApiError(error);
+  if (typed.code === "study_replay_expired") return "capture.designStudy.expired";
+  if (typed.code === "draft_changed") return "capture.designStudy.restore";
+  if (typed.code.startsWith("draft_") || typed.code === "storage_error" ||
+      typed.code === "invalid_server_response" || typed.code === "account_changed") {
+    return captureErrorKey(typed);
+  }
   if (typed.code === "design_study_title_required") return "capture.designStudy.titleRequired";
   if (typed.code === "design_study_unavailable") return "capture.designStudy.unavailable";
   if (typed.status === 404) return "capture.designStudy.sourceUnavailable";

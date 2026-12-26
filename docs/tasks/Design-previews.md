@@ -150,6 +150,12 @@ server and worker with a scripted model, recovers a lost creation response,
 checks both saved preview rounds, opens Hub at 680 px and discards the reply
 after a successful queue resume. The database assertions require an intervening
 pause, exactly one resumption, no automatic task run and no selected variant.
+The second scenario submits an annotated PNG through the Capture editor as a
+member whose tasks require approval. It loses both creation responses after commit,
+restores the draft and replays each action. It checks that the worker received one
+copy of the note without image bytes or private IDs, and that the browser opens
+the three saved variants. The browser fixture uses in-memory drafts and a fetch
+transport; native IPC and file persistence have separate tests.
 This does not certify the historical live study or a production renderer.
 
 ```sh
