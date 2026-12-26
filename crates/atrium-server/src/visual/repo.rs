@@ -1373,58 +1373,57 @@ pub async fn insert_task_link_in_tx(
     Ok(())
 }
 
-/// Loads the latest task link for a capture, if any.
-///
-/// # Errors
-///
-/// Returns database/internal errors.
-pub async fn load_latest_task_link(
+/// A capture can have several tasks. Use the unique task/round pair, even on
+/// replay of an old response whose link was selected by request timestamp.
+pub(super) async fn load_created_task_link(
     connection: &mut PgConnection,
     capture_id: Uuid,
+    account_id: Uuid,
+    task_id: Uuid,
+    round_id: Uuid,
 ) -> ApiResult<Option<IntakeTaskLinkView>> {
-    let row = sqlx::query(
-        "SELECT project_id, task_id, capture_id, round_id, kind, created_at \
-         FROM visual_task_links WHERE capture_id = $1 \
-         ORDER BY created_at DESC, id DESC LIMIT 1",
+    let row: Option<(Uuid, OffsetDateTime)> = sqlx::query_as(
+        "SELECT l.project_id, l.created_at FROM visual_task_links l
+         JOIN tasks t ON t.id=l.task_id AND t.project_id=l.project_id AND t.deleted_at IS NULL
+         WHERE l.capture_id=$1 AND l.created_by_account_id=$2 AND l.task_id=$3
+           AND l.round_id=$4 AND l.kind='created_task'",
     )
     .bind(capture_id)
+    .bind(account_id)
+    .bind(task_id)
+    .bind(round_id)
     .fetch_optional(&mut *connection)
     .await
     .map_err(|error| database_error(&error))?;
-    let Some(row) = row else {
+    let Some((project_id, created_at)) = row else {
         return Ok(None);
     };
-    let kind_raw: String = row
-        .try_get("kind")
-        .map_err(|_| ApiError::internal_error())?;
-    let kind = match kind_raw.as_str() {
-        "created_task" => IntakeLinkKind::CreatedTask,
-        "attached" => IntakeLinkKind::Attached,
-        _ => return Err(ApiError::internal_error()),
-    };
     Ok(Some(IntakeTaskLinkView {
-        project_id: ProjectId::from_uuid(
-            row.try_get("project_id")
-                .map_err(|_| ApiError::internal_error())?,
-        ),
-        task_id: TaskId::from_uuid(
-            row.try_get("task_id")
-                .map_err(|_| ApiError::internal_error())?,
-        ),
-        capture_id: CaptureId::from_uuid(
-            row.try_get("capture_id")
-                .map_err(|_| ApiError::internal_error())?,
-        ),
-        round_id: RoundId::from_uuid(
-            row.try_get("round_id")
-                .map_err(|_| ApiError::internal_error())?,
-        ),
-        kind,
-        created_at: timestamp_from_datetime(
-            row.try_get("created_at")
-                .map_err(|_| ApiError::internal_error())?,
-        )?,
+        project_id: ProjectId::from_uuid(project_id),
+        task_id: TaskId::from_uuid(task_id),
+        capture_id: CaptureId::from_uuid(capture_id),
+        round_id: RoundId::from_uuid(round_id),
+        kind: IntakeLinkKind::CreatedTask,
+        created_at: timestamp_from_datetime(created_at)?,
     }))
+}
+
+/// A soft-deleted task still counts as a previous intake. Attachments and
+/// other authors' links do not consume this account's one-step action.
+pub(super) async fn has_created_task(
+    connection: &mut PgConnection,
+    capture_id: Uuid,
+    account_id: Uuid,
+) -> ApiResult<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM visual_task_links
+         WHERE capture_id=$1 AND created_by_account_id=$2 AND kind='created_task')",
+    )
+    .bind(capture_id)
+    .bind(account_id)
+    .fetch_one(connection)
+    .await
+    .map_err(|error| database_error(&error))
 }
 
 /// Idempotency start outcome.

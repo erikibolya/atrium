@@ -98,6 +98,13 @@ TypeScript types.
   (with `X-Atrium-Idempotent-Replay: true`). Same key with a different request body returns
   `409 idempotency_conflict`. Studio creation is a resource replay (see below); worker command
   results and uploads have their own idempotency rules (§6.3, §7).
+- `POST /api/v1/captures/{capture_id}/task` accepts the single-task key
+  `desktop-task:<capture_id>`. Within the cache window the server verifies the
+  original task and intake round and resolves the exact link, including on older
+  cached responses. A missing link or deleted task returns `404`. On a cache miss
+  the presence of a `created_task` link for that capture and account returns
+  `409 idempotency_conflict`. Check the project before taking further action.
+  Attachments, other authors and independently keyed requests keep their usual semantics.
 
 ## 2. REST error envelope and typed codes
 

@@ -18,6 +18,9 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
   live subscriptions to the verified account, profile and origin. Check a second
   window during sign-in, offline logout, session rotation and delayed responses.
   Leave drafts without a verified owner untouched and outside automatic upload.
+- [x] **Capture task recovery (local)**: use the exact account, task and round on
+  replay. Hide deleted tasks and use the persisted creation link to prevent a
+  duplicate after the desktop request key expires.
 - [x] **Design recovery (local)**: catch a missing managed Designer model at dispatch
   and claim, retain the brief and link the failure to the editable role.
 - [x] **[One Design preview](tasks/Design-previews.md) (local)**: recover the

@@ -226,6 +226,10 @@ Mitigations:
   `uploaded`. A local retry can persist the receipt without sending the media again.
   Process loss before persistence uses server idempotency, which expires after 24 hours.
   Check existing captures and tasks before retrying an ambiguous older submission.
+- Capture task creation: a cached response requires a live task and the original
+  account's matching task, capture and intake round. For the desktop's single-task
+  key, any existing creation link for that account and capture prevents a second
+  submission after cache expiry, including a link to a soft-deleted task.
 - Capture to Studio: the account's private draft metadata holds a random request ID
   and start time until confirmation. Every transition checks the exact stored
   revision and uploaded capture. Confirming also requires the reserved ID. A lost

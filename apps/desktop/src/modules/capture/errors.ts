@@ -231,6 +231,8 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
       return "capture.region.invalid";
     case "task_title_required":
       return "capture.receipt.taskTitleRequired";
+    case "task_already_requested":
+      return "capture.error.taskAlreadyRequested";
     case "task_id_required":
       return "capture.receipt.taskIdRequired";
     case "design_study_title_required":

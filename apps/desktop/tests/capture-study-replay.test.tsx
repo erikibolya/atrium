@@ -40,6 +40,26 @@ const error = () => screen.findByTestId("capture-action-error");
 afterEach(() => vi.restoreAllMocks());
 
 describe("Capture → Studio request recovery", () => {
+  it.each([
+    ["en", /Check the project for an existing task/i],
+    ["cs", /Zkontrolujte v projektu, jestli už úkol existuje/i],
+  ] as const)("explains a conflicting task request after reopen in %s", async (locale, guidance) => {
+    const { api, storage, open } = setup();
+    const task = vi.spyOn(api, "createTaskFromCapture").mockRejectedValueOnce(lost())
+      .mockRejectedValueOnce(apiError(409, "idempotency_conflict"));
+    const first = await open(locale);
+    fireEvent.click(screen.getByTestId("capture-create-task"));
+    await error();
+    first.unmount();
+    await open(locale);
+    fireEvent.click(screen.getByTestId("capture-create-task"));
+    expect(await error()).toHaveTextContent(guidance);
+    expect(screen.queryByTestId("capture-action-result")).toBeNull();
+    expect(task.mock.calls[1]![0]).toEqual(task.mock.calls[0]![0]);
+    expect(api.calls.upload).toEqual([]);
+    expect(storage.snapshot()).toEqual([original]);
+  });
+
   it("replays both untitled requests byte-for-byte after switching the desktop language", async () => {
     const { api, createDesignStudy, open } = setup({ ...original, summary: "", page_title: "" });
     const task = vi.spyOn(api, "createTaskFromCapture").mockRejectedValueOnce(lost());

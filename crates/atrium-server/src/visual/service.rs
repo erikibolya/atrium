@@ -1250,7 +1250,23 @@ pub(crate) async fn create_task_from_capture(
         now,
     )
     .await?;
-    if let Some(cached) = decode_replay::<CreateTaskFromCaptureResponse>(begin)? {
+    if let Some(mut cached) = decode_replay::<CreateTaskFromCaptureResponse>(begin)? {
+        cached.link = repo::load_created_task_link(
+            tx.as_mut(),
+            capture_id,
+            actor.account_id,
+            cached.task.id.as_uuid(),
+            cached.round.round.id.as_uuid(),
+        )
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+        if cached.link.project_id != cached.task.project_id
+            || cached.round.round.project_id != cached.link.project_id
+            || cached.round.round.capture_id != cached.link.capture_id
+            || cached.round.round.task_id != Some(cached.link.task_id)
+        {
+            return Err(ApiError::not_found());
+        }
         tx.rollback()
             .await
             .map_err(|error| database_error(&error))?;
@@ -1258,6 +1274,20 @@ pub(crate) async fn create_task_from_capture(
             value: cached,
             replayed: true,
         });
+    }
+    // The desktop key opts into a single task per account and capture. The
+    // unique cache key serializes concurrent attempts. Beyond its 24 h TTL,
+    // a persisted link still proves an earlier creation but cannot prove that
+    // the request bodies matched. Require a project check instead of enqueueing.
+    if idempotency_key
+        .as_deref()
+        .is_some_and(|key| key == format!("desktop-task:{capture_id}"))
+        && repo::has_created_task(tx.as_mut(), capture_id, actor.account_id).await?
+    {
+        return Err(ApiError::new(
+            ErrorCode::IdempotencyConflict,
+            "Check the project for an existing task from this capture.",
+        ));
     }
     let capture_row = repo::load_capture_row(tx.as_mut(), capture_id)
         .await?
@@ -1522,9 +1552,10 @@ pub(crate) async fn create_task_from_capture(
     let round_view = repo::load_round_view(tx.as_mut(), round_id)
         .await?
         .ok_or_else(ApiError::internal_error)?;
-    let link_view = repo::load_latest_task_link(tx.as_mut(), capture_id)
-        .await?
-        .ok_or_else(ApiError::internal_error)?;
+    let link_view =
+        repo::load_created_task_link(tx.as_mut(), capture_id, actor.account_id, task.id, round_id)
+            .await?
+            .ok_or_else(ApiError::internal_error)?;
     let response = CreateTaskFromCaptureResponse {
         task: task_view,
         round: round_view,

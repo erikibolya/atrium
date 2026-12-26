@@ -117,8 +117,11 @@ immediately and starts saving a recovery copy on the first edit.
   has its own 180-second timeout, including reading the body.
 - An interrupted process can replay an upload with its saved key. Task creation
   uses `desktop-task:<capture_id>` so a lost response can be replayed after
-  reopening. Server idempotency lasts 24 hours. If an earlier result is still
-  uncertain, check the project before resubmitting outside that window.
+  reopening. The server caches the response for 24 hours. After expiry the
+  server checks your task links for the capture. If you already created a
+  task, check the project. This action cannot queue a second task while that
+  link exists. Uploads have a separate key; check for an existing capture
+  before resubmitting an uncertain upload outside the 24-hour window.
 
 ## Rust commands / backend seam
 

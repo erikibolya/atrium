@@ -33,6 +33,198 @@ fn idem_headers(session: &p2_07_support::Session, key: &str) -> HeaderMap {
     headers
 }
 
+async fn desktop_capture(app: &p2_07_support::TestApp) -> (p2_07_support::Session, String) {
+    let owner = seed_account(&app.pool, "capture@example.test", "owner").await;
+    let project = seed_project(&app.pool, "capture-recovery", owner).await;
+    let session = login(app, "capture@example.test").await;
+    let mut metadata = screenshot_metadata(320, 200, vec![]);
+    metadata["source"] = json!("desktop");
+    metadata["source_client"] = json!("desktop");
+    let upload = upload_capture(
+        app,
+        project,
+        &session.mutation_headers(),
+        &metadata,
+        Some(&png_bytes(320, 200, 0)),
+        None,
+        None,
+        "screen.png",
+        Some("image/png"),
+    )
+    .await;
+    assert_eq!(upload.status, StatusCode::OK, "{}", upload.text);
+    (
+        session,
+        upload.body["capture"]["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn capture_task_reply_uses_the_inserted_link_even_if_another_request_has_a_later_timestamp() {
+    let Some(db) = migrated_test_db_or_skip("capture_link_order").await else {
+        return;
+    };
+    init_default_visual_config();
+    let clock = std::sync::Arc::new(atrium_server::auth::ManualClock::new(
+        time::OffsetDateTime::now_utc(),
+    ));
+    let app = p2_07_support::TestApp::with_clock(&db, 1024 * 1024, clock.clone());
+    let (session, capture) = desktop_capture(&app).await;
+    let path = format!("/api/v1/captures/{capture}/task");
+    // A request timestamp is taken before the transaction, so commit order can differ.
+    clock.advance(time::Duration::minutes(2));
+    let other = send_json(
+        &app,
+        Method::POST,
+        &path,
+        idem_headers(&session, "a"),
+        Some(&json!({"title":"Other request"})),
+    )
+    .await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.text);
+    clock.advance(time::Duration::minutes(-1));
+    for replay in [false, true] {
+        if replay {
+            // Pre-fix servers could have stored the other link for a valid task and round.
+            sqlx::query("UPDATE visual_idempotency_keys SET response_body=jsonb_set(response_body,'{link}',$1)
+                         WHERE idempotency_key='b'")
+                .bind(&other.body["link"]).execute(&app.pool).await.unwrap();
+        }
+        let response = send_json(
+            &app,
+            Method::POST,
+            &path,
+            idem_headers(&session, "b"),
+            Some(&json!({"title":"Separate request"})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        assert_eq!(
+            response.header("x-atrium-idempotent-replay") == Some("true"),
+            replay
+        );
+        assert_ne!(other.body["task"]["id"], response.body["task"]["id"]);
+        assert_eq!(
+            response.body["task"]["id"],
+            response.body["link"]["task_id"]
+        );
+        assert_eq!(
+            response.body["round"]["id"],
+            response.body["link"]["round_id"]
+        );
+        assert_eq!(response.body["link"]["capture_id"], capture);
+    }
+    assert_eq!(count_rows(&app.pool, "visual_task_links").await, 2);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn capture_task_expired_desktop_request_cannot_queue_a_second_task() {
+    let Some(db) = migrated_test_db_or_skip("capture_task_expiry").await else {
+        return;
+    };
+    init_default_visual_config();
+    let clock = std::sync::Arc::new(atrium_server::auth::ManualClock::new(
+        time::OffsetDateTime::now_utc(),
+    ));
+    let app = p2_07_support::TestApp::with_clock(&db, 1024 * 1024, clock.clone());
+    let (session, capture) = desktop_capture(&app).await;
+    let path = format!("/api/v1/captures/{capture}/task");
+    let key = format!("desktop-task:{capture}");
+    let body = json!({"title":"Only once", "kind":"implementation", "role_key":"orchestrator", "queue":true});
+    let submit = || {
+        send_json(
+            &app,
+            Method::POST,
+            &path,
+            idem_headers(&session, &key),
+            Some(&body),
+        )
+    };
+    let (first, second) = tokio::join!(submit(), submit());
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text);
+    assert_eq!(first.body, second.body);
+    assert_ne!(
+        first.header("x-atrium-idempotent-replay"),
+        second.header("x-atrium-idempotent-replay")
+    );
+    clock.advance(time::Duration::hours(24));
+    let reopened = login(&app, "capture@example.test").await;
+    let late = send_json(
+        &app,
+        Method::POST,
+        &path,
+        idem_headers(&reopened, &key),
+        Some(&body),
+    )
+    .await;
+    late.assert_error(StatusCode::CONFLICT, "idempotency_conflict");
+    assert!(!late.text.contains("Only once"));
+    // Losing the expired cache entry must not remove the protection.
+    sqlx::query("DELETE FROM visual_idempotency_keys WHERE idempotency_key=$1")
+        .bind(&key)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let changed = send_json(
+        &app,
+        Method::POST,
+        &path,
+        idem_headers(&reopened, &key),
+        Some(&json!({"title":"Changed title"})),
+    )
+    .await;
+    changed.assert_error(StatusCode::CONFLICT, "idempotency_conflict");
+    assert_eq!(count_rows(&app.pool, "visual_task_links").await, 1);
+    assert_eq!(count_rows(&app.pool, "tasks").await, 1);
+    assert_eq!(count_rows(&app.pool, "worker_commands").await, 1);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn capture_task_cached_receipt_does_not_restore_a_deleted_task() {
+    let Some(db) = migrated_test_db_or_skip("capture_task_deleted").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let (session, capture) = desktop_capture(&app).await;
+    let path = format!("/api/v1/captures/{capture}/task");
+    let key = format!("desktop-task:{capture}");
+    let body = json!({"title":"Removed item"});
+    let first = send_json(
+        &app,
+        Method::POST,
+        &path,
+        idem_headers(&session, &key),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    let id = first.body["task"]["id"].as_str().unwrap();
+    let deleted = p2_07_support::send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/tasks/{id}"),
+        session.mutation_headers(),
+        None,
+    )
+    .await;
+    assert!(deleted.status.is_success(), "{}", deleted.text);
+    let replay = send_json(
+        &app,
+        Method::POST,
+        &path,
+        idem_headers(&session, &key),
+        Some(&body),
+    )
+    .await;
+    replay.assert_error(StatusCode::NOT_FOUND, "not_found");
+    assert!(!replay.text.contains("Removed item"));
+    assert_eq!(count_rows(&app.pool, "tasks").await, 1);
+    db.cleanup().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn capture_queue_request_respects_membership_approval() {
     let Some(db) = migrated_test_db_or_skip("capture_approval").await else {

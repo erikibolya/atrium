@@ -876,6 +876,7 @@ function CaptureModuleInner({
     const version = ++actionVersion.current;
     const current = () => version === actionVersion.current;
     setActionBusy(action);
+    let taskRequested = false;
     try {
       setSaveBusy(true);
       let draft = await persistCurrentDraft("action", version).finally(() => setSaveBusy(false));
@@ -961,6 +962,7 @@ function CaptureModuleInner({
         }
         return;
       }
+      taskRequested = true;
       const result = await api.createTaskFromCapture({
         project_id: selectedProjectId,
         capture_id: captureId,
@@ -982,7 +984,10 @@ function CaptureModuleInner({
         tone: "success",
       });
     } catch (error) {
-      if (current()) setActionError(toCaptureApiError(error));
+      const failure = toCaptureApiError(error);
+      if (current()) setActionError(taskRequested && failure.code === "idempotency_conflict"
+        ? new CaptureApiError({ code: "task_already_requested", message: "Check the project for an existing task." })
+        : failure);
     } finally {
       if (current()) setActionBusy(null);
     }
