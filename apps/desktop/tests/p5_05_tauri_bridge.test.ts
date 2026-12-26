@@ -16,6 +16,7 @@ import {
   CAPTURE_ID,
   DRAFT_ID,
   PNG_BASE64,
+  TINY_WEBM_DATA_URL,
   PROJECT_ID,
   ROUND_ID,
   ROUND_ID_2,
@@ -117,7 +118,13 @@ describe("P5-05 Tauri capture bridge mapping", () => {
         };
       }
       if (command === "capture_video_start") {
-        return { recording: true, started_at_ms: 1, max_duration_ms: 120000 };
+        return { recording: true, recording_id: CAPTURE_ID, started_at_ms: 1, max_duration_ms: 120000 };
+      }
+      if (command === "capture_video_cancel") {
+        return { recording: false, recording_id: null, started_at_ms: null, max_duration_ms: 120000 };
+      }
+      if (command === "capture_video_stop") {
+        return { media_data_url: TINY_WEBM_DATA_URL, mime: "video/webm" };
       }
       return null;
     });
@@ -135,7 +142,6 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     const thumbnail = await provider.captureThumbnail({ source_id: "screen-1" });
     expect(thumbnail.source_id).toBe("screen-1");
     expect(thumbnail.image_data_url).toMatch(/^data:image\/png;base64,/);
-    await provider.cancelVideo();
     const startRequest = {
       source_id: "screen-1",
       consent: true as const,
@@ -144,7 +150,9 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       height: 720,
       fps: 30,
     };
-    await provider.startVideo(startRequest);
+    const recordingId = await provider.startVideo(startRequest);
+    expect(recordingId).toBe(CAPTURE_ID);
+    await provider.cancelVideo(recordingId);
 
     const find = (command: string) => calls.find((call) => call.command === command);
     expect(find("capture_capabilities")?.args).toBeUndefined();
@@ -159,7 +167,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     expect(find("capture_thumbnail")?.args).toEqual({
       request: { source_id: "screen-1" },
     });
-    expect(find("capture_video_cancel")?.args).toBeUndefined();
+    expect(find("capture_video_cancel")?.args).toEqual({ recordingId });
     expect(find("capture_video_start")?.args).toEqual({
       request: {
         source_id: "screen-1",
@@ -171,7 +179,9 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       },
     });
     // Optional fields are sent as explicit nulls for Rust Option deserialization.
-    await provider.startVideo({ source_id: "screen-1", consent: true });
+    const second = await provider.startVideo({ source_id: "screen-1", consent: true });
+    expect(await provider.stopVideo(second)).toMatchObject({ media_data_url: TINY_WEBM_DATA_URL });
+    expect(find("capture_video_stop")?.args).toEqual({ recordingId: second });
     const starts = calls.filter((call) => call.command === "capture_video_start");
     expect(starts[1]?.args).toEqual({
       request: {
@@ -194,6 +204,29 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     await expect(
       failingProvider.captureThumbnail({ source_id: "screen-1" }),
     ).rejects.toMatchObject({ code: "capture_backend_unavailable", retryable: false });
+  });
+
+  it("keeps an unconfirmed native stop distinct from a recorded video", async () => {
+    const { invoke } = createFakeInvoke(() => null);
+    await expect(createTauriCaptureProvider(invoke).stopVideo(CAPTURE_ID)).rejects.toMatchObject({
+      code: "invalid_capture",
+    });
+  });
+
+  it("rejects unconfirmed native video starts and cancellations", async () => {
+    for (const status of [null, { recording: true }, { recording: false, recording_id: CAPTURE_ID },
+      { recording: true, recording_id: "bad" }]) {
+      const { invoke, calls } = createFakeInvoke(() => status);
+      const provider = createTauriCaptureProvider(invoke);
+      await expect(provider.startVideo({ source_id: "screen-1", consent: true })).rejects.toMatchObject({
+        code: "invalid_capture",
+      });
+      expect(calls.map(c => c.command)).toEqual(["capture_video_start"]);
+    }
+    const { invoke } = createFakeInvoke(() => ({ recording: true, recording_id: CAPTURE_ID }));
+    await expect(createTauriCaptureProvider(invoke).cancelVideo(CAPTURE_ID)).rejects.toMatchObject({
+      code: "invalid_capture",
+    });
   });
 
   it("uploads multipart metadata/media/trace with idempotency key and parses receipts", async () => {

@@ -9,6 +9,11 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
   across Hub, Design, Brief and Capture. Keep the roster alongside Hub navigation,
   place the current tab summary above its results and preserve filters on return.
   Verify narrow windows, larger text, keyboard navigation and a saved Capture pin.
+- [x] **Responsive navigation and Capture (local)**: show module names on wide
+  windows, preserve a manual choice, keep board filters together and offer import
+  when capture is unavailable. Verify portrait crops and protect unsaved media
+  across navigation and account changes. Bind recording controls to the initiating
+  window and recording ID. The recording backend remains a test fixture.
 - [x] **Design recovery (local)**: catch a missing managed Designer model at dispatch
   and claim, retain the brief and link the failure to the editable role.
 - [x] **[One Design preview](tasks/Design-previews.md) (local)**: recover the

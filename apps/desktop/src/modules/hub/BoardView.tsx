@@ -315,14 +315,17 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
       aria-label={t("hub.nav.board")}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas"
     >
-      <div className="flex flex-col gap-2 border-b border-subtle bg-panel px-3 py-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <Tabs
-            value={activeTab}
-            onValueChange={(value) => setActiveTab(value as BoardViewTab)}
-            className="min-w-0"
+      <div className="flex min-w-0 flex-col gap-1.5 border-b border-subtle bg-panel px-3 py-2">
+        <Tabs
+          value={activeTab}
+          onValueChange={(value) => setActiveTab(value as BoardViewTab)}
+          className="min-w-0"
+        >
+          <TabsList
+            aria-label={t("board.tabs.aria")}
+            className="flex h-auto max-w-full flex-wrap gap-x-2 gap-y-1 border-none bg-transparent p-0"
           >
-            <TabsList aria-label={t("board.tabs.aria")} className="h-auto max-w-full flex-wrap border-none">
+            <div role="presentation" className="flex flex-wrap items-center gap-0.5">
               {tabs.map((tab) => (
                 <TabsTrigger
                   key={tab}
@@ -330,7 +333,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
                   data-board-tab={tab}
                   data-tab-count={counts[tab]}
                   aria-label={`${t(`board.tab.${tab}`)}: ${i18n.formatNumber(counts[tab])}`}
-                  className="gap-1.5 motion-reduce:transition-none"
+                  className="min-h-7 gap-1.5 data-[state=active]:bg-selected data-[state=active]:text-brand data-[state=active]:shadow-none motion-reduce:transition-none"
                 >
                   <span>{t(`board.tab.${tab}`)}</span>
                   <Badge
@@ -342,7 +345,13 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
                   </Badge>
                 </TabsTrigger>
               ))}
-              <TabsTrigger value="approvals" data-board-tab="approvals">
+            </div>
+            <div role="presentation" className="flex flex-wrap items-center gap-0.5">
+              <TabsTrigger
+                value="approvals"
+                data-board-tab="approvals"
+                className="min-h-7 data-[state=active]:bg-selected data-[state=active]:text-brand data-[state=active]:shadow-none motion-reduce:transition-none"
+              >
                 {t("board.approvals")}
               </TabsTrigger>
               <TabsTrigger
@@ -352,7 +361,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
                 aria-label={t("board.attention.badgeAria", {
                   count: i18n.formatNumber(attentionCount),
                 })}
-                className="gap-1.5 motion-reduce:transition-none"
+                className="min-h-7 gap-1.5 data-[state=active]:bg-selected data-[state=active]:text-brand data-[state=active]:shadow-none motion-reduce:transition-none"
               >
                 <AlertTriangle className={cn("size-3.5", attentionCount > 0 && "text-warning")} aria-hidden="true" />
                 <span>{t("board.tab.attention")}</span>
@@ -369,9 +378,11 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
                       : "…"}
                 </Badge>
               </TabsTrigger>
-            </TabsList>
-          </Tabs>
-          <div className="relative min-w-40 flex-1 sm:max-w-64">
+            </div>
+          </TabsList>
+        </Tabs>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="relative min-w-40 flex-1 sm:max-w-80">
             <Search
               aria-hidden="true"
               className="pointer-events-none absolute left-2 top-1/2 size-3 -translate-y-1/2 text-muted"

@@ -90,6 +90,7 @@ import {
   CaptureModule,
   type CaptureCreateDesignStudyRequest,
   type CaptureDesignStudyResult,
+  type CaptureNavigationLock,
   type CaptureProjectOption,
   type CaptureRuntimeContext,
   type DesktopCaptureDraft,
@@ -333,6 +334,20 @@ function connectionPill(
   );
 }
 
+/** Keep module names visible when the window has room. Only a user action persists a choice. */
+function useWideWorkspace() {
+  const query = React.useMemo(() => window.matchMedia?.("(min-width: 80rem)"), []);
+  const [wide, setWide] = React.useState(query?.matches ?? false);
+  React.useEffect(() => {
+    if (!query) return;
+    const resize = () => setWide(query.matches);
+    query.addEventListener("change", resize);
+    resize();
+    return () => query.removeEventListener("change", resize);
+  }, [query]);
+  return wide;
+}
+
 export function RuntimeShell({
   windowLabel,
   runtime,
@@ -340,6 +355,7 @@ export function RuntimeShell({
   cleanupRef,
 }: RuntimeShellProps) {
   const auth = useAuth();
+  const wideWorkspace = useWideWorkspace();
   const { t, locale, formatNumber } = useI18n();
   const { builtInThemes, setPreference } = useTheme();
   const { settings } = useSettings();
@@ -632,15 +648,27 @@ export function RuntimeShell({
     setDraftDirty(dirty);
   }, [setDraftDirty]);
   const [pendingNavigation, setPendingNavigation] = React.useState<(() => void) | null>(null);
+  const captureLock = React.useRef<CaptureNavigationLock>(null);
+  const onCaptureLockChange = React.useCallback((lock: CaptureNavigationLock) => {
+    captureLock.current = lock;
+  }, []);
+  const captureIsBusy = React.useCallback(() => {
+    if (!captureLock.current) return false;
+    const message = captureLock.current === "recording" ? "shell.toast.finishRecording" : "shell.toast.waitForCapture";
+    toastRef.current({ title: translate(localeRef.current, message), variant: "warning" });
+    return true;
+  }, []);
   // Capture owns a local draft independent of the shell project. Remount only on discard.
   const [captureGeneration, resetCapture] = React.useReducer((value: number) => value + 1, 0);
   const navigate = React.useCallback((apply: () => void) => {
+    if (captureIsBusy()) return;
     if (dirtyRef.current) {
       setPendingNavigation((current) => current ?? apply);
     } else {
       apply();
     }
-  }, []);
+  }, [captureIsBusy]);
+  const signOut = (revoke: boolean) => navigate(() => void auth.logout(revoke));
   React.useLayoutEffect(() => {
     onDirtyChange(false);
     setPendingNavigation(null);
@@ -690,7 +718,7 @@ export function RuntimeShell({
     if (pendingLink.current && projectsQuery.data) {
       const open = pendingLink.current;
       pendingLink.current = null;
-      open();
+      navigate(open);
       return;
     }
     if (selectedProjectId && projects.some((project) => project.id === selectedProjectId)) {
@@ -712,7 +740,7 @@ export function RuntimeShell({
       selectProject(next.id);
       setHubTaskId(null);
     }
-  }, [projects, projectsQuery.data, projectsQuery.isPending, selectedProjectId, briefTarget.projectId, studioTarget.projectId, defaultProject, selectProject]);
+  }, [projects, projectsQuery.data, projectsQuery.isPending, selectedProjectId, briefTarget.projectId, studioTarget.projectId, defaultProject, selectProject, navigate]);
 
   React.useEffect(() => {
     document.title = activeModule === "hub" ? "Atrium" : moduleForLabel(activeModule).productName;
@@ -1194,7 +1222,7 @@ export function RuntimeShell({
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setCommandOpen(true);
+        if (!captureIsBusy()) setCommandOpen(true);
         return;
       }
       if ((event.ctrlKey || event.metaKey) && ["1", "2", "3", "4"].includes(event.key)) {
@@ -1208,7 +1236,7 @@ export function RuntimeShell({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [windowLabel, runtime.native, profile?.server_url, t, activeModule, navigate]);
+  }, [windowLabel, runtime.native, profile?.server_url, t, activeModule, navigate, captureIsBusy]);
 
   const handlePaletteTheme = (themeId: string, themeName: string) => {
     setPreference(themeId);
@@ -1341,8 +1369,8 @@ export function RuntimeShell({
                   canManageProject={shellPermissions.canManageProject}
                   canCreateProject={shellPermissions.canCreateProject}
                   onSelectProject={handleShellSelectProject}
-                  onOpenProjectSettings={() => setProjectSettings("general")}
-                  onCreateProject={() => setCreateProjectOpen(true)}
+                  onOpenProjectSettings={() => { if (!captureIsBusy()) setProjectSettings("general"); }}
+                  onCreateProject={() => { if (!captureIsBusy()) setCreateProjectOpen(true); }}
                 />
               </>
             }
@@ -1351,7 +1379,7 @@ export function RuntimeShell({
                 type="button"
                 aria-label={t("shell.command.open")}
                 aria-keyshortcuts="Control+K Meta+K"
-                onClick={() => setCommandOpen(true)}
+                onClick={() => { if (!captureIsBusy()) setCommandOpen(true); }}
                 className="hidden h-6 w-full max-w-md items-center gap-2 rounded-sm border border-subtle bg-panel px-2 text-xs text-muted transition-colors hover:border-default hover:bg-hover hover:text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring md:flex"
               >
                 <Search className="size-3.5 shrink-0" aria-hidden="true" />
@@ -1365,7 +1393,7 @@ export function RuntimeShell({
               <NotificationBell
                 unreadCount={unreadCount}
                 open={notificationsOpen}
-                onToggle={() => setNotificationsOpen((open) => !open)}
+                onToggle={() => { if (notificationsOpen || !captureIsBusy()) setNotificationsOpen(!notificationsOpen); }}
               />
             }
           />
@@ -1374,6 +1402,8 @@ export function RuntimeShell({
           <ActivityRail
             items={railItems}
             activeId={activeModule}
+            className="group/rail"
+            defaultExpanded={wideWorkspace}
             onSelect={handleSelectModule}
             onDetach={handleDetachModule}
             ariaLabel={t("shell.modules")}
@@ -1385,9 +1415,14 @@ export function RuntimeShell({
                   <button
                     type="button"
                     aria-label={accountLabel}
-                    className="flex size-7 items-center justify-center rounded-full border border-default bg-panel-raised text-[10px] font-semibold text-secondary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                    className="flex items-center gap-2 rounded-sm text-secondary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring group-data-[expanded=true]/rail:p-1"
                   >
-                    {displayName.slice(0, 2).toUpperCase()}
+                    <span className="flex size-7 shrink-0 items-center justify-center rounded-full border border-default bg-panel-raised text-[10px] font-semibold">
+                      {displayName.slice(0, 2).toUpperCase()}
+                    </span>
+                    <span className="hidden truncate text-sm group-data-[expanded=true]/rail:block">
+                      {t("shell.account.menu")}
+                    </span>
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent side="right" align="end" className="w-64">
@@ -1400,7 +1435,7 @@ export function RuntimeShell({
                     </span>
                   </DropdownMenuLabel>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem onSelect={() => setSettingsOpen(true)}>
+                  <DropdownMenuItem onSelect={() => { if (!captureIsBusy()) setSettingsOpen(true); }}>
                     {t("shell.account.settings")}
                   </DropdownMenuItem>
                   {auth.profiles.length > 1 ? (
@@ -1410,7 +1445,11 @@ export function RuntimeShell({
                       <DropdownMenuRadioGroup
                         value={auth.activeProfileId ?? ""}
                         onValueChange={(next) => {
-                          void auth.setActiveProfile(next).catch(() => undefined);
+                          if (next !== auth.activeProfileId) {
+                            navigate(() => void auth.setActiveProfile(next).catch(() => {
+                              toast({ title: t("settings.saveFailed"), variant: "danger" });
+                            }));
+                          }
                         }}
                       >
                         {auth.profiles.map((item) => (
@@ -1422,18 +1461,12 @@ export function RuntimeShell({
                     </>
                   ) : null}
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      void auth.logout(false);
-                    }}
-                  >
+                  <DropdownMenuItem onSelect={() => signOut(false)}>
                     {t("shell.account.signOut")}
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     className="text-danger focus:bg-danger-bg focus:text-danger"
-                    onSelect={() => {
-                      void auth.logout(true);
-                    }}
+                    onSelect={() => signOut(true)}
                   >
                     {t("shell.account.signOutRevoke")}
                   </DropdownMenuItem>
@@ -1585,6 +1618,7 @@ export function RuntimeShell({
               accountId={recoveryOwner}
               discardRecoveryRef={discardRecoveryRef}
               onDirtyChange={onDirtyChange}
+              onNavigationLockChange={onCaptureLockChange}
               provider={captureDefaults.provider}
               api={captureDefaults.api}
               storage={captureDefaults.storage}
@@ -1663,6 +1697,7 @@ export function RuntimeShell({
             </Button>
             <Button onClick={() => {
               setPendingNavigation(null);
+              if (captureIsBusy()) return;
               discardRecoveryRef.current?.();
               if (activeModule === "capture") resetCapture();
               pendingNavigation?.();
@@ -1754,7 +1789,7 @@ export function RuntimeShell({
           <CommandPaletteGroup heading={t("shell.command.actions")}>
             <CommandPaletteItem
               icon={<Settings aria-hidden="true" />}
-              onSelect={() => setSettingsOpen(true)}
+              onSelect={() => { if (!captureIsBusy()) setSettingsOpen(true); }}
             >
               {t("shell.command.openSettings")}
             </CommandPaletteItem>
@@ -1766,7 +1801,7 @@ export function RuntimeShell({
             </CommandPaletteItem>
             <CommandPaletteItem
               icon={<X aria-hidden="true" />}
-              onSelect={() => void auth.logout(false)}
+              onSelect={() => signOut(false)}
             >
               {t("shell.account.signOut")}
             </CommandPaletteItem>
@@ -1798,6 +1833,7 @@ export function RuntimeShell({
       <SettingsDialog
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
+        onAccountChange={navigate}
         permissionState={permissionState}
         modelDefaultsApi={modelDefaultsApi}
       />

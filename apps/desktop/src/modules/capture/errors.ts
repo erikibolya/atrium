@@ -12,6 +12,7 @@ export class CaptureApiError extends Error {
   readonly retryable: boolean;
   readonly requestId: string | null;
   readonly retryAfterMs: number | null;
+  readonly recordingEnded: boolean;
   readonly details: unknown;
 
   constructor(payload: CaptureApiErrorPayload) {
@@ -26,6 +27,7 @@ export class CaptureApiError extends Error {
         ? Math.max(0, Math.round(payload.retry_after_ms))
         : extractRetryAfterMs(payload.details);
     this.details = payload.details;
+    this.recordingEnded = payload.recording_ended === true;
   }
 
   toPayload(): CaptureApiErrorPayload {
@@ -36,6 +38,7 @@ export class CaptureApiError extends Error {
       retryable: this.retryable,
       request_id: this.requestId,
       retry_after_ms: this.retryAfterMs,
+      ...(this.recordingEnded ? { recording_ended: true } : {}),
       details: this.details,
     };
   }
@@ -123,6 +126,7 @@ export function toCaptureApiError(error: unknown): CaptureApiError {
         retryable,
         request_id: typeof source.request_id === "string" ? source.request_id : null,
         retry_after_ms: retryAfter,
+        recording_ended: source.recording_ended === true,
         details: source.details,
       });
     }
@@ -191,6 +195,9 @@ export function parseCaptureErrorEnvelope(
 
 export function captureErrorKey(error: unknown): CaptureMessageKey {
   const typed = toCaptureApiError(error);
+  if (typed.recordingEnded && typed.code !== "video_duration_exceeded") {
+    return "capture.error.videoRejected";
+  }
   const status = typed.status;
   if (status === 401) return "capture.error.auth";
   if (status === 403) {
@@ -217,6 +224,8 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
       return "capture.error.projectRequired";
     case "source_required":
       return "capture.capture.selectSource";
+    case "invalid_source":
+      return "capture.capture.sourceChanged";
     case "region_required":
       return "capture.region.invalid";
     case "task_title_required":
@@ -235,6 +244,10 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
       return "capture.error.hotkey";
     case "video_capture_unavailable":
       return "capture.error.videoUnavailable";
+    case "video_already_recording":
+      return "capture.error.videoBusy";
+    case "video_not_recording":
+      return "capture.error.videoEnded";
     case "consent_required":
       return "capture.error.videoConsent";
     case "video_limit_exceeded":

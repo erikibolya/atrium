@@ -196,7 +196,10 @@ describe("P5-05 Capture window setup, status and provider states", () => {
     expect(screen.getByTestId("capture-video-unavailable")).toHaveTextContent(
       "Video recording is unavailable in this build.",
     );
-    expect(screen.getByTestId("capture-capture-button")).toBeDisabled();
+    expect(screen.queryByTestId("capture-capture-button")).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Capture mode" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("capture-import-button")).toBeEnabled();
+    expect(provider.calls.captureSnapshot).toHaveLength(0);
     expect(screen.getByTestId("capture-offline-banner")).toHaveTextContent(
       "You are offline. Captures stay in local drafts and upload after reconnecting.",
     );
@@ -204,7 +207,7 @@ describe("P5-05 Capture window setup, status and provider states", () => {
       "Sign in to upload captures. Drafts and offline export still work.",
     );
     expect(screen.getByTestId("capture-drafts-empty")).toHaveTextContent(
-      "No local drafts. Capture something to get started.",
+      "No local drafts. Import a screenshot to get started.",
     );
     expect(screen.getByTestId("pairing-slot")).toHaveTextContent("Pairing owned by P6-05");
     expect(screen.getByTestId("capture-status-connection")).toHaveTextContent("Offline");
@@ -306,6 +309,86 @@ describe("P5-05 Capture window setup, status and provider states", () => {
 });
 
 describe("P5-05 Capture flows: screen, window, region and video seam", () => {
+  it("only offers available modes and still captures when the provider supports screens alone", async () => {
+    const provider = createFakeProvider({ regions: false, windows: false, videoAvailable: false });
+    renderModule({ provider });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    expect(screen.queryByRole("button", { name: "Region" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Window" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("capture-import-button")).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Capture screen" }));
+    expect(await screen.findByTestId("capture-frozen-image")).toHaveAttribute("src", PNG_DATA_URL);
+    expect(provider.calls.captureSnapshot).toEqual([{ mode: "screen", source_id: "screen-1" }]);
+  });
+
+  it.each([{ mode: "screen" as const }, { source_id: "other-window" }, { source_id: null }])(
+    "rejects a snapshot that does not match the requested window: %j", async snapshot => {
+      const { provider, storage } = renderModule({ provider: createFakeProvider({ snapshot }) });
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: "Window" }));
+      await screen.findByRole("button", { name: /Checkout — Browser/, pressed: true });
+      await user.click(screen.getByRole("button", { name: "Capture window" }));
+      expect(provider.calls.captureSnapshot).toEqual([{ mode: "window", source_id: "window-7" }]);
+      expect(screen.queryByTestId("capture-editor")).toBeNull();
+      expect(await screen.findByRole("alert")).toHaveTextContent("Select the source again");
+      expect(await storage.list()).toEqual([]);
+    },
+  );
+
+  it("clears the old preview and disables capture while a different provider is loading", async () => {
+    const first = createFakeProvider();
+    const props = { api: createFakeApi(), runtime: makeRuntime(), storage: createFakeStorage() };
+    const view = renderModule({ ...props, provider: first });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await user.click(screen.getByRole("button", { name: "Region" }));
+    expect(await screen.findByTestId("capture-region-preview")).toHaveAttribute("src", PNG_DATA_URL);
+    const next = createFakeProvider({
+      regions: false, windows: false, sources: [
+        { id: "screen-1", kind: "screen", title: "Work display", primary: true,
+          scale_factor: 1, bounds: { x: 0, y: 0, width: 1200, height: 900 } },
+      ], thumbnailError: apiError(0, "capture_failed"),
+    });
+    let resume!: () => void;
+    const ready = new Promise<void>(resolve => { resume = resolve; });
+    const capabilities = next.capabilities;
+    next.capabilities = async () => { await ready; return capabilities(); };
+    view.rerender(<CaptureModule {...props} provider={next} />);
+    expect(screen.getByTestId("capture-capture-button")).toBeDisabled();
+    expect(screen.queryByTestId("capture-region-preview")).toBeNull();
+    await act(async () => resume());
+    const source = await screen.findByRole("button", { name: /Work display/, pressed: true });
+    expect(within(source).queryByRole("img")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Region" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Capture screen" }));
+    expect(await screen.findByTestId("capture-frozen-image")).toHaveAttribute("src", PNG_DATA_URL);
+    expect(next.calls.captureSnapshot).toEqual([{ mode: "screen", source_id: "screen-1" }]);
+    expect(first.calls.captureSnapshot).toEqual([]);
+  });
+
+  it("ignores an old provider's screenshot after the source list changes", async () => {
+    const first = createFakeProvider();
+    const props = { api: createFakeApi(), runtime: makeRuntime(), storage: createFakeStorage() };
+    const view = renderModule({ ...props, provider: first });
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const capture = first.captureSnapshot;
+    first.captureSnapshot = async request => { await pending; return capture(request); };
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Capture screen" }));
+    const next = createFakeProvider();
+    view.rerender(<CaptureModule {...props} provider={next} />);
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await act(async () => release());
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+    expect(await props.storage.list()).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Capture screen" }));
+    expect(await screen.findByTestId("capture-frozen-image")).toHaveAttribute("src", PNG_DATA_URL);
+    expect(next.calls.captureSnapshot).toHaveLength(1);
+  });
+
   it("captures a screen and window with the injectable provider", async () => {
     const provider = createFakeProvider();
     const { api } = renderModule({ provider });
@@ -323,6 +406,7 @@ describe("P5-05 Capture flows: screen, window, region and video seam", () => {
 
     // New capture -> window mode -> select window source -> capture.
     await user.click(screen.getByRole("button", { name: "New capture" }));
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
     await screen.findByTestId("capture-setup");
     await user.click(screen.getByRole("button", { name: "Window" }));
     const windowSource = await screen.findByRole("button", { name: /Checkout — Browser/ });
@@ -401,6 +485,8 @@ describe("P5-05 Capture flows: screen, window, region and video seam", () => {
     await waitFor(() => expect(provider.calls.cancelVideo).toBe(1));
     expect(screen.queryByTestId("capture-recording-status")).not.toBeInTheDocument();
 
+    expect(screen.getByTestId("capture-video-start")).toBeDisabled();
+    await user.click(screen.getByRole("checkbox", { name: "I confirm I want to record the selected source." }));
     await user.click(screen.getByTestId("capture-video-start"));
     await waitFor(() => expect(provider.calls.startVideo).toHaveLength(2));
     await user.click(screen.getByRole("button", { name: "Stop recording" }));
@@ -408,6 +494,198 @@ describe("P5-05 Capture flows: screen, window, region and video seam", () => {
     expect(provider.calls.stopVideo).toBe(1);
     expect(screen.getByTestId("capture-notice")).toHaveTextContent("Recording finished.");
     expect(screen.getByTestId("capture-editor")).toHaveTextContent("video/webm");
+  });
+
+  it("discards a drag in progress when changing the region source", async () => {
+    const provider = createFakeProvider({ sources: ["first", "second"].map((id, i) => ({
+      id, title: `Display ${i + 1}`, kind: "screen" as const, primary: i === 0,
+      scale_factor: 1, bounds: { x: 0, y: 0, width: 800, height: 600 },
+    })) });
+    renderModule({ provider });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await user.click(screen.getByRole("button", { name: "Region" }));
+    const picker = await screen.findByTestId("capture-region-picker");
+    mockRect(picker, { left: 0, top: 0, width: 400, height: 300 });
+    fireEvent.pointerDown(picker, { clientX: 50, clientY: 40, button: 0, pointerId: 1 });
+    fireEvent.pointerMove(picker, { clientX: 150, clientY: 140, pointerId: 1 });
+    expect(screen.getByTestId("capture-region-selection")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /Display 2/ }));
+    fireEvent.pointerUp(picker, { clientX: 150, clientY: 140, pointerId: 1 });
+    expect(screen.queryByTestId("capture-region-selection")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Capture region" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Drag a non-empty region first.");
+    expect(provider.calls.captureSnapshot).toEqual([]);
+  });
+
+  it("never captures a previous region after a cancelled or empty replacement", async () => {
+    const { provider } = renderModule();
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await user.click(screen.getByRole("button", { name: "Region" }));
+    const picker = await screen.findByTestId("capture-region-picker");
+    mockRect(picker, { left: 0, top: 0, width: 400, height: 300 });
+    const start = { clientX: 50, clientY: 40, button: 0, pointerId: 1 };
+    for (const end of [fireEvent.pointerCancel, fireEvent.pointerUp]) {
+      fireEvent.pointerDown(picker, start);
+      fireEvent.pointerUp(picker, { clientX: 150, clientY: 140, pointerId: 1 });
+      expect(screen.getByTestId("capture-region-selection")).toBeVisible();
+      fireEvent.pointerDown(picker, start);
+      end(picker, start);
+      expect(screen.queryByTestId("capture-region-selection")).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Capture region" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Drag a non-empty region first.");
+      expect(provider.calls.captureSnapshot).toEqual([]);
+    }
+  });
+
+  it("binds video consent to the selected source and never records a whole display from region mode", async () => {
+    const { provider } = renderModule();
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    const consent = () => screen.getByRole("checkbox", { name: /record the selected source/ });
+    await user.click(consent());
+    await user.click(screen.getByRole("button", { name: "Window" }));
+    await screen.findByRole("button", { name: /Checkout — Browser/ });
+    expect(consent()).not.toBeChecked();
+    expect(screen.getByTestId("capture-video-start")).toBeDisabled();
+    await user.click(consent());
+    await user.click(screen.getByRole("button", { name: "Region" }));
+    await screen.findByTestId("capture-region-picker");
+    expect(screen.queryByTestId("capture-video-start")).toBeNull();
+    expect(provider.calls.startVideo).toEqual([]);
+  });
+
+  it("keeps the original source and recording controls until stop, then saves that source", async () => {
+    const storage = createFakeStorage([makeDraft()]);
+    const { provider } = renderModule({ storage });
+    const user = userEvent.setup();
+    await within(screen.getByTestId("capture-setup")).findByRole("button", { name: /Display 1/ });
+    expect(await screen.findByRole("button", { name: /Restore:/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Window" }));
+    await screen.findByRole("button", { name: /Checkout — Browser/ });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    const status = await screen.findByTestId("capture-recording-status");
+    expect(status).toHaveTextContent("Checkout — Browser");
+    for (const name of [/Delete draft:/, "Export offline bundle", "Import offline bundle"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    for (const button of [
+      screen.queryByRole("button", { name: "Screen" }),
+      screen.queryByRole("button", { name: /Restore:/ }),
+      screen.queryByTestId("capture-import-button"),
+      screen.queryByTestId("capture-capture-button"),
+    ]) {
+      if (button) expect(button).toBeDisabled();
+    }
+    expect(screen.getByTestId("capture-module")).toHaveAttribute("data-update-pending", "true");
+    await user.click(screen.getByRole("button", { name: "Stop recording" }));
+    expect(await screen.findByTestId("capture-editor")).toHaveTextContent("video/webm");
+    expect(screen.getByRole("button", { name: "Import offline bundle" })).toBeEnabled();
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByText("Draft saved locally.");
+    expect(storage.snapshot().find(draft => draft.kind === "video")).toMatchObject({
+      capture_mode: "window", capture_source_id: "window-7", capture_source_name: "Checkout — Browser",
+      project_id: PROJECT_ID, upload_state: "local",
+    });
+    expect(provider.calls.captureSnapshot).toEqual([]);
+    expect(provider.calls.stopVideo).toBe(1);
+    expect(provider.calls.cancelVideo).toBe(0);
+  });
+
+  it("does not cancel another window's recording when start is rejected", async () => {
+    const provider = createFakeProvider({ videoError: apiError(0, "video_already_recording", { status: null }) });
+    const { unmount } = renderModule({ provider });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    expect(await screen.findByTestId("capture-video-error")).toHaveTextContent(
+      "A recording is already in progress. Stop it in the window where you started it.",
+    );
+    expect(screen.getByTestId("capture-import-button")).toBeEnabled();
+    unmount();
+    expect(provider.calls.cancelVideo).toBe(0);
+    expect(provider.calls.stopVideo).toBe(0);
+  });
+
+  it.each(["active", "starting"] as const)("cancels the owned %s recording when Capture is unmounted", async phase => {
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { release = resolve; });
+    const provider = createFakeProvider();
+    const start = provider.startVideo;
+    provider.startVideo = async request => { const id = await start(request); await started; return id; };
+    const { unmount } = renderModule({ provider });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    expect(provider.calls.startVideo).toHaveLength(1);
+    if (phase === "active") {
+      await act(async () => release());
+      await screen.findByTestId("capture-recording-indicator");
+    }
+    unmount();
+    if (phase === "starting") {
+      expect(provider.calls.cancelVideo).toBe(0);
+      await act(async () => release());
+    }
+    await waitFor(() => expect(provider.calls.cancelVideo).toBe(1));
+    expect(provider.calls.stopVideo).toBe(0);
+  });
+
+  it("does not hide recording controls after an unconfirmed cancel or stop", async () => {
+    const { provider } = renderModule();
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    vi.spyOn(provider, "cancelVideo").mockRejectedValueOnce(new Error("lost reply"));
+    vi.spyOn(provider, "stopVideo").mockRejectedValueOnce(new Error("lost reply"));
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    for (const label of ["Cancel recording", "Stop recording"]) {
+      await user.click(screen.getByRole("button", { name: label }));
+      expect(await screen.findByTestId("capture-video-error")).toBeVisible();
+      expect(screen.getByTestId("capture-recording-indicator")).toBeVisible();
+    }
+    await user.click(screen.getByRole("button", { name: "Cancel recording" }));
+    expect(screen.queryByTestId("capture-recording-status")).toBeNull();
+    expect(screen.queryByTestId("capture-video-error")).toBeNull();
+    expect(screen.getByTestId("capture-import-button")).toBeEnabled();
+  });
+
+  it("releases controls only for a confirmed stop when video validation fails", async () => {
+    const { provider, storage } = renderModule();
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    const error = { code: "invalid_capture", message: "Invalid video" };
+    vi.spyOn(provider, "stopVideo").mockRejectedValueOnce(error)
+      .mockRejectedValueOnce({ ...error, recording_ended: true });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    await user.click(await screen.findByRole("button", { name: "Stop recording" }));
+    expect(screen.getByTestId("capture-video-error")).toHaveTextContent("Could not confirm");
+    await user.click(screen.getByRole("button", { name: "Stop recording" }));
+    expect(screen.queryByTestId("capture-recording-indicator")).toBeNull();
+    expect(screen.getByTestId("capture-video-error")).toHaveTextContent("Recording stopped");
+    expect(screen.getByTestId("capture-import-button")).toBeEnabled();
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+    expect(await storage.list()).toEqual([]);
+  });
+
+  it("releases the owned recorder when a pending stop fails after unmount", async () => {
+    const { provider, unmount } = renderModule();
+    const user = userEvent.setup();
+    let fail!: (reason: unknown) => void;
+    vi.spyOn(provider, "stopVideo").mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    await user.click(await screen.findByRole("button", { name: "Stop recording" }));
+    unmount();
+    expect(provider.calls.cancelVideo).toBe(0);
+    await act(async () => fail(new Error("lost reply")));
+    expect(provider.calls.cancelVideo).toBe(1);
   });
 });
 

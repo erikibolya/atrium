@@ -132,6 +132,8 @@ export interface CaptureThumbnail {
   captured_at: string;
 }
 
+export type CaptureNavigationLock = "recording" | "media" | null;
+
 export interface CaptureVideoStartRequest {
   source_id: string;
   /** Explicit user consent is mandatory before recording starts. */
@@ -159,9 +161,10 @@ export interface CaptureProvider {
   listSources(): Promise<CaptureDisplaySource[]>;
   captureSnapshot(request: CaptureSnapshotRequest): Promise<CaptureSnapshot>;
   captureThumbnail(request: CaptureThumbnailRequest): Promise<CaptureThumbnail>;
-  startVideo(request: CaptureVideoStartRequest): Promise<void>;
-  stopVideo(): Promise<CaptureVideoResult>;
-  cancelVideo(): Promise<void>;
+  /** The session ID is local to the initiating window and never saved in a draft. */
+  startVideo(request: CaptureVideoStartRequest): Promise<string>;
+  stopVideo(recordingId: string): Promise<CaptureVideoResult>;
+  cancelVideo(recordingId: string): Promise<void>;
 }
 
 export type DesktopDraftKind = "screenshot" | "video";
@@ -396,6 +399,7 @@ export interface CaptureApiErrorPayload {
   retryable?: boolean;
   request_id?: string | null;
   retry_after_ms?: number | null;
+  recording_ended?: boolean;
   details?: unknown;
 }
 

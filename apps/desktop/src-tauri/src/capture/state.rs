@@ -12,8 +12,8 @@ use super::error::{CaptureCommandError, CaptureResult};
 use super::hotkey::{HotkeyManager, HotkeyRegistrar, HotkeyStatus, SystemHotkeyRegistrar};
 use super::media::{
     self, CaptureBackend, CaptureCapabilities, CaptureSnapshotView, CaptureSourceInfo,
-    CaptureThumbnailView, CapturedVideo, SnapshotRequest, SystemCaptureBackend, ThumbnailRequest,
-    UnavailableVideoBackend, VideoBackend, VideoStartRequest, VideoStatusView,
+    CaptureThumbnailView, SnapshotRequest, SystemCaptureBackend, ThumbnailRequest,
+    UnavailableVideoBackend, VideoBackend, VideoCapabilities, VideoStartRequest, VideoStatusView,
 };
 use super::{format_unix_ms_rfc3339, unix_ms_now};
 
@@ -21,9 +21,14 @@ use super::{format_unix_ms_rfc3339, unix_ms_now};
 pub type CaptureClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 struct VideoSession {
-    source_id: String,
+    window: String,
+    id: String,
     started_ms: u64,
-    max_duration_ms: u64,
+    limits: VideoCapabilities,
+}
+
+fn video_not_recording() -> CaptureCommandError {
+    CaptureCommandError::new("video_not_recording", "This recording is no longer active.")
 }
 
 /// Application-managed capture state shared by capture Tauri commands.
@@ -106,6 +111,14 @@ impl CaptureState {
         media::validate_snapshot_request(request)?;
         let image = self.backend.capture_snapshot(request)?;
         image.validate()?;
+        if image.mode != request.mode
+            || (request.source_id.is_some() && image.source_id != request.source_id)
+        {
+            return Err(CaptureCommandError::new(
+                "invalid_source",
+                "Snapshot source or mode changed during capture.",
+            ));
+        }
         let id = Uuid::new_v4().to_string();
         let captured_at = format_unix_ms_rfc3339(self.now_ms());
         image.to_view(id, captured_at)
@@ -138,7 +151,11 @@ impl CaptureState {
     }
 
     /// Starts an explicit, consented, bounded recording session.
-    pub fn video_start(&self, request: &VideoStartRequest) -> CaptureResult<VideoStatusView> {
+    pub fn video_start(
+        &self,
+        window: &str,
+        request: &VideoStartRequest,
+    ) -> CaptureResult<VideoStatusView> {
         if !request.consent {
             return Err(CaptureCommandError::new(
                 "consent_required",
@@ -181,64 +198,102 @@ impl CaptureState {
                 "A recording session is already active.",
             ));
         }
-        self.video_backend.start(request)?;
         let started_ms = self.now_ms();
+        self.video_backend.start(request)?;
+        let id = Uuid::new_v4().to_string();
         *guard = Some(VideoSession {
-            source_id: request.source_id.clone(),
+            window: window.to_owned(),
+            id: id.clone(),
             started_ms,
-            max_duration_ms,
+            limits: VideoCapabilities {
+                max_width: width,
+                max_height: height,
+                max_fps: fps,
+                max_duration_ms,
+                ..caps
+            },
         });
         Ok(VideoStatusView {
             recording: true,
+            recording_id: Some(id),
             started_at_ms: Some(started_ms),
             max_duration_ms,
         })
     }
 
-    /// Stops the active recording; enforces the duration cap and validates the result.
-    pub fn video_stop(&self) -> CaptureResult<media::CaptureVideoResultView> {
+    /// Keep ownership and the restart veto until the backend confirms shutdown.
+    fn cancel_backend(&self) -> CaptureResult<()> {
+        match self.video_backend.cancel() {
+            Err(error) if error.code == "video_not_recording" => Ok(()),
+            result => result,
+        }
+    }
+
+    /// A delayed command, even from the same window, must never receive newer media.
+    pub fn video_stop(
+        &self,
+        window: &str,
+        recording_id: &str,
+    ) -> CaptureResult<media::CaptureVideoResultView> {
         let mut guard = self
             .video_session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(session) = guard.take() else {
-            return Err(CaptureCommandError::new(
-                "video_not_recording",
-                "No recording session is active.",
-            ));
-        };
+        let session = guard
+            .as_ref()
+            .filter(|session| session.window == window && session.id == recording_id)
+            .ok_or_else(video_not_recording)?;
         let elapsed = self.now_ms().saturating_sub(session.started_ms);
-        if elapsed > session.max_duration_ms {
-            let _ = self.video_backend.cancel();
+        if elapsed > session.limits.max_duration_ms {
+            self.cancel_backend()?;
+            *guard = None;
             return Err(CaptureCommandError::new(
                 "video_duration_exceeded",
                 "Recording reached the maximum duration.",
-            ));
+            )
+            .after_recording());
         }
-        let result: CapturedVideo = self.video_backend.stop()?;
-        let caps = self.video_backend.capabilities();
-        if let Err(error) = result.validate(&caps) {
-            let _ = self.video_backend.cancel();
-            return Err(error);
-        }
-        let _ = session.source_id;
-        result.to_view(&caps)
+        let result = match self.video_backend.stop() {
+            Ok(video) => video,
+            Err(error) => {
+                if error.code == "video_duration_exceeded" {
+                    self.cancel_backend()?;
+                    *guard = None;
+                    return Err(error.after_recording());
+                } else if error.code == "video_not_recording" {
+                    *guard = None;
+                }
+                return Err(error);
+            }
+        };
+        // Validate the returned media against the settings the user accepted,
+        // even if the device reports more generous capabilities later.
+        let limits = session.limits.clone();
+        *guard = None;
+        drop(guard);
+        result
+            .to_view(&limits)
+            .map_err(CaptureCommandError::after_recording)
     }
 
     /// Cancels the active recording (idempotent when idle).
-    pub fn video_cancel(&self) -> CaptureResult<VideoStatusView> {
+    pub fn video_cancel(&self, window: &str, recording_id: &str) -> CaptureResult<VideoStatusView> {
         let mut guard = self
             .video_session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let caps = self.video_backend.capabilities();
-        if guard.take().is_some() {
-            self.video_backend.cancel()?;
+        if let Some(session) = guard.as_ref() {
+            if session.window != window || session.id != recording_id {
+                return Err(video_not_recording());
+            }
+            self.cancel_backend()?;
+            *guard = None;
         }
         Ok(VideoStatusView {
             recording: false,
+            recording_id: None,
             started_at_ms: None,
-            max_duration_ms: caps.max_duration_ms,
+            max_duration_ms: self.video_backend.capabilities().max_duration_ms,
         })
     }
 

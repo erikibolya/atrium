@@ -189,6 +189,8 @@ export function ProjectRosterPanel({
     const wide = window.matchMedia("(min-width: 64rem)");
     const dock = () => { if (wide.matches) onCloseDrawer?.(); };
     wide.addEventListener("change", dock);
+    // The shell can re-render for the same resize before this listener is installed.
+    dock();
     return () => wide.removeEventListener("change", dock);
   }, [drawerOpen, onCloseDrawer]);
 

@@ -45,8 +45,6 @@ const en = {
   "capture.sources.thumbnailAlt": "Live preview of {title}",
   "capture.sources.thumbnailUnavailable": "Preview unavailable",
   "capture.sources.unavailable": "Screen capture is unavailable on this build.",
-  "capture.sources.unavailableBody":
-    "Paste a screenshot with Ctrl+V or choose an image file below. Your drafts are still available.",
   "capture.capture.button": "Capture {mode}",
   "capture.capture.screen": "Capture screen",
   "capture.capture.window": "Capture window",
@@ -54,10 +52,11 @@ const en = {
   "capture.capture.capturing": "Capturing…",
   "capture.capture.failed": "Capture failed.",
   "capture.capture.selectSource": "Select a source first.",
+  "capture.capture.sourceChanged": "The capture source changed. Select the source again.",
 
   "capture.import.title": "Add an existing screenshot",
   "capture.import.hint":
-    "Choose an image file or paste a screenshot with Ctrl+V anywhere in Capture. PNG, JPEG and WebP up to 25 MiB.",
+    "Paste with Ctrl+V or choose a PNG, JPEG or WebP file up to 25 MiB.",
   "capture.import.button": "Choose screenshot…",
   "capture.import.importing": "Importing screenshot…",
   "capture.import.inputLabel": "Screenshot file",
@@ -83,6 +82,7 @@ const en = {
   "capture.video.start": "Start recording",
   "capture.video.stop": "Stop recording",
   "capture.video.cancel": "Cancel recording",
+  "capture.video.stopUnconfirmed": "Could not confirm that recording stopped. Try stopping or cancelling again.",
   "capture.video.recording": "Recording… {elapsed}",
   "capture.video.unavailable": "Video recording is unavailable in this build.",
   "capture.video.caps": "Up to {duration}, {width}×{height} at {fps} fps, {size}.",
@@ -145,7 +145,7 @@ const en = {
   "capture.draft.delete": "Delete draft",
   "capture.draft.deleteTitle": "Delete this draft?",
   "capture.draft.discardTitle": "Discard unsaved changes?",
-  "capture.draft.discardDesc": "Continuing will discard unsaved annotations, summary and project changes.",
+  "capture.draft.discardDesc": "You’ll lose any unsaved capture, notes, summary and project changes.",
   "capture.draft.discardConfirm": "Discard changes",
   "capture.draft.discardCancel": "Cancel",
   "capture.draft.deleteDesc":
@@ -165,6 +165,7 @@ const en = {
   "capture.draft.retry": "Retry upload",
   "capture.draft.cancel": "Cancel queued upload",
   "capture.draft.empty": "No local drafts. Capture something to get started.",
+  "capture.draft.emptyImport": "No local drafts. Import a screenshot to get started.",
   "capture.draft.loading": "Loading local drafts…",
   "capture.draft.updated": "Updated {when}",
   "capture.draft.offlineNote":
@@ -300,6 +301,9 @@ const en = {
   "capture.error.captureBackend": "Screen capture is unavailable on this build.",
   "capture.error.hotkey": "Global hotkey is unavailable.",
   "capture.error.videoUnavailable": "Video recording is unavailable on this build.",
+  "capture.error.videoBusy": "A recording is already in progress. Stop it in the window where you started it.",
+  "capture.error.videoEnded": "This recording is no longer active.",
+  "capture.error.videoRejected": "Recording stopped. The video was invalid or exceeded the recording limits and could not be saved.",
   "capture.error.videoConsent": "Recording requires explicit consent.",
   "capture.error.videoLimit": "Recording settings exceed the allowed caps.",
   "capture.error.videoDuration": "Recording reached the maximum duration.",
@@ -357,8 +361,6 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.sources.thumbnailAlt": "Živý náhled: {title}",
   "capture.sources.thumbnailUnavailable": "Náhled není dostupný",
   "capture.sources.unavailable": "Zachytávání obrazovky není v této sestavě dostupné.",
-  "capture.sources.unavailableBody":
-    "Vložte snímek pomocí Ctrl+V nebo níže vyberte obrázek ze souboru. Koncepty zůstávají dostupné.",
   "capture.capture.button": "Zachytit {mode}",
   "capture.capture.screen": "Zachytit obrazovku",
   "capture.capture.window": "Zachytit okno",
@@ -366,10 +368,11 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.capture.capturing": "Zachytávání…",
   "capture.capture.failed": "Zachycení selhalo.",
   "capture.capture.selectSource": "Nejprve vyberte zdroj.",
+  "capture.capture.sourceChanged": "Zdroj snímku se změnil. Vyberte ho znovu.",
 
   "capture.import.title": "Přidat existující snímek",
   "capture.import.hint":
-    "Vyberte soubor obrázku nebo vložte snímek ze schránky pomocí Ctrl+V kdekoliv v Capture. Podporovány jsou PNG, JPEG a WebP do 25 MiB.",
+    "Vložte snímek pomocí Ctrl+V nebo vyberte soubor PNG, JPEG či WebP do 25 MiB.",
   "capture.import.button": "Vybrat snímek…",
   "capture.import.importing": "Načítání snímku…",
   "capture.import.inputLabel": "Soubor se snímkem",
@@ -396,6 +399,7 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.video.start": "Spustit nahrávání",
   "capture.video.stop": "Zastavit nahrávání",
   "capture.video.cancel": "Zrušit nahrávání",
+  "capture.video.stopUnconfirmed": "Ukončení nahrávání se nepodařilo potvrdit. Zkuste ho znovu zastavit nebo zrušit.",
   "capture.video.recording": "Nahrávání… {elapsed}",
   "capture.video.unavailable": "Nahrávání videa není v této sestavě dostupné.",
   "capture.video.caps": "Max. {duration}, {width}×{height} při {fps} snímcích/s, {size}.",
@@ -458,7 +462,7 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.draft.delete": "Smazat koncept",
   "capture.draft.deleteTitle": "Smazat tento koncept?",
   "capture.draft.discardTitle": "Zahodit neuložené změny?",
-  "capture.draft.discardDesc": "Pokračováním zahodíte neuložené změny anotací, shrnutí a výběru projektu.",
+  "capture.draft.discardDesc": "Přijdete o neuložený snímek nebo záznam, poznámky, shrnutí i změny výběru projektu.",
   "capture.draft.discardConfirm": "Zahodit změny",
   "capture.draft.discardCancel": "Zrušit",
   "capture.draft.deleteDesc":
@@ -478,6 +482,7 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.draft.retry": "Zkusit odeslání znovu",
   "capture.draft.cancel": "Zrušit čekající upload",
   "capture.draft.empty": "Žádné lokální koncepty. Začněte zachycením snímku.",
+  "capture.draft.emptyImport": "Žádné lokální koncepty. Začněte importem snímku.",
   "capture.draft.loading": "Načítání lokálních konceptů…",
   "capture.draft.updated": "Upraveno {when}",
   "capture.draft.offlineNote":
@@ -613,6 +618,9 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.error.captureBackend": "Zachytávání obrazovky není v této sestavě dostupné.",
   "capture.error.hotkey": "Globální zkratka není dostupná.",
   "capture.error.videoUnavailable": "Nahrávání videa není v této sestavě dostupné.",
+  "capture.error.videoBusy": "Nahrávání už probíhá. Zastavte ho v okně, ve kterém jste ho spustili.",
+  "capture.error.videoEnded": "Toto nahrávání už skončilo.",
+  "capture.error.videoRejected": "Nahrávání skončilo. Video se nepodařilo uložit, protože je poškozené nebo překročilo povolené limity.",
   "capture.error.videoConsent": "Nahrávání vyžaduje výslovný souhlas.",
   "capture.error.videoLimit": "Nastavení nahrávání překračuje povolené limity.",
   "capture.error.videoDuration": "Nahrávání dosáhlo maximální délky.",

@@ -8,7 +8,7 @@
 //! Capabilities stay `core:default` only: custom app commands do not need plugin permissions.
 
 use serde_json::Value;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Runtime, State, WebviewWindow};
 
 use super::drafts::DraftSummaryView;
 use super::error::CaptureResult;
@@ -52,27 +52,34 @@ pub fn capture_thumbnail(
 }
 
 #[tauri::command]
-pub fn capture_video_start(
+pub fn capture_video_start<R: Runtime>(
+    window: WebviewWindow<R>,
     state: State<'_, CaptureState>,
     desktop: State<'_, BackendState>,
     request: VideoStartRequest,
 ) -> CaptureResult<VideoStatusView> {
     let _work = desktop.updates.begin_work()?;
-    state.video_start(&request)
+    state.video_start(window.label(), &request)
 }
 
 #[tauri::command]
-pub fn capture_video_stop(
+pub fn capture_video_stop<R: Runtime>(
+    window: WebviewWindow<R>,
     state: State<'_, CaptureState>,
     desktop: State<'_, BackendState>,
+    recording_id: String,
 ) -> CaptureResult<CaptureVideoResultView> {
     let _work = desktop.updates.begin_work()?;
-    state.video_stop()
+    state.video_stop(window.label(), &recording_id)
 }
 
 #[tauri::command]
-pub fn capture_video_cancel(state: State<'_, CaptureState>) -> CaptureResult<VideoStatusView> {
-    state.video_cancel()
+pub fn capture_video_cancel<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, CaptureState>,
+    recording_id: String,
+) -> CaptureResult<VideoStatusView> {
+    state.video_cancel(window.label(), &recording_id)
 }
 
 #[tauri::command]

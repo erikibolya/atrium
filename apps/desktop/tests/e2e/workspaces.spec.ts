@@ -5,6 +5,49 @@ async function box(locator: Locator) {
   return (await locator.boundingBox())!;
 }
 
+test("the shell labels modules on wide screens and respects the user's choice across restarts", async ({ page }) => {
+  const resize = (width: number) => page.setViewportSize({ width, height: 720 });
+  await resize(1366);
+  await page.goto("/tests/e2e/workspaces.html?locale=cs");
+  const rail = page.getByRole("navigation", { name: "Moduly pracovního prostoru" });
+  const choice = () => page.evaluate(() => localStorage.getItem("atrium.activity-rail.expanded"));
+  const labels = rail.locator("[data-slot=activity-rail-label]");
+  const toggle = rail.locator("[data-slot=activity-rail-toggle]");
+  await expect(rail).toHaveAttribute("data-expanded", "true");
+  await expect(rail.getByText("Nabídka účtu")).toBeVisible();
+  for (const name of ["Hub", "Design", "Brief", "Capture"]) {
+    const module = rail.getByRole("button", { name, exact: true });
+    const label = module.locator("[data-slot=activity-rail-label]");
+    await expect(label).toHaveText(name);
+    await expect(label).toBeInViewport({ ratio: 1 });
+    expect(await label.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    await module.click();
+    await expect(module).toHaveAttribute("aria-current", "page");
+    await expect(page.locator(`[data-workspace-header="${name.toLowerCase()}"]`)).toBeVisible();
+  }
+  await resize(800);
+  await expect(labels).toHaveCount(0);
+  await expect(rail.getByText("Nabídka účtu")).not.toBeVisible();
+  await expect(page.getByTestId("capture-import-button")).toBeInViewport();
+  await resize(1920);
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  expect(await choice()).toBeNull();
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  expect(await choice()).toBe("false");
+  await page.reload();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await resize(680);
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  expect(await choice()).toBe("true");
+  await page.reload();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await rail.getByRole("button", { name: "Capture", exact: true }).click();
+  await expect(page.getByTestId("capture-import-button")).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(680);
+});
+
 test("the roster starts at the top and every board summary precedes its empty state", async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1032 });
   await page.goto("/tests/e2e/workspaces.html");
@@ -223,7 +266,7 @@ test("a manager can fix the Designer model and request a new generation in the o
 
 test("a member sees how to get help without a privileged Designer settings action", async ({ page }) => {
   await page.goto("/tests/e2e/workspaces.html?generation&member");
-  await page.getByRole("navigation", { name: "Workspace modules" }).getByRole("button", { name: "Design" }).click();
+  await page.getByRole("navigation", { name: "Workspace modules" }).getByRole("button", { name: "Design", exact: true }).click();
   await page.getByRole("button", { name: "Open study Simplify checkout" }).click();
   const panel = page.locator("[data-generation-panel]");
   await expect(panel).toContainText("Ask a project manager");
@@ -238,11 +281,114 @@ test("a manager using a PAT can see the pause but cannot authorize a preview or 
   await expect(board.locator("[data-task-attention-reason]")).toBeVisible();
   await expect(board.getByRole("button", { name: "Doplnit podklady" })).toHaveCount(0);
   await page.goto("/tests/e2e/workspaces.html?pat&queued");
-  await page.getByRole("navigation", { name: "Workspace modules" }).getByRole("button", { name: "Design" }).click();
+  await page.getByRole("navigation", { name: "Workspace modules" }).getByRole("button", { name: "Design", exact: true }).click();
   await page.getByRole("button", { name: "Open study Simplify checkout" }).click();
   const panel = page.locator("[data-generation-panel]");
   await expect(panel).toContainText("The project loop is paused");
   await expect(panel.getByRole("button", { name: "Run this preview only" })).toHaveCount(0);
+});
+
+test("board filters and the create action stay together at laptop widths", async ({ page }) => {
+  await page.goto("/tests/e2e/workspaces.html?locale=cs&recovery=evidence");
+  const board = page.locator('[data-hub-view="board"]');
+  const search = board.getByRole("textbox").first();
+  const priority = board.locator("#hub-board-priority");
+  const create = board.getByRole("button", { name: "Nový úkol", exact: true });
+  await board.getByRole("tab", { name: "Blokované: 1" }).click();
+  for (const width of [1366, 1024, 960, 680, 1920]) {
+    await page.setViewportSize({ width, height: 720 });
+    const filter = await box(search);
+    const action = await box(create);
+    expect.soft((await box(priority)).y, `Priority at ${width}`).toBeCloseTo(filter.y, 0);
+    expect.soft(action.y, `Primary action at ${width}`).toBeCloseTo(filter.y, 0);
+    expect.soft(action.x + action.width).toBeLessThanOrEqual(width);
+    const states = await box(board.getByRole("tablist"));
+    expect.soft(states.y + states.height, `Task states at ${width}`).toBeLessThanOrEqual(filter.y);
+    expect.soft(await board.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  await search.fill("Klávesnice");
+  await priority.fill("2");
+  const task = board.getByRole("button", { name: /^Klávesnice v pokladně/ });
+  await task.click();
+  await page.getByRole("button", { name: "Zpět na tabuli" }).click();
+  await expect(search).toHaveValue("Klávesnice");
+  await expect(priority).toHaveValue("2");
+  await expect(task).toBeInViewport();
+});
+
+test("Capture puts the working import action first when screen capture is unavailable", async ({ page }) => {
+  await page.setViewportSize({ width: 680, height: 540 });
+  await page.goto("/tests/e2e/workspaces.html?locale=cs&theme=atrium-high-contrast");
+  await page.locator("html").evaluate(el => { el.style.fontSize = "125%"; });
+  await page.locator("[data-slot=activity-rail]").getByRole("button", { name: "Capture", exact: true }).click();
+  const setup = page.getByTestId("capture-setup");
+  const notice = await box(setup.getByTestId("capture-unavailable"));
+  const choose = setup.getByTestId("capture-import-button");
+  const action = await box(choose);
+  expect.soft(action.y + action.height).toBeLessThanOrEqual(notice.y);
+  await expect.soft(choose).toBeInViewport({ ratio: 1, timeout: 1000 });
+  await expect(choose).toBeEnabled();
+  await expect(setup.getByTestId("capture-import-panel")).toContainText("Ctrl+V");
+  await expect.soft(setup.locator("[data-mode]:visible")).toHaveCount(0, { timeout: 1000 });
+  await expect.soft(setup.getByTestId("capture-capture-button")).not.toBeVisible({ timeout: 1000 });
+  await expect.soft(setup.getByText(/Vyberte zdroj/)).not.toBeVisible({ timeout: 1000 });
+  expect(await setup.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await setup.getByTestId("capture-import-input").setInputFiles({
+    name: "test.txt", mimeType: "text/plain", buffer: Buffer.from("Not an image"),
+  });
+  await expect(setup.getByRole("alert")).toContainText("PNG, JPEG");
+  await expect(choose).toBeEnabled();
+});
+
+test("a region on a portrait display saves the pixels under the pointer", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/tests/e2e/workspaces.html?portrait");
+  const rail = page.locator("[data-slot=activity-rail]");
+  const capture = rail.getByRole("button", { name: "Capture", exact: true });
+  await capture.click();
+  await page.getByRole("button", { name: "Region", exact: true }).click();
+  const preview = page.getByTestId("capture-region-preview");
+  await expect(preview).toBeVisible();
+  await preview.scrollIntoViewIfNeeded();
+  const image = await box(preview);
+  const width = Math.min(image.width, image.height * 2 / 3);
+  const height = width * 3 / 2;
+  const left = image.x + (image.width - width) / 2;
+  const top = image.y + (image.height - height) / 2;
+  // Select the left quarter, well inside the opaque half of the source.
+  await page.mouse.move(left + width / 8, top + height / 4);
+  await page.mouse.down();
+  await page.mouse.move(left + width * 3 / 8, top + height * 3 / 4);
+  await page.mouse.up();
+  const selection = await box(page.getByTestId("capture-region-selection"));
+  expect(Math.abs(selection.width - width / 4)).toBeLessThan(2);
+  await page.getByRole("button", { name: "Capture region", exact: true }).click();
+  const frozen = page.getByTestId("capture-frozen-image");
+  const frame = async () => frozen.evaluate(async (img: HTMLImageElement) => {
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    const width = canvas.width = img.naturalWidth;
+    const height = canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext("2d")!;
+    ctx.drawImage(img, 0, 0);
+    const pixels = ctx.getImageData(0, 0, width, height).data;
+    return { width, height, opaque: pixels.every((value, i) => i % 4 !== 3 || value === 255) };
+  });
+  const crop = await frame();
+  expect.soft(Math.abs(crop.width - 40)).toBeLessThanOrEqual(1);
+  expect.soft(Math.abs(crop.height - 120)).toBeLessThanOrEqual(1);
+  expect.soft(crop.opaque).toBe(true);
+  const stage = await box(page.getByTestId("capture-stage"));
+  const surface = await box(page.getByTestId("capture-surface"));
+  expect.soft(surface.y).toBeGreaterThanOrEqual(stage.y);
+  expect.soft(surface.y + surface.height).toBeLessThanOrEqual(stage.y + stage.height);
+  await page.getByTestId("capture-save-draft").click();
+  await expect(page.getByText("Draft saved locally.")).toBeVisible();
+  await rail.getByRole("button", { name: "Brief", exact: true }).click();
+  await capture.click();
+  await page.getByRole("button", { name: /^Restore: Portrait display/ }).click();
+  expect(await frame()).toEqual(crop);
+  await expect(frozen).toBeInViewport({ ratio: 0.99 });
 });
 
 test("a narrow Capture editor keeps room for the image and reopens the saved pin after switching modes", async ({ page }) => {

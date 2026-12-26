@@ -67,6 +67,41 @@ afterEach(() => {
 });
 
 describe("Capture manual screenshot import", () => {
+  it("ignores an image paste while the video provider owns the source", async () => {
+    const { provider, storage } = renderCapture();
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    fireEvent.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    expect(screen.getByTestId("capture-video-start")).toBeEnabled();
+    fireEvent.click(screen.getByTestId("capture-video-start"));
+    await screen.findByTestId("capture-recording-indicator");
+    const pasted = pngFile("hidden.png", 640, 480);
+    expect(fireEvent.paste(document.body, { clipboardData: { items: [], files: [pasted] } })).toBe(true);
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel recording" }));
+    await waitFor(() => expect(provider.calls.cancelVideo).toBe(1));
+    expect(await screen.findByTestId("capture-import-button")).toBeEnabled();
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+    expect(storage.snapshot()).toEqual([]);
+    fireEvent.paste(document.body, { clipboardData: { items: [], files: [pasted] } });
+    expect(await screen.findByTestId("capture-editor")).toHaveTextContent("640×480");
+  });
+
+  it("keeps an unsaved image when replacement is cancelled before the first annotation", async () => {
+    const { storage } = renderCapture();
+    fireEvent.change(await screen.findByLabelText("Screenshot file"), {
+      target: { files: [pngFile("untouched.png", 800, 600)] },
+    });
+    await screen.findByTestId("capture-editor");
+    fireEvent.paste(document.body, { clipboardData: { items: [], files: [pngFile("next.png", 400, 300)] } });
+    const dialog = await screen.findByRole("dialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByTestId("capture-editor")).toHaveTextContent("800×600");
+    expect(storage.snapshot()).toEqual([]);
+    fireEvent.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByText("Draft saved locally.");
+    expect(storage.snapshot()).toMatchObject([{ page_title: "untouched.png" }]);
+  });
+
   it("imports a PNG through the file picker even with no native capture backend, then annotates and persists it", async () => {
     const provider = createFakeProvider({
       screenshots: false,
@@ -222,7 +257,11 @@ describe("Capture manual screenshot import", () => {
     expect(await screen.findByTestId("capture-editor")).toHaveTextContent("320×200");
     expect(screen.getByLabelText("Summary")).toHaveValue("");
     expect(screen.getByTestId("capture-notes-empty")).toBeInTheDocument();
-    expect(onDirtyChange.mock.calls).toEqual([[false], [true], [false], [true], [false]]);
+    // The replacement is a new image and is itself unsaved. A direct paste
+    // switches images without ever releasing the navigation guard.
+    expect(onDirtyChange.mock.calls).toEqual(path === "New capture"
+      ? [[false], [true], [false], [true], [false], [true]]
+      : [[false], [true], [false], [true]]);
     expect(storage.snapshot()).toMatchObject([{ page_title: "original.png", summary: "" }]);
   });
 

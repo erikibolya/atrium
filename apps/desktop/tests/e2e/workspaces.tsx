@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { App } from "../../src/app/App";
+import type { CaptureSnapshotRequest } from "../../src/modules/capture/types";
 import type { TaskView } from "../../src/modules/hub/types";
 import {
   createRuntimeForTest, makeRuntimeServer, makeRuntimeSession, RUNTIME_PROJECT_ID,
@@ -225,6 +226,42 @@ server.handler = (request) => {
 const { fake, runtime } = createRuntimeForTest({
   server, locale, withCaptureInvoke: true, credentialKind,
 });
+if (query.has("portrait")) {
+  // Transparent gutters on either side of the selection make a shifted crop visible.
+  const display = document.createElement("canvas");
+  display.width = 160;
+  display.height = 240;
+  display.getContext("2d")!.fillRect(0, 0, 80, 240);
+  const media = (canvas: HTMLCanvasElement) => {
+    const image_data_url = canvas.toDataURL();
+    return {
+      source_id: "portrait", source_name: "Portrait display", kind: "screen", mime: "image/png",
+      width: canvas.width, height: canvas.height, image_data_url,
+      size_bytes: atob(image_data_url.split(",")[1]!).length, captured_at: RUNTIME_TIME,
+    };
+  };
+  const fallback = runtime.invoke!;
+  runtime.invoke = async (command, args) => {
+    if (command === "capture_capabilities") {
+      return { ...(await fallback(command, args) as object), screenshots: true, regions: true };
+    }
+    if (command === "capture_list_sources") {
+      return [{ id: "portrait", kind: "screen", title: "Portrait display", primary: true,
+        bounds: { x: 0, y: 0, width: display.width, height: display.height }, scale_factor: 1 }];
+    }
+    if (command === "capture_thumbnail") return media(display);
+    if (command === "capture_snapshot") {
+      const { source_id, mode, region } = args!.request as CaptureSnapshotRequest;
+      if (source_id !== "portrait" || mode !== "region" || !region) throw new Error("Missing region");
+      const crop = document.createElement("canvas");
+      crop.width = Math.round(display.width * region.width);
+      crop.height = Math.round(display.height * region.height);
+      crop.getContext("2d")!.drawImage(display, -Math.round(region.x * display.width), -Math.round(region.y * display.height));
+      return { ...media(crop), id: "crop", mode, logical_width: crop.width, logical_height: crop.height, scale_factor: 1 };
+    }
+    return fallback(command, args);
+  };
+}
 fake.state.settings.theme_preference = theme;
 createRoot(document.getElementById("root")!).render(
   <App runtime={runtime} initialSettings={fake.state.settings} />,

@@ -600,7 +600,7 @@ export function CaptureEditor({
           </div>
 
           <div
-            className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto bg-canvas p-4"
+            className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto bg-canvas p-4 [container-type:size]"
             data-testid="capture-stage"
           >
             <div
@@ -610,7 +610,8 @@ export function CaptureEditor({
               data-pan-x={pan.x}
               data-pan-y={pan.y}
               style={{
-                width: "min(100%, 960px)",
+                // Fit both dimensions before applying the user's zoom and pan.
+                width: `min(100%, 960px, 100cqh * ${box.width / box.height})`,
                 transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
                 transformOrigin: "center center",
               }}
@@ -618,7 +619,7 @@ export function CaptureEditor({
               <div
                 ref={surfaceRef}
                 data-testid="capture-surface"
-                className="relative w-full select-none overflow-hidden rounded-sm border border-default bg-panel-raised shadow-[var(--atrium-shadow-panel)]"
+                className="relative w-full select-none overflow-hidden rounded-sm bg-panel-raised shadow-[var(--atrium-shadow-panel)] ring-1 ring-default"
                 style={{ aspectRatio: `${box.width} / ${box.height}` }}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
@@ -630,7 +631,7 @@ export function CaptureEditor({
                   src={draft.media_data_url}
                   alt={t("capture.canvas.scrim")}
                   draggable={false}
-                  className="pointer-events-none block h-full w-full select-none object-contain"
+                  className="pointer-events-none absolute inset-0 h-full w-full select-none object-contain"
                 />
                 <svg
                   role="img"

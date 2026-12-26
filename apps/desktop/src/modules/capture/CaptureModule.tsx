@@ -58,8 +58,8 @@ import {
   defaultIdempotencyKey,
   draftTitle,
   createScreenshotDraft,
-  createVideoDraft,
 } from "./draft";
+import { useCaptureRecording } from "./useCaptureRecording";
 import { createRecoveryWriter, recoveryKey, recoveryScope, writeRecovery } from "./recovery";
 import {
   buildCaptureDesignStudyBrief,
@@ -94,6 +94,7 @@ import type {
   CaptureDesignStudyTarget,
   CaptureDisplaySource,
   CaptureDraftStorage,
+  CaptureNavigationLock,
   CaptureLocale,
   CaptureMode,
   CaptureProvider,
@@ -215,8 +216,10 @@ export interface CaptureModuleProps {
   locale?: CaptureLocale;
   now?: () => Date;
   initialDraftId?: string;
-  /** Unsaved edits to annotations, summary or destination in the active editor. */
+  /** Unsaved media, annotations, summary or destination in the active editor. */
   onDirtyChange?: (dirty: boolean) => void;
+  /** Keep Capture mounted while waiting for media, saving, or recording. */
+  onNavigationLockChange?: (lock: CaptureNavigationLock) => void;
   /** Default true; tests can disable timer-driven retry scheduling. */
   autoFlush?: boolean;
   onOpenTask?: (task: { projectId: string; taskId: string }) => void;
@@ -261,6 +264,7 @@ function CaptureModuleInner({
   now: nowProp,
   initialDraftId,
   onDirtyChange,
+  onNavigationLockChange,
   autoFlush = true,
   onOpenTask,
   createDesignStudy,
@@ -339,15 +343,23 @@ function CaptureModuleInner({
 
   const loadSources = React.useCallback(async () => {
     const seq = ++loadSeqRef.current;
+    setCapabilities(null);
     setCapabilitiesLoading(true);
     setCapabilitiesError(null);
+    setSources([]);
+    setSourcesLoading(false);
     setSourcesError(null);
+    setCaptureError(null);
     try {
       const caps = await provider.capabilities();
       if (seq !== loadSeqRef.current) return;
       setCapabilities(caps);
       setCapabilitiesLoading(false);
-      if (caps.screenshots || caps.regions || caps.windows) {
+      if (caps.screenshots || caps.video.available) {
+        setMode((current) =>
+          (current === "window" && !caps.windows) ||
+          (current === "region" && (!caps.screenshots || !caps.regions)) ? "screen" : current
+        );
         setSourcesLoading(true);
         try {
           const list = await provider.listSources();
@@ -373,7 +385,7 @@ function CaptureModuleInner({
     }
   }, [provider]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     void loadSources();
     return () => {
       loadSeqRef.current += 1;
@@ -396,12 +408,12 @@ function CaptureModuleInner({
       modeSources.find((source) => source.primary) ?? modeSources[0] ?? null;
     setSelectedSourceId(next ? next.id : null);
   }, [modeSources, selectedSourceId]);
-  React.useEffect(() => {
-    setRegion(null);
-    setRegionError(false);
-  }, [mode, selectedSourceId]);
   const selectedSource =
     modeSources.find((source) => source.id === selectedSourceId) ?? null;
+  React.useLayoutEffect(() => {
+    setRegion(null);
+    setRegionError(false);
+  }, [mode, selectedSource]);
 
   // Capture / video state.
   const [captureBusy, setCaptureBusy] = React.useState(false);
@@ -409,30 +421,15 @@ function CaptureModuleInner({
   const [importBusy, setImportBusy] = React.useState(false);
   const [importError, setImportError] = React.useState<unknown>(null);
   const [videoConsent, setVideoConsent] = React.useState(false);
-  const [recording, setRecording] = React.useState<{ startedAt: number; elapsedMs: number } | null>(
-    null,
-  );
-  const [videoBusy, setVideoBusy] = React.useState(false);
-  const [videoError, setVideoError] = React.useState<unknown>(null);
-
+  const video = useCaptureRecording(now);
+  const setupBusy = video.locked || captureBusy || importBusy;
   React.useEffect(() => {
-    if (!recording) return undefined;
-    const startedAt = recording.startedAt;
-    const timer = setInterval(() => {
-      setRecording((previous) =>
-        previous
-          ? {
-              ...previous,
-              elapsedMs: Math.max(0, now().getTime() - startedAt),
-            }
-          : previous,
-      );
-    }, 200);
-    return () => clearInterval(timer);
-  }, [recording?.startedAt, now]);
+    setVideoConsent(false);
+  }, [mode, selectedSource, provider]);
 
   // Working draft / editor state.
   const [workingDraft, setWorkingDraft] = React.useState<DesktopCaptureDraft | null>(null);
+  const [unsavedMedia, setUnsavedMedia] = React.useState(false);
   const [editorState, setEditorState] = React.useState<AnnotationEditorState>(() =>
     createEditorState(),
   );
@@ -449,6 +446,12 @@ function CaptureModuleInner({
   });
   const [notice, setNotice] = React.useState<CaptureNotice | null>(null);
   const [saveBusy, setSaveBusy] = React.useState(false);
+  const mediaBusy = setupBusy || saveBusy;
+  const navigationLock = video.locked ? "recording" : mediaBusy ? "media" : null;
+  React.useLayoutEffect(() => {
+    onNavigationLockChange?.(navigationLock);
+    return () => onNavigationLockChange?.(null);
+  }, [navigationLock, onNavigationLockChange]);
   const [saveError, setSaveError] = React.useState<unknown>(null);
   const [deleteTargetId, setDeleteTargetId] = React.useState<string | null>(null);
   const [recovered, setRecovered] = React.useState(false);
@@ -472,12 +475,14 @@ function CaptureModuleInner({
       annotations: editorState.annotations, summary, project_id: selectedProjectId,
     }, now());
   }, [scope, writer, dirty, workingDraft, editorState.annotations, summary, selectedProjectId, now, runtime.activeProjectId]);
-  // An image can finish decoding after the user edits the current draft.
-  const dirtyRef = React.useRef(dirty);
+  // An untouched image is still the only copy in Capture. Guard it without
+  // writing private media into recovery storage until there are actual edits.
+  const unsaved = dirty || unsavedMedia;
+  const dirtyRef = React.useRef(unsaved);
   React.useLayoutEffect(() => {
-    dirtyRef.current = dirty;
-    onDirtyChange?.(dirty);
-  }, [dirty, onDirtyChange]);
+    dirtyRef.current = unsaved;
+    onDirtyChange?.(unsaved);
+  }, [unsaved, onDirtyChange]);
   const requestReplacement = React.useCallback((replace: () => void) => {
     if (dirtyRef.current) setPendingReplacement(() => replace);
     else replace();
@@ -540,6 +545,8 @@ function CaptureModuleInner({
   const openDraftInEditor = React.useCallback(
     (draft: DesktopCaptureDraft, restored: boolean) => {
       setRecovered(false);
+      setUnsavedMedia(!restored);
+      setVideoConsent(false);
       setWorkingDraft(draft);
       setEditorState(createEditorState(draft.annotations));
       setSummary(draft.summary);
@@ -568,15 +575,20 @@ function CaptureModuleInner({
   React.useEffect(() => {
     if (initialRestoredRef.current || !queueSnapshot.loaded) return;
     if (!initialDraftId) return;
+    if (setupBusy || workingDraft) {
+      initialRestoredRef.current = true;
+      return;
+    }
     const found = queueSnapshot.drafts.find((draft) => draft.draft_id === initialDraftId);
     if (found) {
       initialRestoredRef.current = true;
       openDraftInEditor(found, true);
     }
-  }, [initialDraftId, openDraftInEditor, queueSnapshot.drafts, queueSnapshot.loaded]);
+  }, [initialDraftId, openDraftInEditor, queueSnapshot.drafts, queueSnapshot.loaded, setupBusy, workingDraft]);
 
   const startNewCapture = () => {
     setRecovered(false);
+    setUnsavedMedia(false);
     setWorkingDraft(null);
     setEditorState(createEditorState());
     setSummary("");
@@ -589,10 +601,11 @@ function CaptureModuleInner({
     setNotice(null);
     setCaptureError(null);
     setImportError(null);
-    setVideoError(null);
+    video.clearError();
   };
 
   const handleCapture = async () => {
+    if (setupBusy || capabilitiesLoading || sourcesLoading) return;
     setCaptureError(null);
     if (!capabilities || !capabilities.screenshots) {
       setCaptureError(
@@ -617,6 +630,7 @@ function CaptureModuleInner({
       return;
     }
     setCaptureBusy(true);
+    const sourceGeneration = loadSeqRef.current;
     try {
       const snapshot =
         mode === "region"
@@ -626,6 +640,10 @@ function CaptureModuleInner({
               region,
             })
           : await provider.captureSnapshot({ mode, source_id: selectedSource.id });
+      if (sourceGeneration !== loadSeqRef.current) return;
+      if (snapshot.mode !== mode || snapshot.source_id !== selectedSource.id) {
+        throw new CaptureApiError({ code: "invalid_source", message: "Capture source changed." });
+      }
       const draft = createScreenshotDraft(snapshot, {
         now: now(),
         projectId:
@@ -637,7 +655,7 @@ function CaptureModuleInner({
       });
       openDraftInEditor(draft, false);
     } catch (error) {
-      setCaptureError(toCaptureApiError(error));
+      if (sourceGeneration === loadSeqRef.current) setCaptureError(toCaptureApiError(error));
     } finally {
       setCaptureBusy(false);
     }
@@ -645,7 +663,7 @@ function CaptureModuleInner({
 
   const handleImportFile = React.useCallback(
     async (file: File, filename?: string) => {
-      if (importBusy) return;
+      if (setupBusy) return;
       setImportBusy(true);
       setImportError(null);
       try {
@@ -673,13 +691,13 @@ function CaptureModuleInner({
         setImportBusy(false);
       }
     },
-    [importBusy, now, openDraftInEditor, requestReplacement, selectedProjectId],
+    [setupBusy, now, openDraftInEditor, requestReplacement, selectedProjectId],
   );
 
   React.useEffect(() => {
     if (typeof window === "undefined") return undefined;
     const handlePaste = (event: ClipboardEvent) => {
-      if (importBusy || bundleDialog || deleteTargetId || pendingReplacement || saveBusy || actionBusy) return;
+      if (setupBusy || bundleDialog || deleteTargetId || pendingReplacement || saveBusy || actionBusy) return;
       const file = clipboardImageFile(event.clipboardData);
       if (!file) return;
       event.preventDefault();
@@ -692,92 +710,20 @@ function CaptureModuleInner({
     };
     window.addEventListener("paste", handlePaste);
     return () => window.removeEventListener("paste", handlePaste);
-  }, [actionBusy, bundleDialog, deleteTargetId, handleImportFile, importBusy, pendingReplacement, saveBusy, t]);
+  }, [actionBusy, bundleDialog, deleteTargetId, handleImportFile, setupBusy, pendingReplacement, saveBusy, t]);
 
   const handleStartVideo = async () => {
-    setVideoError(null);
-    const capsVideo = capabilities?.video;
-    if (!capsVideo || !capsVideo.available) {
-      setVideoError(
-        new CaptureApiError({
-          code: "video_capture_unavailable",
-          message: "Video recording is unavailable on this build.",
-        }),
-      );
-      return;
-    }
-    if (!videoConsent) {
-      setVideoError(
-        new CaptureApiError({
-          code: "consent_required",
-          message: "Recording requires explicit consent.",
-        }),
-      );
-      return;
-    }
-    if (!selectedSource) {
-      setVideoError(
-        new CaptureApiError({
-          code: "source_required",
-          message: "Select a source first.",
-        }),
-      );
-      return;
-    }
-    setVideoBusy(true);
-    try {
-      await provider.startVideo({
-        source_id: selectedSource.id,
-        consent: true,
-        max_duration_ms: capsVideo.max_duration_ms,
-      });
-      setRecording({ startedAt: now().getTime(), elapsedMs: 0 });
-    } catch (error) {
-      setVideoError(toCaptureApiError(error));
-    } finally {
-      setVideoBusy(false);
-    }
+    if (setupBusy || !videoConsent || !selectedSource || mode === "region" ||
+      !capabilities?.video.available || capabilitiesLoading || sourcesLoading) return;
+    setVideoConsent(false);
+    await video.start(provider, selectedSource, selectedProjectId, capabilities.video.max_duration_ms);
   };
 
   const handleStopVideo = async () => {
-    setVideoBusy(true);
-    setVideoError(null);
-    try {
-      const result = await provider.stopVideo();
-      const source = selectedSource;
-      const draft = createVideoDraft(
-        result,
-        {
-          mode: mode === "window" ? "window" : "screen",
-          source_id: source?.id ?? null,
-          source_name: source?.title ?? "",
-        },
-        {
-          now: now(),
-          projectId: selectedProjectId,
-          taskId: null,
-        },
-      );
-      setRecording(null);
+    const draft = await video.finish(true);
+    if (draft) {
       openDraftInEditor(draft, false);
       setNotice({ key: "capture.video.finished", tone: "success" });
-    } catch (error) {
-      setRecording(null);
-      setVideoError(toCaptureApiError(error));
-    } finally {
-      setVideoBusy(false);
-    }
-  };
-
-  const handleCancelVideo = async () => {
-    setVideoBusy(true);
-    try {
-      await provider.cancelVideo();
-    } catch {
-      // Cancel is best effort; the recording session is cleared either way.
-    } finally {
-      setRecording(null);
-      setVideoBusy(false);
     }
   };
 
@@ -809,7 +755,7 @@ function CaptureModuleInner({
       try {
         let result: { draft: DesktopCaptureDraft; forked: boolean };
         if (existing) {
-          if (!dirty && !queue.getSnapshot().storageError) return existing;
+          if (!dirty && !unsavedMedia && !queue.getSnapshot().storageError) return existing;
           result = await queue.editDraft(existing.draft_id, patch);
         } else {
           const edited = applyDraftEdits(workingDraft, patch, now());
@@ -821,6 +767,7 @@ function CaptureModuleInner({
           throw new CaptureApiError({ code: "storage_error", message: "Draft could not be saved." });
         }
         setRecovered(false);
+        setUnsavedMedia(false);
         setWorkingDraft(result.draft);
         setEditorState(createEditorState(result.draft.annotations));
         setSummary(result.draft.summary);
@@ -838,6 +785,7 @@ function CaptureModuleInner({
     },
     [
       dirty,
+      unsavedMedia,
       editorState.annotations,
       now,
       queue,
@@ -1147,8 +1095,8 @@ function CaptureModuleInner({
   return (
     <div
       data-testid="capture-module"
-      data-update-pending={Boolean(dirty || (workingDraft && !storedDraft) || recording ||
-        captureBusy || videoBusy || actionBusy || importBusy || saveBusy || queueSnapshot.storageError ||
+      data-update-pending={Boolean(unsaved || (workingDraft && !storedDraft) || setupBusy ||
+        actionBusy || saveBusy || queueSnapshot.storageError ||
         queueSnapshot.drafts.some(draft => draft.upload_state === "uploading"))}
       className={cn(
         "flex h-full min-h-0 min-w-0 flex-col bg-window text-primary",
@@ -1160,7 +1108,7 @@ function CaptureModuleInner({
         icon={ImageIcon}
         heading={t("capture.title")}
         description={t("capture.subtitle")}
-        actions={connectionSlot}
+        actions={!video.locked && connectionSlot}
       />
 
       {runtime.connection !== "online" && runtime.connection !== "unknown" ? (
@@ -1215,7 +1163,7 @@ function CaptureModuleInner({
             title={t("capture.draft.title")}
             className="h-10 px-3"
             actions={workingDraft &&
-              <Button variant="secondary" size="xs" onClick={() => requestReplacement(startNewCapture)}>
+              <Button variant="secondary" size="xs" disabled={mediaBusy} onClick={() => requestReplacement(startNewCapture)}>
                 {t("capture.draft.new")}
               </Button>
             }
@@ -1246,7 +1194,7 @@ function CaptureModuleInner({
                 <section key={copy.draft_id} className="space-y-1 rounded-sm border border-warning-border bg-warning-bg p-2 text-xs">
                   <p>{t("capture.recovery.found", { when: formatDate(copy.updated_at) })}</p>
                   <div className="flex flex-wrap gap-1">
-                    <Button size="xs" onClick={() => requestReplacement(() => {
+                    <Button size="xs" disabled={mediaBusy} onClick={() => requestReplacement(() => {
                       initialRestoredRef.current = true;
                       const id = newUuidV7(now().getTime());
                       writer.resume(copy.draft_id);
@@ -1255,7 +1203,7 @@ function CaptureModuleInner({
                       setRecovered(true);
                       remove();
                     })}>{t("capture.recovery.restore")}</Button>
-                    <Button size="xs" variant="danger" onClick={() => writeRecovery(async () => {
+                    <Button size="xs" variant="danger" disabled={mediaBusy} onClick={() => writeRecovery(async () => {
                       await storage.delete(copy.draft_id);
                       remove();
                     }, () => setRecoveryError(true))}>{t("capture.recovery.discard")}</Button>
@@ -1278,7 +1226,7 @@ function CaptureModuleInner({
               </p>
             ) : queueSnapshot.drafts.length === 0 ? (
               <div className="px-1 py-2 text-xs text-secondary" data-testid="capture-drafts-empty">
-                <p>{t("capture.draft.empty")}</p>
+                <p>{t(capabilities?.screenshots ? "capture.draft.empty" : "capture.draft.emptyImport")}</p>
                 {waiting === "offline" && <p className="mt-1 text-xs text-muted">{t("capture.draft.offlineNote")}</p>}
               </div>
             ) : (
@@ -1318,6 +1266,7 @@ function CaptureModuleInner({
                           variant="secondary"
                           size="xs"
                           aria-label={`${t("capture.draft.restore")}: ${title}`}
+                          disabled={mediaBusy}
                           onClick={() => requestReplacement(() => openDraftInEditor(draft, true))}
                         >
                           {t("capture.draft.restore")}
@@ -1328,6 +1277,7 @@ function CaptureModuleInner({
                               variant="secondary"
                               size="xs"
                               aria-label={`${t("capture.draft.retry")}: ${title}`}
+                              disabled={mediaBusy}
                               onClick={() => void queue.retry(draft.draft_id)}
                             >
                               <RefreshCw className="size-3" aria-hidden="true" />
@@ -1337,6 +1287,7 @@ function CaptureModuleInner({
                               variant="ghost"
                               size="xs"
                               aria-label={`${t("capture.draft.cancel")}: ${title}`}
+                              disabled={mediaBusy}
                               onClick={() => void queue.cancel(draft.draft_id)}
                             >
                               {t("capture.draft.cancel")}
@@ -1345,6 +1296,7 @@ function CaptureModuleInner({
                         ) : null}
                         <IconButton
                           label={`${t("capture.draft.delete")}: ${title}`}
+                          disabled={mediaBusy}
                           variant="danger"
                           size="xs"
                           onClick={() => setDeleteTargetId(draft.draft_id)}
@@ -1359,11 +1311,11 @@ function CaptureModuleInner({
             )}
           </PanelBody>
           <PanelFooter className="flex-wrap gap-1">
-            <Button variant="secondary" size="xs" onClick={openExportDialog}>
+            <Button variant="secondary" size="xs" disabled={mediaBusy} onClick={openExportDialog}>
               <Download className="size-3" aria-hidden="true" />
               {t("capture.offline.export")}
             </Button>
-            <Button variant="secondary" size="xs" onClick={openImportDialog}>
+            <Button variant="secondary" size="xs" disabled={mediaBusy} onClick={openImportDialog}>
               <Upload className="size-3" aria-hidden="true" />
               {t("capture.offline.import")}
             </Button>
@@ -1420,12 +1372,12 @@ function CaptureModuleInner({
               onRegionInvalid={() => setRegionError(true)}
               videoConsent={videoConsent}
               onVideoConsentChange={setVideoConsent}
-              recording={recording}
-              videoBusy={videoBusy}
-              videoError={videoError}
+              recording={video.recording}
+              videoBusy={video.busy}
+              videoError={video.error}
               onStartVideo={() => void handleStartVideo()}
               onStopVideo={() => void handleStopVideo()}
-              onCancelVideo={() => void handleCancelVideo()}
+              onCancelVideo={() => void video.finish(false)}
             />
           )}
         </main>

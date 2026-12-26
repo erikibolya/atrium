@@ -159,6 +159,8 @@ struct FakeCaptureBackend {
     fail_sources: bool,
     invalid_source: bool,
     bad_image: bool,
+    wrong_mode: bool,
+    wrong_source: bool,
     bad_thumbnail: bool,
     oversized_thumbnail: bool,
     mismatched_thumbnail: bool,
@@ -170,6 +172,8 @@ impl FakeCaptureBackend {
             fail_sources: false,
             invalid_source: false,
             bad_image: false,
+            wrong_mode: false,
+            wrong_source: false,
             bad_thumbnail: false,
             oversized_thumbnail: false,
             mismatched_thumbnail: false,
@@ -226,8 +230,16 @@ impl CaptureBackend for FakeCaptureBackend {
             logical_width: 800,
             logical_height: 600,
             scale_factor: 1.25,
-            mode: request.mode.clone(),
-            source_id: request.source_id.clone(),
+            mode: if self.wrong_mode {
+                "screen".to_owned()
+            } else {
+                request.mode.clone()
+            },
+            source_id: if self.wrong_source {
+                Some("other".to_owned())
+            } else {
+                request.source_id.clone()
+            },
             source_name: "Display 1".to_string(),
         })
     }
@@ -275,6 +287,8 @@ struct FakeVideoBackend {
     started: AtomicBool,
     stopped: AtomicBool,
     cancelled: AtomicBool,
+    fail_stop: AtomicBool,
+    fail_cancel: AtomicBool,
     return_invalid: bool,
 }
 
@@ -284,6 +298,8 @@ impl FakeVideoBackend {
             started: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            fail_stop: AtomicBool::new(false),
+            fail_cancel: AtomicBool::new(false),
             return_invalid: false,
         }
     }
@@ -311,6 +327,9 @@ impl VideoBackend for FakeVideoBackend {
     }
 
     fn stop(&self) -> CaptureResult<CapturedVideo> {
+        if self.fail_stop.swap(false, Ordering::SeqCst) {
+            return Err(CaptureCommandError::new("backend_busy", "Stop failed."));
+        }
         self.stopped.store(true, Ordering::SeqCst);
         Ok(CapturedVideo {
             mime: if self.return_invalid {
@@ -332,6 +351,9 @@ impl VideoBackend for FakeVideoBackend {
     }
 
     fn cancel(&self) -> CaptureResult<()> {
+        if self.fail_cancel.swap(false, Ordering::SeqCst) {
+            return Err(CaptureCommandError::new("backend_busy", "Cancel failed."));
+        }
         self.cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -717,6 +739,29 @@ fn fake_backend_captures_validated_snapshot_and_rejects_bad_backend_output() {
 }
 
 #[test]
+fn snapshot_requires_the_chosen_capture_mode_and_source() {
+    for wrong_source in [true, false] {
+        let state = CaptureState::with_parts(
+            Arc::new(FakeCaptureBackend {
+                wrong_source,
+                wrong_mode: !wrong_source,
+                ..FakeCaptureBackend::ok()
+            }),
+            Arc::new(UnavailableVideoBackend),
+            Arc::new(UnavailableHotkeyRegistrar),
+            DraftStore::new(temp_dir("mismatch")),
+            Arc::new(|| 0),
+        );
+        let result = state.capture_snapshot(&SnapshotRequest {
+            mode: "region".to_owned(),
+            source_id: Some("screen-1".to_owned()),
+            region: Some(RectF::new(0.1, 0.1, 0.25, 0.25)),
+        });
+        assert_eq!(result.unwrap_err().code, "invalid_source");
+    }
+}
+
+#[test]
 fn capture_thumbnail_validates_source_id_output_bounds_and_errors() {
     let now = Arc::new(AtomicU64::new(1_700_000_000_000));
     let video = Arc::new(FakeVideoBackend::new());
@@ -808,6 +853,184 @@ fn capture_thumbnail_validates_source_id_output_bounds_and_errors() {
 }
 
 #[test]
+fn video_ipc_requires_the_initiating_window_and_current_recording() {
+    use atrium_desktop_lib::capture::commands;
+    use tauri::test::{
+        get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
+    };
+    use tauri::{
+        ipc::CallbackFn, webview::InvokeRequest, Manager, WebviewWindow, WebviewWindowBuilder,
+    };
+
+    fn invoke(
+        window: &WebviewWindow<MockRuntime>,
+        command: &str,
+        body: Value,
+    ) -> Result<Value, Value> {
+        get_ipc_response(
+            window,
+            InvokeRequest {
+                cmd: command.to_owned(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: "http://tauri.localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_owned(),
+            },
+        )
+        .map(|body| body.deserialize().unwrap())
+    }
+
+    let dir = temp_dir("video-ipc");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let video = Arc::new(FakeVideoBackend::new());
+    let app = mock_builder()
+        .manage(BackendState::new(
+            dir.clone(),
+            Arc::new(MemoryCredentialBackend::new()),
+        ))
+        .manage(state_with_fakes(dir, now, video.clone()))
+        .invoke_handler(tauri::generate_handler![
+            commands::capture_video_start,
+            commands::capture_video_stop,
+            commands::capture_video_cancel,
+        ])
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let hub = WebviewWindowBuilder::new(&app, "hub", Default::default())
+        .build()
+        .unwrap();
+    let other = WebviewWindowBuilder::new(&app, "capture", Default::default())
+        .build()
+        .unwrap();
+    let state = app.state::<CaptureState>();
+    let start = || {
+        invoke(
+            &hub,
+            "capture_video_start",
+            json!({
+                "request": {"source_id":"screen-1","consent":true}
+            }),
+        )
+        .unwrap()
+    };
+    let first = start();
+    let args = json!({"recordingId":first["recording_id"],"window":"hub"});
+    for command in ["capture_video_stop", "capture_video_cancel"] {
+        assert!(invoke(&other, command, args.clone()).is_err());
+        assert!(invoke(&hub, command, json!({})).is_err());
+        assert!(state.recording());
+    }
+    assert!(!video.stopped.load(Ordering::SeqCst));
+    assert!(!video.cancelled.load(Ordering::SeqCst));
+    assert!(
+        invoke(&hub, "capture_video_stop", args.clone()).unwrap()["media_data_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:video/webm;")
+    );
+    let next = start();
+    assert_ne!(first["recording_id"], next["recording_id"]);
+    for command in ["capture_video_stop", "capture_video_cancel"] {
+        assert!(invoke(&hub, command, args.clone()).is_err());
+        assert!(state.recording());
+    }
+    assert!(!video.cancelled.load(Ordering::SeqCst));
+    let cancel = json!({"recordingId":next["recording_id"]});
+    assert_eq!(
+        invoke(&hub, "capture_video_cancel", cancel).unwrap()["recording"],
+        false
+    );
+    assert!(!state.recording());
+    assert!(video.cancelled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn video_keeps_ownership_and_blocks_restart_until_the_backend_confirms_shutdown() {
+    let now = Arc::new(AtomicU64::new(1_000));
+    let video = Arc::new(FakeVideoBackend::new());
+    let state = state_with_fakes(temp_dir("video-retry"), now.clone(), video.clone());
+    let request = VideoStartRequest {
+        source_id: "screen-1".to_string(),
+        consent: true,
+        max_duration_ms: Some(5_000),
+        width: None,
+        height: None,
+        fps: None,
+    };
+    let id = state
+        .video_start("hub", &request)
+        .unwrap()
+        .recording_id
+        .unwrap();
+    video.fail_stop.store(true, Ordering::SeqCst);
+    assert_eq!(
+        state.video_stop("hub", &id).unwrap_err().code,
+        "backend_busy"
+    );
+    assert!(state.recording());
+    assert_eq!(
+        state.video_start("brief", &request).unwrap_err().code,
+        "video_already_recording"
+    );
+    video.fail_cancel.store(true, Ordering::SeqCst);
+    assert_eq!(
+        state.video_cancel("hub", &id).unwrap_err().code,
+        "backend_busy"
+    );
+    assert!(state.recording());
+    now.store(7_000, Ordering::SeqCst);
+    video.fail_cancel.store(true, Ordering::SeqCst);
+    assert_eq!(
+        state.video_stop("hub", &id).unwrap_err().code,
+        "backend_busy"
+    );
+    assert!(state.recording());
+    assert_eq!(
+        state.video_stop("hub", &id).unwrap_err().code,
+        "video_duration_exceeded"
+    );
+    assert!(!state.recording());
+    assert!(video.cancelled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn video_checks_the_actual_result_against_the_consented_limits() {
+    let state = state_with_fakes(
+        temp_dir("video-limits"),
+        Arc::new(AtomicU64::new(1_000)),
+        Arc::new(FakeVideoBackend::new()),
+    );
+    for (duration, width, height, fps, error) in [
+        (500, 1280, 720, 30, "video_duration_exceeded"),
+        (1000, 800, 720, 30, "video_limit_exceeded"),
+        (1000, 1280, 360, 30, "video_limit_exceeded"),
+        (1000, 1280, 720, 15, "video_limit_exceeded"),
+    ] {
+        let id = state
+            .video_start(
+                "hub",
+                &VideoStartRequest {
+                    source_id: "screen-1".to_string(),
+                    consent: true,
+                    max_duration_ms: Some(duration),
+                    width: Some(width),
+                    height: Some(height),
+                    fps: Some(fps),
+                },
+            )
+            .unwrap()
+            .recording_id
+            .unwrap();
+        let rejection = state.video_stop("hub", &id).unwrap_err();
+        assert_eq!(rejection.code, error);
+        assert_eq!(json!(rejection)["recording_ended"], true);
+        assert!(!state.recording());
+    }
+}
+
+#[test]
 fn video_session_requires_consent_caps_and_cleans_up() {
     let now = Arc::new(AtomicU64::new(1_000));
     let video = Arc::new(FakeVideoBackend::new());
@@ -822,7 +1045,7 @@ fn video_session_requires_consent_caps_and_cleans_up() {
     };
     assert_eq!(
         state
-            .video_start(&start(false, None, None))
+            .video_start("hub", &start(false, None, None))
             .unwrap_err()
             .code,
         "consent_required"
@@ -830,29 +1053,30 @@ fn video_session_requires_consent_caps_and_cleans_up() {
     assert!(!video.started.load(Ordering::SeqCst));
     assert_eq!(
         state
-            .video_start(&start(true, Some(4000), None))
+            .video_start("hub", &start(true, Some(4000), None))
             .unwrap_err()
             .code,
         "video_limit_exceeded"
     );
     assert_eq!(
         state
-            .video_start(&start(true, None, Some(60)))
+            .video_start("hub", &start(true, None, Some(60)))
             .unwrap_err()
             .code,
         "video_limit_exceeded"
     );
     assert_eq!(
         state
-            .video_start(&start(true, Some(0), None))
+            .video_start("hub", &start(true, Some(0), None))
             .unwrap_err()
             .code,
         "video_limit_exceeded"
     );
 
     let status = state
-        .video_start(&start(true, Some(1280), Some(30)))
+        .video_start("hub", &start(true, Some(1280), Some(30)))
         .unwrap();
+    let id = status.recording_id.unwrap();
     assert!(status.recording);
     assert!(
         state.recording(),
@@ -863,49 +1087,71 @@ fn video_session_requires_consent_caps_and_cleans_up() {
     assert!(video.started.load(Ordering::SeqCst));
     assert_eq!(
         state
-            .video_start(&start(true, None, None))
+            .video_start("hub", &start(true, None, None))
             .unwrap_err()
             .code,
         "video_already_recording"
     );
 
     now.store(2_000, Ordering::SeqCst);
-    let result = state.video_stop().unwrap();
+    let result = state.video_stop("hub", &id).unwrap();
     assert!(!state.recording());
     assert_eq!(result.mime, "video/webm");
     assert_eq!(result.duration_ms, 1_000);
     assert_eq!(result.width, 1280);
     assert!(result.media_data_url.starts_with("data:video/webm;base64,"));
     assert!(video.stopped.load(Ordering::SeqCst));
-    assert_eq!(state.video_stop().unwrap_err().code, "video_not_recording");
+    assert_eq!(
+        state.video_stop("hub", &id).unwrap_err().code,
+        "video_not_recording"
+    );
 
     // Duration cap is checked against the injected clock and cancels the backend.
-    state.video_start(&start(true, None, None)).unwrap();
+    let id = state
+        .video_start("hub", &start(true, None, None))
+        .unwrap()
+        .recording_id
+        .unwrap();
     now.store(2_000 + 120_001, Ordering::SeqCst);
     assert_eq!(
-        state.video_stop().unwrap_err().code,
+        state.video_stop("hub", &id).unwrap_err().code,
         "video_duration_exceeded"
     );
     assert!(video.cancelled.load(Ordering::SeqCst));
 
     // Explicit cancel returns to idle idempotently.
-    state.video_start(&start(true, None, None)).unwrap();
-    let cancelled = state.video_cancel().unwrap();
+    let id = state
+        .video_start("hub", &start(true, None, None))
+        .unwrap()
+        .recording_id
+        .unwrap();
+    let cancelled = state.video_cancel("hub", &id).unwrap();
     assert!(!state.recording());
     assert!(!cancelled.recording);
-    assert!(state.video_cancel().unwrap().started_at_ms.is_none());
+    assert!(state
+        .video_cancel("hub", &id)
+        .unwrap()
+        .started_at_ms
+        .is_none());
 
     // Invalid backend output is rejected.
     let bad_video = Arc::new(FakeVideoBackend::invalid());
     let bad_state = state_with_fakes(temp_dir("badvideo"), Arc::new(AtomicU64::new(0)), bad_video);
-    bad_state.video_start(&start(true, None, None)).unwrap();
-    assert_eq!(bad_state.video_stop().unwrap_err().code, "invalid_capture");
+    let id = bad_state
+        .video_start("hub", &start(true, None, None))
+        .unwrap()
+        .recording_id
+        .unwrap();
+    assert_eq!(
+        bad_state.video_stop("hub", &id).unwrap_err().code,
+        "invalid_capture"
+    );
 
     // Unavailable backend fails closed even with consent.
     let unavailable = CaptureState::new(temp_dir("video-unavailable"));
     assert_eq!(
         unavailable
-            .video_start(&start(true, None, None))
+            .video_start("hub", &start(true, None, None))
             .unwrap_err()
             .code,
         "video_capture_unavailable"
