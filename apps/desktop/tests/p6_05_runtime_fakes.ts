@@ -6,7 +6,7 @@ import type { ApiResponse, AuthSessionView, ProxyRequest } from "../src/lib/runt
 import type { DesktopRuntime } from "../src/lib/runtime/types";
 import { createFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import type { DesktopCaptureDraft } from "../src/modules/capture/types";
-import { defaultReceipt, makeDraft } from "./p5_05_fakes";
+import { createFakeStorage, defaultReceipt, makeDraft } from "./p5_05_fakes";
 import { makeBrief } from "./p8_01_brief_fakes";
 
 export const RUNTIME_ACCOUNT_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02";
@@ -463,8 +463,7 @@ export function createRuntimeForTest(options: {
     settings: options.locale ? { locale: options.locale } : undefined,
   });
   const commands: Array<{ command: string; args?: Record<string, unknown> }> = [];
-  const drafts = new Map<string, DesktopCaptureDraft>();
-  if (options.captureDraft) drafts.set(options.captureDraft.draft_id, structuredClone(options.captureDraft));
+  const drafts = createFakeStorage(options.captureDraft ? [options.captureDraft] : []);
   const invoke = async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
     commands.push({ command, args });
     switch (command) {
@@ -490,17 +489,13 @@ export function createRuntimeForTest(options: {
       case "capture_upload":
         return defaultReceipt();
       case "capture_draft_list":
-        return Array.from(drafts.keys(), draft_id => ({ draft_id }));
+        return drafts.list();
       case "capture_draft_load":
-        return structuredClone(drafts.get(String(args?.draftId)) ?? null);
-      case "capture_draft_save": {
-        const draft = args?.draft as DesktopCaptureDraft;
-        drafts.set(draft.draft_id, structuredClone(draft));
-        return null;
-      }
+        return drafts.load(String(args?.draftId));
+      case "capture_draft_save":
+        return drafts.save(args?.draft as DesktopCaptureDraft, args?.expectedRevision as string | null);
       case "capture_draft_delete":
-        drafts.delete(String(args?.draftId));
-        return null;
+        return drafts.delete(String(args?.draftId), String(args?.expectedRevision));
       case "capture_hotkey_unregister":
         return null;
       default:

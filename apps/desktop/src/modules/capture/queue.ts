@@ -6,6 +6,7 @@
  * same state; a draft interrupted in `uploading` is safely retried with the same idempotency
  * key. 401/403/404/409/413/415/422 fail fast with typed errors; network/429/5xx back off.
  */
+import { stableStringify } from "@atrium/annotations";
 import {
   applyDraftEdits,
   assertValidDesktopDraft,
@@ -19,6 +20,7 @@ import {
 } from "./errors";
 import { redactDesktopDraft, truncateText } from "./redaction";
 import { afterRecoveryWrites, RECOVERY_PREFIX } from "./recovery";
+import { importedCopy } from "./offline";
 import type {
   CaptureApi,
   CaptureDraftError,
@@ -27,6 +29,7 @@ import type {
   CaptureUploadRequest,
   CaptureUploadResult,
   DesktopCaptureDraft,
+  SavedCaptureDraft,
 } from "./types";
 
 export const DEFAULT_BACKOFF_BASE_MS = 1_000;
@@ -72,6 +75,7 @@ export interface CaptureQueueSnapshot {
   loaded: boolean;
   flushing: boolean;
   storageError: string | null;
+  canRetryStorage: boolean;
 }
 
 export interface CaptureQueueOptions {
@@ -84,7 +88,7 @@ export interface CaptureQueueOptions {
   /** Auto schedule retry timers and initial flush (default true). */
   autoSchedule?: boolean;
   onChange?: (snapshot: CaptureQueueSnapshot) => void;
-  onRecovery?: (draft: DesktopCaptureDraft) => Promise<void>;
+  onRecovery?: (draft: DesktopCaptureDraft, revision: string) => Promise<void>;
 }
 
 function sortDrafts(drafts: DesktopCaptureDraft[]): DesktopCaptureDraft[] {
@@ -121,6 +125,31 @@ function shouldRetry(error: CaptureApiError): boolean {
   return false;
 }
 
+function storageError(error: unknown): CaptureApiError {
+  const typed = toCaptureApiError(error);
+  if (typed.code.startsWith("draft_") || typed.code === "account_changed" || typed.status === 401) return typed;
+  return new CaptureApiError({ code: "storage_error", message: "Local draft storage failed." });
+}
+
+function busyError() {
+  return new CaptureApiError({ code: "draft_busy", message: "This capture is already uploading." });
+}
+
+function revisionConflict(error: unknown) {
+  return error instanceof CaptureApiError && (error.code === "draft_changed" || error.code === "draft_busy");
+}
+
+// An editor may adopt another window's receipt only for the same upload.
+function sameUpload(a: DesktopCaptureDraft, b: DesktopCaptureDraft) {
+  return a.idempotency_key === b.idempotency_key && a.created_at === b.created_at &&
+    a.project_id === b.project_id && a.task_id === b.task_id && a.media_data_url === b.media_data_url &&
+    a.summary === b.summary && a.page_title === b.page_title && a.url === b.url &&
+    a.trace_json === b.trace_json && stableStringify(a.annotations) === stableStringify(b.annotations) &&
+    stableStringify(a.media) === stableStringify(b.media) && stableStringify(a.viewport) === stableStringify(b.viewport);
+}
+
+type PendingWrite = { previous: SavedCaptureDraft; next: DesktopCaptureDraft };
+
 export class CaptureQueue {
   private readonly storage: CaptureDraftStorage;
   private readonly api: CaptureApi;
@@ -130,14 +159,21 @@ export class CaptureQueue {
   private readonly maxBackoffMs: number;
   private readonly autoSchedule: boolean;
   private readonly onChange?: (snapshot: CaptureQueueSnapshot) => void;
-  private readonly onRecovery?: (draft: DesktopCaptureDraft) => Promise<void>;
+  private readonly onRecovery?: CaptureQueueOptions["onRecovery"];
   private readonly listeners = new Set<(snapshot: CaptureQueueSnapshot) => void>();
-  private readonly records = new Map<string, DesktopCaptureDraft>();
+  private readonly records = new Map<string, SavedCaptureDraft>();
+  // Serialize local writes, including the two sides of an upload, but never
+  // hold the queue while waiting for HTTP. Other windows use the native CAS.
+  private writes = Promise.resolve();
+  private readonly problems = new Map<string, { error: CaptureApiError; retry: boolean; read: boolean }>();
+  private readonly pending = new Map<string, PendingWrite>();
+  private preparing: { id: string; interrupted: boolean } | null = null;
   private snapshot: CaptureQueueSnapshot = {
     drafts: [],
     loaded: false,
     flushing: false,
     storageError: null,
+    canRetryStorage: false,
   };
   private flushPromise: Promise<void> | null = null;
   private loadPromise: Promise<void> | null = null;
@@ -168,141 +204,190 @@ export class CaptureQueue {
   }
 
   private emit(): void {
+    const problems = [...this.problems.values()];
     this.snapshot = {
-      drafts: sortDrafts([...this.records.values()]),
+      drafts: sortDrafts(Array.from(this.records.values(), entry => entry.draft)),
       loaded: this.snapshot.loaded,
-      flushing: this.flushPromise !== null || this.snapshot.flushing,
-      storageError: this.snapshot.storageError,
+      flushing: this.flushPromise !== null,
+      storageError: problems[0]?.error.code ?? null,
+      canRetryStorage: problems.some(problem => problem.retry),
     };
     this.onChange?.(this.snapshot);
     for (const listener of this.listeners) listener(this.snapshot);
   }
 
-  private setLoaded(loaded: boolean, storageError: string | null = null): void {
-    this.snapshot = { ...this.snapshot, loaded, storageError };
-    this.emit();
+  private write<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.writes.then(operation);
+    this.writes = result.then(() => undefined, () => undefined);
+    return result;
   }
 
-  /** Loads persisted drafts and normalizes interrupted uploads; safe to call once. */
+  private interrupt(id: string) {
+    if (this.preparing?.id === id) this.preparing.interrupted = true;
+  }
+
+  private problem(id: string, error: unknown, retry = false, read = false) {
+    const typed = storageError(error);
+    this.problems.set(id, { error: typed, retry, read });
+    this.emit();
+    return typed;
+  }
+
+  errorFor(id: string) {
+    return this.problems.get(id)?.error;
+  }
+
+  /** Loads persisted drafts; an active native upload always keeps its owner. */
   async init(): Promise<void> {
-    if (this.snapshot.loaded) return;
     this.disposed = false;
-    if (!this.loadPromise) {
-      this.loadPromise = this.loadRecords();
-    }
+    if (this.snapshot.loaded) return;
+    this.loadPromise ??= this.write(() => this.loadRecords());
     await this.loadPromise;
-    if (this.autoSchedule && isCaptureContextUploadable(this.getContext())) {
+    if (!this.disposed && this.autoSchedule && isCaptureContextUploadable(this.getContext())) {
       void this.flush();
     }
   }
 
   private async loadRecords(): Promise<void> {
-    let loaded: DesktopCaptureDraft[] = [];
-    let storageError: string | null = null;
     try {
       const writes = afterRecoveryWrites();
       if (writes) await writes;
-      loaded = await this.storage.list();
-    } catch {
-      storageError = "storage_error";
-    }
-    const nowText = this.now().toISOString();
-    for (const candidate of loaded) {
-      try {
-        const draft = assertValidDesktopDraft(redactDesktopDraft(candidate));
-        if (draft.idempotency_key.startsWith(RECOVERY_PREFIX)) {
-          if (draft.upload_state === "local" && !draft.receipt) await this.onRecovery?.(draft);
-          continue;
-        }
-        const normalized =
-          draft.upload_state === "uploading"
-            ? {
-                ...draft,
-                upload_state: "queued" as const,
-                updated_at: nowText,
-                last_error: null,
-              }
-            : draft;
-        this.records.set(normalized.draft_id, normalized);
-        if (normalized !== draft) {
-          try {
-            await this.storage.save(normalized);
-          } catch {
-            storageError = "storage_error";
-          }
-        }
-      } catch {
-        // Corrupt/unknown draft records are ignored rather than trusted.
+      const summaries = await this.storage.list();
+      this.problems.delete("list");
+      // Retry a failed restore even with a cached draft. Only an explicit
+      // Restore can replace the editor's contents with another window's edit.
+      const reads = new Set(summaries.map(item => item.draft_id));
+      for (const [id, problem] of this.problems) {
+        if (problem.read) reads.add(id);
       }
+      for (const id of reads) {
+        const cached = this.records.get(id);
+        if (!cached || (this.problems.get(id)?.read && !this.pending.has(id))) {
+          await this.loadOne(id, cached?.draft);
+        }
+      }
+    } catch (error) {
+      this.problem("list", error, true);
     }
-    this.snapshot = {
-      drafts: sortDrafts([...this.records.values()]),
-      loaded: true,
-      flushing: this.flushPromise !== null,
-      storageError,
-    };
+    this.snapshot = { ...this.snapshot, loaded: true };
     this.emit();
   }
 
-  private async persist(draft: DesktopCaptureDraft): Promise<void> {
+  private async loadOne(
+    id: string, expected?: DesktopCaptureDraft, recover = true, current = () => true,
+  ): Promise<void> {
     try {
-      await this.storage.save(redactDesktopDraft(draft));
-      if (this.snapshot.storageError !== null) {
-        this.snapshot = { ...this.snapshot, storageError: null };
+      const saved = await this.storage.load(id);
+      if (!current()) return;
+      this.problems.delete(id);
+      if (!saved) {
+        this.records.delete(id);
+        return;
       }
-    } catch {
-      this.snapshot = { ...this.snapshot, storageError: "storage_error" };
+      const draft = assertValidDesktopDraft(redactDesktopDraft(saved.draft));
+      if (draft.draft_id !== id) throw new Error("Invalid draft identity");
+      if (expected && !sameUpload(draft, expected)) {
+        this.problem(id, new CaptureApiError({ code: "draft_changed", message: "Draft changed in another window." }));
+        return;
+      }
+      if (draft.idempotency_key.startsWith(RECOVERY_PREFIX)) {
+        this.records.delete(id);
+        if (draft.upload_state === "local" && !draft.receipt) await this.onRecovery?.(draft, saved.revision);
+        return;
+      }
+      // Re-reading an unchanged transfer must retain the exact object that
+      // its HTTP completion holds. The revision is unique across recreations.
+      const existing = this.records.get(id);
+      const entry = existing?.revision === saved.revision && existing.upload_active === saved.upload_active
+        ? existing : { ...saved, draft };
+      this.records.set(id, entry);
+      if (recover && draft.upload_state === "uploading" && !saved.upload_active) {
+        await this.settle(entry, {
+          ...draft, upload_state: "queued", updated_at: this.now().toISOString(), last_error: null,
+        });
+      }
+    } catch (error) {
+      if (current()) this.problem(id, error, true, !this.pending.has(id));
     }
   }
 
-  /** Saves a local draft (redacted) without enqueueing it. */
-  async saveLocal(draft: DesktopCaptureDraft): Promise<DesktopCaptureDraft> {
+  private async persist(
+    draft: DesktopCaptureDraft, previous?: SavedCaptureDraft, retry = false,
+  ): Promise<SavedCaptureDraft> {
     const clean = assertValidDesktopDraft(redactDesktopDraft(draft));
-    this.records.set(clean.draft_id, clean);
-    await this.persist(clean);
-    this.emit();
-    return clean;
+    const { media_data_url, ...metadata } = clean;
+    try {
+      const saved = await this.storage.save(
+        previous?.draft.media_data_url === media_data_url ? metadata : clean,
+        previous?.revision ?? null,
+      );
+      const entry = { draft: clean, revision: saved.revision, upload_active: saved.upload_active };
+      this.records.set(clean.draft_id, entry);
+      this.pending.delete(clean.draft_id);
+      this.problems.delete(clean.draft_id);
+      this.emit();
+      return entry;
+    } catch (error) {
+      throw this.problem(clean.draft_id, error, retry);
+    }
+  }
+
+  /** A failed status, receipt or cancellation write can be retried without another request. */
+  private async settle(previous: SavedCaptureDraft, next: DesktopCaptureDraft) {
+    const id = previous.draft.draft_id;
+    if (this.records.get(id) !== previous) return;
+    this.pending.set(id, { previous, next });
+    try {
+      await this.persist(next, previous, true);
+    } catch (error) {
+      if (!revisionConflict(error)) throw error;
+      this.pending.delete(id);
+      await this.loadOne(id, previous.draft, false);
+      this.emit();
+    }
+  }
+
+  /** A fresh editor creates a new local record. Editing always uses editDraft. */
+  saveLocal(draft: DesktopCaptureDraft): Promise<DesktopCaptureDraft> {
+    return this.write(async () => (await this.persist(draft)).draft);
   }
 
   /** Saves and queues a draft for upload; submits immediately when online + signed in. */
-  async enqueue(draft: DesktopCaptureDraft): Promise<DesktopCaptureDraft> {
-    const nowText = this.now().toISOString();
-    const clean = assertValidDesktopDraft(
-      redactDesktopDraft({
-        ...draft,
-        updated_at: nowText,
-        upload_state: "queued",
-        retry_count: 0,
-        next_attempt_at: null,
-        last_error: null,
-      }),
-    );
-    this.records.set(clean.draft_id, clean);
-    await this.persist(clean);
-    this.emit();
+  async enqueue(draft: DesktopCaptureDraft, current = () => true): Promise<DesktopCaptureDraft> {
+    const previous = this.records.get(draft.draft_id);
+    const saved = await this.write(async () => {
+      if (!current()) return null;
+      if (this.records.get(draft.draft_id) !== previous || previous?.draft.upload_state === "uploading") {
+        throw busyError();
+      }
+      if (previous?.draft.upload_state === "uploaded" || draft.receipt) throw busyError();
+      const entry = await this.persist({
+        ...draft, updated_at: this.now().toISOString(), upload_state: "queued",
+        retry_count: 0, next_attempt_at: null, last_error: null,
+      }, previous);
+      if (!current()) {
+        await this.settle(entry, { ...entry.draft, upload_state: "local" });
+        return null;
+      }
+      return entry;
+    });
+    if (!saved) return draft;
     if (this.autoSchedule && isCaptureContextUploadable(this.getContext())) {
       void this.flush();
     }
-    return clean;
+    return saved.draft;
   }
 
   /** Retries one draft now (clears backoff/error); uploads when context allows. */
   async retry(draftId: string): Promise<void> {
-    const existing = this.records.get(draftId);
-    if (!existing || existing.upload_state === "uploaded" || existing.upload_state === "uploading") {
-      return;
-    }
-    const next: DesktopCaptureDraft = assertValidDesktopDraft({
-      ...existing,
-      upload_state: "queued",
-      retry_count: 0,
-      next_attempt_at: null,
-      last_error: null,
-      updated_at: this.now().toISOString(),
+    await this.write(async () => {
+      const existing = this.records.get(draftId);
+      if (!existing || ["uploaded", "uploading"].includes(existing.draft.upload_state)) return;
+      await this.persist({
+        ...existing.draft, upload_state: "queued", retry_count: 0, next_attempt_at: null,
+        last_error: null, updated_at: this.now().toISOString(),
+      }, existing);
     });
-    this.records.set(draftId, next);
-    await this.persist(next);
-    this.emit();
     if (this.autoSchedule && isCaptureContextUploadable(this.getContext())) {
       await this.flush();
     }
@@ -310,33 +395,33 @@ export class CaptureQueue {
 
   /** Cancels a pending/failed upload and keeps the draft local. */
   async cancel(draftId: string): Promise<void> {
-    const existing = this.records.get(draftId);
-    if (!existing || existing.upload_state === "uploading" || existing.upload_state === "uploaded") {
-      return;
-    }
-    const next: DesktopCaptureDraft = assertValidDesktopDraft({
-      ...existing,
-      upload_state: "local",
-      retry_count: 0,
-      next_attempt_at: null,
-      last_error: null,
-      updated_at: this.now().toISOString(),
+    this.interrupt(draftId);
+    await this.write(async () => {
+      const existing = this.records.get(draftId);
+      if (!existing || !["queued", "failed"].includes(existing.draft.upload_state)) return;
+      await this.settle(existing, {
+        ...existing.draft, upload_state: "local", retry_count: 0, next_attempt_at: null,
+        last_error: null, updated_at: this.now().toISOString(),
+      });
     });
-    this.records.set(draftId, next);
-    await this.persist(next);
-    this.emit();
   }
 
   /** Deletes a local draft (queued upload stops). */
   async deleteDraft(draftId: string): Promise<void> {
-    if (!this.records.has(draftId)) return;
-    try {
-      await this.storage.delete(draftId);
-    } catch {
-      this.snapshot = { ...this.snapshot, storageError: "storage_error" };
-    }
-    this.records.delete(draftId);
-    this.emit();
+    this.interrupt(draftId);
+    await this.write(async () => {
+      const current = this.records.get(draftId);
+      if (!current) return;
+      try {
+        await this.storage.delete(draftId, current.revision);
+      } catch (error) {
+        throw this.problem(draftId, error);
+      }
+      this.records.delete(draftId);
+      this.pending.delete(draftId);
+      this.problems.delete(draftId);
+      this.emit();
+    });
   }
 
   /** Applies edits via draft immutability rules (forking uploaded drafts). */
@@ -344,27 +429,46 @@ export class CaptureQueue {
     draftId: string,
     patch: DraftEditPatch,
   ): Promise<{ draft: DesktopCaptureDraft; forked: boolean }> {
-    const existing = this.records.get(draftId);
-    if (!existing) throw new CaptureApiError({ code: "draft_not_found", message: "Draft not found." });
-    const result = applyDraftEdits(existing, patch, this.now());
-    const clean = assertValidDesktopDraft(redactDesktopDraft(result.draft));
-    this.records.set(clean.draft_id, clean);
-    await this.persist(clean);
-    this.emit();
-    return { draft: clean, forked: result.forked };
+    this.interrupt(draftId);
+    return this.write(async () => {
+      const existing = this.records.get(draftId);
+      if (!existing) throw new CaptureApiError({ code: "draft_not_found", message: "Draft not found." });
+      const result = applyDraftEdits(existing.draft, patch, this.now());
+      const stored = await this.persist(result.draft, result.forked ? undefined : existing);
+      return { draft: stored.draft, forked: result.forked };
+    });
   }
 
-  /** Upserts imported drafts (already validated/local) into the store. */
+  /** Stage independent local copies. Only remove our own revisions on failure. */
   async upsertMany(drafts: readonly DesktopCaptureDraft[]): Promise<void> {
-    for (const draft of drafts) {
-      const clean = assertValidDesktopDraft(redactDesktopDraft(draft));
-      this.records.set(clean.draft_id, clean);
-      await this.persist(clean);
-    }
-    this.emit();
+    const copies = drafts.map(draft => importedCopy(draft, this.now()));
+    return this.write(async () => {
+      const created: SavedCaptureDraft[] = [];
+      try {
+        for (const draft of copies) {
+          const { revision, upload_active } = await this.storage.save(draft, null);
+          created.push({ draft, revision, upload_active });
+        }
+      } catch (error) {
+        let incomplete = false;
+        for (const entry of created) {
+          try {
+            await this.storage.delete(entry.draft.draft_id, entry.revision);
+          } catch {
+            incomplete = true;
+            await this.loadOne(entry.draft.draft_id);
+          }
+        }
+        this.emit();
+        if (incomplete) throw new CaptureApiError({ code: "draft_import_partial", message: "Partial import." });
+        throw storageError(error);
+      }
+      for (const entry of created) this.records.set(entry.draft.draft_id, entry);
+      this.emit();
+    });
   }
 
-  private buildRequest(draft: DesktopCaptureDraft): CaptureUploadRequest {
+  private buildRequest(draft: DesktopCaptureDraft): Omit<CaptureUploadRequest, "revision"> {
     if (!draft.project_id) {
       throw new CaptureApiError({
         code: "project_required",
@@ -375,6 +479,7 @@ export class CaptureQueue {
     }
     const parts = buildUploadParts(draft, { taskId: draft.task_id });
     return {
+      draft_id: draft.draft_id,
       project_id: draft.project_id,
       task_id: draft.task_id,
       idempotency_key: draft.idempotency_key,
@@ -386,75 +491,140 @@ export class CaptureQueue {
 
   /** Processes due queued drafts sequentially when online and authenticated. */
   async flush(): Promise<void> {
+    if (this.disposed) return;
     if (this.flushPromise) return this.flushPromise;
-    this.flushPromise = (async () => {
+    this.flushPromise = Promise.resolve().then(async () => {
       if (!this.snapshot.loaded) {
         await this.init();
       }
       await this.flushInternal();
-    })().finally(() => {
+    }).finally(() => {
       this.flushPromise = null;
-      this.snapshot = { ...this.snapshot, flushing: false };
+      this.scheduleRetry();
       this.emit();
     });
-    this.snapshot = { ...this.snapshot, flushing: true };
     this.emit();
     return this.flushPromise;
   }
 
+  /** Reconcile uploads owned by other windows without repeatedly loading media. */
+  private async refreshUploads(): Promise<void> {
+    const active = [...this.records.values()].filter(item =>
+      item.draft.upload_state === "uploading" && !this.pending.has(item.draft.draft_id));
+    if (!active.length) return;
+    const summaries = await this.storage.list();
+    for (const entry of active) {
+      const current = summaries.find(item => item.draft_id === entry.draft.draft_id);
+      if (current?.revision === entry.revision && current.upload_active) continue;
+      await this.loadOne(entry.draft.draft_id, entry.draft);
+    }
+    this.emit();
+  }
+
+  async retryStorage(): Promise<void> {
+    await this.write(() => this.loadRecords());
+    await this.flush();
+  }
+
   private async flushInternal(): Promise<void> {
-    if (!isCaptureContextUploadable(this.getContext())) return;
     const attempted = new Set<string>();
+    await this.write(async () => {
+      for (const { previous, next } of [...this.pending.values()]) {
+        try {
+          await this.settle(previous, next);
+        } catch {
+          attempted.add(previous.draft.draft_id);
+        }
+      }
+      try {
+        await this.refreshUploads();
+      } catch (error) {
+        this.problem("list", error, true);
+      }
+    });
     for (;;) {
       if (this.disposed) return;
       if (!isCaptureContextUploadable(this.getContext())) return;
-      const nowDate = this.now();
-      const nowMs = nowDate.getTime();
-      const candidates = sortDrafts([...this.records.values()]).filter((draft) => {
+      const nowMs = this.now().getTime();
+      const candidate = this.snapshot.drafts.find((draft) => {
         if (draft.upload_state !== "queued") return false;
+        if (this.pending.has(draft.draft_id)) return false;
         if (attempted.has(draft.draft_id)) return false;
+        const problem = this.problems.get(draft.draft_id);
+        if (problem && (!problem.retry || problem.read)) return false;
         if (draft.next_attempt_at === null) return true;
         const due = Date.parse(draft.next_attempt_at);
         return !Number.isFinite(due) || due <= nowMs;
       });
-      const candidate = candidates[0];
       if (!candidate) break;
       attempted.add(candidate.draft_id);
-      await this.processDraft(candidate.draft_id);
+      try {
+        await this.processDraft(candidate);
+      } catch (error) {
+        if (!this.errorFor(candidate.draft_id)) this.problem(candidate.draft_id, error, true);
+      }
     }
-    this.scheduleRetry();
   }
 
-  private async processDraft(draftId: string): Promise<void> {
-    const current = this.records.get(draftId);
-    if (!current || current.upload_state !== "queued") return;
-    const nowText = this.now().toISOString();
-    let request: CaptureUploadRequest;
+  private async processDraft(draft: DesktopCaptureDraft): Promise<void> {
+    const id = draft.draft_id;
+    const marker = { id, interrupted: false };
+    this.preparing = marker;
+    const allowed = () => !marker.interrupted && !this.disposed && isCaptureContextUploadable(this.getContext());
+    let flight: { entry: SavedCaptureDraft; response: Promise<DesktopCaptureDraft> } | undefined;
     try {
-      request = this.buildRequest(current);
-    } catch (error) {
-      await this.failDraft(current, toCaptureApiError(error), nowText);
-      return;
+      flight = await this.write(async () => {
+        const current = this.records.get(id);
+        if (!allowed() || current?.draft !== draft || this.pending.has(id) || this.problems.get(id)?.retry === false) return;
+        let parts: Omit<CaptureUploadRequest, "revision">;
+        try {
+          parts = this.buildRequest(draft);
+        } catch (error) {
+          await this.settle(current, this.failed(draft, toCaptureApiError(error)));
+          return;
+        }
+        let entry: SavedCaptureDraft;
+        try {
+          entry = await this.persist({
+            ...draft, upload_state: "uploading", updated_at: this.now().toISOString(),
+          }, current, true);
+        } catch (error) {
+          if (!revisionConflict(error)) throw error;
+          // The other window may have finished, cancelled or deleted it already.
+          await this.loadOne(id, draft);
+          this.emit();
+          return;
+        }
+        if (!allowed()) {
+          // A user interruption withdraws consent. Even if restoring the
+          // marker fails, retry only this local write, never the old send.
+          await this.settle(entry, marker.interrupted
+            ? { ...draft, upload_state: "local", retry_count: 0, next_attempt_at: null, last_error: null }
+            : draft);
+          return;
+        }
+        this.preparing = null;
+        const response = this.send(entry.draft, { ...parts, revision: entry.revision });
+        return { entry, response };
+      });
+    } finally {
+      this.preparing = null;
     }
-    const uploading: DesktopCaptureDraft = assertValidDesktopDraft({
-      ...current,
-      upload_state: "uploading",
-      updated_at: nowText,
-    });
-    this.records.set(draftId, uploading);
-    await this.persist(uploading);
-    this.emit();
+    if (!flight) return;
+    const { entry, response } = flight;
+    const next = await response;
+    await this.write(() => this.settle(entry, next));
+  }
+
+  private async send(draft: DesktopCaptureDraft, request: CaptureUploadRequest): Promise<DesktopCaptureDraft> {
     try {
       const result = await this.api.uploadCapture(request);
-      await this.completeDraft(draftId, result);
+      return assertValidDesktopDraft({
+        ...draft, upload_state: "uploaded", updated_at: this.now().toISOString(),
+        next_attempt_at: null, last_error: null, receipt: this.normalizeReceipt(result), retry_count: 0,
+      });
     } catch (error) {
-      const typed = toCaptureApiError(error);
-      const latest = this.records.get(draftId) ?? uploading;
-      if (shouldRetry(typed)) {
-        await this.queueForRetry(latest, typed);
-      } else {
-        await this.failDraft(latest, typed, this.now().toISOString());
-      }
+      return this.failed(draft, toCaptureApiError(error));
     }
   }
 
@@ -484,70 +654,28 @@ export class CaptureQueue {
     };
   }
 
-  private async completeDraft(draftId: string, result: CaptureUploadResult): Promise<void> {
-    const current = this.records.get(draftId);
-    if (!current) return;
-    const receipt = this.normalizeReceipt(result);
-    const next: DesktopCaptureDraft = assertValidDesktopDraft({
-      ...current,
-      upload_state: "uploaded",
-      updated_at: this.now().toISOString(),
-      next_attempt_at: null,
-      last_error: null,
-      receipt,
-      retry_count: 0,
-    });
-    this.records.set(draftId, next);
-    await this.persist(next);
-    this.emit();
-  }
-
-  private async queueForRetry(draft: DesktopCaptureDraft, error: CaptureApiError): Promise<void> {
+  private failed(draft: DesktopCaptureDraft, error: CaptureApiError): DesktopCaptureDraft {
     const now = this.now();
-    const retryCount = Math.min(100, draft.retry_count + 1);
+    const retry = shouldRetry(error);
+    const retryCount = retry ? Math.min(100, draft.retry_count + 1) : draft.retry_count;
     const delay = nextBackoffMs(retryCount, {
       baseMs: this.baseBackoffMs,
       maxMs: this.maxBackoffMs,
       retryAfterMs: error.retryAfterMs,
     });
-    const next: DesktopCaptureDraft = assertValidDesktopDraft({
+    return assertValidDesktopDraft({
       ...draft,
-      upload_state: "queued",
+      upload_state: retry ? "queued" : "failed",
       retry_count: retryCount,
-      next_attempt_at: new Date(now.getTime() + delay).toISOString(),
+      next_attempt_at: retry ? new Date(now.getTime() + delay).toISOString() : null,
       updated_at: now.toISOString(),
       last_error: makeStoredError({
         code: error.code,
         message: truncateText(error.message, MAX_DRAFT_LAST_ERROR_MESSAGE),
         status: error.status,
-        retryable: true,
+        retryable: retry,
       }),
     });
-    this.records.set(draft.draft_id, next);
-    await this.persist(next);
-    this.emit();
-  }
-
-  private async failDraft(
-    draft: DesktopCaptureDraft,
-    error: CaptureApiError,
-    nowText: string,
-  ): Promise<void> {
-    const next: DesktopCaptureDraft = assertValidDesktopDraft({
-      ...draft,
-      upload_state: "failed",
-      updated_at: nowText,
-      next_attempt_at: null,
-      last_error: makeStoredError({
-        code: error.code,
-        message: truncateText(error.message, MAX_DRAFT_LAST_ERROR_MESSAGE),
-        status: error.status,
-        retryable: false,
-      }),
-    });
-    this.records.set(draft.draft_id, next);
-    await this.persist(next);
-    this.emit();
   }
 
   private scheduleRetry(): void {
@@ -559,9 +687,14 @@ export class CaptureQueue {
     if (!isCaptureContextUploadable(this.getContext())) return;
     const nowMs = this.now().getTime();
     let earliest: number | null = null;
-    for (const draft of this.records.values()) {
-      if (draft.upload_state !== "queued" || draft.next_attempt_at === null) continue;
-      const due = Date.parse(draft.next_attempt_at);
+    for (const { draft } of this.records.values()) {
+      if (this.problems.has(draft.draft_id)) continue;
+      if (draft.upload_state === "uploading") {
+        earliest = Math.min(earliest ?? 3000, 3000);
+        continue;
+      }
+      if (draft.upload_state !== "queued") continue;
+      const due = draft.next_attempt_at === null ? nowMs : Date.parse(draft.next_attempt_at);
       if (!Number.isFinite(due)) continue;
       if (due <= nowMs) {
         earliest = 0;
@@ -587,6 +720,20 @@ export class CaptureQueue {
     } else {
       this.emit();
     }
+  }
+
+  async reloadDraft(id: string, current = () => true): Promise<DesktopCaptureDraft | null> {
+    return this.write(async () => {
+      const pending = this.pending.get(id);
+      if (pending) await this.settle(pending.previous, pending.next);
+      if (!current()) return null;
+      await this.loadOne(id, undefined, true, current);
+      if (!current()) return null;
+      this.emit();
+      const error = this.errorFor(id);
+      if (error) throw error;
+      return this.records.get(id)?.draft ?? null;
+    });
   }
 
   draftError(draft: DesktopCaptureDraft): CaptureApiError | null {

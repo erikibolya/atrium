@@ -205,8 +205,10 @@ Tasks:
   screenshots/annotations/drafts/offline export.
 - [x] **P5-04 Extension recording/video**: tabCapture/offscreen/debugger trace/redaction caps,
   video annotation timeline/contact sheet; tests/e2e in Chromium.
-- [x] **P5-05 Desktop capture module**: Tauri hotkey/tray screenshot + region capture (Windows
-  first), frozen overlay/annotation, video/screen capture, local drafts/offline queue, upload.
+- [x] **P5-05 Desktop capture module**: Windows screenshot and region capture, annotation
+  editor, private versioned drafts, offline queue, verified upload and intake receipts.
+  - [ ] Windows recording backend and clean-profile smoke for tray, hotkey, recording and
+    reconnect. Recording stays unavailable until a bounded, consent-aware backend is linked.
 - [x] **P5-06 Visual proof in runs/review**: agent prompt receives annotations; worker uploads
   proof artifacts/events; review UI/API compares original annotations and latest proof; no
   automerge bypass.

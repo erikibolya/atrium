@@ -105,6 +105,8 @@ fn desktop(
             capture::capture_draft_list,
             capture::capture_draft_save,
             capture::capture_draft_load,
+            capture::capture_draft_delete,
+            capture::capture_upload,
         ])
         .build(mock_context(noop_assets()))
         .unwrap();
@@ -112,6 +114,395 @@ fn desktop(
         .build()
         .unwrap();
     (app, window)
+}
+
+const ROUND_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e31";
+const SUBMITTED_AT: &str = "2026-12-16T10:00:05.000Z";
+
+fn uploaded(account: &str) -> Value {
+    let actor = json!({"kind":"user", "id":account});
+    let png = tiny_png();
+    json!({
+        "capture": {
+            "id": CAPTURE_ID, "round_id": ROUND_ID, "round_number":1, "project_id": PROJECT_ID, "task_id":null,
+            "source":"desktop", "kind":"screenshot", "created_by":actor, "status":"submitted",
+            "media": {"mime":"image/png", "size_bytes":png.len(),
+                "sha256":format!("sha256:{}",atrium_desktop_lib::updater::sha256_hex(&png))},
+        },
+        "round": {
+            "id": ROUND_ID, "capture_id": CAPTURE_ID, "project_id": PROJECT_ID, "task_id":null,
+            "status":"submitted", "round_number":1, "submitted_at":SUBMITTED_AT, "created_by":actor,
+        },
+    })
+}
+
+#[test]
+fn mismatched_http_success_cannot_be_used_as_an_upload_receipt() {
+    let id = new_draft_id();
+    let view = session(&id, "session");
+    let mut replies = Vec::new();
+    for (field, value) in [
+        ("/capture/created_by/id", json!(new_draft_id())),
+        ("/round/created_by/id", json!(new_draft_id())),
+        (
+            "/capture/media/sha256",
+            json!(format!("sha256:{}", "a".repeat(64))),
+        ),
+        ("/capture/media/size_bytes", json!(1)),
+        ("/capture/media/mime", json!("image/webp")),
+        ("/capture/project_id", json!(new_draft_id())),
+        ("/round/project_id", json!(new_draft_id())),
+        ("/round/task_id", json!(TASK_ID)),
+        ("/capture/task_id", json!(TASK_ID)),
+        ("/capture/round_id", json!(new_draft_id())),
+        ("/round/capture_id", json!(new_draft_id())),
+        ("/round/status", json!("pending")),
+        ("/capture/status", json!("pending")),
+        ("/round/round_number", json!(2)),
+        ("/capture/kind", json!("video")),
+        ("/capture/source", json!("extension")),
+        ("/round/submitted_at", json!("2026-02-31T12:23:34.000Z")),
+        ("/round/submitted_at", Value::Null),
+    ] {
+        let mut reply = uploaded(&id);
+        *reply.pointer_mut(field).unwrap() = value;
+        replies.push(reply);
+    }
+    replies.push(json!({"ok":true}));
+    let mut invalid_pair = uploaded(&id);
+    invalid_pair["round"]["id"] = json!("invalid");
+    invalid_pair["capture"]["round_id"] = json!("invalid");
+    replies.push(invalid_pair);
+    let mut contradictory = uploaded(&id);
+    contradictory["capture_id"] = json!(new_draft_id());
+    replies.push(contradictory);
+    let invalid = replies.len();
+    replies.push(uploaded(&id));
+    let mut replies = replies.into_iter();
+    let server = Loopback::new(move |headers, _| {
+        if headers.starts_with("POST /api/v1/auth/login ") {
+            return (200, cookies("local"), view.clone());
+        }
+        (200, String::new(), replies.next().unwrap())
+    });
+    let profile = server.profile();
+    let (app, window) = desktop(&profile, Arc::new(MemoryCredentialBackend::new()));
+    login(&window).unwrap();
+    let scope: AccountScope = serde_json::from_value(owner(&profile, &id)).unwrap();
+    let state = app.state::<BackendState>();
+    let upload = || {
+        tauri::async_runtime::block_on(perform_upload(None, &state, &scope, valid_upload_request()))
+    };
+    for _ in 0..invalid {
+        assert_eq!(upload().unwrap_err().code, "invalid_server_response");
+    }
+    assert_eq!(upload().unwrap(), uploaded(&id));
+}
+
+#[test]
+fn upload_requires_a_current_once_only_reservation_in_the_originating_window() {
+    let id = new_draft_id();
+    let view = session(&id, "session");
+    let response = uploaded(&id);
+    let sends = Arc::new(AtomicU64::default());
+    let seen = sends.clone();
+    let server = Loopback::new(move |headers, _| {
+        if headers.starts_with("POST /api/v1/auth/login ") {
+            return (200, cookies("local"), view.clone());
+        }
+        seen.fetch_add(1, Ordering::SeqCst);
+        (200, String::new(), response.clone())
+    });
+    let profile = server.profile();
+    let (app, first) = desktop(&profile, Arc::new(MemoryCredentialBackend::new()));
+    let other = WebviewWindowBuilder::new(&app, "hub", Default::default())
+        .build()
+        .unwrap();
+    login(&first).unwrap();
+    let identity = owner(&profile, &id);
+    let draft_id = new_draft_id();
+    let mut draft = draft_value(&draft_id, &tiny_png());
+    let metadata = valid_metadata();
+    draft["url"] = json!("");
+    for field in ["annotations", "summary", "page_title"] {
+        draft[field] = metadata[field].clone();
+    }
+    let trace = draft["trace_json"].as_str().unwrap().as_bytes().to_vec();
+    let save = |value: &Value, revision: &Value| {
+        invoke(
+            &first,
+            "capture_draft_save",
+            json!({
+                "owner":identity, "draft":value, "expectedRevision":revision,
+            }),
+        )
+        .unwrap()
+    };
+    let queued = save(&draft, &Value::Null);
+    draft["upload_state"] = json!("uploading");
+    let uploading = save(&draft, &queued["revision"]);
+    let send = |window: &WebviewWindow<MockRuntime>, revision: &Value, request: &Value| {
+        invoke(
+            window,
+            "capture_upload",
+            json!({
+                "owner":identity, "draftId":draft_id, "expectedRevision":revision, "request":request,
+            }),
+        )
+    };
+    let request = json!({
+        "project_id":PROJECT_ID, "task_id":null, "idempotency_key":draft["idempotency_key"],
+        "media_mime":"image/png", "media_base64":base64::encode(&tiny_png()),
+        "metadata":metadata, "trace_base64":base64::encode(&trace),
+    });
+    let revision = &uploading["revision"];
+    let mut completed = draft.clone();
+    completed["upload_state"] = json!("uploaded");
+    completed["receipt"] = json!({
+        "capture_id":CAPTURE_ID, "round_id":ROUND_ID, "round_number":1, "submitted_at":SUBMITTED_AT
+    });
+    let complete = |candidate: &Value| {
+        invoke(
+            &first,
+            "capture_draft_save",
+            json!({
+                "owner": identity, "draft": candidate, "expectedRevision": revision,
+            }),
+        )
+    };
+    assert_eq!(complete(&completed).unwrap_err()["code"], "draft_changed");
+    assert_eq!(
+        send(&other, revision, &request).unwrap_err()["code"],
+        "draft_busy"
+    );
+    assert_eq!(
+        send(&first, &queued["revision"], &request).unwrap_err()["code"],
+        "draft_changed"
+    );
+    for (field, value) in [
+        ("project_id", json!(new_draft_id())),
+        (
+            "idempotency_key",
+            json!(format!("desktop-capture:{}", new_draft_id())),
+        ),
+        (
+            "media_base64",
+            json!(base64::encode(&[tiny_png(), vec![1]].concat())),
+        ),
+        ("trace_base64", json!(base64::encode(b"{}"))),
+        ("trace_base64", Value::Null),
+    ] {
+        let mut bad = request.clone();
+        bad[field] = value;
+        assert_eq!(
+            send(&first, revision, &bad).unwrap_err()["code"],
+            "draft_changed"
+        );
+    }
+    for (field, value) in [
+        ("summary", json!("A different note")),
+        ("url", json!("https://example.test/unrelated")),
+        ("annotations", json!([{"note":"unrelated"}])),
+        ("media", json!({"width":1,"height":1})),
+        ("run_id", json!(new_draft_id())),
+    ] {
+        let mut bad = request.clone();
+        bad["metadata"][field] = value;
+        assert_eq!(
+            send(&first, revision, &bad).unwrap_err()["code"],
+            "draft_changed"
+        );
+    }
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        send(&first, revision, &request).unwrap()["capture"]["id"],
+        CAPTURE_ID
+    );
+    assert_eq!(
+        send(&first, revision, &request).unwrap_err()["code"],
+        "draft_busy"
+    );
+    let mut replay = draft.clone();
+    replay["upload_state"] = json!("queued");
+    assert_eq!(complete(&replay).unwrap_err()["code"], "draft_changed");
+    for (field, value) in [
+        ("capture_id", json!(new_draft_id())),
+        ("round_id", json!(new_draft_id())),
+        ("round_number", json!(2)),
+        ("submitted_at", Value::Null),
+    ] {
+        let mut wrong = completed.clone();
+        wrong["receipt"][field] = value;
+        assert_eq!(complete(&wrong).unwrap_err()["code"], "draft_changed");
+    }
+    let saved = complete(&completed).unwrap();
+    let persisted = invoke(
+        &other,
+        "capture_draft_load",
+        json!({"owner":identity, "draftId":draft_id}),
+    )
+    .unwrap();
+    assert_eq!(persisted["draft"]["receipt"], completed["receipt"]);
+    assert_eq!(persisted["revision"], saved["revision"]);
+    assert_eq!(persisted["upload_active"], false);
+    invoke(
+        &first,
+        "capture_draft_delete",
+        json!({
+            "owner":identity, "draftId":draft_id, "expectedRevision":saved["revision"],
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        send(&first, revision, &request).unwrap_err()["code"],
+        "draft_changed"
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn draft_mutations_require_the_saved_revision_even_with_identical_timestamps() {
+    let id = new_draft_id();
+    let view = session(&id, "session");
+    let server = Loopback::new(move |_, _| (200, cookies("local"), view.clone()));
+    let profile = server.profile();
+    let (app, first) = desktop(&profile, Arc::new(MemoryCredentialBackend::new()));
+    let other = WebviewWindowBuilder::new(&app, "hub", Default::default())
+        .build()
+        .unwrap();
+    login(&first).unwrap();
+    let identity = owner(&profile, &id);
+    let draft_id = new_draft_id();
+    let original = draft_value(&draft_id, &tiny_png());
+    let save = |window: &WebviewWindow<MockRuntime>, draft: &Value, revision: &Value| {
+        invoke(
+            window,
+            "capture_draft_save",
+            json!({
+                "owner":identity, "draft":draft, "expectedRevision":revision,
+            }),
+        )
+    };
+    let load = |window: &WebviewWindow<MockRuntime>| {
+        invoke(
+            window,
+            "capture_draft_load",
+            json!({"owner":identity,"draftId":draft_id}),
+        )
+        .unwrap()
+    };
+    let delete = |window: &WebviewWindow<MockRuntime>, revision: &Value| {
+        invoke(
+            window,
+            "capture_draft_delete",
+            json!({
+                "owner":identity, "draftId":draft_id, "expectedRevision":revision,
+            }),
+        )
+    };
+    let saved = save(&first, &original, &Value::Null).unwrap();
+    let mut next = original.clone();
+    next["summary"] = json!("Second window");
+    assert_eq!(
+        save(&other, &next, &Value::Null).unwrap_err()["code"],
+        "draft_changed"
+    );
+    let before = load(&other);
+    assert!(saved["revision"].is_string());
+    assert_eq!(saved["revision"], before["revision"]);
+    assert_eq!(before["draft"]["draft_id"], draft_id);
+    next.as_object_mut().unwrap().remove("media_data_url");
+    let updated = save(&other, &next, &before["revision"]).unwrap();
+    assert_ne!(saved["revision"], updated["revision"]);
+    assert_eq!(
+        save(&first, &original, &saved["revision"]).unwrap_err()["code"],
+        "draft_changed"
+    );
+    assert_eq!(
+        delete(&first, &saved["revision"]).unwrap_err()["code"],
+        "draft_changed"
+    );
+    let persisted = load(&first);
+    assert_eq!(persisted["draft"]["summary"], "Second window");
+    assert_eq!(
+        persisted["draft"]["media_data_url"],
+        original["media_data_url"]
+    );
+    assert_eq!(persisted["draft"]["updated_at"], original["updated_at"]);
+    let mut replacement = original.clone();
+    let mut bytes = tiny_png();
+    bytes[10] ^= 1;
+    replacement["media_data_url"] = json!(png_data_url(&bytes));
+    assert_eq!(
+        save(&first, &replacement, &updated["revision"]).unwrap_err()["code"],
+        "draft_media_changed"
+    );
+    assert_eq!(load(&other), persisted);
+    delete(&other, &updated["revision"]).unwrap();
+    assert!(load(&first).is_null());
+    assert_eq!(
+        save(&first, &original, &updated["revision"]).unwrap_err()["code"],
+        "draft_changed"
+    );
+    let recreated = save(&first, &original, &Value::Null).unwrap();
+    assert_ne!(recreated["revision"], saved["revision"]);
+    assert_eq!(
+        delete(&first, &saved["revision"]).unwrap_err()["code"],
+        "draft_changed"
+    );
+}
+
+#[test]
+fn a_second_window_cannot_reclaim_an_active_capture_upload() {
+    let id = new_draft_id();
+    let view = session(&id, "session");
+    let server = Loopback::new(move |_, _| (200, cookies("local"), view.clone()));
+    let profile = server.profile();
+    let (app, first) = desktop(&profile, Arc::new(MemoryCredentialBackend::new()));
+    let other = WebviewWindowBuilder::new(&app, "hub", Default::default())
+        .build()
+        .unwrap();
+    login(&first).unwrap();
+    let identity = owner(&profile, &id);
+    let draft_id = new_draft_id();
+    let mut draft = draft_value(&draft_id, &tiny_png());
+    let save = |window: &WebviewWindow<MockRuntime>, draft: &Value, revision: &Value| {
+        invoke(
+            window,
+            "capture_draft_save",
+            json!({
+                "owner":identity, "draft":draft, "expectedRevision":revision,
+            }),
+        )
+    };
+    let queued = save(&first, &draft, &Value::Null).unwrap();
+    draft["upload_state"] = json!("uploading");
+    let upload = save(&first, &draft, &queued["revision"]).unwrap();
+    let load = || {
+        invoke(
+            &other,
+            "capture_draft_load",
+            json!({"owner":identity,"draftId":draft_id}),
+        )
+        .unwrap()
+    };
+    let active = load();
+    assert_eq!(active["upload_active"], true);
+    assert_eq!(active["draft"]["upload_state"], "uploading");
+    let items = invoke(&other, "capture_draft_list", json!({"owner":identity})).unwrap();
+    assert_eq!(items[0]["project_id"], PROJECT_ID);
+    assert_eq!(items[0]["upload_active"], true);
+    assert_eq!(items[0]["revision"], upload["revision"]);
+    assert!(!items.to_string().contains("media_data_url"));
+    draft["upload_state"] = json!("queued");
+    assert_eq!(
+        save(&other, &draft, &upload["revision"]).unwrap_err()["code"],
+        "draft_busy"
+    );
+    assert_eq!(load(), active);
+    save(&first, &draft, &upload["revision"]).unwrap();
+    assert_eq!(load()["upload_active"], false);
+    assert_eq!(load()["draft"]["upload_state"], "queued");
 }
 
 fn session(account: &str, kind: &str) -> Value {
@@ -874,6 +1265,7 @@ fn offline_sign_out_is_guarded_by_the_credential_seen_by_that_window() {
 #[test]
 fn ipc_session_rotation_keeps_drafts_uploads_and_design_bound_to_the_same_account() {
     let id = new_draft_id();
+    let submitted = uploaded(&id);
     let response = session(&id, "session");
     let seen = Arc::new(AtomicU64::default());
     let count = seen.clone();
@@ -904,6 +1296,7 @@ fn ipc_session_rotation_keeps_drafts_uploads_and_design_bound_to_the_same_accoun
                 );
                 assert!(headers.contains("idempotency-key: desktop-capture:"));
                 assert!(String::from_utf8_lossy(body).contains("name=\"media\""));
+                return (200, String::new(), submitted.clone());
             }
             3 => {
                 assert!(headers.starts_with(&format!(
@@ -954,13 +1347,13 @@ fn ipc_session_rotation_keeps_drafts_uploads_and_design_bound_to_the_same_accoun
             json!({"owner":owner,"draftId":draft_id}),
         )
     };
-    assert_eq!(load().unwrap()["draft_id"], draft_id);
+    assert_eq!(load().unwrap()["draft"]["draft_id"], draft_id);
     let state = app.state::<BackendState>();
     let scope: AccountScope = serde_json::from_value(owner.clone()).unwrap();
     let upload = || {
         tauri::async_runtime::block_on(perform_upload(None, &state, &scope, valid_upload_request()))
     };
-    assert_eq!(upload().unwrap()["ok"], true);
+    assert_eq!(upload().unwrap()["capture"]["id"], CAPTURE_ID);
     let request = json!({
         "method":"POST", "path":format!("/api/v1/projects/{PROJECT_ID}/design/studies"),
         "if_match_revision":7, "body":{"title":"Study"},

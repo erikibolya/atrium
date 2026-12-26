@@ -6,6 +6,9 @@ import { PIN_RADIUS_FRACTION } from "@atrium/annotations";
 import {
   CaptureModule,
   annotationColorHex,
+  buildOfflineBundle,
+  serializeOfflineBundle,
+  redactDesktopDraft,
   captureDesignStudyDeepLink,
   type CaptureCreateDesignStudyRequest,
   type CaptureProvider,
@@ -868,6 +871,340 @@ describe("P5-05 annotation editor UI, geometry, notes, keyboard and CS localizat
 });
 
 describe("P5-05 drafts, upload queue and one-step create actions", () => {
+  it("restores the latest saved version after another window changes the draft", async () => {
+    const storage = createFakeStorage([makeDraft({ summary: "First" })]);
+    const { api } = renderModule({ storage });
+    const restore = await screen.findByRole("button", { name: /Restore:/ });
+    const newer = makeDraft({ summary: "Second" });
+    storage.seed([newer]);
+    await userEvent.setup().click(restore);
+    await waitFor(() => expect(screen.getByLabelText("Summary")).toHaveValue("Second"));
+    expect(storage.snapshot()).toEqual([newer]);
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("keeps the editor when restoring another window's deleted draft", async () => {
+    const original = makeDraft({ summary: "Keep me" });
+    const storage = createFakeStorage([original, makeDraft({ draft_id: DRAFT_ID_2, page_title: "Removed" })]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    const summary = await screen.findByLabelText("Summary");
+    fireEvent.change(summary, { target: { value: "Latest edit" } });
+    const remove = (await storage.load(DRAFT_ID_2))!;
+    await storage.delete(DRAFT_ID_2, remove.revision);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Restore: Removed" }));
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Restore: Removed" })).toBeNull());
+    expect(screen.getByLabelText("Summary")).toHaveValue("Latest edit");
+    expect(screen.getByRole("alert")).toHaveTextContent("This draft was deleted in another window.");
+    expect(storage.snapshot()).toEqual([original]);
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("does not submit to the earlier destination if the project changes during reservation", async () => {
+    const storage = createFakeStorage([makeDraft({ summary: "Original version" })]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    await screen.findByLabelText("Summary");
+    let finish!: () => void;
+    const ready = new Promise<void>(resolve => { finish = resolve; });
+    const save = storage.save.bind(storage);
+    const writes = vi.spyOn(storage, "save").mockImplementationOnce(save)
+      .mockImplementationOnce(async (...args) => {
+        await ready;
+        return save(...args);
+      });
+    await user.click(screen.getByTestId("capture-create-task"));
+    await waitFor(() => expect(writes).toHaveBeenCalledTimes(2));
+    await user.selectOptions(document.getElementById("capture-project")!, "");
+    await act(async () => finish());
+    expect(api.calls.upload).toEqual([]);
+    expect(api.calls.createTask).toEqual([]);
+    expect(storage.snapshot()[0]?.upload_state).toBe("local");
+    expect(document.getElementById("capture-project")).toHaveValue("");
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await waitFor(() => expect(storage.snapshot()[0]).toMatchObject({ project_id: null, upload_state: "local" }));
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it.each(["text", "project"])("withdraws a send when %s changes before the queued render", async field => {
+    const storage = createFakeStorage([makeDraft({ summary: "Original version" })]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    const summary = await screen.findByLabelText("Summary");
+    const project = document.getElementById("capture-project")!;
+    const save = storage.save.bind(storage);
+    let rendered: string | null = null;
+    let edited!: () => void;
+    const changed = new Promise<void>(resolve => { edited = resolve; });
+    vi.spyOn(storage, "save").mockImplementation(async (draft, revision) => {
+      if (draft.upload_state === "uploading") {
+        rendered = screen.getByTestId("capture-status-badge").textContent;
+        if (field === "text") fireEvent.change(summary, { target: { value: "Just edited" } });
+        else fireEvent.change(project, { target: { value: "" } });
+        edited();
+      }
+      return save(draft, revision);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("capture-create-task"));
+      await changed;
+    });
+    expect(rendered).toBe("Local draft");
+    expect(api.calls.upload).toEqual([]);
+    expect(api.calls.createTask).toEqual([]);
+    expect(storage.snapshot()[0]?.upload_state).toBe("local");
+    fireEvent.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByText("Draft saved locally.");
+    expect(storage.snapshot()[0]).toMatchObject(field === "text"
+      ? { summary: "Just edited" } : { project_id: null });
+  });
+
+  it("keeps edits made after confirming a slow delete as a new unsaved capture", async () => {
+    const original = makeDraft({ summary: "First" });
+    const storage = createFakeStorage([original]);
+    const onDirtyChange = vi.fn();
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID, onDirtyChange });
+    const user = userEvent.setup();
+    const summary = await screen.findByLabelText("Summary");
+    let release!: () => void;
+    const delay = new Promise<void>(resolve => { release = resolve; });
+    const remove = storage.delete.bind(storage);
+    const deleting = vi.spyOn(storage, "delete").mockImplementationOnce(async (...args) => {
+      await delay;
+      return remove(...args);
+    });
+    await user.click(screen.getByRole("button", { name: /Delete draft:/ }));
+    await user.click(await screen.findByRole("button", { name: "Delete draft" }));
+    expect(deleting).toHaveBeenCalledTimes(1);
+    fireEvent.change(summary, { target: { value: "Newer notes" } });
+    await act(async () => release());
+    expect(storage.snapshot()).toEqual([]);
+    expect(screen.getByLabelText("Summary")).toHaveValue("Newer notes");
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByText("Draft saved locally.");
+    expect(storage.snapshot()).toMatchObject([{ summary: "Newer notes", upload_state: "local", receipt: null }]);
+    expect(storage.snapshot()[0]?.draft_id).not.toBe(original.draft_id);
+    expect(storage.snapshot()[0]?.idempotency_key).not.toBe(original.idempotency_key);
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("warns about partial imports and keeps the remaining local copy accessible", async () => {
+    const storage = createFakeStorage();
+    const { api } = renderModule({ storage });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Import offline bundle" }));
+    const bundle = serializeOfflineBundle(buildOfflineBundle([
+      makeDraft({ summary: "First" }), makeDraft({ draft_id: DRAFT_ID_2, summary: "Second" }),
+    ]));
+    fireEvent.change(await screen.findByLabelText("Bundle JSON"), { target: { value: bundle } });
+    const save = storage.save.bind(storage);
+    vi.spyOn(storage, "save").mockImplementationOnce(save).mockRejectedValueOnce(new Error("disk full"));
+    vi.spyOn(storage, "delete").mockRejectedValueOnce(new Error("locked"));
+    await user.click(screen.getByRole("button", { name: "Import bundle" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByRole("alert")).toHaveTextContent(/some copies may remain/i);
+    expect(dialog.getByLabelText("Bundle JSON")).toHaveValue(bundle);
+    expect(storage.snapshot()).toMatchObject([{ summary: "First", upload_state: "local", receipt: null }]);
+    await user.click(dialog.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: /Restore:/ }));
+    expect(await screen.findByLabelText("Summary")).toHaveValue("First");
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("preserves both windows' edits when saving a stale draft as a copy", async () => {
+    const storage = createFakeStorage([makeDraft({ summary: "First" })]);
+    const { api } = renderModule({ storage, accountId: "alice", initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    const summary = await screen.findByLabelText("Summary");
+    const remote = makeDraft({ summary: "Saved in other window" });
+    storage.seed([remote]);
+    fireEvent.change(summary, { target: { value: "In this editor" } });
+    await user.click(screen.getByTestId("capture-save-draft"));
+    const copy = await screen.findByRole("button", { name: "Save a copy" });
+    expect(screen.getByLabelText("Summary")).toHaveValue("In this editor");
+    expect(storage.snapshot()[0]).toEqual(remote);
+    await user.click(copy);
+    await waitFor(() => expect(screen.getByTestId("capture-header-drafts")).toHaveTextContent("2"));
+    expect(screen.getByTestId("capture-notice")).toHaveTextContent("Editing created a new local draft.");
+    expect(screen.queryByText(/changed in another window/)).toBeNull();
+    await waitFor(() => expect(storage.snapshot()).toHaveLength(2));
+    const saved = storage.snapshot().find(item => item.draft_id !== DRAFT_ID)!;
+    expect(saved).toMatchObject({ summary: "In this editor", upload_state: "local", receipt: null });
+    expect(saved.idempotency_key).not.toBe(remote.idempotency_key);
+    const original = document.querySelector(`[data-draft-id="${DRAFT_ID}"]`)!;
+    await user.click(within(original as HTMLElement).getByRole("button", { name: /Restore/ }));
+    expect(screen.getByLabelText("Summary")).toHaveValue("Saved in other window");
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("retries saving a receipt locally, then lets the user create one task", async () => {
+    const storage = createFakeStorage([makeDraft()]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    await screen.findByLabelText("Summary");
+    const save = storage.save.bind(storage);
+    vi.spyOn(storage, "save").mockImplementationOnce(save).mockImplementationOnce(save)
+      .mockRejectedValueOnce(new Error("disk full"));
+    await user.click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-error")).toHaveTextContent("Local draft storage failed.");
+    expect(storage.snapshot()[0]?.upload_state).toBe("uploading");
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Retry storage" }));
+    await waitFor(() => expect(storage.snapshot()[0]?.receipt).toEqual(defaultReceipt()));
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toEqual([]);
+    await user.click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-result")).toHaveTextContent(TASK_ID);
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toHaveLength(1);
+  });
+
+  it("uses the same task request after losing the response and reopening the uploaded draft", async () => {
+    const storage = createFakeStorage([makeDraft({ summary: "Check the header" })]);
+    const api = createFakeApi();
+    const real = api.createTaskFromCapture;
+    vi.spyOn(api, "createTaskFromCapture").mockImplementationOnce(async input => {
+      await real(input);
+      throw apiError(0, "network_error", { status: null, retryable: true });
+    });
+    const user = userEvent.setup();
+    const props = { api, storage, initialDraftId: DRAFT_ID, accountId: "alice" };
+    const first = renderModule(props);
+    await user.click(await screen.findByTestId("capture-create-task"));
+    await screen.findByTestId("capture-action-error");
+    expect(storage.snapshot()[0]?.receipt).toEqual(defaultReceipt());
+    first.unmount();
+    renderModule(props);
+    await user.click(await screen.findByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-result")).toHaveTextContent(TASK_ID);
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toHaveLength(2);
+    expect(api.calls.createTask[1]).toEqual(api.calls.createTask[0]);
+  });
+
+  it("keeps a failed delete in the list and the dirty editor open until deletion succeeds", async () => {
+    const saved = makeDraft({ summary: "Stored notes" });
+    const storage = createFakeStorage([saved]);
+    const onDirtyChange = vi.fn();
+    renderModule({ storage, initialDraftId: DRAFT_ID, onDirtyChange });
+    const user = userEvent.setup();
+    const summary = await screen.findByLabelText("Summary");
+    fireEvent.change(summary, { target: { value: "Notes in progress" } });
+    vi.spyOn(storage, "delete").mockRejectedValueOnce(new Error("locked"));
+    const remove = async () => {
+      await user.click(screen.getByRole("button", { name: /Delete draft:/ }));
+      await user.click(await screen.findByRole("button", { name: "Delete draft" }));
+    };
+    await remove();
+    expect(await screen.findByText("Local draft storage failed.")).toBeVisible();
+    expect(screen.getByLabelText("Summary")).toHaveValue("Notes in progress");
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(storage.snapshot()).toEqual([saved]);
+    await remove();
+    await waitFor(() => expect(screen.queryByTestId("capture-editor")).toBeNull());
+    expect(screen.getByTestId("capture-drafts-empty")).toBeVisible();
+    expect(storage.snapshot()).toEqual([]);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("does not submit a task when the upload marker cannot be saved and offers a local retry", async () => {
+    const saved = makeDraft({ summary: "Stored notes" });
+    const storage = createFakeStorage([saved]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    await screen.findByLabelText("Summary");
+    const save = storage.save.bind(storage);
+    vi.spyOn(storage, "save").mockImplementationOnce(save).mockRejectedValueOnce(new Error("locked"));
+    await user.click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-error")).toHaveTextContent("Local draft storage failed.");
+    expect(storage.snapshot()[0]?.upload_state).toBe("queued");
+    expect(api.calls.upload).toEqual([]);
+    expect(api.calls.createTask).toEqual([]);
+    expect(screen.getByLabelText("Summary")).toHaveValue("Stored notes");
+    await user.click(screen.getByRole("button", { name: "Retry storage" }));
+    await waitFor(() => expect(storage.snapshot()[0]?.upload_state).toBe("uploaded"));
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toEqual([]);
+    await user.click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-result")).toHaveTextContent(TASK_ID);
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toHaveLength(1);
+  });
+
+  it("keeps the in-progress text and original receipt separate while a send is pending", async () => {
+    let finish!: () => void;
+    const sent = new Promise<void>(resolve => { finish = resolve; });
+    const api = createFakeApi({ async upload() { await sent; return { receipt: defaultReceipt() }; } });
+    const storage = createFakeStorage([makeDraft({ summary: "Original version" })]);
+    renderModule({ storage, api, accountId: "alice", initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    const summary = await screen.findByLabelText("Summary");
+    await user.click(screen.getByTestId("capture-create-task"));
+    await waitFor(() => expect(api.calls.upload).toHaveLength(1));
+    fireEvent.change(summary, { target: { value: "Separate notes" } });
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await waitFor(() => expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Local"));
+    await act(async () => finish());
+    await waitFor(() => expect(storage.snapshot().find(item => item.draft_id === DRAFT_ID)?.receipt).toEqual(defaultReceipt()));
+    expect(api.calls.createTask).toEqual([]);
+    expect(screen.getByLabelText("Summary")).toHaveValue("Separate notes");
+    expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Local");
+    expect(storage.snapshot().find(item => item.draft_id !== DRAFT_ID)).toMatchObject({
+      summary: "Separate notes", receipt: null, upload_state: "local",
+    });
+  });
+
+  it("editing while enqueue is pending prevents a later automatic submission", async () => {
+    const storage = createFakeStorage([makeDraft({ summary: "Original version" })]);
+    const { api } = renderModule({ storage, accountId: "alice", initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    const summary = await screen.findByLabelText("Summary");
+    let finish!: () => void;
+    const ready = new Promise<void>(resolve => { finish = resolve; });
+    const save = storage.save.bind(storage);
+    const pending = vi.spyOn(storage, "save").mockImplementationOnce(async (...args) => {
+      await ready;
+      return save(...args);
+    });
+    await user.click(screen.getByTestId("capture-create-task"));
+    await waitFor(() => expect(pending).toHaveBeenCalledTimes(1));
+    fireEvent.change(summary, { target: { value: "Keep this private" } });
+    await act(async () => finish());
+    expect(api.calls.upload).toEqual([]);
+    expect(api.calls.createTask).toEqual([]);
+    expect(storage.snapshot()[0]?.upload_state).toBe("local");
+    expect(screen.getByLabelText("Summary")).toHaveValue("Keep this private");
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await waitFor(() => expect(storage.snapshot()[0]).toMatchObject({ summary: "Keep this private", upload_state: "local" }));
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("keeps a valid bundle available on a storage failure and never overwrites an earlier capture", async () => {
+    const original = makeDraft({ summary: "Original", upload_state: "uploaded", receipt: defaultReceipt() });
+    const storage = createFakeStorage([original]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    await screen.findByLabelText("Summary");
+    const user = userEvent.setup();
+    const bundle = serializeOfflineBundle(buildOfflineBundle([makeDraft({ summary: "Other version" })]));
+    await user.click(screen.getByRole("button", { name: "Import offline bundle" }));
+    fireEvent.change(await screen.findByLabelText("Bundle JSON"), { target: { value: bundle } });
+    vi.spyOn(storage, "save").mockRejectedValueOnce(new Error("disk full"));
+    await user.click(screen.getByRole("button", { name: "Import bundle" }));
+    expect(within(await screen.findByRole("dialog")).getByRole("alert")).toHaveTextContent("Local draft storage failed.");
+    expect(screen.getByLabelText("Bundle JSON")).toHaveValue(bundle);
+    expect(storage.snapshot()).toEqual([original]);
+    await user.click(screen.getByRole("button", { name: "Import bundle" }));
+    expect(await screen.findByTestId("capture-notice")).toHaveTextContent("Imported 1 draft(s).");
+    expect(screen.getByLabelText("Summary")).toHaveValue("Original");
+    expect(storage.snapshot()).toContainEqual(original);
+    const other = storage.snapshot().find(item => item.draft_id !== DRAFT_ID)!;
+    expect(other).toMatchObject({ summary: "Other version", upload_state: "local", receipt: null });
+    expect(other.idempotency_key).not.toBe(original.idempotency_key);
+    expect(api.calls.upload).toEqual([]);
+  });
+
   it("reports a held capture instead of a successful dispatch", async () => {
     const api = createFakeApi({ createTask: async input => ({
       capture_id: input.capture_id, task_id: TASK_ID, task_title: input.request.title,
@@ -1184,6 +1521,7 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
     );
     expect(offline.api.calls.upload).toHaveLength(0);
     expect(offline.api.calls.createTask).toHaveLength(0);
+    expect(await offline.storage.list()).toMatchObject([{ upload_state: "local", project_id: PROJECT_ID }]);
   });
 
   it("exports and imports redacted offline bundles through the dialog without native file dialogs", async () => {
@@ -1196,7 +1534,7 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
       summary: "Bearer supersecretvalue and atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz",
       upload_state: "local",
     });
-    const storage = createFakeStorage([draft]);
+    const storage = createFakeStorage([redactDesktopDraft(draft)]);
     const downloadBundle = vi.fn();
     renderModule({ provider, api, runtime, storage, downloadBundle });
     const user = userEvent.setup();
@@ -1242,8 +1580,10 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
     await waitFor(() =>
       expect(screen.getByTestId("capture-notice")).toHaveTextContent("Imported 1 draft(s)."),
     );
-    const imported = storage.snapshot()[0]!;
+    expect(storage.snapshot()).toContainEqual(redactDesktopDraft(draft));
+    const imported = storage.snapshot().find(item => item.draft_id !== draft.draft_id)!;
     expect(imported.upload_state).toBe("local");
+    expect(imported.summary).toContain("Imported");
     expect(imported.summary).not.toContain("importsecret");
     expect(imported.summary).toContain("[REDACTED]");
     expect(JSON.stringify(storage.snapshot())).not.toContain("atr_pat_TEST_");
@@ -1306,9 +1646,10 @@ describe("P9 Capture → design study auto-generation and deep link", () => {
     const storage = createFakeStorage([uploadedDraft()]);
     let restore!: () => void;
     const loading = new Promise<void>((resolve) => { restore = resolve; });
+    const list = storage.list.bind(storage);
     vi.spyOn(storage, "list").mockImplementationOnce(async () => {
       await loading;
-      return storage.snapshot();
+      return list();
     });
     const onOpenDesignStudy = vi.fn();
     const createDesignStudy = vi.fn(async (request: CaptureCreateDesignStudyRequest) => ({

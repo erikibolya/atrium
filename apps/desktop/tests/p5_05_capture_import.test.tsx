@@ -67,6 +67,33 @@ afterEach(() => {
 });
 
 describe("Capture manual screenshot import", () => {
+  it("protects the first imported image even when a paste arrives on the first editor frame", async () => {
+    const storage = createFakeStorage();
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { files: [pngFile("replacement.png", 400, 300)] } });
+    let pasted = false;
+    render(
+      <React.Profiler id="editor" onRender={() => {
+        if (pasted || !document.querySelector('[data-testid="capture-editor"]')) return;
+        pasted = true;
+        document.body.dispatchEvent(event);
+      }}>
+        <CaptureModule provider={createFakeProvider()} storage={storage} api={createFakeApi()}
+          runtime={makeRuntime()} now={() => FIXED_NOW} autoFlush={false} />
+      </React.Profiler>,
+    );
+    fireEvent.change(await screen.findByLabelText("Screenshot file"), {
+      target: { files: [pngFile("first.png", 800, 600)] },
+    });
+    expect(await screen.findByTestId("capture-editor")).toHaveTextContent("800×600");
+    expect(pasted).toBe(true);
+    expect(event.defaultPrevented).toBe(true);
+    const dialog = await screen.findByRole("dialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByTestId("capture-editor")).toHaveTextContent("800×600");
+    expect(storage.snapshot()).toEqual([]);
+  });
+
   it("ignores an image paste while the video provider owns the source", async () => {
     const { provider, storage } = renderCapture();
     await screen.findByRole("button", { name: /Display 1/, pressed: true });
@@ -288,7 +315,7 @@ describe("Capture manual screenshot import", () => {
     fireEvent.keyDown(dialog, { key: "z", ctrlKey: true });
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
     fireEvent.click(within(dialog).getByRole("button", { name: "Discard changes" }));
-    expect(screen.getByTestId("capture-notes-empty")).toBeInTheDocument();
+    expect(await screen.findByTestId("capture-notes-empty")).toBeInTheDocument();
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
     expect(storage.snapshot()[0]?.annotations).toEqual([]);
   });

@@ -10,6 +10,7 @@ import {
   MAX_PAGE_TITLE_LENGTH,
   MAX_SUMMARY_LENGTH,
   MAX_URL_LENGTH,
+  newUuidV7,
   stableStringify,
   validateAnnotation,
   type Annotation,
@@ -422,16 +423,16 @@ export function importedDraftsFromBundle(
   return bundle.drafts.map((evidence) => evidenceToDraft(evidence, now));
 }
 
-/** Merges imported drafts into existing drafts by id (imported replaces matching id). */
+/** A bundle is evidence only. Never reuse another device's local id or upload key. */
+export function importedCopy(draft: DesktopCaptureDraft, now: Date): DesktopCaptureDraft {
+  const evidence = draftToEvidence(draft);
+  return evidenceToDraft({ ...evidence, draft_id: newUuidV7(now.getTime()) }, now);
+}
+
 export function mergeImportedDrafts(
   existing: readonly DesktopCaptureDraft[],
   imported: readonly DesktopCaptureDraft[],
   now: Date = new Date(),
 ): DesktopCaptureDraft[] {
-  const byId = new Map<string, DesktopCaptureDraft>();
-  for (const draft of existing) byId.set(draft.draft_id, draft);
-  for (const draft of imported) {
-    byId.set(draft.draft_id, evidenceToDraft(draftToEvidence(draft), now));
-  }
-  return [...byId.values()];
+  return [...existing, ...imported.map(draft => importedCopy(draft, now))];
 }

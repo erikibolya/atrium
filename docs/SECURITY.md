@@ -207,6 +207,19 @@ Mitigations:
   Older unscoped directories have no reliable owner. They remain on disk and are
   excluded from listings, recovery, export and upload. The hash separates namespaces;
   file confidentiality still depends on the operating system account and permissions.
+- Capture writes: create once, then require the exact revision to edit or delete.
+  Media is immutable; the native store checks length, format and SHA-256 on read.
+  Metadata is replaced atomically. Cleanup recognizes only private staging names
+  and refuses links, Windows reparse points and unexpected files. Automatic recovery
+  copies stay local. Bundles create new drafts and cannot replace a local receipt.
+- Capture uploads: the initiating window reserves one revision. Native code compares
+  the target, redacted metadata, annotations and media/trace hashes before sending.
+  The timeout includes reading the bounded response body. Both server records must
+  agree on the authenticated owner, project, task and round. The returned media must
+  match the submitted bytes. Only this verified receipt may transition a draft to
+  `uploaded`. A local retry can persist the receipt without sending the media again.
+  Process loss before persistence uses server idempotency, which expires after 24 hours.
+  Check existing captures and tasks before retrying an ambiguous older submission.
 - Atrium Ops (web): admin-only routes/API; strict CSP, no third-party scripts; served by server
   under the app origin or dedicated origin; token/session admin actions require CSRF + audit.
 - Preview/variant HTML is never rendered directly in the app WebView without sandboxing/CSP

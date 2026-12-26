@@ -74,6 +74,7 @@ import {
 } from "./errors";
 import {
   buildOfflineBundle,
+  importedCopy,
   importedDraftsFromBundle,
   offlineBundleFilename,
   parseOfflineBundle,
@@ -283,7 +284,7 @@ function CaptureModuleInner({
   runtimeRef.current = runtime;
   const identity = recoveryScope(runtime, accountId);
   const scope = React.useMemo(() => identity ? recoveryKey(identity).catch(() => null) : null, [identity]);
-  const [recoveries, setRecoveries] = React.useState<DesktopCaptureDraft[]>([]);
+  const [recoveries, setRecoveries] = React.useState<Array<{ draft: DesktopCaptureDraft; revision: string }>>([]);
   const [recoveryError, setRecoveryError] = React.useState(false);
   const writer = React.useMemo(
     () => createRecoveryWriter(storage, () => setRecoveryError(true)),
@@ -307,11 +308,11 @@ function CaptureModuleInner({
         now,
         getContext: () => runtimeRef.current,
         autoSchedule: autoFlush,
-        onRecovery: async (draft) => {
+        onRecovery: async (draft, revision) => {
           const ownerKey = await scope;
           if (!ownerKey || !draft.idempotency_key.startsWith(`${ownerKey}:`)) return;
-          setRecoveries((items) => items.some(item => item.draft_id === draft.draft_id)
-            ? items : [...items, draft]);
+          setRecoveries((items) => items.some(item => item.draft.draft_id === draft.draft_id)
+            ? items : [...items, { draft, revision }]);
         },
       }),
     [storage, api, now, autoFlush, scope],
@@ -498,7 +499,6 @@ function CaptureModuleInner({
   >(null);
   const activeDesignStudy = actionResult?.kind === "design_study" ? actionResult.study : null;
   const [studyError, setStudyError] = React.useState(false);
-  const taskKeys = React.useRef(new Map<string, string>());
   const studyAttempt = React.useRef<{ input: string; key: string } | null>(null);
   const actionVersion = React.useRef(0);
   React.useLayoutEffect(() => () => { ++actionVersion.current; }, []);
@@ -538,7 +538,6 @@ function CaptureModuleInner({
     setImportError(null);
     setSaveError(null);
     invalidateAction();
-    taskKeys.current.clear();
     studyAttempt.current = null;
   };
 
@@ -596,7 +595,6 @@ function CaptureModuleInner({
     setZoom(1);
     setSaveError(null);
     invalidateAction();
-    taskKeys.current.clear();
     studyAttempt.current = null;
     setNotice(null);
     setCaptureError(null);
@@ -694,7 +692,9 @@ function CaptureModuleInner({
     [setupBusy, now, openDraftInEditor, requestReplacement, selectedProjectId],
   );
 
-  React.useEffect(() => {
+  // The paste listener must reflect the editor and its locks on the first
+  // painted frame, including the frame that replaces the import setup.
+  React.useLayoutEffect(() => {
     if (typeof window === "undefined") return undefined;
     const handlePaste = (event: ClipboardEvent) => {
       if (setupBusy || bundleDialog || deleteTargetId || pendingReplacement || saveBusy || actionBusy) return;
@@ -728,7 +728,7 @@ function CaptureModuleInner({
   };
 
   const persistCurrentDraft = React.useCallback(
-    async (surface: "save" | "action" = "save", version = actionVersion.current): Promise<DesktopCaptureDraft | null> => {
+    async (surface: "save" | "action" | "copy" = "save", version = actionVersion.current): Promise<DesktopCaptureDraft | null> => {
       if (!workingDraft) return null;
       const reportError = (error: unknown) => {
         const typed = toCaptureApiError(error);
@@ -749,23 +749,31 @@ function CaptureModuleInner({
         summary,
         project_id: selectedProjectId,
       };
-      const existing = queueSnapshot.drafts.find(
+      const existing = queue.getSnapshot().drafts.find(
         (draft) => draft.draft_id === workingDraft.draft_id,
       );
       try {
         let result: { draft: DesktopCaptureDraft; forked: boolean };
-        if (existing) {
-          if (!dirty && !unsavedMedia && !queue.getSnapshot().storageError) return existing;
+        if (surface === "copy") {
+          const draft_id = newUuidV7(now().getTime());
+          const edited = applyDraftEdits(workingDraft, patch, now()).draft;
+          const draft = await queue.saveLocal({
+            ...edited, draft_id, created_at: now().toISOString(), idempotency_key: defaultIdempotencyKey(draft_id),
+          });
+          result = { draft, forked: true };
+          await queue.reloadDraft(workingDraft.draft_id).catch(() => undefined);
+        } else if (existing) {
+          if (!dirty && !unsavedMedia) {
+            const error = queue.errorFor(existing.draft_id);
+            if (error) throw error;
+            return existing;
+          }
           result = await queue.editDraft(existing.draft_id, patch);
         } else {
           const edited = applyDraftEdits(workingDraft, patch, now());
-          await queue.saveLocal(edited.draft);
-          result = { draft: edited.draft, forked: false };
+          result = { draft: await queue.saveLocal(edited.draft), forked: false };
         }
         if (version !== actionVersion.current) return null;
-        if (queue.getSnapshot().storageError) {
-          throw new CaptureApiError({ code: "storage_error", message: "Draft could not be saved." });
-        }
         setRecovered(false);
         setUnsavedMedia(false);
         setWorkingDraft(result.draft);
@@ -789,21 +797,20 @@ function CaptureModuleInner({
       editorState.annotations,
       now,
       queue,
-      queueSnapshot.drafts,
       selectedProjectId,
       summary,
       workingDraft,
     ],
   );
 
-  const handleSaveDraft = async () => {
+  const handleSaveDraft = async (copy = false) => {
     setSaveBusy(true);
     setSaveError(null);
     setNotice(null);
     try {
       if (!workingDraft) return;
-      const saved = await persistCurrentDraft("save");
-      if (saved) {
+      const saved = await persistCurrentDraft(copy ? "copy" : "save");
+      if (saved && !copy) {
         setNotice({ key: "capture.draft.saved", tone: "success" });
       }
     } finally {
@@ -827,14 +834,11 @@ function CaptureModuleInner({
       return;
     }
     const waitingReason = captureWaitingReason(runtimeRef.current);
-    if (waitingReason !== null) {
+    if (waitingReason === "auth") {
       setActionError(
         new CaptureApiError({
-          code: waitingReason === "auth" ? "auth_required" : "network_error",
-          message:
-            waitingReason === "auth"
-              ? "Sign in to create tasks."
-              : "The server is unreachable.",
+          code: "auth_required",
+          message: "Sign in to create tasks.",
           status: null,
           retryable: false,
         }),
@@ -847,15 +851,20 @@ function CaptureModuleInner({
     try {
       let draft = await persistCurrentDraft("action", version);
       if (!draft || !current()) return;
+      if (waitingReason === "offline" || captureWaitingReason(runtimeRef.current) !== null) {
+        throw new CaptureApiError({ code: "network_error", message: "The server is unreachable." });
+      }
       if (draft.upload_state !== "uploaded" || !draft.receipt) {
         const queued = await queue.enqueue({
           ...draft,
           project_id: selectedProjectId,
           task_id: null,
-        });
+        }, current);
         if (!current()) return;
         await queue.flush();
         if (!current()) return;
+        const storageError = queue.errorFor(queued.draft_id);
+        if (storageError) throw storageError;
         const latest =
           queue.getSnapshot().drafts.find((item) => item.draft_id === queued.draft_id) ??
           queued;
@@ -919,12 +928,12 @@ function CaptureModuleInner({
         }
         return;
       }
-      const taskScope = `${draft.draft_id}:${captureId}`;
-      const idempotencyKey = taskKeys.current.get(taskScope) ?? `desktop-task:${newUuidV7(now().getTime())}`;
-      taskKeys.current.set(taskScope, idempotencyKey);
       const result = await api.createTaskFromCapture({
+        project_id: selectedProjectId,
         capture_id: captureId,
-        idempotency_key: idempotencyKey,
+        // The persisted receipt survives closing the window after a lost reply.
+        // A changed request under the same key is rejected by the server.
+        idempotency_key: `desktop-task:${captureId}`,
         request: {
           title: deriveCaptureActionTitle(draft, t("capture.actions.defaultTaskTitle")),
           kind: "implementation",
@@ -954,33 +963,37 @@ function CaptureModuleInner({
       setActionError(null);
       if (!workingDraft || (nextState.annotations === editorState.annotations && nextSummary === summary)) return;
       invalidateAction();
-      const existing = queueSnapshot.drafts.find(
+      // React can still be showing the local badge while native storage is
+      // already reserving the upload. Cancel against the queue's current state.
+      const existing = queue.getSnapshot().drafts.find(
         (draft) => draft.draft_id === workingDraft.draft_id,
       );
       if (!existing) return;
       if (existing.upload_state === "uploaded") {
         // An automatic fork in the regular list would expose unsaved changes
         // outside this identity. Scoped editors fork on explicit save instead.
-        if (scope) return;
+        if (scope || saveBusy) return;
+        const version = actionVersion.current;
         void (async () => {
           try {
             const result = await queue.editDraft(existing.draft_id, {
               annotations: nextState.annotations,
               summary: nextSummary,
             });
+            if (version !== actionVersion.current) return;
             setWorkingDraft(result.draft);
             if (result.forked) {
               setNotice({ key: "capture.submit.editForked", tone: "info" });
             }
           } catch (error) {
-            setActionError(toCaptureApiError(error));
+            if (version === actionVersion.current) setActionError(toCaptureApiError(error));
           }
         })();
       } else if (existing.upload_state === "queued" || existing.upload_state === "uploading") {
-        void queue.cancel(existing.draft_id);
+        void queue.cancel(existing.draft_id).catch(setSaveError);
       }
     },
-    [editorState.annotations, invalidateAction, queue, queueSnapshot.drafts, scope, summary, workingDraft],
+    [editorState.annotations, invalidateAction, queue, saveBusy, scope, summary, workingDraft],
   );
 
   const handleAnnotationNoteChange = (annotationId: string, note: string) => {
@@ -996,13 +1009,51 @@ function CaptureModuleInner({
     setEditorState(selectAnnotation(editorState, annotationId));
   };
 
+  const restoreDraft = async (id: string) => {
+    invalidateAction();
+    const version = actionVersion.current;
+    const current = () => version === actionVersion.current;
+    setSaveBusy(true);
+    setNotice(null);
+    try {
+      const latest = await queue.reloadDraft(id, current);
+      if (!current()) return;
+      if (latest) openDraftInEditor(latest, true);
+      else {
+        if (workingDraft?.draft_id === id) setUnsavedMedia(true);
+        setNotice({ key: "capture.error.draftRemoved", tone: "danger" });
+      }
+    } catch {
+      // The queue shows the storage error. Only replace after a successful read.
+    } finally {
+      setSaveBusy(false);
+    }
+  };
+
   const handleDeleteDraftConfirm = async () => {
     const target = deleteTargetId;
     setDeleteTargetId(null);
     if (!target) return;
-    await queue.deleteDraft(target);
-    if (workingDraft?.draft_id === target) {
-      startNewCapture();
+    setSaveBusy(true);
+    setNotice(null);
+    if (workingDraft?.draft_id === target) invalidateAction();
+    const version = actionVersion.current;
+    try {
+      await queue.deleteDraft(target);
+      if (workingDraft?.draft_id === target) {
+        if (version === actionVersion.current) startNewCapture();
+        else {
+          // Edits made after confirmation belong to a fresh, unsaved copy.
+          // Leave text, selection, destination and recovery protection intact.
+          const copy = importedCopy(workingDraft, now());
+          setWorkingDraft(copy);
+          setUnsavedMedia(true);
+        }
+      }
+    } catch {
+      // The list shows the storage error. Keep this editor and its recovery copy.
+    } finally {
+      setSaveBusy(false);
     }
   };
 
@@ -1011,11 +1062,11 @@ function CaptureModuleInner({
     invalidateAction();
     setNotice(null);
     if (workingDraft) {
-      const existing = queueSnapshot.drafts.find(
+      const existing = queue.getSnapshot().drafts.find(
         (draft) => draft.draft_id === workingDraft.draft_id,
       );
-      if (existing?.upload_state === "queued" || existing?.upload_state === "failed") {
-        void queue.cancel(existing.draft_id);
+      if (existing && ["queued", "uploading", "failed"].includes(existing.upload_state)) {
+        void queue.cancel(existing.draft_id).catch(setSaveError);
       }
     }
   };
@@ -1043,10 +1094,19 @@ function CaptureModuleInner({
   };
 
   const handleImportBundle = async () => {
+    if (saveBusy) return;
     setBundleError(null);
+    setNotice(null);
+    let imported: DesktopCaptureDraft[];
     try {
       const bundle = parseOfflineBundle(bundleImportText);
-      const imported = importedDraftsFromBundle(bundle, now());
+      imported = importedDraftsFromBundle(bundle, now());
+    } catch {
+      setBundleError(new CaptureApiError({ code: "offline_bundle_invalid", message: "Invalid bundle." }));
+      return;
+    }
+    setSaveBusy(true);
+    try {
       await queue.upsertMany(imported);
       setBundleDialog(null);
       setNotice({
@@ -1055,12 +1115,9 @@ function CaptureModuleInner({
         tone: "success",
       });
     } catch (error) {
-      setBundleError(
-        new CaptureApiError({
-          code: "offline_bundle_invalid",
-          message: toCaptureApiError(error).message,
-        }),
-      );
+      setBundleError(toCaptureApiError(error));
+    } finally {
+      setSaveBusy(false);
     }
   };
 
@@ -1185,11 +1242,11 @@ function CaptureModuleInner({
           )}
           <PanelBody className="space-y-2 p-1.5">
             {recoveryError && <p role="alert" className="text-xs text-danger">{t("capture.recovery.error")}</p>}
-            {queueSnapshot.loaded && recoveries.map((copy) => {
+            {queueSnapshot.loaded && recoveries.map(({ draft: copy, revision }) => {
               if (!copy.idempotency_key.endsWith(`:${runtime.activeProjectId ?? ""}`)) return null;
               if (runtime.activeProjectId && !runtime.projects.some(p => p.id === runtime.activeProjectId)) return null;
               if (copy.project_id && !runtime.projects.some(p => p.id === copy.project_id)) return null;
-              const remove = () => setRecoveries(items => items.filter(item => item !== copy));
+              const remove = () => setRecoveries(items => items.filter(item => item.draft !== copy));
               return (
                 <section key={copy.draft_id} className="space-y-1 rounded-sm border border-warning-border bg-warning-bg p-2 text-xs">
                   <p>{t("capture.recovery.found", { when: formatDate(copy.updated_at) })}</p>
@@ -1197,14 +1254,14 @@ function CaptureModuleInner({
                     <Button size="xs" disabled={mediaBusy} onClick={() => requestReplacement(() => {
                       initialRestoredRef.current = true;
                       const id = newUuidV7(now().getTime());
-                      writer.resume(copy.draft_id);
+                      writer.resume(copy.draft_id, revision);
                       openDraftInEditor({ ...copy, draft_id: id, idempotency_key: defaultIdempotencyKey(id) }, false);
                       setSelectedProjectId(copy.project_id);
                       setRecovered(true);
                       remove();
                     })}>{t("capture.recovery.restore")}</Button>
                     <Button size="xs" variant="danger" disabled={mediaBusy} onClick={() => writeRecovery(async () => {
-                      await storage.delete(copy.draft_id);
+                      await storage.delete(copy.draft_id, revision);
                       remove();
                     }, () => setRecoveryError(true))}>{t("capture.recovery.discard")}</Button>
                   </div>
@@ -1212,12 +1269,22 @@ function CaptureModuleInner({
               );
             })}
             {queueSnapshot.storageError ? (
-              <p
+              <div
                 role="alert"
                 className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
               >
-                {t("capture.error.storage")}
-              </p>
+                <p>{captureErrorLabel(t, { code: queueSnapshot.storageError })}</p>
+                {queueSnapshot.canRetryStorage && (
+                  <Button size="xs" variant="secondary" className="mt-1" disabled={mediaBusy || queueSnapshot.flushing}
+                    onClick={() => {
+                      setActionError(null);
+                      setSaveError(null);
+                      void queue.retryStorage();
+                    }}>
+                    {t("capture.draft.retryStorage")}
+                  </Button>
+                )}
+              </div>
             ) : null}
             {!queueSnapshot.loaded ? (
               <p role="status" className="flex items-center gap-1.5 px-1 py-2 text-xs text-secondary">
@@ -1267,7 +1334,7 @@ function CaptureModuleInner({
                           size="xs"
                           aria-label={`${t("capture.draft.restore")}: ${title}`}
                           disabled={mediaBusy}
-                          onClick={() => requestReplacement(() => openDraftInEditor(draft, true))}
+                          onClick={() => requestReplacement(() => void restoreDraft(draft.draft_id))}
                         >
                           {t("capture.draft.restore")}
                         </Button>
@@ -1278,7 +1345,7 @@ function CaptureModuleInner({
                               size="xs"
                               aria-label={`${t("capture.draft.retry")}: ${title}`}
                               disabled={mediaBusy}
-                              onClick={() => void queue.retry(draft.draft_id)}
+                              onClick={() => void queue.retry(draft.draft_id).catch(setSaveError)}
                             >
                               <RefreshCw className="size-3" aria-hidden="true" />
                               {t("capture.draft.retry")}
@@ -1288,7 +1355,7 @@ function CaptureModuleInner({
                               size="xs"
                               aria-label={`${t("capture.draft.cancel")}: ${title}`}
                               disabled={mediaBusy}
-                              onClick={() => void queue.cancel(draft.draft_id)}
+                              onClick={() => void queue.cancel(draft.draft_id).catch(setSaveError)}
                             >
                               {t("capture.draft.cancel")}
                             </Button>
@@ -1485,7 +1552,7 @@ function CaptureModuleInner({
                   variant="secondary"
                   size="xs"
                   disabled={!workingDraft || saveBusy || actionBusy !== null}
-                  onClick={() => void handleSaveDraft()}
+                  onClick={() => void handleSaveDraft(queue.errorFor(workingDraft.draft_id)?.code === "draft_changed")}
                   data-testid="capture-save-draft"
                 >
                   {saveBusy ? (
@@ -1493,7 +1560,7 @@ function CaptureModuleInner({
                   ) : (
                     <Download className="size-3" aria-hidden="true" />
                   )}
-                  {t("capture.draft.save")}
+                  {t(queue.errorFor(workingDraft.draft_id)?.code === "draft_changed" ? "capture.draft.saveCopy" : "capture.draft.save")}
                 </Button>
                 <Button
                   variant="primary"
@@ -1721,7 +1788,7 @@ function CaptureModuleInner({
       <Dialog
         open={bundleDialog !== null}
         onOpenChange={(open) => {
-          if (!open) setBundleDialog(null);
+          if (!open && !saveBusy) setBundleDialog(null);
         }}
       >
         <DialogContent className="max-w-2xl" showCloseButton={false}>
@@ -1751,6 +1818,7 @@ function CaptureModuleInner({
               aria-label={t("capture.offline.bundleJson")}
               data-testid="capture-offline-import-json"
               value={bundleImportText}
+              disabled={saveBusy}
               placeholder={t("capture.offline.importPlaceholder")}
               rows={12}
               onChange={(event) => setBundleImportText(event.target.value)}
@@ -1763,7 +1831,7 @@ function CaptureModuleInner({
             </p>
           ) : null}
           <DialogFooter>
-            <Button variant="secondary" size="sm" onClick={() => setBundleDialog(null)}>
+            <Button variant="secondary" size="sm" disabled={saveBusy} onClick={() => setBundleDialog(null)}>
               {t("capture.offline.close")}
             </Button>
             {bundleDialog?.mode === "export" ? (
@@ -1772,7 +1840,7 @@ function CaptureModuleInner({
                 {t("capture.offline.download")}
               </Button>
             ) : (
-              <Button variant="primary" size="sm" onClick={() => void handleImportBundle()}>
+              <Button variant="primary" size="sm" disabled={saveBusy} onClick={() => void handleImportBundle()}>
                 <FileJson className="size-3.5" aria-hidden="true" />
                 {t("capture.offline.importAction")}
               </Button>

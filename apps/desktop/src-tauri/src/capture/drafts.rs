@@ -1,15 +1,18 @@
 //! User-scoped local draft store under the app data directory.
 //!
-//! Layout: `<app data>/capture/drafts/v2-<owner hash>/<uuid>/draft.json` (redacted schema v1 metadata incl.
-//! annotations/queue state) + `media.bin` (magic-checked PNG/WebM/MP4). Draft ids are strict
+//! Layout: `<app data>/capture/drafts/v2-<owner hash>/<uuid>/draft.json` (revision, media digest
+//! and redacted v1 annotations/queue state) + immutable `media.bin`. Draft ids are strict
 //! canonical UUIDs (no path components/traversal); files are bounded and never follow symlinks;
 //! directories get user-only permissions on Unix (on Windows the per-user `%APPDATA%` root ACL is
 //! inherited; explicit DACL tightening is a documented manual follow-up). Secrets are redacted
 //! before persistence and rejected when hidden in unknown top-level fields.
 
+use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,6 +22,7 @@ use super::base64;
 use super::error::{CaptureCommandError, CaptureResult};
 use super::limits::{MAX_DRAFTS, MAX_DRAFT_ANNOTATIONS, MAX_DRAFT_METADATA_BYTES};
 use super::redaction::redact_json_value;
+use crate::updater::sha256_hex;
 
 /// Maximum metadata bytes accepted by the draft store by default.
 pub const DEFAULT_MAX_METADATA_BYTES: usize = MAX_DRAFT_METADATA_BYTES;
@@ -35,6 +39,7 @@ pub const DEFAULT_MAX_DRAFTS: usize = MAX_DRAFTS;
 
 const MEDIA_FILE: &str = "media.bin";
 const DRAFT_FILE: &str = "draft.json";
+const RECOVERY_PREFIX: &str = "capture-recovery:v1:";
 
 const ALLOWED_DRAFT_KEYS: &[&str] = &[
     "schema_version",
@@ -92,10 +97,151 @@ impl Default for DraftLimits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftSummaryView {
     pub draft_id: String,
+    pub revision: String,
+    pub upload_active: bool,
+    pub project_id: Option<String>,
     pub updated_at: String,
     pub kind: String,
     pub upload_state: String,
     pub title: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SavedDraftView {
+    pub draft: Value,
+    pub revision: String,
+    pub upload_active: bool,
+}
+
+// Keep storage-only fields out of shared v1 evidence, bundles and HTTP requests.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredDraft {
+    revision: String,
+    media_sha256: String,
+    draft: Value,
+}
+
+impl StoredDraft {
+    fn summary(&self, upload_active: bool) -> DraftSummaryView {
+        let text = |key: &str| self.draft[key].as_str().unwrap_or_default().to_owned();
+        DraftSummaryView {
+            draft_id: text("draft_id"),
+            revision: self.revision.clone(),
+            upload_active,
+            project_id: self.draft["project_id"].as_str().map(str::to_owned),
+            updated_at: text("updated_at"),
+            kind: text("kind"),
+            upload_state: text("upload_state"),
+            title: text("page_title"),
+        }
+    }
+
+    fn same_upload(&self, other: &Value) -> bool {
+        [
+            "project_id",
+            "task_id",
+            "kind",
+            "url",
+            "page_title",
+            "summary",
+            "media",
+            "viewport",
+            "annotations",
+            "trace_json",
+            "idempotency_key",
+        ]
+        .iter()
+        .all(|&field| self.draft[field] == other[field])
+    }
+
+    // Compare the exact redacted payload about to leave Rust with the local
+    // revision. Local paths, retry state and other editor fields stay private.
+    fn matches_envelope(&self, envelope: &super::upload::UploadEnvelope) -> bool {
+        let draft = &self.draft;
+        if draft["idempotency_key"] != envelope.idempotency_key
+            || self.media_sha256 != envelope.media_sha256
+            || draft["trace_json"]
+                .as_str()
+                .map(|text| sha256_hex(text.as_bytes()))
+                != envelope.trace_sha256
+        {
+            return false;
+        }
+        let mut metadata = serde_json::json!({
+            "schema_version": 1, "source": "desktop", "source_client": "desktop",
+            "kind": draft["kind"], "viewport": draft["viewport"], "annotations": draft["annotations"],
+            "media": { "width": draft["media"]["width"], "height": draft["media"]["height"] },
+        });
+        for field in ["url", "page_title", "summary", "task_id"] {
+            if draft[field].as_str().is_some_and(|s| !s.is_empty()) {
+                metadata[field] = draft[field].clone();
+            }
+        }
+        for field in ["duration_ms", "fps", "frame_count"] {
+            if !draft["media"][field].is_null() {
+                metadata["media"][field] = draft["media"][field].clone();
+            }
+        }
+        serde_json::from_str::<Value>(&envelope.metadata_json).is_ok_and(|value| value == metadata)
+    }
+}
+
+// Desktop is single-instance. All account stores share this lock for short local
+// compare-and-write operations. No filesystem lock survives a process exit.
+type Uploads = HashMap<PathBuf, UploadLease>;
+const HANDOFF: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+enum Phase {
+    Reserved(Instant),
+    Sending,
+    Returned(Instant),
+}
+
+#[derive(Debug)]
+struct UploadLease {
+    window: String,
+    revision: String,
+    phase: Phase,
+    receipt: Option<Value>,
+}
+
+impl UploadLease {
+    fn active(&self) -> bool {
+        match self.phase {
+            Phase::Reserved(at) | Phase::Returned(at) => at.elapsed() < HANDOFF,
+            Phase::Sending => true,
+        }
+    }
+}
+
+/// Bound the two IPC handoffs separately from the native HTTP request. A
+/// suspended renderer cannot hold up the queue indefinitely after the response.
+pub(super) struct UploadGuard {
+    uploads: Arc<Mutex<Uploads>>,
+    dir: PathBuf,
+    revision: String,
+    receipt: Option<Value>,
+}
+
+impl UploadGuard {
+    pub(super) fn confirm(&mut self, receipt: Value) {
+        self.receipt = Some(receipt);
+    }
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut uploads) = self.uploads.lock() {
+            if let Some(lease) = uploads.get_mut(&self.dir) {
+                if lease.revision == self.revision && matches!(lease.phase, Phase::Sending) {
+                    lease.receipt = self.receipt.take();
+                    lease.phase = Phase::Returned(Instant::now());
+                }
+            }
+        }
+    }
 }
 
 /// Local draft store rooted under app data.
@@ -103,10 +249,30 @@ pub struct DraftSummaryView {
 pub struct DraftStore {
     root: PathBuf,
     limits: DraftLimits,
+    uploads: Arc<Mutex<Uploads>>,
 }
 
 fn storage_error() -> CaptureCommandError {
     CaptureCommandError::new("draft_store_failed", "Local draft storage failed.")
+}
+
+fn changed() -> CaptureCommandError {
+    CaptureCommandError::new(
+        "draft_changed",
+        "This draft has changed since it was opened.",
+    )
+}
+
+fn busy() -> CaptureCommandError {
+    CaptureCommandError::new("draft_busy", "This draft is already uploading.")
+}
+
+fn corrupt() -> CaptureCommandError {
+    CaptureCommandError::new("invalid_draft", "Stored draft is corrupt.")
+}
+
+fn media_changed() -> CaptureCommandError {
+    CaptureCommandError::new("draft_media_changed", "Draft media has changed.")
 }
 
 fn path_rejected() -> CaptureCommandError {
@@ -134,10 +300,24 @@ pub fn validate_draft_id(raw: &str) -> CaptureResult<String> {
     Ok(canonical)
 }
 
+fn is_link(metadata: &fs::Metadata) -> bool {
+    // On Windows a junction need not have the symlink file type.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 fn check_not_symlink(path: &Path) -> CaptureResult<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
+            if is_link(&metadata) {
                 Err(path_rejected())
             } else {
                 Ok(())
@@ -145,6 +325,60 @@ fn check_not_symlink(path: &Path) -> CaptureResult<()> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(storage_error()),
+    }
+}
+
+fn private_suffix(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|value| value.get_version_num() == 4 && value.to_string() == id)
+}
+
+fn temporary_file(name: &str) -> bool {
+    name.strip_suffix(".tmp")
+        .and_then(|base| {
+            base.strip_prefix(".draft.json.")
+                .or_else(|| base.strip_prefix(".media.bin."))
+        })
+        .is_some_and(private_suffix)
+}
+
+/// Never recurse into an unknown directory or delete unrecognised contents.
+/// The store lock excludes concurrent file creation by another desktop window.
+fn draft_files(dir: &Path) -> CaptureResult<Vec<PathBuf>> {
+    check_not_symlink(dir)?;
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|_| storage_error())? {
+        let entry = entry.map_err(|_| storage_error())?;
+        let filename = entry.file_name();
+        let name = filename.to_str().ok_or_else(path_rejected)?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|_| storage_error())?;
+        if !meta.is_file()
+            || is_link(&meta)
+            || !(matches!(name, DRAFT_FILE | MEDIA_FILE) || temporary_file(name))
+        {
+            return Err(path_rejected());
+        }
+        files.push(path);
+    }
+    Ok(files)
+}
+
+/// A crash after the directory rename, or a late sharing violation, can
+/// leave a scratch directory. Retry only recognised private files on list.
+fn clean_draft_files(dir: &Path, retired: bool) {
+    let Ok(files) = draft_files(dir) else { return };
+    for path in files {
+        if retired
+            || path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .is_some_and(temporary_file)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+    if retired {
+        let _ = fs::remove_dir(dir);
     }
 }
 
@@ -179,25 +413,25 @@ fn set_file_permissions(path: &Path) -> CaptureResult<()> {
 fn write_private_file(dir: &Path, name: &str, bytes: &[u8]) -> CaptureResult<()> {
     let target = dir.join(name);
     check_not_symlink(&target)?;
-    let temp = dir.join(format!(".{name}.tmp"));
-    check_not_symlink(&temp)?;
-    let _ = fs::remove_file(&temp);
-    {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)
-            .map_err(|_| storage_error())?;
+    let temp = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)
+        .map_err(|_| storage_error())?;
+    let result = (|| {
+        set_file_permissions(&temp)?;
         file.write_all(bytes).map_err(|_| storage_error())?;
         file.sync_all().map_err(|_| storage_error())?;
-    }
-    set_file_permissions(&temp)?;
-    if target.exists() {
+        drop(file);
+        // A failed replace must leave the previous revision readable.
         check_not_symlink(&target)?;
-        fs::remove_file(&target).map_err(|_| storage_error())?;
+        fs::rename(&temp, &target).map_err(|_| storage_error())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    fs::rename(&temp, &target).map_err(|_| storage_error())?;
-    Ok(())
+    result
 }
 
 fn read_bounded(path: &Path, max_bytes: usize) -> CaptureResult<Vec<u8>> {
@@ -211,7 +445,7 @@ fn read_bounded(path: &Path, max_bytes: usize) -> CaptureResult<Vec<u8>> {
         }
         Err(_) => return Err(storage_error()),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if is_link(&metadata) || !metadata.is_file() {
         return Err(path_rejected());
     }
     if metadata.len() > max_bytes as u64 {
@@ -220,7 +454,12 @@ fn read_bounded(path: &Path, max_bytes: usize) -> CaptureResult<Vec<u8>> {
             "Local draft exceeds the allowed size limit.",
         ));
     }
-    let bytes = fs::read(path).map_err(|_| storage_error())?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|_| storage_error())?
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| storage_error())?;
     if bytes.len() > max_bytes {
         return Err(CaptureCommandError::new(
             "draft_too_large",
@@ -228,16 +467,6 @@ fn read_bounded(path: &Path, max_bytes: usize) -> CaptureResult<Vec<u8>> {
         ));
     }
     Ok(bytes)
-}
-
-fn parse_draft_object(value: &Value) -> CaptureResult<serde_json::Map<String, Value>> {
-    let Some(object) = value.as_object() else {
-        return Err(CaptureCommandError::new(
-            "invalid_draft",
-            "Draft must be a JSON object.",
-        ));
-    };
-    Ok(object.clone())
 }
 
 struct ParsedMediaDataUrl {
@@ -265,10 +494,10 @@ impl DraftStore {
     /// Creates a store at `<app_data_dir>/capture/drafts`.
     #[must_use]
     pub fn new(app_data_dir: PathBuf) -> Self {
-        Self {
-            root: app_data_dir.join("capture").join("drafts"),
-            limits: DraftLimits::default(),
-        }
+        Self::with_limits(
+            app_data_dir.join("capture").join("drafts"),
+            DraftLimits::default(),
+        )
     }
 
     /// Old UUID directories have no trustworthy account attribution. They stay
@@ -281,13 +510,28 @@ impl DraftStore {
             .canonical_root()?
             .join(format!("v2-{}", owner.storage_key()));
         check_not_symlink(&root)?;
-        Ok(Self::with_limits(root, self.limits.clone()))
+        Ok(Self {
+            root,
+            ..self.clone()
+        })
     }
 
     /// Creates a store at an explicit root with custom limits (tests/injection).
     #[must_use]
     pub fn with_limits(root: PathBuf, limits: DraftLimits) -> Self {
-        Self { root, limits }
+        Self {
+            root,
+            limits,
+            uploads: Arc::default(),
+        }
+    }
+
+    fn access(&self) -> CaptureResult<MutexGuard<'_, Uploads>> {
+        let mut uploads = self.uploads.lock().map_err(|_| storage_error())?;
+        // Expiration releases the window, but a verified result stays available
+        // for local persistence even when the renderer was suspended.
+        uploads.retain(|_, lease| lease.active() || lease.receipt.is_some());
+        Ok(uploads)
     }
 
     #[must_use]
@@ -304,7 +548,7 @@ impl DraftStore {
         check_not_symlink(&self.root)?;
         fs::create_dir_all(&self.root).map_err(|_| storage_error())?;
         let metadata = fs::symlink_metadata(&self.root).map_err(|_| storage_error())?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        if is_link(&metadata) || !metadata.is_dir() {
             return Err(path_rejected());
         }
         set_dir_permissions(&self.root)?;
@@ -410,8 +654,12 @@ impl DraftStore {
         let Some(media) = object.get("media").and_then(Value::as_object) else {
             return Err(invalid("Draft media metadata is required."));
         };
-        match media.get("mime").and_then(Value::as_str) {
-            Some("image/png") | Some("video/webm") | Some("video/mp4") => {}
+        match (
+            object["kind"].as_str(),
+            media.get("mime").and_then(Value::as_str),
+        ) {
+            (Some("screenshot"), Some("image/png"))
+            | (Some("video"), Some("video/webm" | "video/mp4")) => {}
             _ => return Err(invalid("Draft media MIME is invalid.")),
         }
         for key in ["width", "height", "size_bytes"] {
@@ -429,12 +677,31 @@ impl DraftStore {
         if annotations.len() > self.limits.max_annotations {
             return Err(invalid("Draft has too many annotations."));
         }
-        if object
+        let key = object
             .get("idempotency_key")
             .and_then(Value::as_str)
-            .is_none_or(|key| key.is_empty() || key.len() > 200)
+            .unwrap_or_default();
+        if key.is_empty()
+            || key.len() > 200
+            || key.trim() != key
+            || key.chars().any(char::is_control)
         {
             return Err(invalid("Draft idempotency key is invalid."));
+        }
+        if key.starts_with(RECOVERY_PREFIX) && object["upload_state"] != "local" {
+            return Err(invalid("Recovery copies must stay local."));
+        }
+        let receipt = object.get("receipt").unwrap_or(&Value::Null);
+        if object["upload_state"] == "uploaded" {
+            if ["capture_id", "round_id"].iter().any(|&field| {
+                receipt[field]
+                    .as_str()
+                    .is_none_or(|id| validate_draft_id(id).is_err())
+            }) {
+                return Err(invalid("An uploaded draft needs a receipt."));
+            }
+        } else if !receipt.is_null() {
+            return Err(invalid("Only uploaded drafts can have a receipt."));
         }
         Ok(())
     }
@@ -454,43 +721,7 @@ impl DraftStore {
         Ok(count)
     }
 
-    /// Redacts, validates, magic-checks and persists a draft. Returns its summary.
-    pub fn save_draft(&self, draft: Value) -> CaptureResult<DraftSummaryView> {
-        let mut object = parse_draft_object(&draft)?;
-        self.validate_draft_fields(&object)?;
-        let draft_id = object
-            .get("draft_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let media_data_url = object
-            .remove("media_data_url")
-            .and_then(|value| value.as_str().map(str::to_string))
-            .ok_or_else(|| {
-                CaptureCommandError::new("invalid_draft", "Draft media data URL is required.")
-            })?;
-        let parsed_media = self.parse_media_data_url(&media_data_url)?;
-        let media = object
-            .get("media")
-            .and_then(Value::as_object)
-            .ok_or_else(|| CaptureCommandError::new("invalid_draft", "Draft media is required."))?;
-        let declared_mime = media
-            .get("mime")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if declared_mime != parsed_media.mime {
-            return Err(CaptureCommandError::new(
-                "invalid_draft",
-                "Draft media MIME does not match media bytes.",
-            ));
-        }
-        let declared_size = media.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
-        if declared_size != parsed_media.bytes.len() as u64 {
-            return Err(CaptureCommandError::new(
-                "invalid_draft",
-                "Draft media size does not match media bytes.",
-            ));
-        }
+    fn redact_metadata(&self, object: serde_json::Map<String, Value>) -> CaptureResult<Value> {
         let mut redacted_trace_serialized: Option<String> = None;
         if let Some(trace) = object.get("trace_json").and_then(Value::as_str) {
             if trace.len() > self.limits.max_trace_bytes {
@@ -531,96 +762,275 @@ impl DraftStore {
         if let Some(trace) = redacted_trace_serialized {
             redacted_object.insert("trace_json".to_string(), Value::String(trace));
         }
-        let metadata_bytes = serde_json::to_vec(&redacted_object).map_err(|_| {
-            CaptureCommandError::new("invalid_draft", "Draft could not be serialized.")
-        })?;
-        if metadata_bytes.len() > self.limits.max_metadata_bytes {
-            return Err(CaptureCommandError::new(
-                "draft_too_large",
-                "Draft metadata exceeds the allowed size limit.",
-            ));
-        }
+        Ok(Value::Object(redacted_object))
+    }
 
-        self.ensure_root()?;
-        let dir = self.draft_dir(&draft_id)?;
-        let existing = dir.exists();
-        if !existing && self.count_drafts()? >= self.limits.max_drafts {
+    fn media_bound(&self, draft: &Value) -> usize {
+        if draft["kind"] == "screenshot" {
+            self.limits.max_image_bytes
+        } else {
+            self.limits.max_video_bytes
+        }
+    }
+
+    fn read_metadata(&self, dir: &Path) -> CaptureResult<StoredDraft> {
+        check_not_symlink(dir)?;
+        let bytes = read_bounded(&dir.join(DRAFT_FILE), self.limits.max_metadata_bytes)?;
+        let saved: StoredDraft = serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
+        let object = saved.draft.as_object().ok_or_else(corrupt)?;
+        self.validate_draft_fields(object)?;
+        if saved.draft["draft_id"].as_str() != dir.file_name().and_then(|id| id.to_str())
+            || object.contains_key("media_data_url")
+            || validate_draft_id(&saved.revision).is_err()
+            || saved.media_sha256.len() != 64
+            || !saved.media_sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(corrupt());
+        }
+        let media = fs::symlink_metadata(dir.join(MEDIA_FILE)).map_err(|_| corrupt())?;
+        if !media.is_file() || is_link(&media) {
+            return Err(path_rejected());
+        }
+        if Some(media.len()) != saved.draft["media"]["size_bytes"].as_u64()
+            || media.len() > self.media_bound(&saved.draft) as u64
+        {
+            return Err(media_changed());
+        }
+        Ok(saved)
+    }
+
+    fn create_record(&self, dir: &Path, media: &[u8], metadata: &[u8]) -> CaptureResult<()> {
+        if self.count_drafts()? >= self.limits.max_drafts {
             return Err(CaptureCommandError::new(
                 "draft_quota_exceeded",
                 "Local draft storage is full. Delete a draft and try again.",
             ));
         }
-        fs::create_dir_all(&dir).map_err(|_| storage_error())?;
-        check_not_symlink(&dir)?;
-        set_dir_permissions(&dir)?;
-        write_private_file(&dir, MEDIA_FILE, &parsed_media.bytes)?;
-        write_private_file(&dir, DRAFT_FILE, &metadata_bytes)?;
-
-        let summary = DraftSummaryView {
-            draft_id,
-            updated_at: redacted_object
-                .get("updated_at")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            kind: redacted_object
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("screenshot")
-                .to_string(),
-            upload_state: redacted_object
-                .get("upload_state")
-                .and_then(Value::as_str)
-                .unwrap_or("local")
-                .to_string(),
-            title: redacted_object
-                .get("page_title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        };
-        Ok(summary)
+        // A crash cannot expose one half of a new record or consume a draft slot.
+        let staging = dir.with_file_name(format!(".creating-{}", Uuid::new_v4()));
+        fs::create_dir(&staging).map_err(|_| storage_error())?;
+        let result = (|| {
+            set_dir_permissions(&staging)?;
+            write_private_file(&staging, MEDIA_FILE, media)?;
+            write_private_file(&staging, DRAFT_FILE, metadata)?;
+            fs::rename(&staging, dir).map_err(|_| storage_error())
+        })();
+        if result.is_err() {
+            clean_draft_files(&staging, true);
+        }
+        result
     }
 
-    /// Loads a draft by id and reattaches its media data URL. Returns `None` when missing.
-    pub fn load_draft(&self, draft_id: &str) -> CaptureResult<Option<Value>> {
-        let id = validate_draft_id(draft_id)?;
-        self.ensure_root()?;
-        let dir = self.draft_dir(&id)?;
-        if !dir.exists() {
-            return Ok(None);
-        }
-        let metadata_bytes = read_bounded(&dir.join(DRAFT_FILE), self.limits.max_metadata_bytes)?;
-        let mut value: Value = serde_json::from_slice(&metadata_bytes)
-            .map_err(|_| CaptureCommandError::new("invalid_draft", "Stored draft is corrupt."))?;
-        let Some(object) = value.as_object_mut() else {
-            return Err(CaptureCommandError::new(
-                "invalid_draft",
-                "Stored draft is corrupt.",
-            ));
+    /// Create-only. An update always needs the revision observed by the caller.
+    pub fn save_draft(&self, draft: Value) -> CaptureResult<DraftSummaryView> {
+        self.save_revision("", draft, None)
+    }
+
+    pub fn save_revision(
+        &self,
+        window: &str,
+        draft: Value,
+        expected: Option<&str>,
+    ) -> CaptureResult<DraftSummaryView> {
+        let Value::Object(mut object) = draft else {
+            return Err(corrupt());
         };
-        let mime = object
-            .get("media")
-            .and_then(Value::as_object)
-            .and_then(|media| media.get("mime"))
-            .and_then(Value::as_str)
-            .unwrap_or("image/png")
-            .to_string();
-        let max_media = if mime == "image/png" {
-            self.limits.max_image_bytes
+        self.validate_draft_fields(&object)?;
+        let media = match object.remove("media_data_url") {
+            Some(Value::String(url)) => {
+                let parsed = self.parse_media_data_url(&url)?;
+                if object["media"]["mime"] != parsed.mime
+                    || object["media"]["size_bytes"].as_u64() != Some(parsed.bytes.len() as u64)
+                {
+                    return Err(CaptureCommandError::new(
+                        "invalid_draft",
+                        "Draft media does not match metadata.",
+                    ));
+                }
+                Some(parsed.bytes)
+            }
+            None if expected.is_some() => None,
+            _ => {
+                return Err(CaptureCommandError::new(
+                    "invalid_draft",
+                    "Draft media is required.",
+                ))
+            }
+        };
+        let digest = media.as_deref().map(sha256_hex);
+        let draft = self.redact_metadata(object)?;
+        let mut uploads = self.access()?;
+        let dir = self.draft_dir(draft["draft_id"].as_str().ok_or_else(corrupt)?)?;
+        let uploading = draft["upload_state"] == "uploading";
+        let media_sha256 = match (dir.try_exists().map_err(|_| storage_error())?, expected) {
+            (false, None) if !uploading && draft["upload_state"] != "uploaded" => {
+                digest.ok_or_else(corrupt)?
+            }
+            (true, Some(revision)) => {
+                let previous = self.read_metadata(&dir)?;
+                if previous.revision != revision || previous.draft["upload_state"] == "uploaded" {
+                    return Err(changed());
+                }
+                let lease = uploads.get(&dir);
+                if lease.is_some_and(|lease| {
+                    (lease.active() && lease.window != window)
+                        || uploading
+                        || matches!(lease.phase, Phase::Sending)
+                }) {
+                    return Err(busy());
+                }
+                if previous.draft["media"] != draft["media"]
+                    || previous.draft["kind"] != draft["kind"]
+                    || digest.is_some_and(|hash| hash != previous.media_sha256)
+                {
+                    return Err(media_changed());
+                }
+                let was_uploading = previous.draft["upload_state"] == "uploading";
+                let confirmed = lease
+                    .filter(|entry| entry.revision == revision)
+                    .and_then(|entry| entry.receipt.as_ref());
+                if previous.draft["idempotency_key"] != draft["idempotency_key"]
+                    || (uploading
+                        && (previous.draft["upload_state"] != "queued" || window.is_empty()))
+                    || (draft["upload_state"] == "uploaded" && !was_uploading)
+                    || confirmed != draft.get("receipt").filter(|value| !value.is_null())
+                    || ((uploading || was_uploading) && !previous.same_upload(&draft))
+                {
+                    return Err(changed());
+                }
+                previous.media_sha256
+            }
+            _ => return Err(changed()),
+        };
+        let record = StoredDraft {
+            revision: Uuid::new_v4().to_string(),
+            media_sha256,
+            draft,
+        };
+        let metadata = self.encode_record(&record)?;
+        if expected.is_some() {
+            write_private_file(&dir, DRAFT_FILE, &metadata)?;
         } else {
-            self.limits.max_video_bytes
+            self.create_record(&dir, media.as_deref().ok_or_else(corrupt)?, &metadata)?;
+        }
+        if uploading {
+            uploads.insert(
+                dir,
+                UploadLease {
+                    window: window.to_owned(),
+                    revision: record.revision.clone(),
+                    phase: Phase::Reserved(Instant::now()),
+                    receipt: None,
+                },
+            );
+        } else {
+            uploads.remove(&dir);
+        }
+        Ok(record.summary(uploading))
+    }
+
+    fn encode_record(&self, record: &StoredDraft) -> CaptureResult<Vec<u8>> {
+        let metadata = serde_json::to_vec(record).map_err(|_| corrupt())?;
+        if metadata.len() > self.limits.max_metadata_bytes {
+            return Err(CaptureCommandError::new(
+                "draft_too_large",
+                "Draft metadata exceeds the allowed size limit.",
+            ));
+        }
+        Ok(metadata)
+    }
+
+    /// The caller can send exactly once for a reservation, only from the initiating window.
+    pub(super) fn begin_upload(
+        &self,
+        window: &str,
+        id: &str,
+        revision: &str,
+        request: &super::upload::UploadRequest,
+        envelope: &super::upload::UploadEnvelope,
+    ) -> CaptureResult<UploadGuard> {
+        let mut uploads = self.access()?;
+        let dir = self.draft_dir(id)?;
+        let lease = uploads.get_mut(&dir).ok_or_else(changed)?;
+        if lease.revision != revision {
+            return Err(changed());
+        }
+        if lease.window != window || !matches!(lease.phase, Phase::Reserved(_)) {
+            return Err(busy());
+        }
+        let saved = self.read_metadata(&dir)?;
+        if saved.revision != revision
+            || saved.draft["upload_state"] != "uploading"
+            || saved.draft["project_id"] != request.project_id
+            || saved.draft["task_id"].as_str() != request.task_id.as_deref()
+            || saved.draft["idempotency_key"] != request.idempotency_key
+            || saved.draft["media"]["mime"] != request.media_mime
+            || !saved.matches_envelope(envelope)
+        {
+            return Err(changed());
+        }
+        lease.phase = Phase::Sending;
+        Ok(UploadGuard {
+            uploads: self.uploads.clone(),
+            dir,
+            revision: revision.to_owned(),
+            receipt: None,
+        })
+    }
+
+    pub fn load_draft(&self, draft_id: &str) -> CaptureResult<Option<Value>> {
+        Ok(self.load_revision(draft_id)?.map(|record| record.draft))
+    }
+
+    pub fn load_revision(&self, draft_id: &str) -> CaptureResult<Option<SavedDraftView>> {
+        let dir = self.draft_dir(draft_id)?;
+        let (mut saved, upload_active) = {
+            let mut uploads = self.access()?;
+            if !dir.try_exists().map_err(|_| storage_error())? {
+                return Ok(None);
+            }
+            let mut saved = self.read_metadata(&dir)?;
+            let lease = uploads
+                .get(&dir)
+                .filter(|entry| entry.revision == saved.revision);
+            let active = lease.is_some_and(UploadLease::active);
+            if let Some(receipt) = lease
+                .filter(|_| !active)
+                .and_then(|entry| entry.receipt.as_ref())
+            {
+                // A different window is recovering an interrupted handoff.
+                // Use the native confirmation instead of resending the upload.
+                saved.draft["receipt"] = receipt.clone();
+                saved.draft["upload_state"] = Value::from("uploaded");
+                saved.draft["retry_count"] = Value::from(0);
+                saved.draft["last_error"] = Value::Null;
+                saved.draft["next_attempt_at"] = Value::Null;
+                saved.draft["updated_at"] =
+                    Value::from(super::format_unix_ms_rfc3339(super::unix_ms_now()));
+                saved.revision = Uuid::new_v4().to_string();
+                write_private_file(&dir, DRAFT_FILE, &self.encode_record(&saved)?)?;
+                uploads.remove(&dir);
+            }
+            (saved, active)
         };
-        let media_bytes = read_bounded(&dir.join(MEDIA_FILE), max_media)?;
-        validate_media_magic(&mime, &media_bytes)?;
-        let data_url = format!("data:{mime};base64,{}", base64::encode(&media_bytes));
-        object.insert("media_data_url".to_string(), Value::String(data_url));
-        Ok(Some(value))
+        let bytes = read_bounded(&dir.join(MEDIA_FILE), self.media_bound(&saved.draft))?;
+        if sha256_hex(&bytes) != saved.media_sha256 {
+            return Err(media_changed());
+        }
+        let mime = saved.draft["media"]["mime"].as_str().ok_or_else(corrupt)?;
+        validate_media_magic(mime, &bytes)?;
+        saved.draft["media_data_url"] =
+            Value::String(format!("data:{mime};base64,{}", base64::encode(&bytes)));
+        Ok(Some(SavedDraftView {
+            draft: saved.draft,
+            revision: saved.revision,
+            upload_active,
+        }))
     }
 
     /// Lists persisted draft summaries sorted by most recently updated first.
     pub fn list_drafts(&self) -> CaptureResult<Vec<DraftSummaryView>> {
-        self.ensure_root()?;
+        let uploads = self.access()?;
         let canonical_root = self.canonical_root()?;
         let entries = fs::read_dir(&self.root).map_err(|_| storage_error())?;
         let mut summaries = Vec::new();
@@ -629,50 +1039,29 @@ impl DraftStore {
             let Some(name) = name.to_str() else {
                 continue;
             };
+            if name
+                .strip_prefix(".creating-")
+                .or_else(|| name.strip_prefix(".deleting-"))
+                .is_some_and(private_suffix)
+            {
+                clean_draft_files(&canonical_root.join(name), true);
+                continue;
+            }
             if validate_draft_id(name).is_err() {
                 continue;
             }
             let dir = canonical_root.join(name);
             match fs::symlink_metadata(&dir) {
-                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => {}
                 _ => continue,
             }
-            let Ok(bytes) = read_bounded(&dir.join(DRAFT_FILE), self.limits.max_metadata_bytes)
-            else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            let Some(object) = value.as_object() else {
-                continue;
-            };
-            let Some(draft_id) = object.get("draft_id").and_then(Value::as_str) else {
-                continue;
-            };
-            summaries.push(DraftSummaryView {
-                draft_id: draft_id.to_string(),
-                updated_at: object
-                    .get("updated_at")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                kind: object
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("screenshot")
-                    .to_string(),
-                upload_state: object
-                    .get("upload_state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("local")
-                    .to_string(),
-                title: object
-                    .get("page_title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            });
+            if let Ok(saved) = self.read_metadata(&dir) {
+                clean_draft_files(&dir, false);
+                let active = uploads
+                    .get(&dir)
+                    .is_some_and(|lease| lease.revision == saved.revision && lease.active());
+                summaries.push(saved.summary(active));
+            }
         }
         summaries.sort_by(|a, b| {
             b.updated_at
@@ -683,22 +1072,161 @@ impl DraftStore {
         Ok(summaries)
     }
 
-    /// Deletes a draft directory (idempotent when missing; rejects traversal/symlinks).
-    pub fn delete_draft(&self, draft_id: &str) -> CaptureResult<()> {
-        let id = validate_draft_id(draft_id)?;
-        self.ensure_root()?;
-        let dir = self.draft_dir(&id)?;
-        if !dir.exists() {
-            check_not_symlink(&dir)?;
+    /// Idempotent for a missing directory, but never removes a newer revision.
+    pub fn delete_draft(
+        &self,
+        window: &str,
+        draft_id: &str,
+        expected: Option<&str>,
+    ) -> CaptureResult<()> {
+        let mut uploads = self.access()?;
+        let dir = self.draft_dir(draft_id)?;
+        if !dir.try_exists().map_err(|_| storage_error())? {
             return Ok(());
         }
-        check_not_symlink(&dir)?;
-        let canonical_root = self.canonical_root()?;
-        let canonical_dir = fs::canonicalize(&dir).map_err(|_| storage_error())?;
-        if !canonical_dir.starts_with(&canonical_root) || canonical_dir == canonical_root {
-            return Err(path_rejected());
+        let saved = self.read_metadata(&dir)?;
+        if Some(saved.revision.as_str()) != expected {
+            return Err(changed());
         }
-        fs::remove_dir_all(&dir).map_err(|_| storage_error())?;
+        if uploads
+            .get(&dir)
+            .is_some_and(|lease| lease.active() && lease.window != window)
+        {
+            return Err(busy());
+        }
+        // Never start unlinking files from a live draft. On Windows, test both
+        // files for incompatible sharing modes before retiring the directory.
+        let files = draft_files(&dir)?;
+        #[cfg(windows)]
+        for path in &files {
+            use std::os::windows::fs::OpenOptionsExt;
+            const DELETE_ACCESS: u32 = 0x0001_0000;
+            if fs::symlink_metadata(path)
+                .map_err(|_| storage_error())?
+                .permissions()
+                .readonly()
+            {
+                return Err(storage_error());
+            }
+            fs::OpenOptions::new()
+                .access_mode(DELETE_ACCESS)
+                .open(path)
+                .map_err(|_| storage_error())?;
+        }
+        drop(files);
+        let retired = dir.with_file_name(format!(".deleting-{}", Uuid::new_v4()));
+        fs::rename(&dir, &retired).map_err(|_| storage_error())?;
+        uploads.remove(&dir);
+        clean_draft_files(&retired, true);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_verified_receipt_survives_expired_handoff_and_reopens_without_requeueing() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("handoff-{}", Uuid::new_v4()));
+        let store = DraftStore::with_limits(root.clone(), DraftLimits::default());
+        let id = Uuid::new_v4().to_string();
+        let mut draft = json!({
+            "schema_version": 1, "draft_id": id, "source":"desktop", "kind":"screenshot",
+            "project_id": Uuid::new_v4(), "task_id":null, "annotations":[], "receipt":null,
+            "upload_state":"queued", "idempotency_key":format!("desktop-capture:{id}"),
+            "media_data_url":"data:image/png;base64,iVBORw0KGgo=",
+            "media":{"mime":"image/png", "size_bytes":8, "width":1, "height":1}
+        });
+        let queued = store.save_draft(draft.clone()).unwrap();
+        draft["upload_state"] = json!("uploading");
+        let sent = store
+            .save_revision("capture", draft, Some(&queued.revision))
+            .unwrap();
+        let receipt = json!({
+            "capture_id":"0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e30",
+            "round_id":"0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e31",
+            "round_number":1, "submitted_at":"2026-12-16T10:00:05.000Z",
+        });
+        let dir = store.draft_dir(&id).unwrap();
+        let mut guard = UploadGuard {
+            uploads: store.uploads.clone(),
+            dir: dir.clone(),
+            revision: sent.revision.clone(),
+            receipt: None,
+        };
+        store.access().unwrap().get_mut(&dir).unwrap().phase = Phase::Sending;
+        guard.confirm(receipt.clone());
+        drop(guard);
+        assert!(store.load_revision(&id).unwrap().unwrap().upload_active);
+        store.access().unwrap().get_mut(&dir).unwrap().phase =
+            Phase::Returned(Instant::now() - HANDOFF);
+        assert!(!store.list_drafts().unwrap()[0].upload_active);
+        // The metadata fits before the receipt but cannot be replaced with
+        // the larger result yet. Another reader must still get the receipt.
+        let mut constrained = store.clone();
+        let before = fs::read(dir.join(DRAFT_FILE)).unwrap();
+        constrained.limits.max_metadata_bytes = before.len();
+        assert_eq!(
+            constrained.load_revision(&id).unwrap_err().code,
+            "draft_too_large"
+        );
+        assert_eq!(fs::read(dir.join(DRAFT_FILE)).unwrap(), before);
+        assert_eq!(
+            store.access().unwrap()[&dir].receipt.as_ref(),
+            Some(&receipt)
+        );
+        let recovered = store.clone().load_revision(&id).unwrap().unwrap();
+        assert!(!recovered.upload_active);
+        assert_ne!(recovered.revision, sent.revision);
+        assert_eq!(recovered.draft["receipt"], receipt);
+        assert_eq!(recovered.draft["upload_state"], "uploaded");
+        assert!(store.access().unwrap().is_empty());
+        let reopened = DraftStore::with_limits(root.clone(), DraftLimits::default());
+        assert_eq!(reopened.load_draft(&id).unwrap().unwrap(), recovered.draft);
+        reopened
+            .delete_draft("hub", &id, Some(&recovered.revision))
+            .unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn both_renderer_handoffs_expire_and_the_network_phase_stays_owned_until_return() {
+        let store = DraftStore::new(PathBuf::from("unused"));
+        let dir = PathBuf::from("draft");
+        let lease = |phase| UploadLease {
+            revision: "current".into(),
+            window: "capture".into(),
+            phase,
+            receipt: None,
+        };
+        let past = Instant::now() - HANDOFF;
+        for phase in [Phase::Reserved(past), Phase::Returned(past)] {
+            store.access().unwrap().insert(dir.clone(), lease(phase));
+            assert!(store.access().unwrap().is_empty());
+        }
+        let guard = |revision: &str| UploadGuard {
+            dir: dir.clone(),
+            uploads: store.uploads.clone(),
+            revision: revision.to_owned(),
+            receipt: None,
+        };
+        store
+            .access()
+            .unwrap()
+            .insert(dir.clone(), lease(Phase::Sending));
+        drop(guard("old"));
+        assert!(matches!(
+            store.access().unwrap()[&dir].phase,
+            Phase::Sending
+        ));
+        drop(guard("current"));
+        assert!(matches!(
+            store.access().unwrap()[&dir].phase,
+            Phase::Returned(_)
+        ));
     }
 }

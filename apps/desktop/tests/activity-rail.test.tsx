@@ -340,11 +340,14 @@ describe("activity rail projection selectors", () => {
     const unsubscribe = watched.subscribe(listener);
     const draft = failedCaptureDraft({ project_id: RUNTIME_PROJECT_ID });
 
-    await watched.storage.save(draft);
+    const saved = await watched.storage.save(draft, null);
     expect(listener).toHaveBeenCalledTimes(1);
-    expect(await watched.storage.list()).toHaveLength(1);
+    expect(await watched.storage.list()).toEqual([saved]);
+    expect(saved).not.toHaveProperty("media_data_url");
+    await expect(watched.storage.delete(draft.draft_id, "stale")).rejects.toMatchObject({ code: "draft_changed" });
+    expect(listener).toHaveBeenCalledTimes(1);
 
-    await watched.storage.delete(draft.draft_id);
+    await watched.storage.delete(draft.draft_id, saved.revision);
     expect(listener).toHaveBeenCalledTimes(2);
     unsubscribe();
   });

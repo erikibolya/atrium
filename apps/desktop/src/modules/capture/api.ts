@@ -5,6 +5,7 @@
  */
 import { isUuidV7 } from "@atrium/annotations";
 import type { AccountScope } from "../../lib/runtime/types";
+import { isValidRfc3339Ms } from "./draft";
 import { CaptureApiError, toCaptureApiError } from "./errors";
 import type {
   AttachCaptureInput,
@@ -29,38 +30,38 @@ function invalidResponse(): CaptureApiError {
   });
 }
 
+// A compact receipt may omit fields, but a full response must never contradict
+// itself or the request that initiated it.
+function consistent(...values: unknown[]): unknown {
+  const present = values.filter(value => value !== undefined);
+  if (present.some(value => value !== present[0])) throw invalidResponse();
+  return present[0];
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw invalidResponse();
+  return value;
+}
+
 /** Parses the P5-02 `CaptureUploadResponse` into a capture/round receipt. */
-export function parseUploadResponse(body: unknown): CaptureUploadResult {
+export function parseUploadResponse(body: unknown, request?: CaptureUploadRequest): CaptureUploadResult {
   if (!isRecord(body)) throw invalidResponse();
-  const capture = isRecord(body.capture) ? body.capture : null;
-  const round = isRecord(body.round) ? body.round : null;
-  const captureId =
-    typeof capture?.id === "string"
-      ? capture.id
-      : typeof body.capture_id === "string"
-        ? body.capture_id
-        : null;
-  const roundId =
-    typeof round?.id === "string"
-      ? round.id
-      : typeof body.round_id === "string"
-        ? body.round_id
-        : typeof capture?.round_id === "string"
-          ? capture.round_id
-          : null;
-  if (!captureId || !roundId || !isUuidV7(captureId) || !isUuidV7(roundId)) {
-    throw invalidResponse();
-  }
-  const roundNumberRaw = round?.round_number ?? body.round_number;
-  const roundNumber =
-    typeof roundNumberRaw === "number" && Number.isInteger(roundNumberRaw) && roundNumberRaw > 0
-      ? roundNumberRaw
-      : null;
-  const submittedAtRaw = round?.created_at ?? body.created_at;
-  const submittedAt =
-    typeof submittedAtRaw === "string" && Number.isFinite(Date.parse(submittedAtRaw))
-      ? submittedAtRaw
-      : null;
+  const capture = record(body.capture);
+  const round = record(body.round);
+  const captureId = consistent(capture?.id, body.capture_id, round?.capture_id);
+  const roundId = consistent(round?.id, body.round_id, capture?.round_id);
+  if (!isUuidV7(captureId) || !isUuidV7(roundId)) throw invalidResponse();
+  consistent(request?.project_id, capture?.project_id, round?.project_id, body.project_id);
+  consistent(request?.task_id, capture?.task_id, round?.task_id, body.task_id);
+  consistent("submitted", capture?.status, round?.status);
+  consistent("desktop", capture?.source);
+  consistent(request?.metadata.kind, capture?.kind);
+  const roundNumber = consistent(round?.round_number, capture?.round_number, body.round_number) ?? null;
+  if (roundNumber !== null && (typeof roundNumber !== "number" || !Number.isSafeInteger(roundNumber) ||
+    roundNumber < 1 || roundNumber > 0xffff_ffff)) throw invalidResponse();
+  const submittedAt = consistent(round?.submitted_at, body.submitted_at) ?? round?.created_at ?? body.created_at ?? null;
+  if (submittedAt !== null && !isValidRfc3339Ms(submittedAt)) throw invalidResponse();
   return {
     receipt: {
       capture_id: captureId,
@@ -74,35 +75,34 @@ export function parseUploadResponse(body: unknown): CaptureUploadResult {
 /** Parses `CreateTaskFromCaptureResponse` / round response into a task receipt. */
 export function parseTaskActionResponse(
   body: unknown,
-  fallback: { capture_id: string; task_id?: string | null; link_kind: "created_task" | "attached" },
+  expected: { project_id?: string; capture_id: string; task_id?: string | null; link_kind: "created_task" | "attached" },
 ): CaptureTaskReceipt {
   if (!isRecord(body)) throw invalidResponse();
-  const task = isRecord(body.task) ? body.task : null;
-  const round = isRecord(body.round) ? body.round : isRecord(body) ? body : null;
-  const link = isRecord(body.link) ? body.link : null;
-  const taskId =
-    typeof task?.id === "string"
-      ? task.id
-      : typeof round?.task_id === "string"
-        ? round.task_id
-        : fallback.task_id ?? null;
-  if (!taskId || !isUuidV7(taskId)) throw invalidResponse();
-  const roundIdRaw = round?.id ?? body.round_id;
-  const roundId =
-    typeof roundIdRaw === "string" && isUuidV7(roundIdRaw) ? roundIdRaw : null;
+  const task = record(body.task);
+  const link = record(body.link);
+  const round = record(body.round) ?? body;
+  const created = expected.link_kind === "created_task";
+  if (created && (!task || !link || !body.round || !isUuidV7(task.id) ||
+    !isUuidV7(task.project_id) || link.kind !== "created_task" ||
+    link.capture_id !== expected.capture_id || link.task_id !== task.id ||
+    link.project_id !== task.project_id || link.round_id !== round.id)) throw invalidResponse();
+  const taskId = consistent(expected.task_id ?? undefined, task?.id, round.task_id, link?.task_id, body.task_id);
+  const roundId = consistent(round.id, body.round_id, link?.round_id);
+  if (!isUuidV7(taskId) || !isUuidV7(roundId) || !isUuidV7(expected.capture_id)) throw invalidResponse();
+  consistent(expected.capture_id, round.capture_id, link?.capture_id, body.capture_id);
+  consistent(expected.project_id, task?.project_id, round.project_id, link?.project_id, body.project_id);
+  consistent(expected.link_kind, link?.kind, body.link_kind);
+  consistent("submitted", round.status);
+  if (expected.project_id && (round.project_id !== expected.project_id || round.task_id !== taskId ||
+    round.capture_id !== expected.capture_id || round.status !== "submitted" || round.id !== roundId)) throw invalidResponse();
   const title = typeof task?.title === "string" ? task.title : null;
-  const linkKindRaw = link?.kind ?? body.link_kind;
-  const linkKind: CaptureTaskReceipt["link_kind"] =
-    linkKindRaw === "created_task" || linkKindRaw === "attached"
-      ? linkKindRaw
-      : fallback.link_kind;
   return {
-    capture_id: fallback.capture_id,
+    capture_id: expected.capture_id,
     task_id: taskId,
     ...(task?.status === "backlog" ? { held: true } : {}),
     task_title: title,
     round_id: roundId,
-    link_kind: linkKind,
+    link_kind: expected.link_kind,
   };
 }
 
@@ -149,6 +149,8 @@ export function createTauriCaptureApi(
   return {
     async uploadCapture(request: CaptureUploadRequest) {
       const body = await call<unknown>("capture_upload", {
+        draftId: request.draft_id,
+        expectedRevision: request.revision,
         request: {
           project_id: request.project_id,
           task_id: request.task_id,
@@ -162,32 +164,34 @@ export function createTauriCaptureApi(
           trace_filename: request.trace?.filename ?? null,
         },
       });
-      return parseUploadResponse(body);
+      return parseUploadResponse(body, request);
     },
     async conversation(projectId, captureId, request) {
       return call<import("./types").Conversation>("capture_conversation", {
         projectId, captureId, request: request ?? null,
       });
     },
-    async createTaskFromCapture({ capture_id, idempotency_key, request }) {
+    async createTaskFromCapture({ project_id, capture_id, idempotency_key, request }) {
       const body = await call<unknown>("capture_intake_create_task", {
         captureId: capture_id,
         idempotencyKey: idempotency_key,
         request: sanitizeRequestBody(request),
       });
       return parseTaskActionResponse(body, {
+        project_id,
         capture_id,
         task_id: null,
         link_kind: "created_task",
       });
     },
-    async attachCapture({ capture_id, idempotency_key, request }) {
+    async attachCapture({ project_id, capture_id, idempotency_key, request }) {
       const body = await call<unknown>("capture_intake_attach", {
         captureId: capture_id,
         idempotencyKey: idempotency_key,
         request: sanitizeRequestBody(request),
       });
       return parseTaskActionResponse(body, {
+        project_id,
         capture_id,
         task_id: request.task_id,
         link_kind: "attached",

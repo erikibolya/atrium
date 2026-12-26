@@ -56,11 +56,14 @@ async fn capture_queue_request_respects_membership_approval() {
     assert_eq!(changed.body["task_approver_id"], owner.to_string());
     let user = login(&app, "member@example.test").await;
     let shot = png_bytes(320, 200, 0);
+    let mut metadata = screenshot_metadata(320, 200, vec![]);
+    metadata["source"] = json!("desktop");
+    metadata["source_client"] = json!("desktop");
     let upload = upload_capture(
         &app,
         project,
         &user.mutation_headers(),
-        &screenshot_metadata(320, 200, vec![]),
+        &metadata,
         Some(&shot),
         None,
         None,
@@ -69,10 +72,31 @@ async fn capture_queue_request_respects_membership_approval() {
     )
     .await;
     let id = upload.body["capture"]["id"].as_str().unwrap();
-    for _ in 0..2 {
-        let response=send_json(&app,Method::POST,&format!("/api/v1/captures/{id}/task"),idem_headers(&user,"hold-capture"),Some(&json!({"title":"Fix this screen","queue":true,"kind":"implementation","role_key":"orchestrator"}))).await;
+    for replay in [false, true] {
+        let response = send_json(
+            &app, Method::POST, &format!("/api/v1/captures/{id}/task"),
+            idem_headers(&user, &format!("desktop-task:{id}")),
+            Some(&json!({"title":"Fix this screen","queue":true,"kind":"implementation","role_key":"orchestrator"})),
+        ).await;
         assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        assert_eq!(
+            response.header("x-atrium-idempotent-replay") == Some("true"),
+            replay
+        );
         assert_eq!(response.body["task"]["status"], "backlog");
+        let task = &response.body["task"];
+        let round = &response.body["round"];
+        let link = &response.body["link"];
+        assert_eq!(task["project_id"], project.to_string());
+        assert_eq!(round["status"], "submitted");
+        assert_eq!(link["kind"], "created_task");
+        assert_eq!(link["round_id"], round["id"]);
+        assert_ne!(round["id"], upload.body["round"]["id"]);
+        for record in [round, link] {
+            assert_eq!(record["project_id"], task["project_id"]);
+            assert_eq!(record["task_id"], task["id"]);
+            assert_eq!(record["capture_id"], id);
+        }
     }
     let counts:(i64,i64)=sqlx::query_as("SELECT count(t.id), count(c.id) FROM tasks t LEFT JOIN worker_commands c ON c.task_id=t.id WHERE t.project_id=$1 AND t.pending_approver_id=$2").bind(project).bind(owner).fetch_one(&app.pool).await.unwrap();
     assert_eq!(counts, (1, 0));
@@ -355,6 +379,10 @@ async fn create_task_from_capture_and_attach_rounds() {
     )
     .await;
     assert_eq!(attach2.status, StatusCode::OK, "{}", attach2.text);
+    assert_eq!(attach2.body["project_id"], project.to_string());
+    assert_eq!(attach2.body["task_id"], existing_task.to_string());
+    assert_eq!(attach2.body["capture_id"], third_capture_id);
+    assert_eq!(attach2.body["status"], "submitted");
     assert_eq!(attach2.body["round_number"], 2);
     assert_eq!(attach2.body["previous_round_id"], attach1.body["id"]);
     let rounds = send_json(

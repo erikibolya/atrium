@@ -51,6 +51,8 @@ function createFakeInvoke(
 
 function uploadRequest(): CaptureUploadRequest {
   return {
+    draft_id: DRAFT_ID,
+    revision: "reserved",
     project_id: PROJECT_ID,
     task_id: TASK_ID,
     idempotency_key: "desktop-capture:0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e30",
@@ -257,13 +259,13 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       }
       if (command === "capture_intake_create_task") {
         return {
-          task: { id: TASK_ID, title: "Fix overlap" },
-          round: { id: ROUND_ID_2, round_number: 1 },
-          link: { kind: "created_task" },
+          task: { id: TASK_ID, title: "Fix overlap", project_id: PROJECT_ID },
+          round: { id: ROUND_ID_2, round_number: 1, capture_id: CAPTURE_ID, task_id: TASK_ID, project_id: PROJECT_ID, status: "submitted" },
+          link: { kind: "created_task", capture_id: CAPTURE_ID, task_id: TASK_ID, round_id: ROUND_ID_2, project_id: PROJECT_ID },
         };
       }
       if (command === "capture_intake_attach") {
-        return { id: ROUND_ID_2, task_id: TASK_ID, capture_id: CAPTURE_ID };
+        return { id: ROUND_ID_2, task_id: TASK_ID, capture_id: CAPTURE_ID, project_id: PROJECT_ID, status: "submitted" };
       }
       return null;
     });
@@ -278,6 +280,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     const uploadCall = calls.find((call) => call.command === "capture_upload")!;
     expect(uploadCall.args).toMatchObject({
       owner,
+      draftId: DRAFT_ID, expectedRevision: "reserved",
       request: {
         project_id: PROJECT_ID,
         task_id: TASK_ID,
@@ -307,6 +310,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     } });
     const approved_draft = { turn_id: ROUND_ID, documentation: "Reviewed", acceptance_criteria: "Verify" };
     const taskResult = await api.createTaskFromCapture({
+      project_id: PROJECT_ID,
       capture_id: CAPTURE_ID,
       idempotency_key: "desktop-task:1",
       request: {
@@ -339,6 +343,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     });
 
     const attachResult = await api.attachCapture({
+      project_id: PROJECT_ID,
       capture_id: CAPTURE_ID,
       idempotency_key: "desktop-attach:1",
       request: { task_id: TASK_ID, kind: "intake", summary: "See attached" },
@@ -357,6 +362,69 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       idempotencyKey: "desktop-attach:1",
       request: { task_id: TASK_ID, kind: "intake", summary: "See attached" },
     });
+  });
+
+  it("rejects contradictory capture, round and destination receipts before any follow-up", async () => {
+    const capture = { id: CAPTURE_ID, project_id: PROJECT_ID, task_id: TASK_ID, round_id: ROUND_ID,
+      source: "desktop", kind: "screenshot", status: "submitted", round_number: 1 };
+    const round = { id: ROUND_ID, capture_id: CAPTURE_ID, project_id: PROJECT_ID, task_id: TASK_ID,
+      status: "submitted", round_number: 1 };
+    for (const mismatch of [
+      { capture: { ...capture, project_id: DRAFT_ID } },
+      { capture: { ...capture, round_id: ROUND_ID_2 } },
+      { capture: { ...capture, task_id: DRAFT_ID } },
+      { capture: { ...capture, status: "rejected" } },
+      { capture: { ...capture, kind: "video" } },
+      { capture: { ...capture, source: "extension" } },
+      { round: { ...round, project_id: DRAFT_ID } },
+      { round: { ...round, task_id: DRAFT_ID } },
+      { round: { ...round, round_number: 2 } },
+      { round: { ...round, capture_id: DRAFT_ID } },
+      { round: { ...round, status: "pending" } },
+      { round: { ...round, submitted_at: "2026-02-31T12:23:34.000Z" } },
+      { round: { ...round, round_number: 0 } },
+      { round_id: ROUND_ID_2 },
+      { capture_id: DRAFT_ID },
+    ]) {
+      const { invoke, calls } = createFakeInvoke(() => ({ capture, round, ...mismatch }));
+      await expect(createTauriCaptureApi(invoke, owner).uploadCapture(uploadRequest()))
+        .rejects.toMatchObject({ code: "invalid_server_response" });
+      expect(calls.map(call => call.command)).toEqual(["capture_upload"]);
+    }
+    const submitted_at = "2026-12-16T10:00:05.000Z";
+    const { invoke } = createFakeInvoke(() => ({ capture, round: { ...round, submitted_at, created_at: "2026-12-16T10:00:00.000Z" } }));
+    await expect(createTauriCaptureApi(invoke, owner).uploadCapture(uploadRequest()))
+      .resolves.toMatchObject({ receipt: { capture_id: CAPTURE_ID, round_id: ROUND_ID, submitted_at } });
+  });
+
+  it("rejects task receipts linked to another capture, project, task, round or action", () => {
+    const task = { id: TASK_ID, project_id: PROJECT_ID };
+    const round = { id: ROUND_ID, project_id: PROJECT_ID, task_id: TASK_ID, capture_id: CAPTURE_ID, status: "submitted" };
+    const link = { task_id: TASK_ID, project_id: PROJECT_ID, kind: "created_task", capture_id: CAPTURE_ID, round_id: ROUND_ID };
+    for (const mismatch of [
+      { link: { ...link, kind: "attached" } },
+      { link: { ...link, capture_id: DRAFT_ID } },
+      { link: { ...link, project_id: DRAFT_ID } },
+      { link: { ...link, task_id: DRAFT_ID } },
+      { link: { ...link, round_id: ROUND_ID_2 } },
+      { round: { ...round, capture_id: DRAFT_ID } },
+      { round: { ...round, task_id: DRAFT_ID } },
+      { round: { ...round, status: "pending" } },
+    ]) {
+      expect(() => parseTaskActionResponse({ task, round, link, ...mismatch }, {
+        capture_id: CAPTURE_ID, link_kind: "created_task",
+      })).toThrow(CaptureApiError);
+    }
+    for (const body of [{}, { ...round, task_id: DRAFT_ID }, { ...round, capture_id: DRAFT_ID }]) {
+      expect(() => parseTaskActionResponse(body, {
+        capture_id: CAPTURE_ID, task_id: TASK_ID, link_kind: "attached",
+      })).toThrow(CaptureApiError);
+    }
+    for (const body of [{ task, round, link }, { task, round }, { round, link }, { task, link }]) {
+      expect(() => parseTaskActionResponse(body, {
+        project_id: DRAFT_ID, capture_id: CAPTURE_ID, link_kind: "created_task",
+      })).toThrow(CaptureApiError);
+    }
   });
 
   it("maps bridge error objects, envelopes and malformed server responses", async () => {
@@ -428,20 +496,22 @@ describe("P5-05 Tauri capture bridge mapping", () => {
   it("maps draft storage commands and module defaults without tokens", async () => {
     const draft = makeDraft();
     const draft2 = makeDraft({ draft_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9d02" });
-    const loaded = new Map<string, unknown>([
+    const loaded = new Map([
       [draft.draft_id, draft],
-      [draft2.draft_id, { ...draft2, upload_state: "queued" }],
+      [draft2.draft_id, { ...draft2, upload_state: "queued" as const }],
     ]);
     const { invoke, calls } = createFakeInvoke((command, args) => {
       if (command === "capture_draft_list") {
-        return [
-          { draft_id: draft.draft_id, updated_at: draft.updated_at, kind: "screenshot", upload_state: "local", title: "Display 1" },
-          { draft_id: draft2.draft_id, updated_at: draft2.updated_at, kind: "screenshot", upload_state: "queued", title: "Display 1" },
-        ];
+        return [...loaded.values()].map(({ draft_id, project_id, upload_state }) => ({
+          draft_id, project_id, upload_state, revision: "first", upload_active: false,
+        }));
       }
       if (command === "capture_draft_load") {
         const id = String((args as { draftId?: string } | undefined)?.draftId ?? "");
-        return loaded.get(id) ?? null;
+        return loaded.has(id) ? { draft: loaded.get(id), revision: "first", upload_active: false } : null;
+      }
+      if (command === "capture_draft_save") {
+        return { draft_id: draft.draft_id, project_id: draft.project_id, upload_state: "local", revision: "second", upload_active: false };
       }
       if (command === "capture_draft_delete") {
         loaded.delete(String((args as { draftId?: string } | undefined)?.draftId ?? ""));
@@ -452,20 +522,23 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     const storage = createTauriDraftStorage(invoke, owner);
     const listed = await storage.list();
     expect(listed.map((item) => item.draft_id)).toEqual([draft.draft_id, draft2.draft_id]);
-    expect(calls[0]).toEqual({ command: "capture_draft_list", args: { owner } });
+    expect(calls).toEqual([{ command: "capture_draft_list", args: { owner } }]);
+    const before = await storage.load(draft.draft_id);
+    expect(before).toEqual({ draft, revision: "first", upload_active: false });
     expect(calls.filter((call) => call.command === "capture_draft_load")[0]!.args).toEqual({
       owner,
       draftId: draft.draft_id,
     });
     expect(await storage.load("missing")).toBeNull();
-    await storage.save(draft);
+    const saved = await storage.save(draft, before!.revision);
     const saveCall = calls.find((call) => call.command === "capture_draft_save")!;
-    expect(saveCall.args).toEqual({ owner, draft });
+    expect(saveCall.args).toEqual({ owner, draft, expectedRevision: "first" });
     expect(JSON.stringify(saveCall.args)).not.toContain("atr_pat_");
-    await storage.delete(draft.draft_id);
+    await storage.delete(draft.draft_id, saved.revision);
     expect(calls.find((call) => call.command === "capture_draft_delete")!.args).toEqual({
       owner,
       draftId: draft.draft_id,
+      expectedRevision: "second",
     });
     expect((await storage.list()).some((item) => item.draft_id === draft.draft_id)).toBe(false);
 

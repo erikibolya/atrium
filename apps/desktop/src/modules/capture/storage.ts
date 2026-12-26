@@ -5,9 +5,9 @@
  * with bounded files, redaction and path containment; tests inject the in-memory implementation.
  * Browser web storage is never used.
  */
-import type { DesktopCaptureDraft, CaptureDraftStorage } from "./types";
+import type { DesktopCaptureDraft, CaptureDraftStorage, CaptureDraftSummary, SavedCaptureDraft } from "./types";
 import type { AccountScope } from "../../lib/runtime/types";
-import { toCaptureApiError } from "./errors";
+import { CaptureApiError, toCaptureApiError } from "./errors";
 
 export type CaptureInvoke = (
   command: string,
@@ -23,41 +23,71 @@ export interface MemoryDraftStorage extends CaptureDraftStorage {
   seed(drafts: readonly DesktopCaptureDraft[]): void;
 }
 
+function summary({ draft, revision, upload_active }: SavedCaptureDraft): CaptureDraftSummary {
+  const { draft_id, project_id, upload_state } = draft;
+  return { draft_id, project_id, upload_state, revision, upload_active };
+}
+
+function storageFailure(code = "storage_error"): CaptureApiError {
+  return new CaptureApiError({ code, message: "Local draft storage failed." });
+}
+
 /** Deterministic in-memory storage used by tests and non-Tauri previews. */
 export function createMemoryDraftStorage(
   initial: readonly DesktopCaptureDraft[] = [],
 ): MemoryDraftStorage {
-  const records = new Map<string, DesktopCaptureDraft>();
-  for (const draft of initial) records.set(draft.draft_id, cloneDraft(draft));
+  const records = new Map<string, SavedCaptureDraft>();
+  let sequence = 0;
+  function write(draft: DesktopCaptureDraft, active: boolean) {
+    const saved = { draft: cloneDraft(draft), revision: String(++sequence), upload_active: active };
+    records.set(draft.draft_id, saved);
+    return summary(saved);
+  }
+  function seed(drafts: readonly DesktopCaptureDraft[]) {
+    for (const draft of drafts) write(draft, false);
+  }
+  seed(initial);
   return {
     async list() {
-      return [...records.values()].map(cloneDraft);
+      return [...records.values()].map(summary);
     },
     async load(draftId) {
       const found = records.get(draftId);
-      return found ? cloneDraft(found) : null;
+      return found ? { ...found, draft: cloneDraft(found.draft) } : null;
     },
-    async save(draft) {
-      records.set(draft.draft_id, cloneDraft(draft));
+    async save(draft, expectedRevision) {
+      const current = records.get(draft.draft_id);
+      if ((current?.revision ?? null) !== expectedRevision || current?.draft.upload_state === "uploaded") {
+        throw storageFailure("draft_changed");
+      }
+      const media = draft.media_data_url ?? current?.draft.media_data_url;
+      if (!media || (current && current.draft.media_data_url !== media)) {
+        throw storageFailure("draft_media_changed");
+      }
+      return write({ ...draft, media_data_url: media }, draft.upload_state === "uploading");
     },
-    async delete(draftId) {
+    async delete(draftId, expectedRevision) {
+      const current = records.get(draftId);
+      if (current && current.revision !== expectedRevision) throw storageFailure("draft_changed");
       records.delete(draftId);
     },
     snapshot() {
-      return [...records.values()].map(cloneDraft);
+      return [...records.values()].map(({ draft }) => cloneDraft(draft));
     },
-    seed(drafts) {
-      for (const draft of drafts) records.set(draft.draft_id, cloneDraft(draft));
-    },
+    seed,
   };
 }
 
-interface DraftSummaryWire {
-  draft_id?: unknown;
+function validRevision(value: { revision?: unknown; upload_active?: unknown } | null) {
+  return value && typeof value.revision === "string" && value.revision.length > 0 &&
+    typeof value.upload_active === "boolean";
 }
 
-function isDraftSummaryList(value: unknown): value is DraftSummaryWire[] {
-  return Array.isArray(value);
+function validSummary(value: CaptureDraftSummary) {
+  return validRevision(value) && typeof value.draft_id === "string" &&
+    (value.project_id === null || typeof value.project_id === "string") &&
+    ["local", "queued", "uploading", "uploaded", "failed"].includes(value.upload_state) &&
+    (!value.upload_active || value.upload_state === "uploading");
 }
 
 async function invokeTyped<T>(
@@ -77,34 +107,30 @@ export function createTauriDraftStorage(invoke: CaptureInvoke, scope: AccountSco
   const owner = Object.freeze({ ...scope });
   return {
     async list() {
-      const summaries = await invokeTyped<unknown>(invoke, "capture_draft_list", { owner });
-      if (!isDraftSummaryList(summaries)) return [];
-      const drafts: DesktopCaptureDraft[] = [];
-      for (const summary of summaries) {
-        const id = summary && typeof summary.draft_id === "string" ? summary.draft_id : null;
-        if (!id) continue;
-        const loaded = await invokeTyped<DesktopCaptureDraft | null>(
-          invoke,
-          "capture_draft_load",
-          { owner, draftId: id },
-        );
-        if (loaded) drafts.push(loaded);
-      }
-      return drafts;
+      const items = await invokeTyped<CaptureDraftSummary[]>(invoke, "capture_draft_list", { owner });
+      if (!Array.isArray(items) || !items.every(validSummary)) throw storageFailure();
+      return items;
     },
     async load(draftId) {
-      const loaded = await invokeTyped<DesktopCaptureDraft | null>(
+      const loaded = await invokeTyped<SavedCaptureDraft | null>(
         invoke,
         "capture_draft_load",
         { owner, draftId },
       );
-      return loaded ?? null;
+      if (loaded === null) return null;
+      if (!validRevision(loaded) || loaded.draft?.draft_id !== draftId ||
+        (loaded.upload_active && loaded.draft.upload_state !== "uploading")) throw storageFailure();
+      return loaded;
     },
-    async save(draft) {
-      await invokeTyped<unknown>(invoke, "capture_draft_save", { owner, draft });
+    async save(draft, expectedRevision) {
+      const saved = await invokeTyped<CaptureDraftSummary>(invoke, "capture_draft_save", { owner, draft, expectedRevision });
+      if (!validSummary(saved) || saved.draft_id !== draft.draft_id || saved.revision === expectedRevision ||
+        saved.upload_state !== draft.upload_state || saved.project_id !== draft.project_id ||
+        saved.upload_active !== (draft.upload_state === "uploading")) throw storageFailure();
+      return saved;
     },
-    async delete(draftId) {
-      await invokeTyped<unknown>(invoke, "capture_draft_delete", { owner, draftId });
+    async delete(draftId, expectedRevision) {
+      await invokeTyped<unknown>(invoke, "capture_draft_delete", { owner, draftId, expectedRevision });
     },
   };
 }

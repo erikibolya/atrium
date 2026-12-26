@@ -10,7 +10,7 @@
 use serde_json::Value;
 use tauri::{AppHandle, Runtime, State, WebviewWindow};
 
-use super::drafts::DraftSummaryView;
+use super::drafts::{DraftSummaryView, SavedDraftView};
 use super::error::CaptureResult;
 use super::hotkey::HotkeyStatus;
 use super::media::{
@@ -101,60 +101,90 @@ pub fn capture_hotkey_unregister(state: State<'_, CaptureState>) -> CaptureResul
     state.hotkey_unregister()
 }
 
-#[tauri::command]
-pub fn capture_draft_save(
+#[tauri::command(async)]
+pub fn capture_draft_save<R: Runtime>(
+    window: WebviewWindow<R>,
     state: State<'_, CaptureState>,
     desktop: State<'_, BackendState>,
     owner: AccountScope,
     draft: Value,
+    expected_revision: Option<String>,
 ) -> CaptureResult<DraftSummaryView> {
     let _work = desktop.updates.begin_work()?;
-    state.account_drafts(&desktop, &owner)?.save_draft(draft)
+    state.account_drafts(&desktop, &owner)?.save_revision(
+        window.label(),
+        draft,
+        expected_revision.as_deref(),
+    )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn capture_draft_load(
     state: State<'_, CaptureState>,
     desktop: State<'_, BackendState>,
     owner: AccountScope,
     draft_id: String,
-) -> CaptureResult<Option<Value>> {
-    state
+) -> CaptureResult<Option<SavedDraftView>> {
+    let result = state
         .account_drafts(&desktop, &owner)?
-        .load_draft(&draft_id)
+        .load_revision(&draft_id)?;
+    desktop.authorize_account(&owner)?;
+    Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn capture_draft_list(
     state: State<'_, CaptureState>,
     desktop: State<'_, BackendState>,
     owner: AccountScope,
 ) -> CaptureResult<Vec<DraftSummaryView>> {
-    state.account_drafts(&desktop, &owner)?.list_drafts()
+    let result = state.account_drafts(&desktop, &owner)?.list_drafts()?;
+    desktop.authorize_account(&owner)?;
+    Ok(result)
 }
 
-#[tauri::command]
-pub fn capture_draft_delete(
+#[tauri::command(async)]
+pub fn capture_draft_delete<R: Runtime>(
+    window: WebviewWindow<R>,
     state: State<'_, CaptureState>,
     desktop: State<'_, BackendState>,
     owner: AccountScope,
     draft_id: String,
+    expected_revision: Option<String>,
 ) -> CaptureResult<()> {
     let _work = desktop.updates.begin_work()?;
-    state
-        .account_drafts(&desktop, &owner)?
-        .delete_draft(&draft_id)
+    state.account_drafts(&desktop, &owner)?.delete_draft(
+        window.label(),
+        &draft_id,
+        expected_revision.as_deref(),
+    )
 }
 
 #[tauri::command]
-pub async fn capture_upload(
-    app: AppHandle,
+pub async fn capture_upload<R: Runtime>(
+    window: WebviewWindow<R>,
+    capture: State<'_, CaptureState>,
     state: State<'_, BackendState>,
     owner: AccountScope,
+    draft_id: String,
+    expected_revision: String,
     request: UploadRequest,
 ) -> CaptureResult<Value> {
+    use tauri::Manager;
     let _work = state.updates.begin_work()?;
-    upload::perform_upload(Some(&app), &state, &owner, request).await
+    let store = capture.account_drafts(&state, &owner)?;
+    let envelope = upload::build_upload_envelope(&request)?;
+    let mut reservation = store.begin_upload(
+        window.label(),
+        &draft_id,
+        &expected_revision,
+        &request,
+        &envelope,
+    )?;
+    drop(request);
+    let upload = upload::send_upload(Some(window.app_handle()), &state, &owner, envelope).await?;
+    reservation.confirm(upload.receipt);
+    Ok(upload.body)
 }
 
 #[tauri::command]

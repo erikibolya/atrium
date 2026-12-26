@@ -616,8 +616,11 @@ describe("P5-05 desktop drafts, redaction, upload metadata and offline bundles",
     expect(imported[0]!.idempotency_key).toBe(`desktop-capture:${imported[0]!.draft_id}`);
     expect(imported[0]!.receipt).toBeNull();
     const merged = mergeImportedDrafts([draft], imported, FIXED_NOW);
-    expect(merged).toHaveLength(1);
-    expect(merged[0]!.upload_state).toBe("local");
+    expect(merged).toHaveLength(2);
+    expect(merged[0]).toEqual(draft);
+    expect(merged[1]!.upload_state).toBe("local");
+    expect(merged[1]!.draft_id).not.toBe(draft.draft_id);
+    expect(merged[1]!.idempotency_key).not.toBe(draft.idempotency_key);
 
     // Defensive redaction on import: a tampered bundle text is scrubbed.
     const tampered = clone(bundle);

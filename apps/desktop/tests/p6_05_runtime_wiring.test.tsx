@@ -778,6 +778,7 @@ describe("P6-05 runtime shell module wiring", () => {
     await waitFor(() => expect(commands).toContainEqual({
       command: "capture_draft_delete", args: {
         draftId: copy.draft_id,
+        expectedRevision: expect.any(String),
         owner: { profileId: "profile-test", serverUrl: "http://127.0.0.1:8080", accountId: RUNTIME_ACCOUNT_ID },
       },
     }));
@@ -1070,6 +1071,12 @@ describe("P6-05 runtime shell module wiring", () => {
     await user.click(await screen.findByRole("button", { name: "Create design study" }));
     const link = await screen.findByRole("link", { name: "Open design study" });
     expect(commands.filter(c => c.command === "capture_upload")).toHaveLength(1);
+    const saves = commands.filter(c => c.command === "capture_draft_save");
+    expect(saves.map(item => item.args?.expectedRevision)).toEqual(["1", "2", "3"]);
+    for (const save of saves) expect(save.args?.draft).not.toHaveProperty("media_data_url");
+    expect(commands.find(c => c.command === "capture_upload")?.args).toMatchObject({
+      draftId: draft.draft_id, expectedRevision: "3",
+    });
     expect(commands.find(c => c.command === "capture_upload")?.args?.request).toMatchObject({
       project_id: RUNTIME_PROJECT_ID_2, media_mime: "image/png", media_base64: expect.any(String),
     });

@@ -94,7 +94,7 @@ import {
   type CaptureNavigationLock,
   type CaptureProjectOption,
   type CaptureRuntimeContext,
-  type DesktopCaptureDraft,
+  type CaptureDraftSummary,
 } from "../../modules/capture";
 import {
   PairingConnection,
@@ -594,7 +594,7 @@ export function RuntimeShell({
       ? designActivityQuery.data
       : null;
 
-  const [captureDrafts, setCaptureDrafts] = React.useState<DesktopCaptureDraft[]>([]);
+  const [captureDrafts, setCaptureDrafts] = React.useState<CaptureDraftSummary[]>([]);
   const captureRefreshSeq = React.useRef(0);
   React.useEffect(() => {
     if (!profileId) {

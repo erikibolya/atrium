@@ -166,7 +166,7 @@ function isPositiveInt(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
 
-function isValidRfc3339Ms(value: unknown): value is string {
+export function isValidRfc3339Ms(value: unknown): value is string {
   if (typeof value !== "string" || !RFC3339_ANY_OFFSET_PATTERN.test(value)) return false;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
@@ -621,6 +621,9 @@ export function validateDesktopDraft(input: unknown): CaptureDraftValidation {
   }
   validateLastErrorInto(input.last_error, issues);
   validateReceiptInto(input.receipt, issues);
+  if ((input.upload_state === "uploaded") !== (input.receipt !== null)) {
+    makeIssue(issues, "/receipt", "invalid_format", "Only an uploaded draft must have a receipt.");
+  }
   if (issues.length > 0) return { ok: false, issues };
   return { ok: true, value: input as unknown as DesktopCaptureDraft };
 }
@@ -822,8 +825,8 @@ export interface DraftEditPatch {
 }
 
 /**
- * Applies user edits to a draft. Submitted captures are immutable: editing an uploaded draft
- * forks a new local draft with a new draft id/idempotency key (never mutates the receipt).
+ * A server may already have accepted an in-flight capture. Give any edits a new
+ * local draft id and idempotency key, keeping the receipt with the original.
  * Editing a queued/failed draft returns it to local state so it must be submitted again.
  */
 export function applyDraftEdits(
@@ -834,7 +837,7 @@ export function applyDraftEdits(
 ): { draft: DesktopCaptureDraft; forked: boolean } {
   assertValidDesktopDraft(draft);
   assertProjectTaskIds(patch.project_id, patch.task_id);
-  const forked = draft.upload_state === "uploaded";
+  const forked = draft.upload_state === "uploaded" || draft.upload_state === "uploading";
   const nowText = now.toISOString();
   const base: DesktopCaptureDraft = forked
     ? {

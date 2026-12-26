@@ -4,7 +4,6 @@ import {
   createMemoryDraftStorage,
   type CaptureApi,
   type CaptureApiErrorPayload,
-  type CaptureDraftStorage,
   type CaptureProvider,
   type CaptureReceipt,
   type CaptureRuntimeContext,
@@ -336,9 +335,7 @@ export function createFakeApi(options: FakeApiOptions = {}): FakeApi {
   };
 }
 
-export function createFakeStorage(initial: DesktopCaptureDraft[] = []): CaptureDraftStorage & {
-  snapshot(): DesktopCaptureDraft[];
-} {
+export function createFakeStorage(initial: DesktopCaptureDraft[] = []) {
   return createMemoryDraftStorage(initial);
 }
 

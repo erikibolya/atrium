@@ -271,6 +271,8 @@ describe("P6-05 runtime module clients and context mappers", () => {
     expect(caps.backend).toBe("test");
     expect(await defaults.storage.list()).toEqual([]);
     const uploaded = await defaults.api.uploadCapture({
+      draft_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9d01",
+      revision: "reserved",
       project_id: RUNTIME_PROJECTS[0].id,
       task_id: null,
       idempotency_key: "idem-upload",
@@ -298,6 +300,7 @@ describe("P6-05 runtime module clients and context mappers", () => {
     ]);
     expect(calls[1]?.args?.owner).toEqual(owner);
     expect(calls[2]?.args?.owner).toEqual(owner);
+    expect(calls[2]?.args?.expectedRevision).toBe("reserved");
     const uploadRequest = calls[2]?.args?.request as Record<string, unknown>;
     expect(uploadRequest).toMatchObject({
       project_id: RUNTIME_PROJECTS[0].id,

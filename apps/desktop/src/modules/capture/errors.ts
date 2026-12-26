@@ -218,6 +218,7 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
     case "timeout":
       return "capture.error.network";
     case "auth_required":
+    case "account_changed":
     case "session_expired":
       return "capture.error.auth";
     case "project_required":
@@ -256,6 +257,19 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
       return "capture.error.videoDuration";
     case "offline_bundle_invalid":
       return "capture.error.offlineBundle";
+    case "draft_changed":
+      return "capture.error.draftChanged";
+    case "draft_busy":
+      return "capture.error.draftBusy";
+    case "draft_media_changed":
+      return "capture.error.draftMedia";
+    case "draft_quota_exceeded":
+      return "capture.error.draftQuota";
+    case "draft_import_partial":
+      return "capture.error.partialImport";
+    case "invalid_server_response":
+      return "capture.error.invalidResponse";
+    case "draft_too_large":
     case "storage_error":
     case "draft_store_failed":
       return "capture.error.storage";
