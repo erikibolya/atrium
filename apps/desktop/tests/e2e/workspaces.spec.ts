@@ -409,6 +409,18 @@ test("a narrow Capture editor keeps room for the image and reopens the saved pin
   });
   const surface = page.getByTestId("capture-surface");
   expect((await box(surface)).width).toBeGreaterThan(360);
+  // Wide system fonts wrap the shortcut hint even at the default text size.
+  // Reproduce that layout on hosts with narrower fonts as well.
+  await page.addStyleTag({ content: `
+    [data-testid="capture-keyboard-hint"] { letter-spacing: 0.12em; word-spacing: 0.16em; }
+  ` });
+  const hint = page.getByTestId("capture-keyboard-hint");
+  const lines = await hint.evaluate(el => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight));
+  expect(lines).toBeGreaterThan(1.5);
+  const image = await box(surface);
+  expect(image.width).toBeGreaterThan(360);
+  expect(image.width / image.height).toBeCloseTo(700 / 400, 2);
+  await expect(surface).toBeInViewport({ ratio: 0.99 });
   await page.locator('[data-tool="pin"]').click();
   await surface.click({ position: { x: 180, y: 120 } });
   const mark = surface.locator('[data-annotation-id][data-annotation-type="pin"]').first();
@@ -425,9 +437,29 @@ test("a narrow Capture editor keeps room for the image and reopens the saved pin
   await page.getByRole("button", { name: /^Restore:/ }).click();
   await expect(note).toHaveValue("Align the title");
   await expect(mark).toHaveAttribute("data-annotation-id", id!);
+  expect((await box(surface)).width).toBeGreaterThan(360);
+  await expect(mark).toBeInViewport();
   await expect(page.getByLabel("Summary", { exact: true })).toHaveValue("Checkout layout");
   await expect(page.locator("#capture-project")).toHaveValue("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(680);
+
+  await page.setViewportSize({ width: 800, height: 640 });
+  const editor = page.getByTestId("capture-editor");
+  const before = await box(editor);
+  await page.locator('[data-tool="pin"]').click();
+  await surface.click({ position: { x: 80, y: 80 } });
+  await page.getByLabel("Note for Pin 2").fill("Check the icon");
+  expect((await box(editor)).height).toBeCloseTo(before.height, 0);
+  const notes = page.getByTestId("capture-inspector").locator('[data-slot="panel-body"]');
+  const preview = await box(surface);
+  await notes.hover();
+  await page.mouse.wheel(0, 100);
+  await expect.poll(() => notes.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  expect(await box(surface)).toEqual(preview);
+  await page.getByLabel("Summary", { exact: true }).evaluate(el => { el.style.height = "9rem"; });
+  expect((await box(editor)).height).toBeGreaterThan(before.height);
+  expect((await box(surface)).width).toBeGreaterThan(360);
+  await expect(mark).toBeInViewport();
 });
 
 test("switching projects keeps a Design draft safe and isolates the next project's contents", async ({ page }) => {

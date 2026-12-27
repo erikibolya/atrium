@@ -629,7 +629,7 @@ export function CaptureEditor({
 
           <div ref={viewportRef} className="flex min-h-0 flex-1 flex-col">
           <div
-            className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto bg-canvas p-4 [container-type:size]"
+            className="relative flex min-h-64 flex-1 items-center justify-center overflow-auto bg-canvas p-4 [container-type:size] lg:min-h-0"
             data-testid="capture-stage"
           >
             <div

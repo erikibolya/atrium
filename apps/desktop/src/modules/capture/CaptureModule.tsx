@@ -1248,8 +1248,10 @@ function CaptureModuleInner({
 
       <div className={cn(
         "grid min-h-0 min-w-0 flex-1 grid-cols-1 overflow-y-auto",
+        // In the scrolling layout, let the editor grow around the preview when
+        // shortcuts wrap or the user resizes the summary. Notes scroll separately.
         workingDraft
-          ? "grid-rows-[minmax(24rem,1fr)_max-content_auto] md:grid-cols-[minmax(0,1fr)_17rem] md:grid-rows-[minmax(24rem,1fr)_auto] lg:grid-cols-[16rem_minmax(0,1fr)_18rem] lg:grid-rows-[minmax(0,1fr)]"
+          ? "grid-rows-[minmax(min-content,1fr)_max-content_auto] md:grid-cols-[minmax(0,1fr)_17rem] md:grid-rows-[minmax(min-content,1fr)_auto] lg:grid-cols-[16rem_minmax(0,1fr)_18rem] lg:grid-rows-[minmax(0,1fr)]"
           : "grid-rows-[minmax(24rem,1fr)_auto] md:grid-cols-[16rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]",
       )}>
         <Panel
@@ -1499,7 +1501,7 @@ function CaptureModuleInner({
         </main>
 
         {workingDraft && <Panel
-          className="border-subtle max-md:border-t md:border-l"
+          className="border-subtle max-md:border-t md:border-l md:max-lg:[contain:size]"
           data-testid="capture-inspector"
         >
           <PanelHeader title={t("capture.editor.notes.title")} className="h-10 px-3" />
