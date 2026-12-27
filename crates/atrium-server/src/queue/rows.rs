@@ -28,9 +28,9 @@ pub(crate) const TASK_AUTHOR_JOIN: &str = "LEFT JOIN (SELECT id AS author_id, di
      ON author.author_id = tasks.created_by";
 
 pub(crate) const RUN_COLUMNS: &str = concat!(
-    "id, task_id, attempt_number, worker_id, agent_id, temporary_agent_id, status, ",
+    "id, task_id, attempt_number, worker_id, agent_id, temporary_agent_id, design_agent_released_at, status, ",
     "failure_class, failure_reason, ",
-    "branch_name, base_branch, base_commit, head_commit, merge_commit, verify_command, ",
+    "branch_name, base_branch, base_commit, head_commit, merge_commit, merge_evidence_held_at, verify_command, ",
     "verify_exit_code, verify_output, tokens_in, tokens_out, ",
     "cost_usd::double precision AS cost_usd, escalation_reason, escalation_failure_reason, ",
     "escalation_hypothesis, escalation_model, escalation_estimated_cost_micros, ",
@@ -160,6 +160,7 @@ pub(crate) fn map_run_row(row: &PgRow) -> Result<RunRecord, QueueError> {
         worker_id: row.try_get("worker_id")?,
         agent_id: row.try_get("agent_id")?,
         temporary_agent_id: row.try_get("temporary_agent_id")?,
+        agent_released_at: row.try_get("design_agent_released_at")?,
         status: parse_run_status_column(&status)?,
         failure_class: parse_failure_class_column(row.try_get("failure_class")?)?,
         failure_reason: parse_failure_reason_column(row.try_get("failure_reason")?)?,
@@ -168,6 +169,7 @@ pub(crate) fn map_run_row(row: &PgRow) -> Result<RunRecord, QueueError> {
         base_commit: row.try_get("base_commit")?,
         head_commit: row.try_get("head_commit")?,
         merge_commit: row.try_get("merge_commit")?,
+        merge_evidence_held_at: row.try_get("merge_evidence_held_at")?,
         verify_command: row.try_get("verify_command")?,
         verify_exit_code: row.try_get("verify_exit_code")?,
         verify_output: row.try_get("verify_output")?,

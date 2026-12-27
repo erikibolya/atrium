@@ -10,7 +10,7 @@ use support::db::{empty_test_db_or_skip, migrated_test_db_or_skip};
 
 const DEV_MIGRATION_COUNT: usize = 55;
 const ENVIRONMENT_MIGRATION_VERSIONS: std::ops::RangeInclusive<i64> = 57..=66;
-const TOTAL_MIGRATION_COUNT: usize = 95;
+const TOTAL_MIGRATION_COUNT: usize = 98;
 
 async fn applied_migrations(pool: &PgPool) -> Vec<(i64, Vec<u8>, bool)> {
     sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version ASC")

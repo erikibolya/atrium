@@ -50,17 +50,6 @@ impl Problem {
         job: &GenerationJobRecord,
         now: OffsetDateTime,
     ) -> Result<(), QueueError> {
-        if let Some(command_id) = job.command_id {
-            sqlx::query(
-                "UPDATE worker_commands SET status='cancelled', finished_at=$1, updated_at=$1 \
-                 WHERE id=$2 AND project_id=$3 AND kind='design.generate' AND status='queued'",
-            )
-            .bind(now)
-            .bind(command_id)
-            .bind(job.project_id)
-            .execute(tx.as_mut())
-            .await?;
-        }
         let (code, message) = self.reason();
         fail_generation_job_in_tx(
             tx,
@@ -77,15 +66,44 @@ impl Problem {
     }
 }
 
+/// Generation accepts a variant count. The server owns every public label,
+/// route and output path; a self-consistent historical hash cannot establish
+/// that these strings belong to this round.
+fn matches_template(job: &GenerationJobRecord, plan: &DesignGenerateCommandPayload) -> bool {
+    plan.variants == super::default_generation_variants(job.variant_count as usize)
+        && plan.output_prefix == format!("design/{}/{}/generation", job.study_id, job.round_id)
+}
+
+/// Keep the failure diagnostic when the damaged private context can be
+/// omitted. Never synthesize missing variants.
+pub(super) fn for_view(job: &GenerationJobRecord) -> Option<&DesignGenerateCommandPayload> {
+    let plan = job.payload.as_ref()?;
+    if !job.command_bound || !matches_template(job, plan) {
+        return None;
+    }
+    if checked(job).is_ok() {
+        return Some(plan);
+    }
+    (job.state == super::CoreJobState::Failed
+        && job.failure_code.as_deref() == Some("generation_plan_invalid")
+        && crate::design::service::render_limits_within_caps(
+            &plan.limits,
+            atrium_contracts::worker::MAX_AGENT_TIMEOUT_MS,
+        )
+        .is_empty())
+    .then_some(plan)
+}
+
 pub(super) fn checked(job: &GenerationJobRecord) -> Result<&DesignGenerateCommandPayload, Problem> {
     let plan = job.payload.as_ref().ok_or(Problem::Unreadable)?;
-    if !job.payload_hash_matches
+    if !job.command_bound
+        || !job.payload_hash_matches
         || plan.job_id.as_uuid() != job.id
         || plan.study_id.as_uuid() != job.study_id
         || plan.round_id.as_uuid() != job.round_id
         || plan.request_id.as_uuid() != job.request_id
         || plan.model.is_some()
-        || plan.variants.len() != job.variant_count as usize
+        || !matches_template(job, plan)
         || !crate::design::service::render_limits_within_caps(
             &plan.limits,
             atrium_contracts::worker::MAX_AGENT_TIMEOUT_MS,
@@ -96,6 +114,15 @@ pub(super) fn checked(job: &GenerationJobRecord) -> Result<&DesignGenerateComman
         return Err(Problem::Invalid);
     }
     Ok(plan)
+}
+
+/// Do not just cancel a bad plan for the current revision. A study left in
+/// `generating` without an active job would be picked up by automatic recovery.
+pub(super) fn for_study(job: &GenerationJobRecord, study: &StudyRecord) -> Result<(), Problem> {
+    checked(job)?;
+    super::generation_job_matches_study(job, study)
+        .then_some(())
+        .ok_or(Problem::Invalid)
 }
 
 /// Only the model snapshot may be added at dispatch. A legacy repository URL

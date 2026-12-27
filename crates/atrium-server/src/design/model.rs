@@ -48,6 +48,9 @@ pub(crate) const VARIANT_SELECT: &str = concat!(
     "preview_artifact_id, screenshot_artifact_id, warnings, metadata, created_at, updated_at"
 );
 
+// All render reads, including replay, verify the independent copy of the
+// request on the command. The request ID is deliberately outside plan_hash.
+// Leave the original row addressable even when that proof is missing.
 pub(crate) const JOB_SELECT: &str = concat!(
     "id, project_id, study_id, round_id, task_id, auto_generated, command_id, idempotency_key, plan_hash, request_hash, request_id, study_revision, ",
     "adapter, source_commit, source_ref, ",
@@ -56,7 +59,16 @@ pub(crate) const JOB_SELECT: &str = concat!(
     "'output_prefix',output_prefix)::text AS render_payload, ",
     "state, attempt, infrastructure_attempts, task_attempts, failure_class, failure_code, ",
     "failure_message, retryable, result_manifest::text AS result_manifest, warnings, adapter_versions, artifact_refs, ",
-    "created_by, created_at, started_at, finished_at, updated_at"
+    "created_by, created_at, started_at, finished_at, updated_at, ",
+    "(SELECT c.payload::text FROM worker_commands c WHERE c.id=design_render_jobs.command_id ",
+    "AND c.kind='design.render' AND c.project_id=design_render_jobs.project_id AND c.run_id IS NULL ",
+    "AND c.task_id IS NOT DISTINCT FROM design_render_jobs.task_id ",
+    "AND ((c.attempt=0 AND design_render_jobs.state<>'running') OR ",
+    "(c.attempt=design_render_jobs.attempt AND c.attempt>0 AND design_render_jobs.state<>'queued')) ",
+    "AND (c.idempotency_key='design.render:'||design_render_jobs.id::text||':attempt:'||",
+    "greatest(design_render_jobs.attempt,1)::text OR ",
+    "(c.idempotency_key=design_render_jobs.idempotency_key AND c.idempotency_key LIKE 'preview.rebuild:%'))) ",
+    "AS render_command"
 );
 
 pub(crate) const DECISION_SELECT: &str = concat!(
@@ -148,6 +160,7 @@ pub(crate) struct RenderJobRecord {
     pub task_id: Option<Uuid>,
     pub auto_generated: bool,
     pub command_id: Option<Uuid>,
+    pub(super) command_bound: bool,
     pub idempotency_key: String,
     pub plan_hash: String,
     pub request_hash: Option<String>,
@@ -465,7 +478,12 @@ pub(crate) fn map_job_row(row: &PgRow) -> ApiResult<RenderJobRecord> {
         .try_get("render_payload")
         .map_err(|_| ApiError::internal_error())?;
     let (payload, result_manifest) = decode_job_evidence(row, serde_json::from_str(payload).ok())?;
+    let command = row
+        .try_get::<Option<&str>, _>("render_command")
+        .map_err(|_| ApiError::internal_error())?
+        .and_then(|text| serde_json::from_str::<DesignRenderCommandPayload>(text).ok());
     Ok(RenderJobRecord {
+        command_bound: command.is_some() && command == payload,
         id: row.try_get("id").map_err(|_| ApiError::internal_error())?,
         project_id: row
             .try_get("project_id")
@@ -844,8 +862,10 @@ pub(super) fn decode_job_evidence<T>(
 }
 
 pub(crate) fn job_view(record: &RenderJobRecord) -> ApiResult<DesignRenderJobView> {
-    let payload = record.payload.as_ref().ok_or_else(|| {
-        crate::api::http::conflict_error("This render plan cannot be read. Request a new render.")
+    let payload = super::service::checked_render_plan(record).ok_or_else(|| {
+        crate::api::http::conflict_error(
+            "This render plan could not be verified. Request a new render.",
+        )
     })?;
     Ok(DesignRenderJobView {
         id: DesignRenderJobId::from_uuid(record.id),

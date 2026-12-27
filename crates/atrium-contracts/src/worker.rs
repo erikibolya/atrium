@@ -1384,6 +1384,9 @@ pub struct DesignGenerateCommandPayload {
     pub repository_url: Option<String>,
 }
 
+/// Combined limit for screenshot summaries, pins and optional study comments.
+pub const MAX_DESIGN_ANNOTATIONS: usize = 64;
+
 impl Validate for DesignGenerateCommandPayload {
     #[allow(clippy::too_many_lines)]
     fn validation_issues(&self) -> Vec<ValidationIssue> {
@@ -1403,11 +1406,11 @@ impl Validate for DesignGenerateCommandPayload {
             ));
         }
         push_required_text(&mut issues, "/brief", &self.brief, 16_000);
-        if self.annotations.len() > 64 {
+        if self.annotations.len() > MAX_DESIGN_ANNOTATIONS {
             issues.push(ValidationIssue::body(
                 "/annotations",
                 "too_many",
-                "At most 64 annotations are allowed.",
+                format!("At most {MAX_DESIGN_ANNOTATIONS} annotations are allowed."),
             ));
         }
         for (index, note) in self.annotations.iter().enumerate() {

@@ -10232,7 +10232,7 @@ async fn model_phase_waits_for_budget_writers_before_locking_evidence_or_reserva
             pool,
             setup.project,
             setup.task,
-            queue.renew_lease_with_phase(&renewal, Some(phase)),
+            Box::pin(queue.renew_lease_with_phase(&renewal, Some(phase))),
         )
         .await
         .unwrap();

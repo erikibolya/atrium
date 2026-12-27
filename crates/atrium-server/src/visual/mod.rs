@@ -3,9 +3,11 @@
 
 pub mod api;
 pub(crate) mod conversation;
+pub(crate) mod evidence;
 pub mod media;
 pub mod repo;
 pub mod service;
+mod write;
 
 use axum::Router;
 

@@ -157,6 +157,60 @@ async fn explicit_handoff_replay_yields_to_a_locked_implementation_or_handoff() 
 }
 
 #[tokio::test]
+async fn preview_removed_during_ops_recovery_cannot_commit_a_refunded_retry_or_receipt() {
+    let Some(db) = migrated_test_db_or_skip("ops_recovery_refresh").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let work = Work::create(&app).await;
+    let owner = p207::login(&app, "p406-owner@example.test").await;
+    let command = work.claim(&app, "run_task").await.unwrap();
+    let run: Uuid = serde_json::from_value(command["run_id"].clone()).unwrap();
+    sqlx::query(
+        "UPDATE worker_commands SET status='failed',finished_at=now() WHERE run_id=$1 RETURNING id",
+    )
+    .bind(run)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let post = async || {
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/ops/actions/runs/{run}/recover"),
+            with_idem(owner.mutation_headers(), "ops-recovery-evidence"),
+            Some(&json!({"reason_code":"incident","note":"restore an interrupted run"})),
+        )
+        .await
+    };
+    let mut restore = None;
+    // The orphan transition writes its own audit before re-admission.
+    // Pause on insertion of the replacement command, after checking inputs.
+    let response = during_write(&app.pool, "worker_commands", post(), async {
+        restore = Some(app.lose_blob(work.rendered.preview_artifact_id).await);
+    })
+    .await;
+    assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.text);
+    let rolled_back:bool=sqlx::query_scalar(
+        "SELECT t.status='running' AND t.attempts_used=1 AND t.infra_attempts=0 AND
+          r.status IN ('running','starting') AND NOT EXISTS(SELECT FROM worker_commands WHERE task_id=t.id AND status='queued')
+          AND NOT EXISTS(SELECT FROM audit_events WHERE action='ops.run_recovered')
+         FROM tasks t JOIN runs r ON r.task_id=t.id WHERE r.id=$1")
+        .bind(run).fetch_one(&app.pool).await.unwrap();
+    assert!(rolled_back);
+    restore.unwrap()();
+    let fresh = post().await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.text);
+    assert_eq!(fresh.body["replayed"], false);
+    assert_eq!(fresh.body["attempts_used"], 0);
+    assert_eq!(fresh.body["infra_attempts"], 1);
+    assert!(fresh.body["new_command_id"].is_string());
+    assert_eq!(post().await.body, fresh.body);
+    assert!(work.claim(&app, "run_task").await.is_some());
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn delayed_recovery_scan_cannot_report_or_dispatch_after_manager_demotion() {
     let Some(db) = migrated_test_db_or_skip("delayed_design_scan").await else {
         return;
@@ -181,6 +235,15 @@ async fn delayed_recovery_scan_cannot_report_or_dispatch_after_manager_demotion(
 
 #[tokio::test]
 async fn preview_expiring_during_explicit_handoff_does_not_save_a_stale_receipt() {
+    delayed_handoff(false).await;
+}
+
+#[tokio::test]
+async fn preview_removed_during_explicit_handoff_does_not_save_a_stale_receipt() {
+    delayed_handoff(true).await;
+}
+
+async fn delayed_handoff(remove: bool) {
     let Some(db) = migrated_test_db_or_skip("expiring_design_receipt").await else {
         return;
     };
@@ -198,14 +261,24 @@ async fn preview_expiring_during_explicit_handoff_does_not_save_a_stale_receipt(
         )
         .await
     };
-    let response = expire_during_write(
-        &app.pool,
-        &clock,
-        work.rendered.preview_artifact_id,
-        "design_handoff_idempotency_keys",
-        post(),
-    )
-    .await;
+    let response = if remove {
+        during_write(
+            &app.pool,
+            "design_handoff_idempotency_keys",
+            post(),
+            work.lose_preview(&app),
+        )
+        .await
+    } else {
+        expire_during_write(
+            &app.pool,
+            &clock,
+            work.rendered.preview_artifact_id,
+            "design_handoff_idempotency_keys",
+            post(),
+        )
+        .await
+    };
     assert_eq!(response.status, StatusCode::CONFLICT);
     assert_eq!(
         capture::count_rows(&app.pool, "design_handoff_idempotency_keys").await,
@@ -444,6 +517,63 @@ async fn upload_expiring_during_rebuild_preserves_the_original_publication() {
     .unwrap();
     assert!(saved);
     assert!(work.claim(&app, "run_task").await.is_some());
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_removed_during_claim_must_not_reach_either_model() {
+    let Some(db) = migrated_test_db_or_skip("design_disappearing_claim").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let work = Work::create(&app).await;
+    let response = during_write(
+        &app.pool,
+        "audit_events",
+        work.claim(&app, "run_task"),
+        work.lose_preview(&app),
+    )
+    .await;
+    assert!(response.is_none());
+    let intact: bool = sqlx::query_scalar(
+        "SELECT t.attempts_used=0 AND c.status='queued' AND c.run_id IS NULL
+            AND NOT EXISTS(SELECT FROM runs WHERE task_id=t.id)
+        FROM tasks t JOIN worker_commands c ON c.task_id=t.id AND c.kind='run_task'
+        WHERE t.id=$1",
+    )
+    .bind(work.task)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(intact);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_removed_during_publication_preserves_the_receipt_and_usage_only() {
+    let Some(db) = migrated_test_db_or_skip("design_disappearing_result").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let work = Work::create(&app).await;
+    let command = work.claim(&app, "run_task").await.unwrap();
+    during_write(
+        &app.pool,
+        "review_decisions",
+        work.finish(&app, &command),
+        work.lose_preview(&app),
+    )
+    .await;
+    let refunded:bool=sqlx::query_scalar("SELECT t.attempts_used=0 AND t.infra_attempts=1 AND t.status='ready'
+          AND r.status='failed' AND r.failure_reason='artifact_io_failed'
+          AND c.status='failed' AND c.result->>'status'='succeeded'
+          AND (SELECT count(*) FROM spend_ledger WHERE run_id=r.id)=1
+          AND NOT EXISTS(SELECT FROM review_decisions WHERE run_id=r.id)
+          AND NOT EXISTS(SELECT FROM worker_commands WHERE task_id=t.id AND status='queued')
+          AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=t.id AND status='active')
+         FROM tasks t JOIN runs r ON r.task_id=t.id JOIN worker_commands c ON c.run_id=r.id AND c.kind='run_task'
+         WHERE t.id=$1").bind(work.task).fetch_one(&app.pool).await.unwrap();
+    assert!(refunded);
     db.cleanup().await.unwrap();
 }
 

@@ -25,14 +25,14 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::auth::{generate_session_token, hash_secret, verify_hashed_secret};
-use crate::design::handoff;
 use crate::queue::agents::{CANDIDATE_AGENT_CAPACITY_SQL, assign_agent_for_task_in_tx};
 use crate::queue::claim::{
-    ClaimAttempt, ClaimScan, ClaimTarget, PrepareClaim, RawClaim, WorkerSlot,
+    ClaimAttempt, ClaimInputs, ClaimScan, ClaimTarget, PrepareClaim, RawClaim, WorkerSlot,
 };
 use crate::queue::delivery::{CommandLeaseRow, Delivery, Kind};
 use crate::queue::dependencies::hydrate_task_dependencies;
 use crate::queue::error::QueueError;
+use crate::queue::evidence;
 use crate::queue::model::{
     AppendWorkerEventsRequest, CancelCommandRequest, CancelTaskRequest, ClaimContext,
     ClaimedCommand, CommandCancelOutcome, CommandCompletionHook, CommandCompletionStatus,
@@ -64,6 +64,7 @@ use crate::queue::tx::{
 use crate::tokens::grant::{Check, Credential};
 
 mod expiry;
+mod merge;
 mod publication;
 mod renewal;
 
@@ -71,23 +72,39 @@ mod renewal;
 /// unfunded Ready command. That reconciliation must survive the 409 response.
 /// The HTTP caller checks the original credential before committing either.
 pub(crate) enum TaskWrite<T> {
-    Recorded(Box<T>, Option<OffsetDateTime>),
-    Reconciled(QueueError),
+    Recorded(Box<T>, Option<evidence::Guard>),
+    Reconciled(QueueError, Option<evidence::Guard>),
 }
 
 impl<T> TaskWrite<T> {
+    // Superseding an old review can fund a new command even though the
+    // request itself returns a conflict. Protect both kinds of writes.
+    fn guard(&self) -> Option<&evidence::Guard> {
+        match self {
+            Self::Recorded(_, guard) | Self::Reconciled(_, guard) => guard.as_ref(),
+        }
+    }
+
+    /// Do any final file IO before checking the credential and clock.
+    pub(crate) async fn verify_files(&self) -> Result<(), QueueError> {
+        if let Some(guard) = self.guard() {
+            guard.verify_files().await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn commit(
         self,
         tx: Transaction<'_, Postgres>,
         checked: OffsetDateTime,
     ) -> Result<T, QueueError> {
-        if matches!(&self, Self::Recorded(_, Some(end)) if *end <= checked) {
-            return Err(QueueError::Conflict(handoff::UNAVAILABLE));
+        if let Some(guard) = self.guard() {
+            guard.ensure_current(checked)?;
         }
         tx.commit().await?;
         match self {
             Self::Recorded(value, _) => Ok(*value),
-            Self::Reconciled(error) => Err(error),
+            Self::Reconciled(error, _) => Err(error),
         }
     }
 }
@@ -125,6 +142,9 @@ pub struct QueueConfig {
     /// Store shared with the HTTP handlers. A queue without a configured
     /// store cannot approve, claim or accept Design implementation work.
     pub artifact_store: Option<crate::artifacts::ArtifactStore>,
+    /// Recheck retention at publication. Standalone callers can keep the
+    /// explicit operation time by omitting the clock.
+    pub clock: Option<std::sync::Arc<dyn crate::auth::Clock>>,
 }
 
 impl Default for QueueConfig {
@@ -135,6 +155,7 @@ impl Default for QueueConfig {
             worker_offline_after: DEFAULT_WORKER_OFFLINE_AFTER,
             recover_expired_before_claim: true,
             artifact_store: None,
+            clock: None,
         }
     }
 }
@@ -144,8 +165,15 @@ impl QueueConfig {
         Self {
             worker_offline_after: state.config().worker_offline_after(),
             artifact_store: Some(state.artifact_store().clone()),
+            clock: Some(state.auth().clock().clone()),
             ..Self::default()
         }
+    }
+
+    fn current(&self, observed: OffsetDateTime) -> OffsetDateTime {
+        self.clock
+            .as_ref()
+            .map_or(observed, |clock| observed.max(clock.now()))
     }
 
     /// Renew from the server clock. Adding to the previous expiry lets a busy worker
@@ -233,7 +261,8 @@ impl QueueService {
         let mut tx = self.pool.begin().await?;
         let task = super::tx::lock_admission_task(&mut tx, request.task_id, None).await?;
         let write = self.queue_locked_task(&mut tx, task, request).await?;
-        write.commit(tx, request.now).await
+        write.verify_files().await?;
+        write.commit(tx, self.config.current(request.now)).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -283,7 +312,10 @@ impl QueueService {
                 "Task cannot be queued from its current status.",
             ));
         }
-        let evidence = handoff::check(
+        if super::tx::backs_study(tx, &task).await? {
+            return Err(QueueError::Conflict(super::tx::STUDIO_DRAFT));
+        }
+        let evidence = evidence::check(
             tx,
             self.config.artifact_store.as_ref(),
             &task,
@@ -292,7 +324,10 @@ impl QueueService {
         )
         .await?;
         if let Some(reason) = evidence.reason() {
-            return Ok(TaskWrite::Reconciled(QueueError::Conflict(reason)));
+            return Ok(TaskWrite::Reconciled(
+                QueueError::Conflict(reason),
+                evidence.guard(),
+            ));
         }
         // Only explicit queueing can release a submission. The task row is locked,
         // and a failed transition or enqueue rolls the approval back.
@@ -325,7 +360,7 @@ impl QueueService {
         };
         let outcome = match enqueue_admitted_run_task_in_tx(tx, &enqueue).await {
             Err(error @ QueueError::BudgetUnavailable(_)) if task.status == TaskStatus::Ready => {
-                return Ok(TaskWrite::Reconciled(error));
+                return Ok(TaskWrite::Reconciled(error, evidence.guard()));
             }
             result => result?,
         };
@@ -338,7 +373,7 @@ impl QueueService {
                 command: outcome.command,
                 replayed: outcome.replayed,
             }),
-            evidence.expires_at(),
+            evidence.guard(),
         ))
     }
 
@@ -356,6 +391,7 @@ impl QueueService {
             &mut tx,
             request,
             self.config.artifact_store.as_ref(),
+            self.config.clock.as_deref(),
         )
         .await;
         if outcome.is_ok() || matches!(outcome, Err(QueueError::BudgetUnavailable(_))) {
@@ -524,7 +560,11 @@ impl QueueService {
             " AND array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $6)))) ",
             "AND NOT (c.id = ANY($7::uuid[])) ",
             "AND t.pending_approver_id IS NULL ",
-            "AND NOT EXISTS (SELECT FROM design_implementation_holds h WHERE h.task_id=t.id) ",
+            // Only the original merge retry can recheck its own hold. The
+            // locked evidence check below still has to verify both inputs.
+            "AND NOT EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=t.id ",
+            " AND (c.kind<>'merge_run' OR h.merge_retry_run_id IS NULL ",
+            "      OR h.merge_retry_run_id IS DISTINCT FROM c.run_id)) ",
             "AND EXISTS (SELECT 1 FROM projects p WHERE p.id = c.project_id AND p.status = 'active' AND p.deleted_at IS NULL) ",
             "AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id = c.project_id ",
             " AND (pl.state <> 'active' OR pl.only_generation_job_id IS NOT NULL OR pl.deadline_at <= $3 ",
@@ -647,6 +687,46 @@ impl QueueService {
             tx.commit().await?;
             return Ok(ClaimAttempt::Stale);
         }
+        // A human's approval of a design finishes the review. It can never
+        // authorize merging the design branch, even for an old command.
+        if locked.record.kind == CommandKind::MergeRun && !task.kind.automerge_permitted() {
+            merge::retire(
+                &mut tx,
+                &task,
+                command_id,
+                merge::Rejection::Forbidden,
+                context.now,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(ClaimAttempt::Stale);
+        }
+        // Before the draft guard, Capture could publish a normal run_task
+        // alongside a Studio study. Retire that command and release its
+        // reservation before handing any inputs to a worker.
+        if locked.record.kind == CommandKind::RunTask
+            && super::tx::backs_study(&mut tx, &task).await?
+        {
+            cancel_stale_queued_command(&mut tx, command_id, "design_study", context.now).await?;
+            if task.status == TaskStatus::Ready {
+                transition_task_in_tx(
+                    &mut tx,
+                    &TaskTransitionInput {
+                        task_id: task.id,
+                        expected_status: Some(task.status),
+                        expected_revision: Some(task.revision),
+                        to: TaskStatus::Backlog,
+                        reason: Some("design_study".to_owned()),
+                        attempt_budget: None,
+                        actor: QueueActor::System,
+                        now: context.now,
+                    },
+                )
+                .await?;
+            }
+            tx.commit().await?;
+            return Ok(ClaimAttempt::Stale);
+        }
         if !crate::queue::dependencies::task_dependencies_satisfied(tx.as_mut(), task.id).await? {
             tx.rollback().await?;
             return Ok(ClaimAttempt::Stale);
@@ -657,7 +737,7 @@ impl QueueService {
             tx.rollback().await?;
             return Ok(ClaimAttempt::Stale);
         }
-        let evidence = handoff::check(
+        let evidence = evidence::check(
             &mut tx,
             self.config.artifact_store.as_ref(),
             &task,
@@ -665,15 +745,24 @@ impl QueueService {
             context.now,
         )
         .await?;
-        let handoff::Evidence::Eligible(verified) = evidence else {
-            if matches!(evidence, handoff::Evidence::Changed)
-                && let Some(id) = locked.record.run_id
-            {
-                handoff::invalidate_review(&mut tx, &task, id, context.now).await?;
+        if evidence.reason().is_some() {
+            if let Some(id) = locked.record.run_id {
+                evidence
+                    .reconcile_review(&mut tx, &task, id, context.now)
+                    .await?;
+                let guard = evidence.guard();
+                if !evidence::Guard::all_available(guard.as_slice(), || {
+                    credential.map_or_else(|| self.config.current(context.now), Credential::now)
+                })
+                .await?
+                {
+                    tx.rollback().await?;
+                    return Ok(ClaimAttempt::Stale);
+                }
             }
             tx.commit().await?;
             return Ok(ClaimAttempt::Stale);
-        };
+        }
 
         let lease_id = Uuid::now_v7();
         let lease_token = generate_session_token()?;
@@ -948,9 +1037,9 @@ impl QueueService {
                      started_at, created_at, updated_at, \
                      agent_model, agent_model_source, agent_team_id, reviewer_model, \
                      reviewer_model_source, reviewer_agent_id, reviewer_team_id, \
-                     dispatched_model, dispatched_reviewer_model, design_review_sha256) \
+                     dispatched_model, dispatched_reviewer_model, design_review_sha256, capture_review_sha256) \
                      VALUES ($1, $2, $3, $4, $5, $6, 'starting', $7, $8, $9, $10, $11, $12, \
-                             $13, $13, $13, $14, $15, $16, $17, $18, $19, $20, $14, $17, $21) \
+                             $13, $13, $13, $14, $15, $16, $17, $18, $19, $20, $14, $17, $21, $22) \
                      RETURNING {RUN_COLUMNS}"
                 );
                 let run_row = sqlx::query(sqlx::AssertSqlSafe(insert_run_sql))
@@ -974,7 +1063,8 @@ impl QueueService {
                     .bind(reviewer_selection.source.as_str())
                     .bind(reviewer_scope.agent_id)
                     .bind(reviewer_scope.team_id)
-                    .bind(verified.as_ref().map(|proof| &proof.hash))
+                    .bind(evidence.design().map(|proof| &proof.hash))
+                    .bind(evidence.capture_hash())
                     .fetch_one(tx.as_mut())
                     .await?;
                 let run = map_run_row(&run_row)?;
@@ -1166,40 +1256,27 @@ impl QueueService {
                     {
                         // A stale high-priority merge would otherwise be selected
                         // forever, starving unrelated valid commands on this worker.
-                        cancel_stale_queued_command(
+                        merge::retire(
                             &mut tx,
+                            &task,
                             command_id,
-                            "verify_existing_changed",
+                            merge::Rejection::VerificationChanged,
                             context.now,
                         )
                         .await?;
-                        if !run.status.is_terminal() && task.status == TaskStatus::Review {
-                            transition_run_in_tx(&mut tx,&RunTransitionInput {
-                                run_id, expected_status:Some(run.status),expected_revision:Some(run.revision),
-                                to:RunStatus::Failed,failure_reason:Some(FailureReason::ConfigurationFailed),
-                                failure_feedback:None,
-                                failure_message:Some("Approval, commit or project verification settings changed before merge.".to_owned()),
-                                actor:QueueActor::System,now:context.now,
-                            }).await?;
-                            transition_task_in_tx(
-                                &mut tx,
-                                &TaskTransitionInput {
-                                    task_id: task.id,
-                                    expected_status: Some(task.status),
-                                    expected_revision: Some(task.revision),
-                                    to: TaskStatus::Blocked,
-                                    reason: Some("verify_existing_changed".to_owned()),
-                                    attempt_budget: None,
-                                    actor: QueueActor::System,
-                                    now: context.now,
-                                },
-                            )
-                            .await?;
-                        }
                         tx.commit().await?;
                         return Ok(ClaimAttempt::Stale);
                     }
                 }
+                // This hold is separate from missing files. Clear it only in
+                // the transaction that can actually publish the verified lease.
+                let run = if run.merge_evidence_held_at.is_some() {
+                    evidence::set_merge_hold(&mut tx, &task, run_id, false, context.now)
+                        .await?
+                        .ok_or(QueueError::MergeStarted)?
+                } else {
+                    run
+                };
                 let update_command_sql = format!(
                     "UPDATE worker_commands SET status = 'running', worker_id = $1, lease_id = $2, \
                      lease_token_hash = $3, lease_expires_at = $4, claimed_at = $5, started_at = $5, \
@@ -1243,9 +1320,8 @@ impl QueueService {
                 (command, run, lease_expires_at)
             }
         };
-        let valid_until = verified
-            .as_ref()
-            .and_then(|proof| proof.expires_at)
+        let valid_until = evidence
+            .expires_at()
             .map_or(valid_until, |end| end.min(valid_until));
         let claim = ClaimedCommand {
             attempt: command.attempt,
@@ -1254,11 +1330,25 @@ impl QueueService {
             lease_token,
             lease_expires_at,
             run: Some(run),
-            design_references: verified
+            design_references: evidence
+                .design()
                 .filter(|_| locked.record.kind == CommandKind::RunTask)
                 .map(|proof| atrium_core::design::handoff_reference_lines(&proof.references)),
         };
-        let response = prepare.prepare(&mut tx, claim, allowed_team_ids).await?;
+        let inputs = ClaimInputs {
+            claim,
+            teams: allowed_team_ids,
+            evidence: &evidence,
+        };
+        let response = prepare.prepare(&mut tx, inputs).await?;
+        match evidence.verify_files().await {
+            Ok(()) => {}
+            Err(QueueError::Conflict(_)) => {
+                tx.rollback().await?;
+                return Ok(ClaimAttempt::Stale);
+            }
+            Err(error) => return Err(error),
+        }
         if !dispatch
             .permitted(
                 &mut tx,
@@ -1341,7 +1431,7 @@ impl QueueService {
             )
             .await?;
         let hold = funding.hold(&mut tx, &locked, delivery.now()).await?;
-        let (Some(hold), handoff::Evidence::Eligible(proof)) = (hold, evidence) else {
+        let Some(hold) = hold.filter(|_| evidence.reason().is_none()) else {
             // An authorized denial can persist an evidence hold and the
             // release of expired capacity. Never issue a new admission here.
             locked
@@ -1368,6 +1458,10 @@ impl QueueService {
             .bind(request.worker_id)
             .execute(renewal.as_mut())
             .await?;
+        evidence
+            .verify_files()
+            .await
+            .map_err(|_| QueueError::LeaseLost)?;
         let checked = locked
             .authorize(&mut renewal, delivery, &["worker:lease"], Check::Delivery)
             .await?;
@@ -1383,9 +1477,7 @@ impl QueueService {
         if updated.rows_affected() != 1
             || !locked.active(checked)
             || checked >= expires_at
-            || proof
-                .and_then(|verified| verified.expires_at)
-                .is_some_and(|end| end <= checked)
+            || evidence.ensure_current(checked).is_err()
         {
             return Err(QueueError::LeaseLost);
         }
@@ -1424,21 +1516,47 @@ impl QueueService {
         ) {
             return Err(QueueError::LeaseLost);
         }
-        let recovered = expire_command_in_tx(
-            &mut tx,
-            self.config.artifact_store.as_ref(),
-            &locked,
-            FailureReason::LeaseLost,
-            QueueActor::Worker(request.worker_id),
-            request.now,
-        )
-        .await?
-        .ok_or(QueueError::LeaseLost)?;
-        tx.commit().await?;
-        Ok(RecoveryReport {
-            recovered_commands: vec![recovered],
-            workers_marked_offline: Vec::new(),
-        })
+        // Keep ownership locked while discarding a tentative retry. A second
+        // pass can refund and hold the task without publishing a stale audit.
+        for _ in 0..2 {
+            let mut effects = tx.begin().await?;
+            let recovered = Box::pin(expire_command_in_tx(
+                &mut effects,
+                self.config.artifact_store.as_ref(),
+                &locked,
+                FailureReason::LeaseLost,
+                QueueActor::Worker(request.worker_id),
+                self.config.current(request.now),
+            ))
+            .await?
+            .ok_or(QueueError::LeaseLost)?;
+            if !evidence::Guard::all_available(recovered.guard.as_slice(), || {
+                self.config.current(request.now)
+            })
+            .await?
+            {
+                effects.rollback().await?;
+                continue;
+            }
+            if !lease_is_valid(
+                &locked,
+                request.worker_id,
+                request.lease_id,
+                &request.lease_token,
+                self.config.current(request.now),
+            ) {
+                return Err(QueueError::LeaseLost);
+            }
+            effects.commit().await?;
+            tx.commit().await?;
+            return Ok(RecoveryReport {
+                recovered_commands: vec![recovered.outcome],
+                workers_marked_offline: Vec::new(),
+            });
+        }
+        Err(QueueError::Conflict(
+            "Task evidence changed during lease release.",
+        ))
     }
 
     /// Idempotently sweeps expired leases and stale workers.
@@ -2432,7 +2550,9 @@ pub async fn recover_run_in_tx(
     now: OffsetDateTime,
 ) -> Result<RunRecoveryOutcome, QueueError> {
     let locks = lock_run_action_in_tx(tx, run_id).await?;
-    recover_locked_run_in_tx(tx, None, &locks, actor, now).await
+    // This entry point has no artifact store and cannot fund a guarded retry.
+    let recovered = recover_locked_run_in_tx(tx, None, &locks, actor, now).await?;
+    Ok(recovered.outcome)
 }
 
 /// A pending completion can replace a builder command with a merge while
@@ -2442,6 +2562,13 @@ pub(crate) struct RunActionLocks {
     pub task: TaskRecord,
     pub run: RunRecord,
     command: Option<LockedCommand>,
+}
+
+/// Keep the original file identities until the caller has written all
+/// associated receipts, audit entries and events.
+pub(crate) struct PendingRecovery<T> {
+    pub outcome: T,
+    pub guard: Option<evidence::Guard>,
 }
 
 pub(crate) async fn lock_run_action_in_tx(
@@ -2492,7 +2619,7 @@ pub(crate) async fn recover_locked_run_in_tx(
     locks: &RunActionLocks,
     actor: QueueActor,
     now: OffsetDateTime,
-) -> Result<RunRecoveryOutcome, QueueError> {
+) -> Result<PendingRecovery<RunRecoveryOutcome>, QueueError> {
     let run = &locks.run;
     let run_id = run.id;
     if !matches!(run.status, RunStatus::Starting | RunStatus::Running) {
@@ -2501,6 +2628,7 @@ pub(crate) async fn recover_locked_run_in_tx(
     let project_id = locks.task.project_id;
     let mut lease_was_expired = false;
     let mut new_command_id = None;
+    let mut guard = None;
     let mut previous_worker_id = run.worker_id;
     if let Some(locked) = &locks.command {
         let Some(expires_at) = locked.deadline else {
@@ -2515,7 +2643,20 @@ pub(crate) async fn recover_locked_run_in_tx(
             expire_command_in_tx(tx, store, locked, FailureReason::LeaseExpired, actor, now)
                 .await?
                 .ok_or(QueueError::Conflict("Run lease changed during recovery."))?;
-        new_command_id = recovered.new_command_id;
+        new_command_id = recovered.outcome.new_command_id;
+        guard = recovered.guard;
+        // A merge retry is an unmetered reconciliation of an existing
+        // approval. An explicit Ops request must still verify that approval.
+        if locked.record.kind == CommandKind::MergeRun
+            && new_command_id.is_some()
+            && let Some(store) = store
+        {
+            let proof = evidence::check(tx, Some(store), &locks.task, Some(run_id), now).await?;
+            if let Some(reason) = proof.reason() {
+                return Err(QueueError::Conflict(reason));
+            }
+            guard = proof.guard();
+        }
     } else {
         // A queued merge (including a retry after lease loss) is not an
         // orphaned implementation. Keep the original run for reconciliation.
@@ -2554,47 +2695,28 @@ pub(crate) async fn recover_locked_run_in_tx(
         {
             let mut task = locks.task.clone();
             if task.status == TaskStatus::Running {
-                let resolution = task
-                    .attempt_budget()
-                    .apply_failure(FailureReason::LeaseExpired, None);
-                let transition_reason = if resolution.next_status == TaskStatus::Blocked {
-                    resolution
-                        .block_reason
-                        .map_or("infrastructure_exhausted", block_reason_code)
-                        .to_owned()
-                } else {
-                    FailureReason::LeaseExpired.as_str().to_owned()
-                };
-                let task_transition = TaskTransitionInput {
-                    task_id: task.id,
-                    expected_status: Some(TaskStatus::Running),
-                    expected_revision: Some(task.revision),
-                    to: resolution.next_status,
-                    reason: Some(transition_reason),
-                    attempt_budget: Some(resolution.budget),
-                    actor,
-                    now,
-                };
-                task = transition_task_in_tx(tx, &task_transition).await?;
+                task = recover_running_task(tx, &task, FailureReason::LeaseExpired, actor, now)
+                    .await?;
             }
-            if task.status == TaskStatus::Ready
-                && handoff::check(tx, store, &task, None, now)
-                    .await?
-                    .reason()
-                    .is_none()
-            {
-                let enqueue = EnqueueRunTaskRequest {
-                    task_id: task.id,
-                    idempotency_key: None,
-                    payload: json!({}),
-                    priority: Some(task.priority),
-                    actor,
-                    now,
-                };
-                match enqueue_admitted_run_task_in_tx(tx, &enqueue).await {
-                    Ok(outcome) => new_command_id = Some(outcome.command.id),
-                    Err(QueueError::BudgetUnavailable(_)) => {}
-                    Err(error) => return Err(error),
+            if task.status == TaskStatus::Ready {
+                let proof = evidence::check(tx, store, &task, None, now).await?;
+                if proof.reason().is_none() {
+                    let enqueue = EnqueueRunTaskRequest {
+                        task_id: task.id,
+                        idempotency_key: None,
+                        payload: json!({}),
+                        priority: Some(task.priority),
+                        actor,
+                        now,
+                    };
+                    match enqueue_admitted_run_task_in_tx(tx, &enqueue).await {
+                        Ok(outcome) => {
+                            new_command_id = Some(outcome.command.id);
+                            guard = proof.guard();
+                        }
+                        Err(QueueError::BudgetUnavailable(_)) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }
@@ -2621,7 +2743,7 @@ pub(crate) async fn recover_locked_run_in_tx(
     let task = load_task_in_tx(tx, run.task_id)
         .await?
         .ok_or(QueueError::NotFound("task"))?;
-    Ok(RunRecoveryOutcome {
+    let outcome = RunRecoveryOutcome {
         run_id,
         task_id: run.task_id,
         project_id,
@@ -2634,7 +2756,8 @@ pub(crate) async fn recover_locked_run_in_tx(
         new_command_id,
         lease_was_expired,
         previous_worker_id,
-    })
+    };
+    Ok(PendingRecovery { outcome, guard })
 }
 
 /// Revokes a worker registration and its bound agent token(s) inside the caller's transaction.
@@ -2875,8 +2998,41 @@ fn offset_millis(value: OffsetDateTime) -> i64 {
     i64::try_from(value.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
 }
 
-fn block_reason_code(reason: BlockReason) -> &'static str {
-    reason.as_str()
+/// Share the refund and retry decision between Ops and the lease sweep.
+/// A pre-upgrade run on a Studio draft must finish recovery without
+/// attempting the forbidden transition to Ready or stopping the sweep.
+async fn recover_running_task(
+    tx: &mut Transaction<'_, Postgres>,
+    task: &TaskRecord,
+    reason: FailureReason,
+    actor: QueueActor,
+    now: OffsetDateTime,
+) -> Result<TaskRecord, QueueError> {
+    let resolution = task.attempt_budget().apply_failure(reason, None);
+    let (to, cause) = if super::tx::backs_study(tx, task).await? {
+        (TaskStatus::Blocked, "design_study")
+    } else {
+        (
+            resolution.next_status,
+            resolution
+                .block_reason
+                .map_or(reason.as_str(), BlockReason::as_str),
+        )
+    };
+    transition_task_in_tx(
+        tx,
+        &TaskTransitionInput {
+            task_id: task.id,
+            expected_status: Some(TaskStatus::Running),
+            expected_revision: Some(task.revision),
+            to,
+            reason: Some(cause.to_owned()),
+            attempt_budget: Some(resolution.budget),
+            actor,
+            now,
+        },
+    )
+    .await
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2887,7 +3043,7 @@ async fn expire_command_in_tx(
     reason: FailureReason,
     actor: QueueActor,
     now: OffsetDateTime,
-) -> Result<Option<RecoveredCommand>, QueueError> {
+) -> Result<Option<PendingRecovery<RecoveredCommand>>, QueueError> {
     if !locked.record.status.is_active() {
         return Ok(None);
     }
@@ -2943,7 +3099,9 @@ async fn expire_command_in_tx(
     let mut run_status_out = None;
     let mut new_command_id = None;
     let mut infrastructure_budget_exhausted = false;
-    let mut design_wait = None;
+    let mut studio_draft = false;
+    let mut evidence_wait = None;
+    let mut guard = None;
     let mut attempt_counters: Option<(u32, u32)> = None;
     // Persist an observable, clock-independent recovery measurement: how long after the
     // effective lease expiry this command was reconciled. A voluntary release before expiry
@@ -2982,35 +3140,23 @@ async fn expire_command_in_tx(
             }
             if let Some(task) = locked_task {
                 if task.status == TaskStatus::Running {
-                    let resolution = task.attempt_budget().apply_failure(reason, None);
-                    infrastructure_budget_exhausted = resolution.is_blocked();
-                    let transition_reason = if resolution.next_status == TaskStatus::Blocked {
-                        resolution
-                            .block_reason
-                            .map_or("infrastructure_exhausted", block_reason_code)
-                            .to_owned()
-                    } else {
-                        reason.as_str().to_owned()
-                    };
-                    let transition = TaskTransitionInput {
-                        task_id: task.id,
-                        expected_status: Some(TaskStatus::Running),
-                        expected_revision: Some(task.revision),
-                        to: resolution.next_status,
-                        reason: Some(transition_reason),
-                        attempt_budget: Some(resolution.budget),
-                        actor,
-                        now,
-                    };
-                    let mut updated_task = transition_task_in_tx(tx, &transition).await?;
+                    let mut updated_task =
+                        recover_running_task(tx, &task, reason, actor, now).await?;
+                    studio_draft =
+                        updated_task.needs_attention_reason.as_deref() == Some("design_study");
+                    infrastructure_budget_exhausted = updated_task
+                        .attempt_budget()
+                        .is_infrastructure_budget_exhausted();
                     if active_project && updated_task.status == TaskStatus::Ready {
-                        design_wait = handoff::check(tx, store, &updated_task, None, now)
-                            .await?
-                            .reason();
+                        let proof = evidence::check(tx, store, &updated_task, None, now).await?;
+                        evidence_wait = proof.reason();
+                        if evidence_wait.is_none() {
+                            guard = proof.guard();
+                        }
                     }
                     if active_project
                         && updated_task.status == TaskStatus::Ready
-                        && design_wait.is_none()
+                        && evidence_wait.is_none()
                     {
                         let enqueue = EnqueueRunTaskRequest {
                             task_id: updated_task.id,
@@ -3066,6 +3212,8 @@ async fn expire_command_in_tx(
                 let (attempts_used, infra_attempts) = attempt_counters.unzip();
                 let outcome = if retry_scheduled {
                     "auto_takeover"
+                } else if studio_draft {
+                    "design_study"
                 } else if infrastructure_budget_exhausted {
                     "budget_blocked"
                 } else if !active_project {
@@ -3095,11 +3243,13 @@ async fn expire_command_in_tx(
                         "summary": "Worker lease was lost (connection lost), not a task failure.",
                         "next_step": if retry_scheduled {
                             "The worker connection was lost, not a task failure. The task was requeued automatically without consuming an attempt; a replacement command is queued and a worker will take over, and a late result from the old worker is ignored."
+                        } else if studio_draft {
+                            super::tx::STUDIO_DRAFT
                         } else if infrastructure_budget_exhausted {
                             "The infrastructure budget was exhausted. The task is blocked for a human and nothing was requeued automatically; no duplicate merge was scheduled. Check worker connectivity or infrastructure health, then unblock the task."
                         } else if !active_project {
                             "The project is archived. The attempt was refunded and no replacement was queued."
-                        } else if let Some(reason)=design_wait {
+                        } else if let Some(reason)=evidence_wait {
                             reason
                         } else if task_status_out==Some(TaskStatus::Ready) {
                             "The attempt was refunded. Check the project budget before retrying."
@@ -3122,41 +3272,26 @@ async fn expire_command_in_tx(
                     .filter(|task| !run.status.is_terminal() && task.status == TaskStatus::Review)
                 {
                     let budget = task.attempt_budget().record_infrastructure_failure();
-                    if !active_project || budget.is_infrastructure_budget_exhausted() {
-                        // Git may have already advanced. Never redispatch an archived
-                        // merge or claim it completed without evidence from the worker.
-                        let block_reason = if active_project {
+                    let may_retry = active_project && task.kind.automerge_permitted();
+                    if !may_retry || budget.is_infrastructure_budget_exhausted() {
+                        // Git may have already advanced, including for a
+                        // pre-upgrade lease that is now forbidden.
+                        let block_reason = if may_retry {
                             "infrastructure_exhausted"
                         } else {
-                            "merge_reconciliation_required"
+                            atrium_core::ReviewFeedbackPolicy::MERGE_RECONCILIATION_REQUIRED
                         };
-                        let blocked_task = transition_task_in_tx(
+                        let (blocked_task, failed_run) = merge::block(
                             tx,
-                            &TaskTransitionInput {
-                                task_id: task.id,
-                                expected_status: Some(TaskStatus::Review),
-                                expected_revision: Some(task.revision),
-                                to: TaskStatus::Blocked,
-                                reason: Some(block_reason.to_owned()),
-                                attempt_budget: Some(budget),
-                                actor,
-                                now,
+                            &task,
+                            &run,
+                            merge::Block {
+                                attention: block_reason,
+                                failure: reason,
+                                budget: Some(budget),
                             },
-                        )
-                        .await?;
-                        let failed_run = transition_run_in_tx(
-                            tx,
-                            &RunTransitionInput {
-                                run_id: run.id,
-                                expected_status: Some(run.status),
-                                expected_revision: Some(run.revision),
-                                to: RunStatus::Failed,
-                                failure_reason: Some(reason),
-                                failure_feedback: None,
-                                failure_message: None,
-                                actor,
-                                now,
-                            },
+                            actor,
+                            now,
                         )
                         .await?;
                         task_status_out = Some(blocked_task.status);
@@ -3168,9 +3303,10 @@ async fn expire_command_in_tx(
                             json!({
                                 "run_id": run.id,
                                 "event_type": "merge.failed",
+                                "attention_reason": block_reason,
                                 "failure_reason": reason.as_str(),
                                 "failure_class": "infrastructure",
-                                "outcome": if active_project { "budget_blocked" } else { "project_archived" },
+                                "outcome": if may_retry { "budget_blocked" } else if active_project { "merge_not_allowed" } else { "project_archived" },
                                 "infrastructure_budget_exhausted": budget.is_infrastructure_budget_exhausted(),
                                 "lease_expires_at_ms": lease_expires_at_ms,
                                 "recovered_at_ms": recovered_at_ms,
@@ -3178,8 +3314,10 @@ async fn expire_command_in_tx(
                                 "message": "Merge command lease expired (infrastructure).",
                                 "task_status": blocked_task.status.as_str(),
                                 "run_status": failed_run.status.as_str(),
-                                "next_step": if active_project {
-                                    "Check worker connectivity, then unblock the task. No duplicate merge was scheduled."
+                                "next_step": if may_retry {
+                                    "Merge retries are exhausted. Check the target branch for the approved commit and record the result before starting another run."
+                                } else if active_project {
+                                    "Check the target branch. This task kind cannot be merged and no retry was scheduled."
                                 } else {
                                     "The project is archived. Check the target branch for the approved commit before resuming work. No merge retry was scheduled."
                                 },
@@ -3276,7 +3414,7 @@ async fn expire_command_in_tx(
     )
     .await?;
 
-    Ok(Some(RecoveredCommand {
+    let outcome = RecoveredCommand {
         command_id: command.id,
         kind: command.kind,
         project_id: command.project_id,
@@ -3290,7 +3428,8 @@ async fn expire_command_in_tx(
         task_status: task_status_out,
         run_status: run_status_out,
         new_command_id,
-    }))
+    };
+    Ok(Some(PendingRecovery { outcome, guard }))
 }
 
 /// Drops malformed or credential-bearing runtime-reported `agent.model`/`reviewer.model` values

@@ -1289,7 +1289,46 @@ async fn only_explicit_authorized_capture_round_contributes_notes() {
     )
     .await;
     assert_eq!(upload.status, StatusCode::OK, "{}", upload.text);
-    for (study, legacy) in [(&created.body, false), (&plain.body, true)] {
+    // Choosing an upload that already belonged to a task needs the same
+    // task grant as creating its legacy Studio study through Capture.
+    let task_request = body(&json!({
+        "capture_id":upload.body["capture"]["id"],
+        "round_id":upload.body["capture"]["round_id"],
+    }));
+    let choose = async |pat: &str| {
+        send_json(
+            app,
+            Method::POST,
+            &url,
+            keyed(bearer_headers(pat), "task-owned-upload"),
+            Some(&task_request),
+        )
+        .await
+    };
+    choose(&token)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+    let with_task = create_pat(
+        &app.pool,
+        manager,
+        &[project],
+        &["design:write", "capture:read", "artifact:read", "task:read"],
+        false,
+        "task-owned-upload",
+    )
+    .await;
+    let on_task = choose(&with_task).await;
+    assert_eq!(on_task.status, StatusCode::OK, "{}", on_task.text);
+    assert!(on_task.body["task_id"].is_null());
+    choose(&token)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+    assert_eq!(choose(&with_task).await.body["id"], on_task.body["id"]);
+    for (study, legacy, needs_task) in [
+        (&created.body, false, false),
+        (&plain.body, true, true),
+        (&on_task.body, false, true),
+    ] {
         let id = study["id"].as_str().unwrap();
         let job = study["generation_job_id"].as_str().unwrap();
         let jobs = format!("{url}/{id}/generations");
@@ -1309,6 +1348,8 @@ async fn only_explicit_authorized_capture_round_contributes_notes() {
                 .execute(&app.pool)
                 .await
                 .unwrap();
+        }
+        if needs_task {
             let denied = send_json(
                 app,
                 Method::POST,
@@ -1337,7 +1378,7 @@ async fn only_explicit_authorized_capture_round_contributes_notes() {
         .unwrap();
         assert_eq!(
             next_payload["annotations"],
-            if legacy {
+            if needs_task {
                 json!(["Task only"])
             } else {
                 payload["annotations"].clone()

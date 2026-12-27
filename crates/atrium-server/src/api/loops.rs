@@ -34,6 +34,7 @@ use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::design::artifacts::Inspection;
 use crate::error::{ApiError, ApiResult};
+use crate::queue::evidence::{self, Guard};
 use crate::queue::model::LoopSelection;
 use crate::queue::{
     ProjectLoopRecord, ProjectLoopState, ProjectLoopTransitionOptions, QueueService,
@@ -269,6 +270,7 @@ async fn resume_options(
 ) -> ApiResult<(
     ProjectLoopTransitionOptions,
     Option<crate::queue::TaskRecord>,
+    Guard,
 )> {
     let project_id = current.project_id;
     let deadline_at = match (target, body.deadline_at) {
@@ -331,26 +333,14 @@ async fn resume_options(
         )
         .await?;
     }
-    let selected = if let LoopSelection::Only(task_id) = selection {
+    let (selected, guard) = if let LoopSelection::Only(task_id) = selection {
         let task = select_task(tx, actor, current, task_id, body.verify_existing.is_some()).await?;
-        if body.verify_existing.is_none() {
-            let evidence = crate::design::handoff::check(
-                tx,
-                Some(inspection.require_store()?),
-                &task,
-                None,
-                now,
-            )
+        let guard = evidence::require(tx, inspection.require_store()?, &task, now)
             .await
             .map_err(map_queue_error)?;
-            if let Some(reason) = evidence.reason() {
-                return Err(conflict_error(reason));
-            }
-            inspection.include_deadline(evidence.expires_at());
-        }
-        Some(task)
+        (Some(task), guard)
     } else {
-        None
+        (None, Guard::default())
     };
     let options = ProjectLoopTransitionOptions {
         selection,
@@ -358,7 +348,7 @@ async fn resume_options(
         stop_detail: None,
         deadline_at,
     };
-    Ok((options, selected))
+    Ok((options, selected, guard))
 }
 
 // A selected start (including an explicit switch back to all tasks) needs
@@ -425,7 +415,7 @@ async fn set_loop_state(
     check_expected_revision(body.expected_revision, if_match, current.revision)?;
     let expected = body.expected_revision.or(if_match);
     let mut inspection = Inspection::locked(Some(state.artifact_store()));
-    let (options, selected) = resume_options(
+    let (options, selected, guard) = resume_options(
         &mut tx,
         &actor,
         &current,
@@ -452,20 +442,15 @@ async fn set_loop_state(
     let admission = if let Some((task, pin)) = selected.zip(body.verify_existing) {
         Some(
             Box::pin(super::verify_existing::admit(
-                &mut tx,
-                &actor,
-                context,
-                task,
-                &pin,
-                None,
-                &mut inspection,
-                now,
+                &mut tx, &actor, context, task, &pin, None, now,
             ))
             .await?,
         )
     } else {
         None
     };
+    inspection.verify_files().await?;
+    guard.verify_files().await?;
     let checked = credential
         .check(
             state,
@@ -476,6 +461,7 @@ async fn set_loop_state(
         .await?;
     check_start_window(&updated, options.selection, checked)?;
     inspection.ensure_current(checked)?;
+    guard.ensure_current(checked)?;
     if let Some(admission) = admission {
         admission.check_window(&mut tx, checked).await?;
     }

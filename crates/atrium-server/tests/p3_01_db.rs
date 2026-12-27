@@ -957,6 +957,71 @@ impl PlanTestExt for atrium_server::supervisor::PlanSnapshot {
 }
 
 #[tokio::test]
+async fn a_busy_loop_or_project_defers_only_its_own_drain_until_the_next_scan() {
+    let Some(db) = migrated_test_db_or_skip("busy_project_drain").await else {
+        return;
+    };
+    let pool = db.pool();
+    let queue = QueueService::new(pool.clone());
+    let busy_loop = seed_account_project(pool, "busy-loop").await;
+    let busy_project = seed_account_project(pool, "busy-project").await;
+    let free = seed_account_project(pool, "unrelated").await;
+    for (account, project_id) in [busy_loop, busy_project, free] {
+        queue
+            .set_project_loop_state(&atrium_server::queue::SetProjectLoopStateRequest {
+                project_id,
+                state: ProjectLoopState::Draining,
+                expected_revision: Some(1),
+                actor_account_id: Some(account),
+                now: fixed(0),
+            })
+            .await
+            .unwrap();
+    }
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("SELECT project_id FROM project_loops WHERE project_id=$1 FOR UPDATE")
+        .bind(busy_loop.1)
+        .fetch_one(writer.as_mut())
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM projects WHERE id=$1 FOR UPDATE")
+        .bind(busy_project.1)
+        .fetch_one(writer.as_mut())
+        .await
+        .unwrap();
+    let mut scan = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='1s'")
+        .execute(scan.as_mut())
+        .await
+        .unwrap();
+    let first = atrium_server::supervisor::evaluate_project_drains_in_tx(&mut scan, fixed(1))
+        .await
+        .expect("unrelated drains must not wait behind a project edit");
+    scan.commit().await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].project_id, free.1);
+    writer.commit().await.unwrap();
+    let supervisor = SupervisorService::new(pool.clone());
+    let mut remaining = supervisor.tick(fixed(2)).await.unwrap().drained_projects;
+    remaining.sort_unstable();
+    let mut deferred = [busy_project.1, busy_loop.1];
+    deferred.sort_unstable();
+    assert_eq!(remaining, deferred);
+    let repeated = supervisor.tick(fixed(3)).await.unwrap();
+    assert_eq!(repeated.drained_projects.len(), 0);
+    let persisted: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM supervisor_project_drains WHERE drained_at IS NOT NULL),
+                (SELECT count(*) FROM events WHERE type='supervisor.project_drained'),
+                (SELECT count(*) FROM audit_events WHERE action='supervisor.project_drained')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(persisted, (3, 3, 3));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn project_pause_resume_and_drain_filter_claims_and_emit_drain_once() {
     let Some(db) = migrated_test_db_or_skip(
         "project_pause_resume_and_drain_filter_claims_and_emit_drain_once",

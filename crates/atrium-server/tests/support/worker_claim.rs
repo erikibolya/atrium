@@ -1,5 +1,5 @@
 //! Exercise the HTTP authorization / worker capacity race against PostgreSQL.
-use crate::support::db::wait_for_lock_wait;
+use crate::support::db::{wait_for_lock_wait, wait_for_row_waiter};
 use atrium_server::auth::ManualClock;
 use atrium_server::supervisor::SupervisorService;
 use atrium_server::tokens::{TokenKind, TokenRepository, generate_token};
@@ -317,7 +317,7 @@ async fn delayed_paid_grant(
             tokio::pin!(pending);
             tokio::select! {
                 (status, _)=&mut pending => panic!("missing accounting lock: {status}"),
-                ()=wait_for_lock_wait(pool,"budget_reservations",None,"delayed billing grant") => {}
+                ()=wait_for_row_waiter(&mut editing, "delayed billing grant") => {}
             }
             match edit {
                 "scope" => {
@@ -401,7 +401,7 @@ async fn delayed_funding(
     tokio::pin!(pending);
     tokio::select! {
         (status, _)=&mut pending => panic!("missing accounting lock: {status}"),
-        ()=wait_for_lock_wait(pool,"budget_reservations",None,"delivery accounting") => {}
+        ()=wait_for_row_waiter(&mut editing, "delivery accounting") => {}
     }
     clock.advance(time::Duration::seconds(if paid { 125 } else { 6 }));
     editing.rollback().await.unwrap();

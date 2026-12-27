@@ -618,7 +618,7 @@
       },
       "ArchiveProjectRequest": {
         "additionalProperties": false,
-        "description": "`POST /api/v1/projects/{id}/archive` request body.",
+        "description": "Optional project revision for archive, restore and soft delete.",
         "properties": {
           "expected_revision": {
             "description": "Expected current revision (alternative to `If-Match`).",
@@ -5650,6 +5650,42 @@
         ],
         "type": "object"
       },
+      "DeleteProjectResponse": {
+        "description": "Successful soft deletion of a project. No repository cleanup is requested.",
+        "properties": {
+          "deleted": {
+            "description": "The project is no longer visible.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Project removed from the project list."
+          }
+        },
+        "required": [
+          "deleted",
+          "project_id"
+        ],
+        "type": "object"
+      },
+      "DeleteTaskResponse": {
+        "description": "Successful soft deletion of a task.",
+        "properties": {
+          "deleted": {
+            "description": "The task is no longer visible.",
+            "type": "boolean"
+          },
+          "task_id": {
+            "$ref": "#/components/schemas/TaskId",
+            "description": "Task removed from the board."
+          }
+        },
+        "required": [
+          "deleted",
+          "task_id"
+        ],
+        "type": "object"
+      },
       "DeployPolicy": {
         "description": "Wire deployment policy.",
         "oneOf": [
@@ -8983,6 +9019,9 @@
           "project.created",
           "project.updated",
           "project.archived",
+          "project.restored",
+          "project.deleted",
+          "project.permanently_deleted",
           "membership.added",
           "membership.updated",
           "membership.removed",
@@ -8991,6 +9030,8 @@
           "token.revoked",
           "task.created",
           "task.updated",
+          "task.deleted",
+          "task.permanently_deleted",
           "task.status_changed",
           "task.feedback_updated",
           "task.unblocked",
@@ -9006,6 +9047,8 @@
           "loop.updated",
           "capture.created",
           "capture.updated",
+          "capture.evidence_missing",
+          "capture.evidence_restored",
           "round.created",
           "design.study_created",
           "design.generation_requested",
@@ -9076,6 +9119,9 @@
           "project.created",
           "project.updated",
           "project.archived",
+          "project.restored",
+          "project.deleted",
+          "project.permanently_deleted",
           "membership.added",
           "membership.updated",
           "membership.removed",
@@ -9084,6 +9130,8 @@
           "token.revoked",
           "task.created",
           "task.updated",
+          "task.deleted",
+          "task.permanently_deleted",
           "task.status_changed",
           "task.feedback_updated",
           "task.unblocked",
@@ -9099,6 +9147,8 @@
           "loop.updated",
           "capture.created",
           "capture.updated",
+          "capture.evidence_missing",
+          "capture.evidence_restored",
           "round.created",
           "design.study_created",
           "design.generation_requested",
@@ -9371,6 +9421,11 @@
           "class": {
             "$ref": "#/components/schemas/FailureClass",
             "description": "Failure class."
+          },
+          "merge_reconciliation_required": {
+            "default": false,
+            "description": "An issued merge failed without a confirmed Git outcome. Check the target\nbranch for the approved commit before starting another implementation.",
+            "type": "boolean"
           },
           "message": {
             "description": "Short bounded/redacted diagnostic message.",
@@ -11881,6 +11936,15 @@
             "description": "Exact project name (trimmed, case-sensitive).",
             "type": "string"
           },
+          "expected_replacement_revision": {
+            "description": "Revision of the selected replacement before activation. A replay checks\nthe original receipt even if the replacement has been edited since.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "expected_revision": {
             "description": "Optional expected project revision (`If-Match` alternative).",
             "format": "uint64",
@@ -14146,6 +14210,13 @@
           "alert": {
             "description": "True when an incident alert is currently open for this project.",
             "type": "boolean"
+          },
+          "capture_waiting_count": {
+            "default": 0,
+            "description": "Primary dependency waits missing a human Capture input. May overlap Design waits.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           },
           "cause": {
             "anyOf": [
@@ -16858,6 +16929,17 @@
               "null"
             ]
           },
+          "agent_released_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When a suspended review released its agent. The original assignment\nand model remain visible in history even after a merge resumes."
+          },
           "agent_team_id": {
             "description": "Resolved team scope used for the recorded task-role model.",
             "type": [
@@ -16957,6 +17039,17 @@
               "string",
               "null"
             ]
+          },
+          "merge_evidence_held_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Since when a merge retry is held pending verification of its original review inputs."
           },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId",
@@ -21276,7 +21369,16 @@
                 }
               }
             },
-            "description": "Success"
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/ApiError"
@@ -21289,6 +21391,57 @@
       }
     },
     "/api/v1/projects/{project_id}": {
+      "delete": {
+        "operationId": "projects_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteProjectResponse"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Soft-delete an idle project",
+        "tags": [
+          "projects"
+        ]
+      },
       "get": {
         "operationId": "projects_get",
         "parameters": [
@@ -21310,7 +21463,16 @@
                 }
               }
             },
-            "description": "Success"
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/ApiError"
@@ -21329,6 +21491,16 @@
             "name": "project_id",
             "required": true,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
               "type": "string"
             }
           }
@@ -21352,7 +21524,16 @@
                 }
               }
             },
-            "description": "Success"
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/ApiError"
@@ -21554,6 +21735,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -21564,7 +21755,7 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
           "200": {
@@ -21575,7 +21766,16 @@
                 }
               }
             },
-            "description": "Success"
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/ApiError"
@@ -25114,6 +25314,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -25142,6 +25352,69 @@
           }
         },
         "summary": "Permanently delete a project with exact-name confirmation",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/restore": {
+      "post": {
+        "operationId": "projects_restore",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArchiveProjectRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Restore an archived project",
         "tags": [
           "projects"
         ]
@@ -25816,6 +26089,48 @@
       }
     },
     "/api/v1/tasks/{task_id}": {
+      "delete": {
+        "operationId": "tasks_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteTaskResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Soft-delete an inactive task",
+        "tags": [
+          "tasks"
+        ]
+      },
       "get": {
         "operationId": "tasks_get",
         "parameters": [
@@ -25856,6 +26171,16 @@
             "name": "task_id",
             "required": true,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
               "type": "string"
             }
           }
@@ -26039,6 +26364,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -26178,6 +26513,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -26220,6 +26565,16 @@
             "name": "task_id",
             "required": true,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
               "type": "string"
             }
           }

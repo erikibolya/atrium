@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use atrium_contracts::validation::ValidationIssue;
 use serde_json::json;
-use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
+use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -17,7 +17,7 @@ use crate::api::access::with_request_context;
 use crate::api::http::{
     CursorPosition, archived_error, audit_error, body_validation_failed, conflict_error,
     database_error, datetime_from_micros, datetime_micros, decode_cursor, encode_cursor,
-    internal_error, payload_too_large_error,
+    internal_error, lock_error, payload_too_large_error, timestamp_from_datetime,
 };
 use crate::artifacts::model::{
     ARTIFACT_COLUMNS, ArtifactActor, ArtifactListFilter, ArtifactMetadataView, ArtifactPageView,
@@ -56,6 +56,97 @@ pub struct ArtifactService {
     store: ArtifactStore,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Mutation {
+    Delete,
+    Restore,
+    Retention(Option<OffsetDateTime>),
+}
+
+pub(crate) fn require_unexpired(end: Option<OffsetDateTime>, now: OffsetDateTime) -> ApiResult<()> {
+    if end.is_some_and(|until| until <= now) {
+        return Err(conflict_error("The attachment has expired."));
+    }
+    Ok(())
+}
+
+/// Metadata and the per-hash lock are in the caller's transaction. Keep the
+/// private file until every attachment, permission and admission check passes.
+#[must_use = "publish this file before committing its metadata"]
+pub(crate) struct PendingBlob {
+    staged: StagedUpload,
+    referenced: bool,
+}
+
+/// Keep this guard inside the transaction holding the per-hash locks. Until
+/// COMMIT starts a rejected publication can still remove its own new files.
+#[must_use = "call before_commit immediately before committing the metadata"]
+pub(crate) struct PublishedBlobs<'a> {
+    store: &'a ArtifactStore,
+    created: Vec<String>,
+}
+
+impl PublishedBlobs<'_> {
+    /// Once the outcome is uncertain only GC may decide what to delete.
+    pub(crate) fn before_commit(mut self) {
+        self.created.clear();
+    }
+}
+
+impl Drop for PublishedBlobs<'_> {
+    fn drop(&mut self) {
+        for key in &self.created {
+            if let Err(cleanup) = self.store.remove_blob(key) {
+                tracing::warn!(error = %crate::audit::redact_log_message(&cleanup.to_string()),
+                    "failed to roll back new attachment; deferred to artifact cleanup");
+            }
+        }
+    }
+}
+
+impl PendingBlob {
+    pub(crate) async fn lock(
+        tx: &mut Transaction<'_, Postgres>,
+        staged: StagedUpload,
+    ) -> ApiResult<Self> {
+        let hash = staged.content_hash();
+        acquire_blob_lock(tx, &hash).await?;
+        // A re-upload may repair missing bytes for an older record. Keep
+        // those bytes even if a different attachment fails to publish.
+        let referenced = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM artifacts WHERE sha256=$1 AND purged_at IS NULL)",
+        )
+        .bind(hash)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        Ok(Self { staged, referenced })
+    }
+
+    /// Always called while the transaction owns all content locks. Compensate
+    /// for a synchronous IO failure before releasing them. Once a database
+    /// commit has begun only GC can safely decide which bytes are orphaned.
+    pub(crate) fn publish_all(
+        store: &ArtifactStore,
+        files: Vec<Self>,
+    ) -> ApiResult<PublishedBlobs<'_>> {
+        let mut published = PublishedBlobs {
+            store,
+            created: Vec::new(),
+        };
+        for file in files {
+            let hex = file.staged.sha256_hex();
+            let (key, installed) = store
+                .promote_staged(file.staged, &hex)
+                .map_err(|error| store_error(&error))?;
+            if installed && !file.referenced {
+                published.created.push(key);
+            }
+        }
+        Ok(published)
+    }
+}
+
 /// One transaction covers every file and, for proof uploads, the round,
 /// worker evidence, audit and idempotency response. Staging files are still
 /// private while waiting for the last database lock.
@@ -65,7 +156,8 @@ pub(crate) struct WorkerUpload<'a> {
     command: CommandLeaseRow,
     credential: Option<&'a Credential>,
     now: OffsetDateTime,
-    files: Vec<StagedUpload>,
+    pub(crate) evidence_expires_at: Option<OffsetDateTime>,
+    files: Vec<PendingBlob>,
 }
 
 impl ArtifactService {
@@ -212,28 +304,23 @@ impl ArtifactService {
             .begin()
             .await
             .map_err(|error| database_error(&error))?;
-        let view = self
-            .ingest_staged_user_in_tx(&mut tx, staged, input, now, context)
+        let (view, blob) = self
+            .stage_user_in_tx(&mut tx, staged, input, now, context, None)
             .await?;
+        PendingBlob::publish_all(&self.store, vec![blob])?.before_commit();
         tx.commit().await.map_err(|error| database_error(&error))?;
         Ok(view)
     }
 
-    /// Ingests a user-staged upload inside an existing transaction.
-    ///
-    /// Callers that need content-level idempotency (for example concurrent Brief image
-    /// reimports) acquire the per-content locks and re-check reusable metadata inside the same
-    /// transaction before calling this helper; the caller commits the transaction.
-    #[allow(clippy::too_many_lines)]
-    pub(crate) async fn ingest_staged_user_in_tx(
+    pub(crate) async fn stage_user_in_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        staged: StagedUpload,
+        mut staged: StagedUpload,
         input: IngestInput,
         now: OffsetDateTime,
         context: Option<&RequestContext>,
-    ) -> ApiResult<ArtifactMetadataView> {
-        let mut staged = staged;
+        teams: Option<&[Uuid]>,
+    ) -> ApiResult<(ArtifactMetadataView, PendingBlob)> {
         staged.finish().map_err(|error| store_error(&error))?;
         let inspected = self
             .store
@@ -242,23 +329,31 @@ impl ArtifactService {
         let hex = staged.sha256_hex();
         let size_bytes = staged.size_bytes();
         let size_i64 = i64::try_from(size_bytes).map_err(|_| ApiError::internal_error())?;
-        let retention_until = input.retention_until.or_else(|| {
-            self.store
+        let retention_until = match input.retention_until {
+            Some(end) => Some(end),
+            None => self
+                .store
                 .config()
                 .default_retention()
-                .map(|duration| now + duration)
-        });
+                .map(|duration| {
+                    now.checked_add(duration)
+                        .ok_or_else(ApiError::internal_error)
+                })
+                .transpose()?,
+        };
+        require_unexpired(retention_until, now)?;
         let project_status = lock_project_status(tx, input.project_id).await?;
         if project_status == "archived" {
             return Err(archived_error());
         }
         let task_id =
-            validate_links_in_tx(tx, input.project_id, input.task_id, input.run_id).await?;
+            validate_links_in_tx(tx, input.project_id, input.task_id, input.run_id, teams).await?;
         self.enforce_quota_in_tx(tx, input.project_id, size_i64, 1)
             .await?;
-        let storage_key = self.promote_under_lock(tx, staged, &hex).await?;
+        let storage_key = storage_key_for(&hex);
         let artifact_id = Uuid::now_v7();
         let sha256 = format!("sha256:{hex}");
+        let blob = PendingBlob::lock(tx, staged).await?;
         let source = if input.source.is_empty() {
             "upload"
         } else {
@@ -295,7 +390,7 @@ impl ArtifactService {
             .map_err(|error| database_error(&error))?;
         let record = map_artifact_row(&row)?;
         emit_created_event_and_audit(tx, &record, input.actor, now, context).await?;
-        record.metadata_view()
+        Ok((record.metadata_view()?, blob))
     }
 
     /// Ingests a staged artifact through the worker-leased `/api/v1/worker/artifacts` path.
@@ -372,6 +467,7 @@ impl ArtifactService {
             command,
             credential,
             now,
+            evidence_expires_at: None,
             files: Vec::new(),
         };
         upload.check(Check::Observe).await?;
@@ -389,7 +485,7 @@ impl WorkerUpload<'_> {
         } else if !self.command.active(self.now) {
             return Err(lease_lost_error());
         }
-        Ok(())
+        require_unexpired(self.evidence_expires_at, self.now)
     }
 
     pub(crate) async fn stage(
@@ -422,7 +518,7 @@ impl WorkerUpload<'_> {
         let artifact_id = Uuid::now_v7();
         let sha256 = format!("sha256:{hex}");
         let storage_key = storage_key_for(&hex);
-        acquire_blob_lock(&mut self.tx, &sha256).await?;
+        let blob = PendingBlob::lock(&mut self.tx, staged).await?;
         self.check(Check::Observe).await?;
         let now = self.now;
         let worker_id = self.command.worker_id.ok_or_else(lease_lost_error)?;
@@ -460,22 +556,17 @@ impl WorkerUpload<'_> {
             agent_token_id,
         };
         emit_created_event_and_audit(&mut self.tx, &record, actor, now, context).await?;
-        self.files.push(staged);
+        self.files.push(blob);
         record.metadata_view()
     }
 
     pub(crate) async fn commit(mut self) -> ApiResult<()> {
         self.check(Check::Delivery).await?;
-        for staged in self.files.drain(..) {
-            let hex = staged.sha256_hex();
-            self.service
-                .store
-                .commit_staged(staged, &hex)
-                .map_err(|error| store_error(&error))?;
-        }
-        // A shared blob may require a full hash verification. If the lease
-        // expires during IO, leave any unreferenced blob to normal orphan GC.
+        let published =
+            PendingBlob::publish_all(&self.service.store, std::mem::take(&mut self.files))?;
+        // A shared blob may require a full hash verification.
         self.check(Check::Delivery).await?;
+        published.before_commit();
         self.tx
             .commit()
             .await
@@ -496,44 +587,8 @@ impl ArtifactService {
         now: OffsetDateTime,
         context: Option<&RequestContext>,
     ) -> ApiResult<ArtifactMetadataView> {
-        let mut tx = self
-            .pool
-            .begin()
+        self.mutate(artifact_id, Mutation::Delete, actor, now, context)
             .await
-            .map_err(|error| database_error(&error))?;
-        let Some(record) = lock_artifact_in_tx(&mut tx, artifact_id).await? else {
-            return Err(ApiError::not_found());
-        };
-        if record.is_purged() {
-            return Err(ApiError::not_found());
-        }
-        if record.deleted_at.is_some() {
-            return record.metadata_view();
-        }
-        let sql = format!(
-            "UPDATE artifacts SET deleted_at = $2, deleted_by = $3, updated_at = $2, \
-             revision = revision + 1 WHERE id = $1 RETURNING {ARTIFACT_COLUMNS}"
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(artifact_id)
-            .bind(now)
-            .bind(actor.account_id())
-            .fetch_one(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
-        let updated = map_artifact_row(&row)?;
-        record_mutation_event_and_audit(
-            &mut tx,
-            &updated,
-            "artifact.deleted",
-            actor,
-            now,
-            context,
-            json!({ "deleted": true }),
-        )
-        .await?;
-        tx.commit().await.map_err(|error| database_error(&error))?;
-        updated.metadata_view()
     }
 
     /// Restores a soft-deleted artifact (idempotent until purged).
@@ -549,43 +604,8 @@ impl ArtifactService {
         now: OffsetDateTime,
         context: Option<&RequestContext>,
     ) -> ApiResult<ArtifactMetadataView> {
-        let mut tx = self
-            .pool
-            .begin()
+        self.mutate(artifact_id, Mutation::Restore, actor, now, context)
             .await
-            .map_err(|error| database_error(&error))?;
-        let Some(record) = lock_artifact_in_tx(&mut tx, artifact_id).await? else {
-            return Err(ApiError::not_found());
-        };
-        if record.is_purged() {
-            return Err(conflict_error("Artifact has been purged."));
-        }
-        if record.deleted_at.is_none() {
-            return record.metadata_view();
-        }
-        let sql = format!(
-            "UPDATE artifacts SET deleted_at = NULL, deleted_by = NULL, updated_at = $2, \
-             revision = revision + 1 WHERE id = $1 RETURNING {ARTIFACT_COLUMNS}"
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(artifact_id)
-            .bind(now)
-            .fetch_one(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
-        let updated = map_artifact_row(&row)?;
-        record_mutation_event_and_audit(
-            &mut tx,
-            &updated,
-            "artifact.restored",
-            actor,
-            now,
-            context,
-            json!({ "restored": true }),
-        )
-        .await?;
-        tx.commit().await.map_err(|error| database_error(&error))?;
-        updated.metadata_view()
     }
 
     /// Sets or clears the `retention_until` expiry marker (idempotent).
@@ -601,51 +621,107 @@ impl ArtifactService {
         now: OffsetDateTime,
         context: Option<&RequestContext>,
     ) -> ApiResult<ArtifactMetadataView> {
+        self.mutate(
+            artifact_id,
+            Mutation::Retention(retention_until),
+            actor,
+            now,
+            context,
+        )
+        .await
+    }
+
+    async fn mutate(
+        &self,
+        id: Uuid,
+        change: Mutation,
+        actor: ArtifactActor,
+        now: OffsetDateTime,
+        context: Option<&RequestContext>,
+    ) -> ApiResult<ArtifactMetadataView> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|error| database_error(&error))?;
-        let Some(record) = lock_artifact_in_tx(&mut tx, artifact_id).await? else {
-            return Err(ApiError::not_found());
-        };
-        if record.is_purged() {
-            return Err(ApiError::not_found());
-        }
-        if record.retention_until == retention_until {
-            return record.metadata_view();
-        }
-        let sql = format!(
-            "UPDATE artifacts SET retention_until = $2, updated_at = $3, \
-             revision = revision + 1 WHERE id = $1 RETURNING {ARTIFACT_COLUMNS}"
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(artifact_id)
-            .bind(retention_until)
-            .bind(now)
-            .fetch_one(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
-        let updated = map_artifact_row(&row)?;
-        let retention_value = retention_until.map(|value| {
-            let millis = value.unix_timestamp_nanos() / 1_000_000;
-            i64::try_from(millis)
-                .ok()
-                .and_then(|millis| atrium_contracts::time::Timestamp::from_unix_millis(millis).ok())
-                .map(|timestamp| timestamp.to_string())
-        });
-        record_mutation_event_and_audit(
-            &mut tx,
-            &updated,
-            "artifact.retention_updated",
-            actor,
-            now,
-            context,
-            json!({ "retention_until": retention_value }),
-        )
-        .await?;
+        let record = lock_artifact_in_tx(&mut tx, id)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+        let result = self
+            .mutate_locked(&mut tx, &record, change, actor, now, context)
+            .await?;
         tx.commit().await.map_err(|error| database_error(&error))?;
-        updated.metadata_view()
+        Ok(result)
+    }
+
+    pub(super) async fn mutate_locked(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        record: &ArtifactRecord,
+        change: Mutation,
+        actor: ArtifactActor,
+        now: OffsetDateTime,
+        context: Option<&RequestContext>,
+    ) -> ApiResult<ArtifactMetadataView> {
+        if record.is_purged() {
+            return Err(match change {
+                Mutation::Restore => conflict_error("Artifact has been purged."),
+                _ => ApiError::not_found(),
+            });
+        }
+        let mut deleted = record.deleted_at;
+        let mut by = record.deleted_by;
+        let mut retention = record.retention_until;
+        let (event, payload) = match change {
+            Mutation::Delete => {
+                if deleted.is_some() {
+                    return record.metadata_view();
+                }
+                deleted = Some(now);
+                by = actor.account_id();
+                ("artifact.deleted", json!({"deleted":true}))
+            }
+            Mutation::Restore => {
+                require_unexpired(retention, now)?;
+                deleted = None;
+                by = None;
+                ("artifact.restored", json!({"restored":true}))
+            }
+            Mutation::Retention(end) => {
+                retention = end;
+                (
+                    "artifact.retention_updated",
+                    json!({"retention_until":end.map(timestamp_from_datetime).transpose()?}),
+                )
+            }
+        };
+        let updated = if deleted == record.deleted_at && retention == record.retention_until {
+            record.metadata_view()?
+        } else {
+            let sql = format!(
+                "UPDATE artifacts SET deleted_at=$2, deleted_by=$3, retention_until=$4,
+                     updated_at=$5, revision=revision+1 WHERE id=$1 RETURNING {ARTIFACT_COLUMNS}"
+            );
+            let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(record.id)
+                .bind(deleted)
+                .bind(by)
+                .bind(retention)
+                .bind(now)
+                .fetch_one(tx.as_mut())
+                .await
+                .map_err(|error| database_error(&error))?;
+            let updated = map_artifact_row(&row)?;
+            record_mutation_event_and_audit(tx, &updated, event, actor, now, context, payload)
+                .await?;
+            updated.metadata_view()?
+        };
+        if matches!(change, Mutation::Restore) {
+            self.store
+                .verify_blob(&record.storage_key, &record.sha256, Some(record.size_bytes))
+                .map_err(|_| conflict_error("The attachment is missing or damaged."))?;
+        }
+        Ok(updated)
     }
 
     /// Runs bounded, idempotent retention/soft-delete/purge/orphan-blob/temp cleanup.
@@ -754,7 +830,9 @@ impl ArtifactService {
             tx.commit().await.map_err(|error| database_error(&error))?;
             report.purged_artifacts = report.purged_artifacts.saturating_add(1);
         }
-        // 3. Delete purged metadata tombstones after tombstone retention.
+        // 3. Immutable history still needs its artifact ids after byte purge.
+        // Exclude every restricted reference before LIMIT so even a batch of
+        // one progresses past the oldest retained tombstone.
         let tombstone_cutoff = now - policy.tombstone_retention;
         loop {
             let mut tx = self
@@ -763,10 +841,18 @@ impl ArtifactService {
                 .await
                 .map_err(|error| database_error(&error))?;
             let ids: Vec<Uuid> = sqlx::query_scalar(
-                "DELETE FROM artifacts WHERE id IN ( \
-                    SELECT id FROM artifacts \
-                    WHERE purged_at IS NOT NULL AND purged_at <= $1 \
-                    ORDER BY purged_at ASC, id ASC LIMIT $2 FOR UPDATE SKIP LOCKED \
+                "DELETE FROM artifacts WHERE id IN (
+                    SELECT a.id FROM artifacts a
+                    WHERE a.purged_at IS NOT NULL AND a.purged_at <= $1
+                      AND NOT EXISTS (SELECT FROM visual_captures WHERE a.id IN (media_artifact_id,trace_artifact_id))
+                      AND NOT EXISTS (SELECT FROM visual_round_artifacts WHERE artifact_id=a.id)
+                      AND NOT EXISTS (SELECT FROM visual_trace_metadata WHERE trace_artifact_id=a.id)
+                      AND NOT EXISTS (SELECT FROM visual_derived_artifacts WHERE a.id IN (source_artifact_id,artifact_id))
+                      AND NOT EXISTS (SELECT FROM design_variants WHERE a.id IN
+                            (manifest_artifact_id,preview_artifact_id,screenshot_artifact_id))
+                      AND NOT EXISTS (SELECT FROM design_handoff_references WHERE artifact_id=a.id)
+                      AND NOT EXISTS (SELECT FROM brief_images WHERE a.id IN (artifact_id,preview_artifact_id))
+                    ORDER BY a.purged_at, a.id LIMIT $2 FOR UPDATE OF a SKIP LOCKED
                  ) RETURNING id",
             )
             .bind(tombstone_cutoff)
@@ -969,19 +1055,7 @@ impl ArtifactService {
         Ok(())
     }
 
-    async fn promote_under_lock(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        staged: StagedUpload,
-        hex: &str,
-    ) -> ApiResult<String> {
-        acquire_blob_lock(tx, &format!("sha256:{hex}")).await?;
-        self.store
-            .commit_staged(staged, hex)
-            .map_err(|error| store_error(&error))
-    }
-
-    async fn enforce_quota_in_tx(
+    pub(crate) async fn enforce_quota_in_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         project_id: Uuid,
@@ -1015,12 +1089,7 @@ impl ArtifactService {
                     .with_details(json!({"limit": "project_count", "max_count": max_count})),
             );
         }
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('artifact_quota_total', 0::bigint))",
-        )
-        .execute(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
+        lock_total_quota(tx).await?;
         let (total_bytes, total_count): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(sum(size_bytes), 0)::bigint, count(*)::bigint \
              FROM artifacts WHERE purged_at IS NULL",
@@ -1097,62 +1166,56 @@ async fn lock_project_status(
     }
 }
 
-async fn validate_links_in_tx(
+pub(super) async fn validate_links_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     task_id: Option<Uuid>,
     run_id: Option<Uuid>,
+    teams: Option<&[Uuid]>,
 ) -> ApiResult<Option<Uuid>> {
-    if let Some(task_id) = task_id {
-        let found: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
-                .bind(task_id)
-                .fetch_optional(tx.as_mut())
-                .await
-                .map_err(|error| database_error(&error))?;
-        if found != Some(project_id) {
-            return Err(ApiError::not_found());
-        }
+    if task_id.is_none() && run_id.is_none() && teams.is_none() {
+        return Ok(None);
     }
-    let mut resolved_task = task_id;
+    let task: Uuid = sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE id=COALESCE($1,(SELECT task_id FROM runs WHERE id=$2))
+         AND project_id=$3 AND deleted_at IS NULL AND ($4::uuid[] IS NULL OR team_id=ANY($4))
+         FOR SHARE NOWAIT",
+    )
+    .bind(task_id)
+    .bind(run_id)
+    .bind(project_id)
+    .bind(teams)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|e| lock_error(&e))?
+    .ok_or_else(ApiError::not_found)?;
     if let Some(run_id) = run_id {
-        let run_row = sqlx::query(
-            "SELECT t.project_id, r.task_id FROM runs r JOIN tasks t ON t.id = r.task_id \
-             WHERE r.id = $1 AND t.deleted_at IS NULL",
+        let run_task: Uuid = sqlx::query_scalar(
+            "SELECT r.task_id FROM runs r JOIN tasks t ON t.id=r.task_id
+             WHERE r.id=$1 AND t.project_id=$2 AND t.deleted_at IS NULL
+             AND ($3::uuid[] IS NULL OR (t.team_id=ANY($3) AND
+                  array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $3))
+             FOR SHARE OF r NOWAIT",
         )
         .bind(run_id)
+        .bind(project_id)
+        .bind(teams)
         .fetch_optional(tx.as_mut())
         .await
-        .map_err(|error| database_error(&error))?;
-        let Some(run_row) = run_row else {
-            return Err(ApiError::not_found());
-        };
-        let run_project: Uuid = run_row
-            .try_get("project_id")
-            .map_err(|_| ApiError::internal_error())?;
-        let run_task: Uuid = run_row
-            .try_get("task_id")
-            .map_err(|_| ApiError::internal_error())?;
-        if run_project != project_id {
-            return Err(ApiError::not_found());
-        }
-        if let Some(task_id) = task_id
-            && task_id != run_task
-        {
+        .map_err(|e| lock_error(&e))?
+        .ok_or_else(ApiError::not_found)?;
+        if task != run_task {
             return Err(body_validation_failed(vec![ValidationIssue::body(
                 "/task_id",
                 "mismatch",
                 "Task does not match the linked run.",
             )]));
         }
-        if resolved_task.is_none() {
-            resolved_task = Some(run_task);
-        }
     }
-    Ok(resolved_task)
+    Ok(Some(task))
 }
 
-async fn lock_artifact_in_tx(
+pub(super) async fn lock_artifact_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     artifact_id: Uuid,
 ) -> ApiResult<Option<ArtifactRecord>> {
@@ -1163,6 +1226,16 @@ async fn lock_artifact_in_tx(
         .await
         .map_err(|error| database_error(&error))?;
     row.as_ref().map(map_artifact_row).transpose()
+}
+
+pub(crate) async fn lock_total_quota(tx: &mut Transaction<'_, Postgres>) -> ApiResult<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('artifact_quota_total', 0::bigint))",
+    )
+    .execute(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    Ok(())
 }
 
 pub(crate) async fn acquire_blob_lock(
@@ -1306,7 +1379,7 @@ fn lease_lost_error() -> ApiError {
     ApiError::new(ErrorCode::LeaseLost, "Lease is no longer active.")
 }
 
-fn store_error(error: &ArtifactStoreError) -> ApiError {
+pub(crate) fn store_error(error: &ArtifactStoreError) -> ApiError {
     tracing::error!(
         error = %crate::audit::redact_log_message(&error.to_string()),
         "artifact storage operation failed"

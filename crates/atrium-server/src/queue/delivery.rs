@@ -61,6 +61,7 @@ pub(crate) struct CommandLeaseRow {
     pub(crate) worker_id: Option<Uuid>,
     pub(crate) lease_id: Option<Uuid>,
     pub(crate) deadline: Option<OffsetDateTime>,
+    task_policy_allows_delivery: bool,
     lease_token_hash: Option<String>,
     pub(crate) attempt: u32,
     result: Option<Value>,
@@ -79,21 +80,45 @@ impl CommandLeaseRow {
             "SELECT id, project_id, task_id, run_id, kind, status, worker_id, lease_id,
                     command_lease_deadline(lease_expires_at,lease_renewed_at,$2) AS deadline,
                     lease_token_hash, attempt, result, finished_at, idempotency_key,
+                    CASE WHEN kind IN ('run_task','merge_run') THEN (
+                        SELECT t.kind FROM tasks t WHERE t.id=worker_commands.task_id
+                            AND t.project_id=worker_commands.project_id
+                    ) END AS task_kind,
                     CASE WHEN kind IN ('design.generate','design.render') THEN payload::text
                          ELSE '' END AS payload
                FROM worker_commands WHERE id=$1 FOR UPDATE",
         )
         .bind(id)
         .bind(ttl)
-        .fetch_optional(conn)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or(QueueError::LeaseLost)?;
+        // Check already-issued leases too. The eligibility check only affects
+        // active work; keep terminal receipts and late usage available.
+        let kind = Kind::parse(row.try_get("kind")?)?;
+        let task_id = row.try_get("task_id")?;
+        let task_kind = row
+            .try_get::<Option<&str>, _>("task_kind")?
+            .and_then(super::model::parse_task_kind);
+        let task_policy_allows_delivery = match (kind, task_kind, task_id) {
+            (Kind::Task(CommandKind::MergeRun), task, _) => {
+                task.is_some_and(atrium_core::TaskKind::automerge_permitted)
+            }
+            (
+                Kind::Task(CommandKind::RunTask),
+                Some(atrium_core::TaskKind::DesignStudy),
+                Some(task),
+            ) => !super::tx::design_has_study(conn, task).await?,
+            (Kind::Task(CommandKind::RunTask), task, _) => task.is_some(),
+            _ => true,
+        };
         Ok(Self {
             id,
+            task_policy_allows_delivery,
             project_id: row.try_get("project_id")?,
-            task_id: row.try_get("task_id")?,
+            task_id,
             run_id: row.try_get("run_id")?,
-            kind: Kind::parse(row.try_get("kind")?)?,
+            kind,
             status: CommandStatus::parse(row.try_get("status")?)
                 .ok_or(QueueError::CorruptRow("command status"))?,
             worker_id: row.try_get("worker_id")?,
@@ -124,7 +149,9 @@ impl CommandLeaseRow {
     }
 
     pub(crate) fn active(&self, now: OffsetDateTime) -> bool {
-        self.status.is_active() && self.deadline.is_some_and(|end| end > now)
+        self.task_policy_allows_delivery
+            && self.status.is_active()
+            && self.deadline.is_some_and(|end| end > now)
     }
 
     /// Design retries always allocate a fresh command. An already issued

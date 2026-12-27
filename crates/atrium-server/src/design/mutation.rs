@@ -65,6 +65,24 @@ pub(crate) struct DesignWrite<'a> {
 }
 
 impl DesignWrite<'_> {
+    /// Only a new implementation inherits the author's current approval policy.
+    /// Replaying a handoff must preserve the original submission.
+    pub(super) async fn check_submission(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        task: &crate::queue::TaskRecord,
+    ) -> ApiResult<()> {
+        self.credential
+            .access(
+                self.state,
+                tx.as_mut(),
+                self.project_id,
+                self.action.policy().0,
+            )
+            .await?
+            .submission(task)
+    }
+
     pub(crate) async fn begin(
         &self,
     ) -> ApiResult<(Transaction<'static, Postgres>, Inspection<'_>)> {
@@ -111,7 +129,7 @@ impl DesignWrite<'_> {
             .bind(self.project_id)
             .fetch_optional(tx.as_mut())
             .await
-            .map_err(super::cancel::design_lock_error)?
+            .map_err(crate::queue::QueueError::from)?
             .ok_or_else(ApiError::not_found)?;
         // Membership and latest round both need a fresh statement after waiting.
         let (capability, scope) = self.action.policy();
@@ -133,6 +151,7 @@ impl DesignWrite<'_> {
         mut tx: Transaction<'_, Postgres>,
         inspection: Inspection<'_>,
     ) -> ApiResult<()> {
+        inspection.verify_files().await?;
         let now = self
             .credential
             .check(

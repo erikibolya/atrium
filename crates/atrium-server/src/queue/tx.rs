@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 
 use atrium_core::budget::BudgetGateDecision;
 use atrium_core::{
-    EscalationSkipReason, FailureReason, ParentGoalStatusRule, RunStateMachine, RunStatus,
-    TaskKind, TaskStateMachine, TaskStatus, classify_failure,
+    EscalationSkipReason, FailureReason, ParentGoalStatusRule, ReviewFeedbackPolicy,
+    RunStateMachine, RunStatus, TaskKind, TaskStateMachine, TaskStatus, classify_failure,
 };
 use serde_json::{Value, json};
 use sqlx::types::Json;
@@ -50,6 +50,37 @@ pub(crate) async fn pending_approver(
             .await?,
     )
 }
+
+/// Pre-Studio design runs have their own human review policy. A Studio
+/// backing task is only a link to the draft, even on a partial restore.
+pub(super) async fn backs_study(
+    tx: &mut Transaction<'_, Postgres>,
+    task: &TaskRecord,
+) -> Result<bool, QueueError> {
+    if task.kind != TaskKind::DesignStudy {
+        return Ok(false);
+    }
+    design_has_study(tx.as_mut(), task.id).await
+}
+
+/// Only call for a `design_study` row. Ordinary tasks may also have
+/// Capture links or a related study and must keep their own run policy.
+pub(super) async fn design_has_study(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+) -> Result<bool, QueueError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM design_studies WHERE task_id=$1)
+            OR EXISTS(SELECT FROM visual_task_links WHERE task_id=$1 AND kind='created_task')
+            OR EXISTS(SELECT FROM audit_events WHERE target_type='task' AND target_id=$1
+                AND action='visual.task_created_from_capture' AND outcome='success')",
+    )
+    .bind(task)
+    .fetch_one(conn)
+    .await?)
+}
+
+pub(super) const STUDIO_DRAFT: &str = "Request generation for this study in Design Studio.";
 
 /// Event to append to the immutable transactional event stream/outbox.
 #[derive(Debug, Clone)]
@@ -442,7 +473,7 @@ pub async fn transition_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &TaskTransitionInput,
 ) -> Result<TaskRecord, QueueError> {
-    transition_checked_in_tx(tx, input, false).await
+    transition_checked_in_tx(tx, input, Transition::Ordinary).await
 }
 
 /// Only used after the feedback service has checked the recovery limit,
@@ -451,14 +482,66 @@ pub(crate) async fn transition_unblocked_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &TaskTransitionInput,
 ) -> Result<TaskRecord, QueueError> {
-    transition_checked_in_tx(tx, input, true).await
+    transition_checked_in_tx(tx, input, Transition::Unblock).await
+}
+
+/// Only recovery of a pending or already-issued merge may quarantine a historical
+/// audit review. Keep the same revision, event and audit checks as other writes.
+pub(super) async fn block_unconfirmed_merge_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &TaskTransitionInput,
+) -> Result<TaskRecord, QueueError> {
+    transition_checked_in_tx(tx, input, Transition::UnconfirmedMerge).await
+}
+
+enum Transition {
+    Ordinary,
+    Unblock,
+    UnconfirmedMerge,
+}
+
+/// Use the same evidence for the run detail and the recovery gate. A lost
+/// lease or a worker-reported infrastructure failure after Git started may
+/// leave the branch advanced. Neither event pagination nor worker progress
+/// messages can determine this. Without a run ID only the latest run counts.
+pub(crate) async fn unconfirmed_merge<'e>(
+    conn: impl sqlx::Executor<'e, Database = Postgres>,
+    task: Uuid,
+    run: Option<Uuid>,
+) -> Result<bool, QueueError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM runs r JOIN worker_commands c ON c.run_id=r.id
+         WHERE r.task_id=$1 AND r.id=COALESCE($2,
+            (SELECT id FROM runs WHERE task_id=$1 ORDER BY attempt_number DESC,id DESC LIMIT 1))
+           AND r.status='failed' AND r.merge_commit IS NULL
+           AND r.failure_class='infrastructure' AND c.kind='merge_run'
+           AND c.claimed_at IS NOT NULL AND c.status IN ('failed','cancelled'))",
+    )
+    .bind(task)
+    .bind(run)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Keep the infrastructure budget diagnostic but require branch evidence
+/// before a new implementation. Earlier reviews do not apply to a later outage.
+pub(crate) async fn exhausted_merge(
+    conn: &mut sqlx::PgConnection,
+    task: &TaskRecord,
+) -> Result<bool, QueueError> {
+    if task.status != TaskStatus::Blocked
+        || task.needs_attention_reason.as_deref() != Some("infrastructure_exhausted")
+    {
+        return Ok(false);
+    }
+    unconfirmed_merge(conn, task.id, None).await
 }
 
 #[allow(clippy::too_many_lines)]
 async fn transition_checked_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &TaskTransitionInput,
-    unblock: bool,
+    path: Transition,
 ) -> Result<TaskRecord, QueueError> {
     let task = lock_task_in_tx(tx, input.task_id)
         .await?
@@ -477,14 +560,25 @@ async fn transition_checked_in_tx(
             "Task status did not match the expected state.",
         ));
     }
-    let next = TaskStateMachine::transition(task.status, input.to, task.kind)
-        .map_err(|_| QueueError::Conflict("Task transition is not allowed."))?;
-    if !unblock
+    let next = match path {
+        Transition::UnconfirmedMerge => {
+            TaskStateMachine::block_unconfirmed_merge(task.status, task.kind)
+        }
+        Transition::Ordinary | Transition::Unblock => {
+            TaskStateMachine::transition(task.status, input.to, task.kind)
+        }
+    }
+    .map_err(|_| QueueError::Conflict("Task transition is not allowed."))?;
+    if matches!(next, TaskStatus::Ready | TaskStatus::Running) && backs_study(tx, &task).await? {
+        return Err(QueueError::Conflict(STUDIO_DRAFT));
+    }
+    let attention = task.needs_attention_reason.as_deref();
+    if !matches!(path, Transition::Unblock)
         && task.status == TaskStatus::Blocked
         && next == TaskStatus::Ready
-        && atrium_core::ReviewFeedbackPolicy::is_review_block(
-            task.needs_attention_reason.as_deref(),
-        )
+        && (ReviewFeedbackPolicy::is_review_block(attention)
+            || ReviewFeedbackPolicy::requires_guidance(attention)
+            || exhausted_merge(tx.as_mut(), &task).await?)
     {
         return Err(QueueError::Conflict(
             "Review block requires explicit recovery via /unblock.",
@@ -515,6 +609,7 @@ async fn transition_checked_in_tx(
         if next == TaskStatus::Done
             && (task.parent_id.is_none()
                 || task.design_handoff_id.is_some()
+                || crate::visual::evidence::required(tx.as_mut(), task.id).await?
                 || crate::design::handoff::broken_link(tx, task.id).await?
                 || crate::acceptance::has_plan(tx, task.id).await?
                 || sqlx::query_scalar::<_, bool>(
@@ -642,7 +737,7 @@ pub(crate) async fn reconcile_parent_in_tx(
         let Some(parent) = lock_task_in_tx(tx, id).await? else {
             return Ok(());
         };
-        if parent.status.is_closed() {
+        if parent.status.is_closed() || parent.pending_approver_id.is_some() {
             return Ok(());
         }
         let status_rows: Vec<String> = sqlx::query_scalar(
@@ -774,8 +869,11 @@ pub async fn transition_run_in_tx(
     let normalized_message = normalize_verify_output(input.failure_message.as_deref());
     let terminal = next.is_terminal();
 
+    // A terminal run can no longer resume a retry. Retire its hold with the
+    // terminal revision; this is not a successful input verification.
     let sql = "UPDATE runs SET status = $1, failure_class = $2, failure_reason = $3, \
          verify_output = COALESCE($4, verify_output), \
+         merge_evidence_held_at = CASE WHEN $5 THEN NULL ELSE merge_evidence_held_at END, \
          finished_at = CASE WHEN $5 THEN $6 ELSE finished_at END, \
          revision = revision + 1, updated_at = $6 \
          WHERE id = $7 AND status = $8 AND revision = $9 \
@@ -801,6 +899,7 @@ pub async fn transition_run_in_tx(
     let project_id = task_project_id_in_tx(tx, run.task_id).await?;
 
     let mut payload = json!({
+        "task_id": run.task_id,
         "from_status": run.status.as_str(),
         "to_status": next.as_str(),
     });
@@ -1049,11 +1148,23 @@ async fn validate_task_team_scope_in_tx(
 ///
 /// Returns validation/not-found/conflict errors or database errors; dependency validation and
 /// insertion share the caller's transaction so a rejected edge never leaves a partial task.
-#[allow(clippy::too_many_lines)]
 pub async fn create_task_with_dependencies_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &CreateTaskInput,
     depends_on_task_ids: &[Uuid],
+) -> Result<TaskRecord, QueueError> {
+    create_batch_task_in_tx(tx, input, depends_on_task_ids, &[]).await
+}
+
+/// A pending parent may only be used while building a single submission.
+/// `created` contains the server-side records inserted in this transaction;
+/// never populate it from client IDs or previously committed links.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn create_batch_task_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &CreateTaskInput,
+    depends_on_task_ids: &[Uuid],
+    created: &[TaskRecord],
 ) -> Result<TaskRecord, QueueError> {
     validate_required_text(
         &input.title,
@@ -1091,14 +1202,33 @@ pub async fn create_task_with_dependencies_in_tx(
     if project_status == "archived" {
         return Err(QueueError::Conflict("Project is archived and read-only."));
     }
+    // Board and planner both exclude design_study. A hidden parent or
+    // child would strand a goal without any visible way to finish it.
+    if input.kind == TaskKind::DesignStudy && input.parent_id.is_some() {
+        return Err(QueueError::Validation(
+            "A design study cannot be a subtask.",
+        ));
+    }
     if let Some(parent_id) = input.parent_id {
+        let batch_approver = created
+            .iter()
+            .find(|task| {
+                task.id == parent_id
+                    && task.project_id == input.project_id
+                    && task.created_by == input.actor.account_id()
+            })
+            .and_then(|task| task.pending_approver_id);
         let parent_project: Option<Uuid> = sqlx::query_scalar(
-            "SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL
-                AND pending_approver_id IS NULL AND status NOT IN ('done','cancelled')
+            "SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL AND kind <> 'design_study'
+                AND (pending_approver_id IS NULL OR
+                     (pending_approver_id=$3 AND created_by=$4 AND status='backlog'))
+                AND status NOT IN ('done','cancelled')
                 AND ($2 OR status NOT IN ('running','review')) FOR UPDATE",
         )
         .bind(parent_id)
         .bind(input.actor.account_id().is_none())
+        .bind(batch_approver)
+        .bind(input.actor.account_id())
         .fetch_optional(tx.as_mut())
         .await?;
         if parent_project != Some(input.project_id)
@@ -1203,6 +1333,12 @@ pub async fn create_task_with_dependencies_in_tx(
     Ok(task)
 }
 
+impl TaskRecord {
+    pub(crate) fn is_pending_submission_by(&self, account: Uuid) -> bool {
+        self.created_by == Some(account) && self.pending_approver_id.is_some()
+    }
+}
+
 /// Updates mutable task fields with validation, cycle prevention and a revision guard.
 ///
 /// # Errors
@@ -1237,7 +1373,7 @@ pub async fn update_task_with_dependencies_in_tx(
         && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM project_memberships WHERE project_id=$1 AND account_id=$2 AND task_approver_id IS NOT NULL)",
         ).bind(task.project_id).bind(user).fetch_one(tx.as_mut()).await?
-        && (task.created_by != Some(user) || pending_approver(tx,task.id).await?.is_none())
+        && !task.is_pending_submission_by(user)
     {
         return Err(QueueError::Forbidden("Only your pending submissions can be edited."));
     }
@@ -1330,8 +1466,8 @@ pub async fn update_task_with_dependencies_in_tx(
         Some(tags) => Some(validate_capability_requirements(tags)?),
         None => None,
     };
-    // Claim holds this same task lock until the run and its assignment are durable.
-    // The worker builds its envelope afterwards, using these routing fields again.
+    // Claim holds this task lock until the run, assignment and both prompts
+    // are durable. A later edit must respect the active assignment.
     let routing_changed = input
         .role_key
         .as_ref()
@@ -1391,11 +1527,16 @@ pub async fn update_task_with_dependencies_in_tx(
         validate_priority(priority)?;
     }
     if let Some(Some(parent_id)) = input.parent_id {
+        if task.kind == TaskKind::DesignStudy {
+            return Err(QueueError::Validation(
+                "A design study cannot be a subtask.",
+            ));
+        }
         if parent_id == task.id {
             return Err(QueueError::Validation("A task cannot be its own parent."));
         }
         let parent_project: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL
+            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL AND kind <> 'design_study'
                 AND pending_approver_id IS NULL AND status NOT IN ('done','cancelled','running','review')")
                 .bind(parent_id)
                 .fetch_optional(tx.as_mut())
@@ -1704,6 +1845,19 @@ pub(crate) async fn lock_cancellation_in_tx(
         }
         locks.rollback().await?;
     }
+}
+
+/// Serialize edits to human inputs with the claim of a merge. The caller
+/// holds the task lock. A lost lease can leave only a queued replacement.
+pub(crate) async fn merge_in_progress(
+    tx: &mut Transaction<'_, Postgres>,
+    task: Uuid,
+) -> Result<bool, QueueError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM runs r JOIN worker_commands c ON c.run_id=r.id
+         WHERE r.task_id=$1 AND r.status IN ('starting','running','waiting_for_approval')
+           AND c.kind='merge_run' AND (c.claimed_at IS NOT NULL OR c.status IN ('claimed','running')))",
+    ).bind(task).fetch_one(tx.as_mut()).await?)
 }
 
 /// A lost lease may leave a *queued* replacement after Git has already advanced.
@@ -2377,7 +2531,7 @@ pub async fn enqueue_run_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     request: &EnqueueRunTaskRequest,
 ) -> Result<EnqueueOutcome, QueueError> {
-    enqueue_run_task_with_store_in_tx(tx, request, None).await
+    enqueue_run_task_with_store_in_tx(tx, request, None, None).await
 }
 
 /// Direct admissions start without locks. A pricing edit may already own
@@ -2414,15 +2568,17 @@ pub(super) async fn enqueue_run_task_with_store_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     request: &EnqueueRunTaskRequest,
     store: Option<&crate::artifacts::ArtifactStore>,
+    clock: Option<&dyn crate::auth::Clock>,
 ) -> Result<EnqueueOutcome, QueueError> {
     let task = lock_admission_task(tx, request.task_id, None).await?;
-    if let Some(reason) = crate::design::handoff::check(tx, store, &task, None, request.now)
-        .await?
-        .reason()
-    {
+    let evidence = super::evidence::check(tx, store, &task, None, request.now).await?;
+    if let Some(reason) = evidence.reason() {
         return Err(QueueError::Conflict(reason));
     }
-    enqueue_locked_run_task_in_tx(tx, request, &task).await
+    let outcome = enqueue_locked_run_task_in_tx(tx, request, &task).await?;
+    evidence.verify_files().await?;
+    evidence.ensure_current(clock.map_or(request.now, |clock| request.now.max(clock.now())))?;
+    Ok(outcome)
 }
 
 /// Internal continuations only. The caller has already checked the files
@@ -2486,13 +2642,16 @@ async fn enqueue_locked_run_task_in_tx(
             "Task must be ready before a run can be enqueued.",
         ));
     }
+    if backs_study(tx, task).await? {
+        return Err(QueueError::Conflict(STUDIO_DRAFT));
+    }
     if task.pending_approver_id.is_some() {
         return Err(QueueError::Forbidden(
             "This submission requires explicit approval before starting.",
         ));
     }
-    if crate::design::handoff::held(tx, task).await? {
-        return Err(QueueError::Conflict(crate::design::handoff::UNAVAILABLE));
+    if let Some(reason) = super::evidence::held(tx, task).await? {
+        return Err(QueueError::Conflict(reason));
     }
     if !try_lock_run_admission(tx, task.id).await? {
         return Err(QueueError::Conflict(
@@ -2655,11 +2814,11 @@ pub async fn enqueue_merge_run_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     request: &EnqueueMergeRunRequest,
 ) -> Result<EnqueueOutcome, QueueError> {
-    // This low-level API has no review decision or evidence to authorize a
-    // Design implementation. Only its approval and recovery flows have both.
+    // Only the approval and recovery flows have the review and evidence.
     let linked: Option<bool> = sqlx::query_scalar(
         "SELECT t.design_handoff_id IS NOT NULL OR EXISTS (
-           SELECT FROM design_implementation_holds dh WHERE dh.task_id=t.id)
+           SELECT FROM task_evidence_holds dh WHERE dh.task_id=t.id)
+           OR EXISTS(SELECT FROM task_capture_inputs i WHERE i.task_id=t.id)
          FROM tasks t JOIN runs r ON r.task_id=t.id
          WHERE r.id=$1 AND t.deleted_at IS NULL FOR UPDATE OF t",
     )
@@ -2668,7 +2827,7 @@ pub async fn enqueue_merge_run_in_tx(
     .await?;
     if linked == Some(true) {
         return Err(QueueError::Conflict(
-            "A Design implementation must go through review before merge.",
+            "A task with Design or Capture inputs must go through review before merge.",
         ));
     }
     enqueue_approved_merge_in_tx(tx, request).await
@@ -2700,6 +2859,9 @@ pub(crate) async fn enqueue_approved_merge_in_tx(
     let run = lock_run_in_tx(tx, request.run_id)
         .await?
         .ok_or(QueueError::NotFound("run"))?;
+    if !task.kind.automerge_permitted() {
+        return Err(QueueError::Conflict("This task kind cannot be merged."));
+    }
     let project_status: Option<String> =
         sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL")
             .bind(task.project_id)

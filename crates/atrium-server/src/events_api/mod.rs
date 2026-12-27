@@ -9,8 +9,8 @@
 //! deliver only that project's events. Replay uses `Last-Event-ID` (or the documented
 //! `?last_event_id=`/`?after_seq=` fallback) with `seq > last` ordering, then live tailing with no
 //! duplicates or gaps. Each frame is `id: <seq>\nevent: <type>\ndata: <envelope JSON>\n\n` with
-//! `retry: 3000` on connect and `: keepalive` comments. Session/token revocation and explicit
-//! project membership loss close an open stream on the next re-check.
+//! `retry: 3000` on connect and `: keepalive` comments. Check credentials and project visibility
+//! after fetching each batch and periodically while idle. Changed access closes the stream.
 
 mod stream;
 
@@ -269,6 +269,7 @@ fn parse_event_stream_request(
 async fn resolve_scope(
     state: &AppState,
     principal: &Principal,
+    digest: &str,
     project_id: Option<Uuid>,
     task_id: Option<Uuid>,
     run_id: Option<Uuid>,
@@ -348,11 +349,8 @@ async fn resolve_scope(
     {
         return Err(insufficient_scope_error("Token lacks the required scope."));
     }
-    let visible_project_ids = if resolved_project.is_some() {
-        Vec::new()
-    } else {
-        accessible_project_ids(state, principal).await?
-    };
+    let visible_project_ids =
+        accessible_project_ids(state, principal, digest, resolved_project).await?;
     let account_stream_id = if resolved_project.is_some() {
         None
     } else {
@@ -377,10 +375,12 @@ async fn stream_events_inner(
     path_project: Option<Uuid>,
 ) -> ApiResult<Response> {
     let parsed = parse_event_stream_request(&request, path_project)?;
+    let digest = principal.credential_digest(request.headers())?;
     drop(request);
     let scope = resolve_scope(
         state,
         principal,
+        &digest,
         parsed.project_id,
         parsed.task_id,
         parsed.run_id,
@@ -388,6 +388,9 @@ async fn stream_events_inner(
     )
     .await?;
     let head = fetch_head(state, &scope).await?;
+    if !stream_access_still_valid(state, principal, &digest, &scope).await {
+        return Err(ApiError::not_found());
+    }
     let start_cursor = parsed.cursor.unwrap_or_else(|| head.unwrap_or(0));
     let account_id = principal
         .account_id()
@@ -397,7 +400,7 @@ async fn stream_events_inner(
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(SSE_CHANNEL_CAPACITY);
     let task_state = state.clone();
     let task_principal = principal.clone();
-    let task_scope = scope.clone();
+    let task_scope = scope;
     tokio::spawn(async move {
         if tx.send(Ok(Bytes::from(format_sse_retry()))).await.is_err() {
             return;
@@ -410,7 +413,7 @@ async fn stream_events_inner(
             match fetch_events(&task_state, &task_scope, cursor, batch).await {
                 Ok(events) => {
                     let fetched = events.len();
-                    for record in events {
+                    for (index, record) in events.into_iter().enumerate() {
                         if record.seq <= cursor {
                             continue;
                         }
@@ -427,9 +430,29 @@ async fn stream_events_inner(
                         let Ok(frame) = format_sse_event(&envelope) else {
                             return;
                         };
-                        if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                        // Validate after any backpressure wait. Even full replay
+                        // batches and unfiltered subscriptions must pass this gate.
+                        let blocked = tx.capacity() == 0;
+                        let Ok(slot) = tx.reserve().await else {
                             return;
+                        };
+                        if index == 0
+                            || blocked
+                            || last_auth.elapsed() >= config.auth_recheck_interval
+                        {
+                            if !stream_access_still_valid(
+                                &task_state,
+                                &task_principal,
+                                &digest,
+                                &task_scope,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            last_auth = Instant::now();
                         }
+                        slot.send(Ok(Bytes::from(frame)));
                         cursor = record.seq;
                     }
                     if fetched >= usize::try_from(batch).unwrap_or(usize::MAX) {
@@ -444,7 +467,9 @@ async fn stream_events_inner(
                 }
             }
             if last_auth.elapsed() >= config.auth_recheck_interval {
-                if !stream_access_still_valid(&task_state, &task_principal, &task_scope).await {
+                if !stream_access_still_valid(&task_state, &task_principal, &digest, &task_scope)
+                    .await
+                {
                     return;
                 }
                 last_auth = Instant::now();
@@ -463,8 +488,16 @@ async fn stream_events_inner(
             let wait = config
                 .poll_interval
                 .min(until_keepalive)
+                .min(
+                    config
+                        .auth_recheck_interval
+                        .saturating_sub(last_auth.elapsed()),
+                )
                 .max(Duration::from_millis(5));
-            tokio::time::sleep(wait).await;
+            tokio::select! {
+                () = tx.closed() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
         }
     });
     let stream = ReceiverStream::new(rx);

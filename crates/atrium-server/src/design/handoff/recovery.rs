@@ -1,9 +1,10 @@
 //! Restore the original evidence without a renderer when the files themselves
 //! return. This also covers generated variants and unresolved Git operations.
 
-use super::{check, release_estimate, set_pending};
+use super::{Inspection, release_estimate, set_pending};
 use crate::artifacts::ArtifactStore;
 use crate::queue::contention::Candidate;
+use crate::queue::evidence::check;
 use crate::queue::tx::{enqueue_admitted_run_task_in_tx, try_lock_run_admission};
 use crate::queue::{EnqueueRunTaskRequest, QueueActor, QueueError, TaskRecord, load_task_in_tx};
 use serde_json::json;
@@ -19,21 +20,53 @@ pub(crate) async fn suspend(
     task: Uuid,
     now: OffsetDateTime,
 ) -> Result<(), QueueError> {
-    let status: Option<String> = sqlx::query_scalar("SELECT status FROM tasks WHERE id=$1")
-        .bind(task)
-        .fetch_optional(tx.as_mut())
-        .await?;
-    match status.as_deref() {
-        Some("ready") => release_estimate(tx, task, now).await?,
-        Some("review") => {
-            sqlx::query(
-                "UPDATE runs SET design_agent_released_at=$2 WHERE id IN (
+    let task_row: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT project_id,status FROM tasks WHERE id=$1")
+            .bind(task)
+            .fetch_optional(tx.as_mut())
+            .await?;
+    let Some((project, status)) = task_row else {
+        return Ok(());
+    };
+    match status.as_str() {
+        "ready" => release_estimate(tx, task, now).await?,
+        "review" => {
+            let released: Vec<(Uuid, i64)> = sqlx::query_as(
+                "UPDATE runs SET design_agent_released_at=$2,revision=revision+1,updated_at=$2 WHERE id IN (
                     SELECT r.id FROM runs r WHERE r.task_id=$1
                     AND r.status IN ('waiting_for_approval','running') AND r.design_agent_released_at IS NULL
                     AND NOT EXISTS(SELECT FROM worker_commands c WHERE c.run_id=r.id AND c.status IN ('claimed','running'))
                     AND EXISTS(SELECT FROM worker_commands c WHERE c.run_id=r.id AND c.kind='run_task' AND c.status='completed')
-                    ORDER BY r.id FOR UPDATE SKIP LOCKED)")
-                .bind(task).bind(now).execute(tx.as_mut()).await?;
+                    ORDER BY r.id FOR UPDATE SKIP LOCKED) RETURNING id,revision")
+                .bind(task).bind(now).fetch_all(tx.as_mut()).await?;
+            for (run, revision) in released {
+                let revision =
+                    u64::try_from(revision).map_err(|_| QueueError::CorruptRow("run revision"))?;
+                let data = json!({"task_id":task, "run_id":run, "revision":revision});
+                crate::runs::evidence::append_run_event_in_tx(
+                    tx,
+                    project,
+                    task,
+                    run,
+                    None,
+                    "run.agent_released",
+                    data.clone(),
+                    QueueActor::System,
+                    now,
+                    Some(revision),
+                )
+                .await?;
+                crate::queue::record_audit_in_tx(
+                    tx,
+                    QueueActor::System,
+                    "run.agent_released",
+                    Some(project),
+                    "run",
+                    run,
+                    data,
+                )
+                .await?;
+            }
         }
         _ => {}
     }
@@ -57,6 +90,22 @@ pub(crate) async fn try_lock_admission(
     .bind(task.project_id)
     .fetch_one(tx.as_mut())
     .await?)
+}
+
+/// Check the full task after the renderer's receipt has been written, keeping
+/// the same guard through the last budget, event and audit write.
+pub(super) async fn can_readmit(
+    tx: &mut Transaction<'_, Postgres>,
+    inspection: &mut Inspection<'_>,
+    task: &TaskRecord,
+    now: OffsetDateTime,
+) -> Result<bool, QueueError> {
+    let evidence = Box::pin(check(tx, inspection.store, task, None, now)).await?;
+    if evidence.reason().is_some() {
+        return Ok(false);
+    }
+    inspection.admission = evidence.guard();
+    Ok(true)
 }
 
 /// Reuse an existing command or replace a suspended attempt. A wait/block
@@ -92,10 +141,13 @@ pub(super) async fn readmit(
 /// A busy task is left to the normal planner, without waiting in reverse order.
 pub(crate) async fn after_failed_rebuild(
     tx: &mut Transaction<'_, Postgres>,
-    store: &ArtifactStore,
+    inspection: &mut Inspection<'_>,
     variant: Uuid,
     now: OffsetDateTime,
 ) -> Result<(), QueueError> {
+    if inspection.store.is_none() {
+        return Ok(());
+    }
     let task:Option<Uuid>=sqlx::query_scalar(
         "SELECT t.id FROM tasks t JOIN design_handoffs h ON h.id=t.design_handoff_id
            AND h.implementation_task_id=t.id AND h.project_id=t.project_id
@@ -106,10 +158,7 @@ pub(crate) async fn after_failed_rebuild(
         .bind(variant).fetch_optional(tx.as_mut()).await?;
     if let Some(id) = task
         && let Some(task) = load_task_in_tx(tx, id).await?
-        && check(tx, Some(store), &task, None, now)
-            .await?
-            .reason()
-            .is_none()
+        && can_readmit(tx, inspection, &task, now).await?
     {
         readmit(tx, &task, now).await?;
     }
@@ -155,12 +204,20 @@ pub(crate) async fn reconcile(
     now: OffsetDateTime,
 ) -> Result<(), QueueError> {
     let Some(store) = store else { return Ok(()) };
-    let ids:Vec<Uuid>=sqlx::query_scalar(
-        "SELECT t.id FROM tasks t LEFT JOIN design_handoffs h ON h.id=t.design_handoff_id
+    let ids:Vec<(Uuid,Option<Uuid>)>=sqlx::query_as(
+        "SELECT t.id, (SELECT c.run_id FROM worker_commands c
+               WHERE t.status='review' AND c.task_id=t.id AND c.kind='merge_run' AND c.status='queued'
+                 AND EXISTS(SELECT FROM worker_commands prev WHERE prev.run_id=c.run_id
+                     AND prev.kind='merge_run' AND prev.claimed_at IS NOT NULL)
+               ORDER BY c.id LIMIT 1)
+         FROM tasks t LEFT JOIN design_handoffs h ON h.id=t.design_handoff_id
            AND h.implementation_task_id=t.id AND h.project_id=t.project_id
          LEFT JOIN design_implementation_holds hold ON hold.task_id=t.id
          WHERE t.project_id=ANY($1) AND t.deleted_at IS NULL
-           AND ((t.status='review' AND h.id IS NOT NULL)
+           AND ((t.status='review' AND (h.id IS NOT NULL OR EXISTS(
+                    SELECT FROM task_capture_inputs i WHERE i.task_id=t.id)))
+             OR (t.status IN ('backlog','ready','review','blocked') AND EXISTS(
+                    SELECT FROM capture_evidence_holds ch WHERE ch.task_id=t.id))
              OR (h.pending_rebuild AND t.status IN ('backlog','ready','blocked'))
              OR (hold.broken_link AND t.status IN ('ready','review')))
            AND NOT EXISTS(SELECT FROM project_loops l WHERE l.project_id=t.project_id
@@ -169,7 +226,7 @@ pub(crate) async fn reconcile(
            AND NOT EXISTS(SELECT FROM preview_rebuild_jobs b WHERE b.variant_id=h.variant_id AND b.state IN ('queued','running'))
          ORDER BY t.id FOR UPDATE OF t SKIP LOCKED")
         .bind(projects).fetch_all(tx.as_mut()).await?;
-    for id in ids {
+    for (id, retry) in ids {
         let Some(task) = load_task_in_tx(tx, id).await? else {
             continue;
         };
@@ -180,9 +237,15 @@ pub(crate) async fn reconcile(
         }
         let mut candidate = Candidate::begin(tx).await?;
         let result = async {
-            let evidence = check(&mut candidate.tx, Some(store), &task, None, now).await?;
+            let evidence = check(&mut candidate.tx, Some(store), &task, retry, now).await?;
             if evidence.reason().is_some() {
-                suspend(&mut candidate.tx, id, now).await?;
+                if let Some(run) = retry {
+                    evidence
+                        .hold_merge_retry(&mut candidate.tx, &task, run, now)
+                        .await?;
+                } else {
+                    suspend(&mut candidate.tx, id, now).await?;
+                }
             }
             Ok(())
         }

@@ -2281,6 +2281,11 @@ async fn upload_expiring_during_variant_publication_does_not_create_a_preview() 
 }
 
 #[tokio::test]
+async fn upload_removed_during_variant_publication_does_not_create_a_preview() {
+    reject_unavailable_render_upload("render_lost_while_publishing").await;
+}
+
+#[tokio::test]
 async fn render_rejects_same_length_corruption_before_ingesting_variants() {
     reject_unavailable_render_upload("render_corrupt").await;
 }
@@ -2379,6 +2384,7 @@ async fn reject_unavailable_render_upload(case: &str) {
             | "render_other_command"
             | "render_wrong_kind"
             | "render_expires_while_publishing"
+            | "render_lost_while_publishing"
     ) {
         let kind = if case == "render_wrong_kind" {
             "asset"
@@ -2388,7 +2394,10 @@ async fn reject_unavailable_render_upload(case: &str) {
         let own =
             worker_upload_artifact(&app, &token, &command, "own.html", kind, foreign_bytes).await;
         let id = Uuid::parse_str(own.body["id"].as_str().unwrap()).unwrap();
-        if case == "render_expires_while_publishing" {
+        if matches!(
+            case,
+            "render_expires_while_publishing" | "render_lost_while_publishing"
+        ) {
             expiring = Some(id);
         } else if case == "render_expired" {
             sqlx::query("UPDATE artifacts SET retention_until=$2 WHERE id=$1")
@@ -2439,7 +2448,12 @@ async fn reject_unavailable_render_upload(case: &str) {
         Some(result.clone()),
         None,
     );
-    let response = if let Some(id) = expiring {
+    let response = if case == "render_lost_while_publishing" {
+        support::db::during_write(&app.pool, "design_variants", pending, async {
+            let _lost = app.lose_blob(expiring.unwrap()).await;
+        })
+        .await
+    } else if let Some(id) = expiring {
         support::db::expire_during_write(&app.pool, &clock, id, "design_variants", pending).await
     } else {
         pending.await

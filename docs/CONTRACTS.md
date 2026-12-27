@@ -79,6 +79,10 @@ TypeScript types.
 - Cursors are base64url-encoded, versioned keyset positions (`(created_at, id)`) and opaque to
   clients. A cursor is bound to the endpoint, filter and sort; reusing it with different filters
   returns `400 invalid_cursor`. `next_cursor` is present iff `has_more` is true.
+- Captures, rounds, comments and notifications use the original database
+  timestamp in microseconds for this position. The timestamp displayed on a
+  list item can have lower precision. The desktop rejects a project page
+  that advertises more results with a missing or previously issued cursor.
 - No offset pagination on mutable collections. Counts for boards/child goals are returned by
   dedicated summary endpoints or `include_counts=true` where documented, never by scanning pages
   client-side. Tab counts must match the same snapshot query that produces the cards.
@@ -93,6 +97,20 @@ TypeScript types.
   responses carry `ETag: W/"<revision>"`, and conditional mutations send `If-Match: W/"<revision>"`
   (or `expected_revision` where documented). Stale revision returns `409 revision_conflict` with
   current revision in `details.revision`.
+- If both conditions are supplied, **each** must match the locked revision.
+  The desktop sends `If-Match` on task deletion. Permanent deletion also
+  requires the original title and project write authority for the operation.
+  A client may retry `active_run` after work ends; `revision_conflict`
+  requires a fresh snapshot and a new confirmation.
+- Project revisions start at 1 and advance on each persisted project update.
+  Use the displayed project revision for edits, archive, restore and permanent
+  deletion, and `If-Match` for soft deletion. When deleting the last active
+  project, select an eligible archived `replacement_project_id` and send its
+  `expected_replacement_revision`. The caller needs management access to both.
+  Omit both fields if another active project exists. A retry of a permanent
+  deletion checks the original confirmed revisions, including the replacement's
+  revision **before** activation. Receipts predating these checks cannot prove
+  a revision they did not store.
 - Unsafe non-idempotent requests accept an `Idempotency-Key` header (UUIDv7 recommended); the
   server caches the first response for 24 h per actor+route+key and returns it verbatim on replay
   (with `X-Atrium-Idempotent-Replay: true`). Same key with a different request body returns
@@ -313,6 +331,16 @@ All realtime event types are versioned DTOs in `atrium-contracts::events`:
   invites, loop alerts; `project_id` may be null), and optional run stream
   `GET /api/v1/runs/{run_id}/events` for a single run. Access is re-checked on connect and when
   a membership/token revocation closes the stream.
+- `project.created`, `project.updated`, `project.archived`, `project.restored`,
+  `project.deleted` and `project.permanently_deleted` carry the resulting
+  project revision on the resource and a status or changed field names.
+  A replacement project receives its own `project.restored` event. Task
+  removal uses `task.deleted` or `task.permanently_deleted`. Fetch a complete
+  resource when an event omits changed values or skips a resource revision.
+- `capture.evidence_missing` and `capture.evidence_restored` carry
+  `{task_id, missing}`. Refresh the task and waiting summary. A task may
+  contribute to both `capture_waiting_count` and `design_waiting_count`.
+  The two counts describe independent reasons and can overlap.
 
 ### 4.2 SSE wire format and resume
 
@@ -325,13 +353,14 @@ All realtime event types are versioned DTOs in `atrium-contracts::events`:
 - If the cursor is older than the retained window, or after server restart/data reset, the server
   first emits a `stream.reset` event for that stream (`seq` = current head, payload
   `{ "reason": "cursor_expired" | "stream_reset", "snapshot_required": true }`) and then continues
-  with live events. Clients must treat `stream.reset`, gaps in `seq`, or a 409/410 reconnect as
-  "refetch authoritative snapshots, then resume from the new `seq`".
+  with live events. On `stream.reset` or a 409/410 reconnect, refetch
+  authoritative snapshots and resume from the new `seq`. Filtering a global
+  sequence by access or project can leave valid gaps between events.
 - Snapshot recovery: every resource/list is always fetchable via REST and includes `revision`
   (and the stream head `seq` in response header `X-Atrium-Stream-Seq` where relevant). Standard
   client algorithm: fetch snapshot (store `as_of_seq`), open SSE with `Last-Event-ID: as_of_seq`,
   buffer live events until snapshot applies, drop events with `seq <= as_of_seq`, refetch on
-  reset/gap. TanStack Query caches are updated from events but REST remains authoritative.
+  reset or a resource revision gap. TanStack Query caches are updated from events but REST remains authoritative.
 - Browser `EventSource` may use cookie auth on the same origin (GET is safe; no CSRF needed).
   Desktop/extension/clients needing Bearer headers use streaming `fetch` or WebSocket; tokens
   never go in SSE URLs.
@@ -350,18 +379,19 @@ All realtime event types are versioned DTOs in `atrium-contracts::events`:
 
 ### 5.1 Generation and artifacts
 
-- Single source of truth: Rust DTOs/enums in `crates/atrium-contracts`, annotated with `serde`,
-  `schemars::JsonSchema` and `utoipa::ToSchema`. `atrium-server` composes handlers into an
-  OpenAPI 3.1 document; `atrium-core` owns no wire DTOs.
-- `atrium-cli contracts export` deterministically writes committed artifacts:
-  - `schemas/openapi.json` — HTTP API, auth schemes, error envelope, all REST DTOs.
-  - `schemas/events.schema.json` — event envelope + event type payloads/versions.
-  - `schemas/worker-protocol.v1.schema.json` — worker envelopes, commands, results, events.
-  - `schemas/renderer-protocol.v1.schema.json` — request/response/manifest.
-  - `schemas/capture.v1.schema.json` — visual capture/annotation/round schema (mirrored by
+- The Rust DTOs and enums in `crates/atrium-contracts` use `serde` and `schemars::JsonSchema`.
+  The crate exports OpenAPI 3.1 and the protocol schemas locally, without a running server or token.
+- `cargo run --locked -p atrium-contracts --example export_contracts` writes:
+  - `docs/api/openapi.json` — HTTP API, auth schemes, error envelope and REST DTOs.
+  - `docs/api/errors.schema.json` — error envelope and validation issues.
+  - `docs/api/events.schema.json` — event envelope + event type payloads/versions.
+  - `docs/api/worker-protocol.v1.schema.json` — worker envelopes, commands, results, events.
+  - `docs/api/renderer-protocol.v1.schema.json` — request/response/manifest.
+  - `docs/api/capture.v1.schema.json` — visual capture/annotation/round schema (mirrored by
     `packages/annotations` TypeScript types and fixture tests).
-  - `schemas/mcp-tools.json` — MCP tool input/output schemas.
-- `atrium-cli contracts check` (run in CI) fails if committed artifacts differ from generated
+- `ATRIUM_UPDATE_MCP_SCHEMA=1 cargo test --locked -p atrium-contracts --test p3_07_mcp`
+  regenerates `schemas/mcp-tools.json` with the MCP tool input and output schemas.
+- `cargo test --locked -p atrium-contracts --all-targets` fails if committed artifacts differ from generated
   output or if required fixtures/round-trip tests fail. Schemas have stable `$id` URLs, sorted
   property/required lists, no host-specific paths or timestamps, and no secrets.
 - Contract tests in `atrium-contracts`: round-trip every DTO fixture, validate fixtures against
@@ -511,6 +541,32 @@ cannot be proven or the resource changes, replay requires `design:read`.
 Selected Capture sources also require `capture:read` and `artifact:read`;
 linked tasks require `task:read`. The server rechecks availability before
 replay. A competing render or rebuild conflicts with an occupied study slot.
+
+For an active or retryable generation, replay verifies the saved plan against
+the current study revision, title, brief and selected notes. For a terminal
+job without a retry, it verifies the historical plan and current source access.
+The server owns the variant templates and output prefix. A matching payload
+hash alone cannot change either. Missing Capture evidence returns 404; an
+unverifiable plan returns 409. Replay cannot dispatch, reserve or advance the
+study. An authorized cancellation can still stop the original funded command
+and release its reservation. If the job cannot be returned safely afterward,
+409 explicitly reports that cancellation committed. Reload the study.
+
+The dispatch key `design.generate:{job_id}:attempt:{attempt}` and reservation
+`design-generate:{job_id}:command:{command_id}` identify a paid request.
+A queued retry must retain proof of its previous claim and settlement even
+while `command_id` is null. A pre-claim expiry or price change permits a new
+dispatch for the same attempt only after the previous unclaimed command was
+cancelled and its reservation released. Late usage requires the original
+worker, lease, claim audit, attempt and reservation. A replaced job pointer
+cannot transfer a charge, cancellation or publication to another study.
+
+For manual renders, verify the command ID, attempt key, `request_id` and both
+copies of the plan. A rebuild binds its own attempt to one render job and
+command. An unverified binding excludes the affected job from the preview
+descriptor and blocks replay, attachment and retry. A damaged reference may
+be corrected during terminal settlement of the identified original command.
+Rejected renewal, upload and progress requests leave it unchanged.
 
 The generation plan and final command must each fit 65,536 bytes in PostgreSQL
 JSONB text form. A changed, unreadable or oversized plan is a configuration
@@ -739,6 +795,49 @@ Shared canonical schema lives in `atrium-contracts` JSON Schema and `packages/an
 window). `schema_version` is an integer; v1 is described here. Submitted rounds are immutable;
 edits create new local drafts or a new round.
 
+Every human `intake` or `revision` attached to a task is a required input,
+including on ordinary implementation tasks. An unselected worker proof is
+an output. Selecting a proof records the source round as well as the original
+capture. Historical links with no source round can identify only the original
+upload. A new submission during a started or uncertain merge returns
+`409 conflict` with `details.reason_code = "merge_started"`. Exact retries
+of a committed submission can still return their original receipt.
+
+The server verifies both inputs and the worker's selection before permitting
+review and merge. A lost merge lease whose original input identity cannot be
+verified emits `run.event` with `event_type: "merge.evidence_unverified"`.
+The original review and merge command remain available for reconciliation.
+`merge.evidence_verified` records a successful retry claim after recovery.
+Neither event proves that Git has completed the merge.
+
+`RunView.merge_evidence_held_at` is the authoritative, optional timestamp
+of this hold. It appears on task and project run lists, run detail and MCP.
+Placing or lifting the hold advances the run revision and emits a system
+event with that revision. Only a retry of the original merge can report a
+successful check. A terminal transition removes the hold without emitting
+`merge.evidence_verified`. Worker progress cannot change the hold. The
+review fingerprints stay private to the server.
+
+Run detail and `atrium_run_evidence_get` expose `failure.merge_reconciliation_required`
+on failed runs. It is true when the server issued a merge and an infrastructure
+failure left the outcome unconfirmed. Before another implementation, check the
+target branch for the reviewed commit and submit the result through interactive
+recovery. The flag applies to one run, even when the last event page omits the
+merge. A later builder outage has its own diagnosis. Merge errors leave the
+reviewed commit's `verify.output` intact.
+
+`run.status_changed` and `run.event` may include `task_id`. Use it to
+refresh the task's run list. Distinct event IDs can share a resource
+revision. `review.decision` has its own revision sequence; it requires a
+fresh read of the referenced run and its evidence.
+
+`RunView.agent_released_at` marks a released assignment. Task and project run
+lists, run detail and MCP retain the historical `agent_id` and model. A review
+can remain active after releasing its agent. The shell still counts the run;
+the roster stops reporting it as current work. A system `run.event` with
+`event_type: "run.agent_released"`, the new revision and a matching audit
+record this transition. A worker log with the same label has no such effect.
+
 ### 8.1 Visual capture
 
 ```json
@@ -854,6 +953,12 @@ Shape types:
 - Media/annotation mutations are ownership-checked against project/task/run; invalid round links
   (e.g. run from another project) return 404/422 per §3.3. Upload caps/MIME/path rules are in
   `docs/SECURITY.md`.
+- An intake copy retains its source round. An older copy without a selection
+  can only reference the original upload and must match its complete ordered
+  file list. Missing, changed or expired files prevent linking and confirmation.
+  A comparison marks individual unavailable files with `available: false`.
+  Confirmation is an acknowledgement only. Worker replay verifies the
+  request, proof metadata and current files before returning a receipt.
 
 ## 9. MCP / tool surface conventions
 
@@ -885,7 +990,7 @@ Shape types:
   contracts, exported schemas, fixtures/tests, and this document in the same change.
 - Breaking wire changes require an ADR revision and a new major version (`/api/v2`,
   `protocol_version` + 1, event `version` + 1). Additive changes within v1 are allowed and must
-  keep `atrium-cli contracts check` green.
+  pass `cargo test --locked -p atrium-contracts --all-targets`.
 
 ### 10.1 Additive implementation notes (P3–P8 as-built)
 

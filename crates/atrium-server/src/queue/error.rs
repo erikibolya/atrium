@@ -126,6 +126,9 @@ impl From<QueueError> for ApiError {
                 tracing::error!(context, "stored queue row is malformed");
                 ApiError::internal_error()
             }
+            QueueError::Database(error) if lock_unavailable(&error) => {
+                crate::api::http::lock_error(&error)
+            }
             QueueError::Database(error) => {
                 tracing::error!(
                     error = %crate::audit::redact_log_message(&error.to_string()),

@@ -31,9 +31,9 @@ use atrium_contracts::reviews::{
     ReviewSummaryView,
 };
 use atrium_contracts::runs::{
-    FailureSummaryView, RunCancelRequest, RunCancelResponse, RunDetailView, RunEventListQuery,
-    RunEventPage, RunEventView, RunEvidenceView, RunPage, RunPromptCitationView,
-    RunPromptEvidenceView, RunView, VerifyResultView,
+    RunCancelRequest, RunCancelResponse, RunDetailView, RunEventListQuery, RunEventPage,
+    RunEventView, RunEvidenceView, RunPage, RunPromptCitationView, RunPromptEvidenceView, RunView,
+    VerifyResultView,
 };
 use atrium_contracts::validation::Validate;
 use axum::Router;
@@ -83,7 +83,7 @@ pub(crate) fn router() -> Router<AppState> {
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-fn usage_view(
+pub(crate) fn usage_view(
     tokens_in: Option<i64>,
     tokens_out: Option<i64>,
     cost_usd: Option<f64>,
@@ -113,6 +113,10 @@ pub(crate) fn run_view(run: &RunRecord, project_id: Uuid) -> ApiResult<RunView> 
         worker_id: run.worker_id.map(WorkerId::from_uuid),
         agent_id: run.agent_id.map(AgentInstanceId::from_uuid),
         temporary_agent_id: run.temporary_agent_id.map(TemporaryAgentId::from_uuid),
+        agent_released_at: run
+            .agent_released_at
+            .map(timestamp_from_datetime)
+            .transpose()?,
         status: WireRunStatus::from(run.status),
         failure_class: run.failure_class.map(WireFailureClass::from),
         failure_reason: run.failure_reason.map(WireFailureReason::from),
@@ -121,6 +125,10 @@ pub(crate) fn run_view(run: &RunRecord, project_id: Uuid) -> ApiResult<RunView> 
         base_commit: run.base_commit.clone(),
         head_commit: run.head_commit.clone(),
         merge_commit: run.merge_commit.clone(),
+        merge_evidence_held_at: run
+            .merge_evidence_held_at
+            .map(timestamp_from_datetime)
+            .transpose()?,
         verify_command: run.verify_command.clone(),
         verify_exit_code: run.verify_exit_code,
         verify_output: run.verify_output.clone(),
@@ -396,16 +404,10 @@ async fn build_run_detail(
     } = latest_result_row
         .as_ref()
         .map_or_else(LatestResultFields::default, extract_latest_result_fields);
-    let failure_message = latest_result_row
-        .as_ref()
-        .and_then(crate::runs::failure::stored_result_failure_message);
-    let provider_auth_required = crate::runs::failure::run_provider_auth_required_for_evidence(
-        state.pool(),
-        run.id,
-        latest_result_row.as_ref(),
-    )
-    .await
-    .map_err(map_queue_error)?;
+    let failure =
+        crate::runs::failure::failure_summary(state.pool(), run, latest_result_row.as_ref())
+            .await
+            .map_err(map_queue_error)?;
     let (summary, reviewer_summary) = latest_result_row
         .as_ref()
         .map_or((None, None), extract_run_summaries);
@@ -462,16 +464,6 @@ async fn build_run_detail(
         })
     } else {
         None
-    };
-
-    let failure = match (run.failure_class, run.failure_reason) {
-        (Some(class), Some(reason)) => Some(FailureSummaryView {
-            class: WireFailureClass::from(class),
-            reason: WireFailureReason::from(reason),
-            message: failure_message,
-            provider_auth_required,
-        }),
-        _ => None,
     };
 
     let evidence = RunEvidenceView {
@@ -859,6 +851,7 @@ async fn submit_review(
         )
         .await
         .map_err(map_queue_error)?;
+    write.verify_files().await?;
     let checked = credential
         .check(&state, tx.as_mut(), project, Capability::TaskReview)
         .await?;

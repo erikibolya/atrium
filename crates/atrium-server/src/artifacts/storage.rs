@@ -728,9 +728,20 @@ impl ArtifactStore {
     /// Returns [`ArtifactStoreError`] for hash mismatch, unsafe paths or IO errors.
     pub fn commit_staged(
         &self,
-        mut staged: StagedUpload,
+        staged: StagedUpload,
         expected_hex: &str,
     ) -> Result<String, ArtifactStoreError> {
+        self.promote_staged(staged, expected_hex)
+            .map(|(key, _)| key)
+    }
+
+    /// Only a successful rename owns a new file. A deduplicated upload
+    /// must never remove the previous file if a later promotion fails.
+    pub(super) fn promote_staged(
+        &self,
+        mut staged: StagedUpload,
+        expected_hex: &str,
+    ) -> Result<(String, bool), ArtifactStoreError> {
         validate_sha256_hex(expected_hex)?;
         staged.finish()?;
         if staged.sha256_hex() != expected_hex {
@@ -738,6 +749,18 @@ impl ArtifactStore {
         }
         let size = staged.size_bytes();
         let root = self.canonical_root()?;
+        // The streaming digest describes what was received. The temporary
+        // file may have changed while waiting for admission or audit locks.
+        let metadata = fs::symlink_metadata(&staged.path)?;
+        if is_link_like(&metadata)
+            || !metadata.is_file()
+            || fs::canonicalize(&staged.path)?.parent() != Some(self.temp_dir()?.as_path())
+        {
+            return Err(ArtifactStoreError::UnsafePath);
+        }
+        if metadata.len() != size || hash_file_hex(&staged.path)? != expected_hex {
+            return Err(ArtifactStoreError::HashMismatch);
+        }
         let storage_key = storage_key_for(expected_hex);
         let target = root.join(storage_key_from_segments(&storage_key)?);
         let parent = target.parent().ok_or(ArtifactStoreError::UnsafePath)?;
@@ -746,30 +769,32 @@ impl ArtifactStore {
         if !canonical_parent.starts_with(&root) {
             return Err(ArtifactStoreError::UnsafePath);
         }
-        if let Ok(metadata) = fs::symlink_metadata(&target) {
-            if is_link_like(&metadata) || !metadata.is_file() {
-                return Err(ArtifactStoreError::UnsafePath);
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) => {
+                if is_link_like(&metadata) || !metadata.is_file() {
+                    return Err(ArtifactStoreError::UnsafePath);
+                }
+                let canonical_target = fs::canonicalize(&target)?;
+                if !canonical_target.starts_with(&root) {
+                    return Err(ArtifactStoreError::UnsafePath);
+                }
+                if metadata.len() != size {
+                    return Err(ArtifactStoreError::HashMismatch);
+                }
+                let existing_hex = hash_file_hex(&canonical_target)?;
+                if existing_hex != expected_hex {
+                    return Err(ArtifactStoreError::HashMismatch);
+                }
+                return Ok((storage_key, false));
             }
-            let canonical_target = fs::canonicalize(&target)?;
-            if !canonical_target.starts_with(&root) {
-                return Err(ArtifactStoreError::UnsafePath);
-            }
-            if metadata.len() != size {
-                return Err(ArtifactStoreError::HashMismatch);
-            }
-            let existing_hex = hash_file_hex(&canonical_target)?;
-            if existing_hex != expected_hex {
-                return Err(ArtifactStoreError::HashMismatch);
-            }
-            let _ = fs::remove_file(&staged.path);
-            staged.promoted = true;
-            return Ok(storage_key);
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(ArtifactStoreError::Io(error)),
         }
         match fs::rename(&staged.path, &target) {
             Ok(()) => {
                 staged.promoted = true;
                 sync_parent_dir(parent);
-                Ok(storage_key)
+                Ok((storage_key, true))
             }
             Err(_) if target.exists() => {
                 let metadata = fs::symlink_metadata(&target)?;
@@ -783,15 +808,9 @@ impl ArtifactStore {
                 if metadata.len() != size || hash_file_hex(&canonical_target)? != expected_hex {
                     return Err(ArtifactStoreError::HashMismatch);
                 }
-                let _ = fs::remove_file(&staged.path);
-                staged.promoted = true;
-                Ok(storage_key)
+                Ok((storage_key, false))
             }
-            Err(error) => {
-                let _ = fs::remove_file(&staged.path);
-                staged.promoted = true;
-                Err(ArtifactStoreError::Io(error))
-            }
+            Err(error) => Err(ArtifactStoreError::Io(error)),
         }
     }
 

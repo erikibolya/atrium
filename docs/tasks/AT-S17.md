@@ -83,3 +83,33 @@ guidance for the next run. Include `grant_extra_attempts` only if needed;
 the normal grant limits apply. A PAT, ordinary retry or direct queue action
 cannot release these blocks. Unblocking starts a new attempt with normal
 verification and review.
+
+## Unknown merge outcome
+
+`merge_reconciliation_required` means a worker had permission to merge and
+the server lost the result. This can follow project archival, a change to
+verification settings, or a task kind that no longer permits merging. The
+server keeps the original approval, verify output and task attempt count.
+Restoring a project does not establish what happened in Git.
+Check the target branch and the approved commit first. If the change is
+present or the history is inconclusive, leave the task blocked and reconcile
+the run with the owner. Never start a second implementation to check Git.
+
+If a new run is appropriate, open **Unblock** in a reviewer session and
+record the branch and observation. The same revision and `Guidance:` rules
+apply. This records the human's observation; it does not verify Git remotely.
+The recovery itself leaves the review recovery count unchanged. A separate
+grant of extra attempts still counts. The server rejects a plain queue
+action, a PAT or a stale dialog. A Studio backing task remains ineligible.
+
+An exhausted merge retry budget keeps its `infrastructure_exhausted` reason
+and `budget_blocked` outcome. The same branch check applies when the last
+issued merge timed out or its lease was lost. Use the run's
+`failure.merge_reconciliation_required` in HTTP or MCP, even if the latest
+event page only shows a pending retry. The feedback response for the blocked
+task requests `unblock_guidance: "evidence"`. An unrelated later builder
+outage does not inherit that requirement.
+
+When no worker ever received the merge, `merge_not_allowed` means the task
+kind forbids merging. Inspect the saved results. `verify_existing_changed`
+requires verifying the intended revision against the current settings.

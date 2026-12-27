@@ -2,8 +2,11 @@
 //! fixed and advance by the last examined key, including a busy command.
 //! Each kind owns its reconciliation and receipt in the same savepoint.
 
-use super::{DEFAULT_LEASE_TTL, QueueService, expire_command_in_tx, lock_command_in_tx};
+use super::{
+    DEFAULT_LEASE_TTL, PendingRecovery, QueueService, expire_command_in_tx, lock_command_in_tx,
+};
 use crate::queue::error::lock_unavailable;
+use crate::queue::evidence::Guard;
 use crate::queue::{QueueActor, QueueError, RecoveredCommand};
 use atrium_core::FailureReason;
 use sqlx::{Acquire, Postgres, Transaction};
@@ -52,6 +55,7 @@ impl QueueService {
     ) -> Result<Vec<RecoveredCommand>, QueueError> {
         let mut after = None;
         let mut recovered = Vec::new();
+        let mut rechecking = false;
         loop {
             let mut tx = self.pool.begin().await?;
             let batch = self.expired_batch(&mut tx, now, after).await?;
@@ -59,17 +63,29 @@ impl QueueService {
                 tx.commit().await?;
                 return Ok(recovered);
             };
-            after = Some((deadline, id));
+            let mut pending = Vec::new();
+            let mut guards = Vec::new();
             // A lease can also depend on a busy reservation, parent goal,
             // artifact, earlier attempt or rebuild. Bound each lock wait in
             // this sweep only. PostgreSQL uses zero to disable the timeout.
             crate::queue::contention::limit_lock_wait(&mut tx).await?;
             for (_, id, kind) in batch {
                 let mut lease = tx.begin().await?;
-                match Box::pin(self.recover_one(&mut lease, id, &kind, now)).await {
+                match Box::pin(self.recover_one(
+                    &mut lease,
+                    id,
+                    &kind,
+                    self.config.current(now),
+                    &mut guards,
+                ))
+                .await
+                {
                     Ok(outcome) => {
                         lease.commit().await?;
-                        recovered.extend(outcome);
+                        if let Some(item) = outcome {
+                            guards.extend(item.guard);
+                            pending.push(item.outcome);
+                        }
                     }
                     Err(QueueError::Database(error)) if lock_unavailable(&error) => {
                         // Preserve all state, including any receipt and budget.
@@ -79,7 +95,23 @@ impl QueueService {
                     Err(error) => return Err(error),
                 }
             }
-            tx.commit().await?;
+            // A later lease can wait after an earlier retry has written its
+            // event. Discard the whole tentative batch, then reconcile once
+            // at the new time, keeping the scan deadline and cursor fixed.
+            if Guard::all_available(&guards, || self.config.current(now)).await? {
+                tx.commit().await?;
+                recovered.extend(pending);
+            } else {
+                tx.rollback().await?;
+                if !rechecking {
+                    rechecking = true;
+                    continue;
+                }
+                // Repeated storage changes must not starve later projects.
+                // These leases remain untouched for the next sweep.
+            }
+            rechecking = false;
+            after = Some((deadline, id));
         }
     }
 
@@ -89,7 +121,8 @@ impl QueueService {
         command: Uuid,
         kind: &str,
         now: OffsetDateTime,
-    ) -> Result<Option<RecoveredCommand>, QueueError> {
+        guards: &mut Vec<Guard>,
+    ) -> Result<Option<PendingRecovery<RecoveredCommand>>, QueueError> {
         let store = self.config.artifact_store.as_ref();
         match kind {
             "run_task" | "merge_run" => {
@@ -109,10 +142,15 @@ impl QueueService {
                     .await;
             }
             "design.generate" => {
-                crate::design::generation::expire_generation_in_tx(tx, command, store, now).await?;
+                guards.extend(
+                    crate::design::generation::expire_generation_in_tx(tx, command, store, now)
+                        .await?,
+                );
             }
             "design.render" => {
-                crate::design::worker::expire_render_in_tx(tx, command, store, now).await?;
+                guards.extend(
+                    crate::design::worker::expire_render_in_tx(tx, command, store, now).await?,
+                );
             }
             "capture.chat" => {
                 // Keep proof for late usage. Only a new user request may

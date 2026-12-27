@@ -860,6 +860,24 @@
       ],
       "type": "object"
     },
+    "CaptureEvidencePayload": {
+      "description": "Availability of all required Capture inputs for a task.",
+      "properties": {
+        "missing": {
+          "description": "True until the required inputs have been restored and verified.",
+          "type": "boolean"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task whose claim or review was affected."
+        }
+      },
+      "required": [
+        "missing",
+        "task_id"
+      ],
+      "type": "object"
+    },
     "CaptureId": {
       "description": "UUIDv7 string identifier (capture id)",
       "format": "uuid",
@@ -1647,6 +1665,9 @@
         "project.created",
         "project.updated",
         "project.archived",
+        "project.restored",
+        "project.deleted",
+        "project.permanently_deleted",
         "membership.added",
         "membership.updated",
         "membership.removed",
@@ -1655,6 +1676,8 @@
         "token.revoked",
         "task.created",
         "task.updated",
+        "task.deleted",
+        "task.permanently_deleted",
         "task.status_changed",
         "task.feedback_updated",
         "task.unblocked",
@@ -1670,6 +1693,8 @@
         "loop.updated",
         "capture.created",
         "capture.updated",
+        "capture.evidence_missing",
+        "capture.evidence_restored",
         "round.created",
         "design.study_created",
         "design.generation_requested",
@@ -1740,6 +1765,9 @@
         "project.created",
         "project.updated",
         "project.archived",
+        "project.restored",
+        "project.deleted",
+        "project.permanently_deleted",
         "membership.added",
         "membership.updated",
         "membership.removed",
@@ -1748,6 +1776,8 @@
         "token.revoked",
         "task.created",
         "task.updated",
+        "task.deleted",
+        "task.permanently_deleted",
         "task.status_changed",
         "task.feedback_updated",
         "task.unblocked",
@@ -1763,6 +1793,8 @@
         "loop.updated",
         "capture.created",
         "capture.updated",
+        "capture.evidence_missing",
+        "capture.evidence_restored",
         "round.created",
         "design.study_created",
         "design.generation_requested",
@@ -2725,6 +2757,17 @@
             "null"
           ]
         },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Associated task on server-generated evidence events."
+        },
         "temporary_agent_id": {
           "anyOf": [
             {
@@ -2812,6 +2855,17 @@
         "from_status": {
           "$ref": "#/$defs/RunStatus",
           "description": "Previous status."
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Task containing the run, absent from older events."
         },
         "to_status": {
           "$ref": "#/$defs/RunStatus",
@@ -2939,6 +2993,19 @@
         "priority",
         "status",
         "title"
+      ],
+      "type": "object"
+    },
+    "TaskDeletedPayload": {
+      "description": "Task identifier shared by soft and permanent deletion events.",
+      "properties": {
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task to remove from local snapshots."
+        }
+      },
+      "required": [
+        "task_id"
       ],
       "type": "object"
     },
@@ -3458,6 +3525,24 @@
       "version": 1
     },
     {
+      "payload_ref": "#/$defs/ProjectEventPayload",
+      "payload_schema": "ProjectEventPayload",
+      "type": "project.restored",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/ProjectEventPayload",
+      "payload_schema": "ProjectEventPayload",
+      "type": "project.deleted",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/ProjectEventPayload",
+      "payload_schema": "ProjectEventPayload",
+      "type": "project.permanently_deleted",
+      "version": 1
+    },
+    {
       "payload_ref": "#/$defs/MembershipEventPayload",
       "payload_schema": "MembershipEventPayload",
       "type": "membership.added",
@@ -3503,6 +3588,18 @@
       "payload_ref": "#/$defs/TaskUpdatedPayload",
       "payload_schema": "TaskUpdatedPayload",
       "type": "task.updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskDeletedPayload",
+      "payload_schema": "TaskDeletedPayload",
+      "type": "task.deleted",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskDeletedPayload",
+      "payload_schema": "TaskDeletedPayload",
+      "type": "task.permanently_deleted",
       "version": 1
     },
     {
@@ -3593,6 +3690,18 @@
       "payload_ref": "#/$defs/CaptureEventPayload",
       "payload_schema": "CaptureEventPayload",
       "type": "capture.updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/CaptureEvidencePayload",
+      "payload_schema": "CaptureEvidencePayload",
+      "type": "capture.evidence_missing",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/CaptureEvidencePayload",
+      "payload_schema": "CaptureEvidencePayload",
+      "type": "capture.evidence_restored",
       "version": 1
     },
     {

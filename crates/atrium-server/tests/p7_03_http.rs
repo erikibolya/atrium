@@ -771,6 +771,117 @@ async fn loop_controls_drive_claim_gating_drain_and_completion_real_db() {
 }
 
 #[tokio::test]
+async fn retry_revalidates_its_session_before_committing_the_admission() {
+    revoked_during_run_action(false).await;
+}
+
+#[tokio::test]
+async fn recovery_revalidates_its_ops_token_before_committing_the_refund() {
+    revoked_during_run_action(true).await;
+}
+
+async fn revoked_during_run_action(recover: bool) {
+    let Some(db) = migrated_test_db_or_skip("ops_run_revoked").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let pool = &app.pool;
+    let owner = seed_account(pool, "ops@example.test", "owner").await;
+    let project = seed_project(pool, "ops", "Ops", owner).await;
+    let worker = seed_worker(pool, "ops").await;
+    let (action, status) = if recover {
+        ("recover", "running")
+    } else {
+        ("retry", "blocked")
+    };
+    let task = seed_task(pool, project, "Interrupted", status, 1, 0, 3, 3).await;
+    let (run, mut headers, token) = if recover {
+        let run = seed_run(pool, task, Some(worker), "running", None, None).await;
+        seed_command(
+            pool,
+            project,
+            task,
+            Some(run),
+            Some(worker),
+            "running",
+            Some(now() - time::Duration::minutes(1)),
+            Some(&"a".repeat(64)),
+        )
+        .await;
+        let (pat, id) = create_pat(pool, owner, &[], &["ops:action"], false, "run recovery").await;
+        (run, bearer_headers(&pat), Some(id))
+    } else {
+        let run = seed_run(
+            pool,
+            task,
+            Some(worker),
+            "failed",
+            Some("task_attributable"),
+            Some("verify_failed"),
+        )
+        .await;
+        (
+            run,
+            login(&app, "ops@example.test").await.mutation_headers(),
+            None,
+        )
+    };
+    headers.insert("idempotency-key", "retry-after-revocation".parse().unwrap());
+    let path = format!("/api/v1/ops/actions/runs/{run}/{action}");
+    let body = reason_body("incident");
+    let response = support::db::during_write(
+        pool,
+        "audit_events",
+        send_json(&app, Method::POST, &path, headers.clone(), Some(&body)),
+        async {
+            if let Some(id) = token {
+                sqlx::query(
+                    "UPDATE personal_access_tokens SET revoked_at=now() WHERE id=$1 RETURNING id",
+                )
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            } else {
+                sqlx::query(
+                    "UPDATE sessions SET revoked_at=now() WHERE account_id=$1 RETURNING id",
+                )
+                .bind(owner)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            }
+        },
+    )
+    .await;
+    response.assert_error(
+        StatusCode::UNAUTHORIZED,
+        if recover {
+            "invalid_token"
+        } else {
+            "session_expired"
+        },
+    );
+    let intact:bool=sqlx::query_scalar("SELECT status=$2 AND revision=1 AND attempts_used=1 AND infra_attempts=0 AND
+        NOT EXISTS(SELECT FROM worker_commands WHERE task_id=$1 AND status<>'running') AND
+        NOT EXISTS(SELECT FROM knowledge_idempotency_keys) AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=$1)
+        FROM tasks WHERE id=$1").bind(task).bind(status).fetch_one(pool).await.unwrap();
+    assert!(intact);
+    let (fresh, _) = create_pat(pool, owner, &[], &["ops:admin"], false, "resubmitted").await;
+    let mut again = bearer_headers(&fresh);
+    again.insert("idempotency-key", "retry-after-revocation".parse().unwrap());
+    for replay in [false, true] {
+        let result = send_json(&app, Method::POST, &path, again.clone(), Some(&body)).await;
+        assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+        assert_eq!(
+            result.header("x-atrium-idempotent-replay"),
+            replay.then_some("true")
+        );
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn recover_checks_the_run_revision_after_waiting_for_the_lease() {
     check_concurrent_run_edit(true).await;
 }

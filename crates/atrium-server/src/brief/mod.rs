@@ -43,7 +43,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::access::{
-    Actor, authorize_project, lock_and_authorize_project, record_audit_in_tx, require_actor,
+    Actor, MutationCredential, authorize_project, lock_and_authorize_project, record_audit_in_tx,
+    require_actor,
 };
 use crate::api::http::{
     CursorPosition, MAX_BRIEF_JSON_BODY_BYTES, body_validation_failed, check_expected_revision,
@@ -56,10 +57,7 @@ use crate::audit::AuditRecord;
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::queue::{
-    CreateTaskInput, NewEvent, QueueActor, append_event_in_tx, create_task_with_dependencies_in_tx,
-    load_task_in_tx,
-};
+use crate::queue::{CreateTaskInput, NewEvent, QueueActor, append_event_in_tx, load_task_in_tx};
 
 mod images;
 mod journey;
@@ -287,6 +285,26 @@ pub(crate) async fn load_brief_in_tx(
         .await
         .map_err(|error| database_error(&error))?;
     row.as_ref().map(map_brief_row).transpose()
+}
+
+/// Return the exact revision written by this request. A second read after
+/// releasing the head could pick up a later editor's work and `ETag`.
+pub(crate) async fn commit_document(
+    state: &AppState,
+    mut tx: Transaction<'_, Postgres>,
+    credential: &MutationCredential<'_>,
+    project_id: Uuid,
+    brief_id: Uuid,
+) -> ApiResult<BriefDocumentView> {
+    let view = load_brief_in_tx(tx.as_mut(), project_id, brief_id)
+        .await?
+        .ok_or_else(ApiError::not_found)?
+        .to_view()?;
+    credential
+        .check(state, tx.as_mut(), project_id, Capability::TaskWrite)
+        .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    Ok(view)
 }
 
 /// Shared mutation guard for authoring, review, links, conversion and MCP.
@@ -810,6 +828,7 @@ async fn create_brief(
         WRITE_SCOPES,
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: CreateBriefRequest =
         read_json_body_with_limit(request, MAX_BRIEF_JSON_BODY_BYTES).await?;
     validate_body(&body)?;
@@ -879,9 +898,7 @@ async fn create_brief(
         json!({"revision": 1, "nodes": content.graph.nodes.len(), "edges": content.graph.edges.len()}),
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    let record = load_brief(&state, project_id, brief_id).await?;
-    let view = record.to_view()?;
+    let view = commit_document(&state, tx, &credential, project_id, brief_id).await?;
     json_response_with_etag(&view, view.revision)
 }
 
@@ -938,6 +955,7 @@ async fn update_brief(
         WRITE_SCOPES,
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: UpdateBriefRequest =
         read_json_body_with_limit(request, MAX_BRIEF_JSON_BODY_BYTES).await?;
     validate_body(&body)?;
@@ -1073,9 +1091,7 @@ async fn update_brief(
         json!({"revision": new_revision, "opened_new_revision": opened_new_revision}),
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    let record = load_brief(&state, project_id, brief_id).await?;
-    let view = record.to_view()?;
+    let view = commit_document(&state, tx, &credential, project_id, brief_id).await?;
     json_response_with_etag(&view, view.revision)
 }
 
@@ -1137,13 +1153,14 @@ async fn archive_brief(
         WRITE_SCOPES,
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: ArchiveBriefRequest = read_json_body_or_default(request).await?;
     let current = lock_brief_in_tx(&mut tx, project_id, brief_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
     check_expected_revision(body.expected_revision, if_match, current.revision)?;
     if current.archived_at.is_some() {
-        let view = current.to_view()?;
+        let view = commit_document(&state, tx, &credential, project_id, brief_id).await?;
         return json_response_with_etag(&view, view.revision);
     }
     if current.is_primary {
@@ -1185,9 +1202,7 @@ async fn archive_brief(
         json!({"revision": current.revision}),
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    let record = load_brief(&state, project_id, brief_id).await?;
-    let view = record.to_view()?;
+    let view = commit_document(&state, tx, &credential, project_id, brief_id).await?;
     json_response_with_etag(&view, view.revision)
 }
 
@@ -1344,6 +1359,7 @@ async fn restore_revision(
         WRITE_SCOPES,
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: RestoreBriefRevisionRequest = read_json_body_or_default(request).await?;
     let current = lock_brief_in_tx(&mut tx, project_id, brief_id)
         .await?
@@ -1465,9 +1481,7 @@ async fn restore_revision(
         json!({"revision": new_revision, "restored_from": restore_revision}),
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    let record = load_brief(&state, project_id, brief_id).await?;
-    let view = record.to_view()?;
+    let view = commit_document(&state, tx, &credential, project_id, brief_id).await?;
     json_response_with_etag(&view, view.revision)
 }
 
@@ -1751,6 +1765,7 @@ async fn conversion_commit(
         WRITE_SCOPES,
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: ConversionCommitRequest = read_json_body(request).await?;
     validate_body(&body)?;
     let record = lock_brief_in_tx(&mut tx, project_id, brief_id)
@@ -1844,7 +1859,7 @@ async fn conversion_commit(
     let mut resolved: BTreeMap<String, Uuid> = BTreeMap::new();
     let mut remaining: Vec<&core_brief::ConversionDraft> = drafts.iter().collect();
     let reference_lines = approved_reference_lines(&mut tx, &record).await?;
-    let mut created_any = false;
+    let mut created = Vec::new();
     while !remaining.is_empty() {
         let mut progress = false;
         let mut next_round = Vec::new();
@@ -1920,9 +1935,14 @@ async fn conversion_commit(
                 .iter()
                 .filter_map(|dep| resolved.get(dep).copied())
                 .collect();
-            let task = create_task_with_dependencies_in_tx(&mut tx, &input, &dependency_task_ids)
-                .await
-                .map_err(crate::api::access::map_queue_error)?;
+            let task = crate::queue::tx::create_batch_task_in_tx(
+                &mut tx,
+                &input,
+                &dependency_task_ids,
+                &created,
+            )
+            .await
+            .map_err(crate::api::access::map_queue_error)?;
             let link_id = Uuid::now_v7();
             sqlx::query(
                 "INSERT INTO brief_node_links (id, brief_id, project_id, revision, node_id, \
@@ -1950,7 +1970,7 @@ async fn conversion_commit(
                     fingerprint: Some(fingerprint.clone()),
                 },
             );
-            created_any = true;
+            created.push(task);
         }
         if !progress {
             return Err(body_validation_failed(vec![ValidationIssue::body(
@@ -1961,7 +1981,7 @@ async fn conversion_commit(
         }
         remaining = next_round;
     }
-    if created_any {
+    if !created.is_empty() {
         append_brief_event_in_tx(
             &mut tx,
             brief_events::BRIEF_CONVERTED,
@@ -2036,13 +2056,21 @@ async fn conversion_commit(
             tasks.push(task_view_from_record(&task)?);
         }
     }
+    // Replayed links retain their original approval decisions. Every new
+    // node must still agree with the same locked membership at commit.
+    let access = credential
+        .access(&state, tx.as_mut(), project_id, Capability::TaskWrite)
+        .await?;
+    for task in &created {
+        access.submission(task)?;
+    }
     tx.commit().await.map_err(|error| database_error(&error))?;
     let response = ConversionCommitResponse {
         brief_id: brief_id.to_string(),
         revision: record.revision,
         links,
         tasks,
-        replayed: !created_any,
+        replayed: created.is_empty(),
     };
     json_ok(&response, None)
 }

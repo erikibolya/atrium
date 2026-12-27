@@ -198,7 +198,7 @@ async fn apply(
     }
     let now = state.auth().now();
     let evidence =
-        crate::design::handoff::check(&mut tx, Some(state.artifact_store()), &task, None, now)
+        crate::queue::evidence::check(&mut tx, Some(state.artifact_store()), &task, None, now)
             .await
             .map_err(map_queue_error)?;
     if let Some(reason) = evidence.reason() {
@@ -217,6 +217,7 @@ async fn apply(
             .map_err(map_queue_error)?
             .ok_or_else(ApiError::not_found)?;
         if input.is_some() {
+            evidence.verify_files().await?;
             let checked = credential
                 .check(state, tx.as_mut(), project, Capability::TaskReview)
                 .await?;
@@ -259,6 +260,7 @@ async fn apply(
     } else {
         None
     };
+    evidence.verify_files().await?;
     let checked = credential
         .check(state, tx.as_mut(), project, Capability::TaskReview)
         .await?;

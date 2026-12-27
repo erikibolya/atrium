@@ -122,19 +122,39 @@ async fn upgrade_from_0088_preserves_an_unproven_review_and_its_assignment() {
     .execute(pool)
     .await
     .unwrap();
+    let receipt = Uuid::now_v7();
+    let retired = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO delete_receipts
+           (id,target_type,target_id,project_id,target_name,actor_account_id,replacement_project_id)
+         VALUES ($1,'project',$2,$2,'Retired project',$3,$4)",
+    )
+    .bind(receipt)
+    .bind(retired)
+    .bind(owner)
+    .bind(project)
+    .execute(pool)
+    .await
+    .unwrap();
     run(pool).await.unwrap();
     run(pool).await.unwrap();
     let retained:bool=sqlx::query_scalar(
         "SELECT r.design_review_sha256 IS NULL AND r.design_agent_released_at IS NULL
+           AND r.capture_review_sha256 IS NULL AND r.merge_evidence_held_at IS NULL
+           AND EXISTS(SELECT FROM task_evidence_holds e WHERE e.task_id=t.id AND e.merge_retry_run_id IS NULL)
            AND r.agent_id=$2 AND r.status='waiting_for_approval' AND r.verify_exit_code=0
            AND r.head_commit=repeat('a',40) AND t.status='review' AND t.attempts_used=1 AND h.broken_link
          FROM runs r JOIN tasks t ON t.id=r.task_id JOIN design_implementation_holds h ON h.task_id=t.id
          WHERE r.id=$1")
         .bind(review).bind(agent).fetch_one(pool).await.unwrap();
     assert!(retained);
-    let installed:Vec<(i64,Vec<u8>)>=sqlx::query_as(
-        "SELECT version,checksum FROM _sqlx_migrations WHERE version<=88 AND success ORDER BY version")
-        .fetch_all(pool).await.unwrap();
+    check_revisions_after_upgrade(pool, receipt, retired, project).await;
+    let installed: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT version,checksum FROM _sqlx_migrations WHERE version<=88 AND success ORDER BY version",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
     assert_eq!(
         installed,
         legacy
@@ -143,6 +163,40 @@ async fn upgrade_from_0088_preserves_an_unproven_review_and_its_assignment() {
             .collect::<Vec<_>>()
     );
     db.cleanup().await.unwrap();
+}
+
+async fn check_revisions_after_upgrade(
+    pool: &sqlx::PgPool,
+    receipt: Uuid,
+    retired: Uuid,
+    project: Uuid,
+) {
+    let historical: bool = sqlx::query_scalar(
+        "SELECT d.target_id=$2 AND d.replacement_project_id=$3 AND d.target_revision IS NULL
+             AND d.replacement_revision IS NULL AND p.revision=1
+         FROM delete_receipts d JOIN projects p ON p.id=d.replacement_project_id WHERE d.id=$1",
+    )
+    .bind(receipt)
+    .bind(retired)
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        historical,
+        "preserve pre-upgrade receipts without inferring revisions"
+    );
+    for next in [2_i64, 3] {
+        let revision: i64 = sqlx::query_scalar(
+            "UPDATE projects SET name='Updated project',revision=1 WHERE id=$1 RETURNING revision",
+        )
+        .bind(project)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(revision, next);
+        run(pool).await.unwrap();
+    }
 }
 
 #[tokio::test]

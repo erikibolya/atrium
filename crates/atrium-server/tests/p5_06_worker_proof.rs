@@ -254,6 +254,938 @@ async fn setup(app: &TestApp, label: &str) -> Setup {
 }
 
 #[tokio::test]
+async fn proof_receipt_cannot_be_substituted_or_change_review_requirements() {
+    let Some(db) = migrated_test_db_or_skip("proof_receipt_identity").await else {
+        return;
+    };
+    init_default_visual_config();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let s = setup(&app, "proof-identity").await;
+    let upload = async |key: &str, seed: usize| {
+        upload_proof_round_multipart(
+            &app,
+            s.run_id,
+            &bearer_headers(&s.worker_token),
+            proof_parts(
+                &s.claimed,
+                &proof_metadata(None, vec![], "Rendered"),
+                "proof.png",
+                &png_bytes(320, 200, seed),
+                None,
+                None,
+                None,
+            ),
+            Some(key),
+        )
+        .await
+    };
+    let first = upload("first-proof", 3).await;
+    let second = upload("second-proof", 4).await;
+    assert_eq!(
+        (first.status, second.status),
+        (StatusCode::OK, StatusCode::OK)
+    );
+    assert_ne!(
+        first.body["artifacts"][0]["sha256"],
+        second.body["artifacts"][0]["sha256"]
+    );
+    assert_eq!(upload("first-proof", 3).await.body, first.body);
+    let mut unsafe_flags = first.body.clone();
+    unsafe_flags["automerge_permitted"] = json!(true);
+    let mut wrong_file = first.body.clone();
+    wrong_file["artifacts"][0]["filename"] = json!("another.png");
+    for substituted in [second.body, unsafe_flags, wrong_file] {
+        sqlx::query("UPDATE visual_idempotency_keys SET response_body=$1 WHERE idempotency_key='first-proof' RETURNING route")
+            .bind(substituted).fetch_one(&app.pool).await.unwrap();
+        upload("first-proof", 3)
+            .await
+            .assert_error(StatusCode::CONFLICT, "conflict");
+    }
+    assert_eq!(
+        count_rows(&app.pool, "visual_proof_round_metadata").await,
+        2
+    );
+    assert_eq!(count_rows(&app.pool, "artifacts").await, 3);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn proof_selection_and_confirmation_reject_a_truncated_submission() {
+    truncated_submission(false).await;
+}
+
+#[tokio::test]
+async fn historical_proof_requires_the_original_upload_event_and_its_complete_ordered_files() {
+    truncated_submission(true).await;
+}
+
+async fn truncated_submission(historical: bool) {
+    let Some(db) = migrated_test_db_or_skip("proof_truncated").await else {
+        return;
+    };
+    init_default_visual_config();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let s = setup(&app, "proof-truncated").await;
+    let mut metadata = proof_metadata(None, vec![], "Two screenshots");
+    metadata["artifacts"].as_array_mut().unwrap().push(json!({
+        "kind":"screenshot","part_name":"artifact_1","filename":"secondary.png","mime":"image/png"
+    }));
+    let mut parts = proof_parts(
+        &s.claimed,
+        &metadata,
+        "proof.png",
+        &png_bytes(320, 200, 7),
+        None,
+        None,
+        None,
+    );
+    parts.push(file_part(
+        "artifact_1",
+        Some("secondary.png"),
+        Some("image/png"),
+        &png_bytes(320, 200, 8),
+    ));
+    let stored = upload_proof_round_multipart(
+        &app,
+        s.run_id,
+        &bearer_headers(&s.worker_token),
+        parts,
+        Some("truncated-proof"),
+    )
+    .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.text);
+    let id = Uuid::parse_str(stored.body["round"]["id"].as_str().unwrap()).unwrap();
+    if historical {
+        sqlx::query(
+            "WITH legacy AS (DELETE FROM visual_proof_round_metadata WHERE round_id=$1 RETURNING *)
+             INSERT INTO visual_proof_round_metadata
+              (round_id,project_id,task_id,run_id,annotations,source_worker_id,worker_command_id,created_at)
+             SELECT round_id,project_id,task_id,run_id,annotations,source_worker_id,worker_command_id,created_at
+             FROM legacy RETURNING round_id")
+            .bind(id).fetch_one(&app.pool).await.unwrap();
+    }
+    let submit = async || {
+        let mut headers = s.session.mutation_headers();
+        headers.insert("idempotency-key", HeaderValue::from_static("from-proof"));
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/captures/{}/task", s.capture_id),
+            headers,
+            Some(&json!({"title":"Revise this proof","round_id":id})),
+        )
+        .await
+    };
+    let saved = submit().await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.text);
+    assert_eq!(
+        saved.body["round"]["artifacts"],
+        stored.body["round"]["artifacts"]
+    );
+    assert_eq!(saved.body["task"]["status"], "backlog");
+    assert_eq!(
+        submit().await.header("x-atrium-idempotent-replay"),
+        Some("true")
+    );
+    let artifact = stored.body["artifacts"][1]["artifact_id"].as_str().unwrap();
+    let retained = async |expire: bool| {
+        sqlx::query("UPDATE artifacts SET retention_until=CASE WHEN $1 THEN now() END WHERE id=$2 RETURNING id")
+        .bind(expire).bind(Uuid::parse_str(artifact).unwrap()).fetch_one(&app.pool).await.unwrap()
+    };
+    retained(true).await;
+    submit()
+        .await
+        .assert_error(StatusCode::CONFLICT, "conflict");
+    retained(false).await;
+    assert_eq!(submit().await.status, StatusCode::OK);
+    if historical {
+        // The run event stays immutable. Reconstruct damaged links in the
+        // opposite order without changing their kinds, IDs or file bytes.
+        let reverse = async || {
+            let rows = sqlx::query(
+                "WITH links AS (DELETE FROM visual_round_artifacts WHERE round_id=$1 RETURNING *)
+                 INSERT INTO visual_round_artifacts (round_id,ordinal,kind,artifact_id,created_at)
+                 SELECT round_id,1-ordinal,kind,artifact_id,created_at FROM links ORDER BY ordinal DESC"
+            ).bind(id).execute(&app.pool).await.unwrap();
+            assert_eq!(rows.rows_affected(), 2);
+        };
+        reverse().await;
+        let response = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/tasks/{}/confirm", s.task_id),
+            s.session.mutation_headers(),
+            Some(&json!({"round_id":id})),
+        )
+        .await;
+        response.assert_error(StatusCode::CONFLICT, "conflict");
+        reverse().await;
+        assert_eq!(submit().await.status, StatusCode::OK);
+    }
+    sqlx::query(
+        "DELETE FROM visual_round_artifacts WHERE round_id=$1 AND ordinal=1 RETURNING artifact_id",
+    )
+    .bind(id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let confirm = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/tasks/{}/confirm", s.task_id),
+        s.session.mutation_headers(),
+        Some(&json!({"round_id":id})),
+    )
+    .await;
+    let fresh = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/captures/{}/task", s.capture_id),
+        s.session.mutation_headers(),
+        Some(&json!({"title":"Missing last file","round_id":id})),
+    )
+    .await;
+    assert_eq!(
+        (confirm.status, fresh.status),
+        (StatusCode::CONFLICT, StatusCode::CONFLICT)
+    );
+    submit()
+        .await
+        .assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(count_rows(&app.pool, "tasks").await, 2);
+    assert_eq!(count_rows(&app.pool, "visual_confirmations").await, 0);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_selected_proof_is_required_only_by_its_new_task_and_cites_the_original_notes() {
+    let Some(db) = migrated_test_db_or_skip("prompt_selected_proof").await else {
+        return;
+    };
+    init_default_visual_config();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let s = setup(&app, "selected-prompt").await;
+    let note = "Keep the narrower margin";
+    let proof = upload_proof_round_multipart(
+        &app,
+        s.run_id,
+        &bearer_headers(&s.worker_token),
+        proof_parts(
+            &s.claimed,
+            &proof_metadata(
+                None,
+                vec![annotation_rect(0.1, 0.2, 0.2, 0.3, Some(note))],
+                "After the first review",
+            ),
+            "proof.png",
+            &png_bytes(320, 200, 7),
+            None,
+            None,
+            None,
+        ),
+        Some("intake-from-worker"),
+    )
+    .await;
+    assert_eq!(proof.status, StatusCode::OK, "{}", proof.text);
+    let saved = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/captures/{}/task", s.capture_id),
+        s.session.mutation_headers(),
+        Some(&json!({"title":"Revise the approved proof","round_id":proof.body["round"]["id"]})),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.text);
+    let task: Uuid = serde_json::from_value(saved.body["task"]["id"].clone()).unwrap();
+    let read = async |task| {
+        atrium_server::visual_proof::load_visual_prompt_evidence(
+            &app.state,
+            task,
+            &atrium_core::visual_evidence::VisualEvidenceLimits::default(),
+        )
+        .await
+    };
+    let original = read(s.task_id).await.unwrap();
+    assert!(!original.block.text.contains(note));
+    let selected = read(task).await.unwrap();
+    assert!(selected.block.text.contains("Move button to the left"));
+    assert!(selected.block.text.contains(note));
+    let artifact: Uuid =
+        serde_json::from_value(proof.body["artifacts"][0]["artifact_id"].clone()).unwrap();
+    sqlx::query("UPDATE artifacts SET retention_until=now() WHERE id=$1 RETURNING id")
+        .bind(artifact)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        read(s.task_id).await.unwrap().block.text,
+        original.block.text
+    );
+    assert_eq!(read(task).await.unwrap_err().status(), StatusCode::CONFLICT);
+    let submit = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/tasks/{task}/queue"),
+        s.session.mutation_headers(),
+        Some(&json!({})),
+    )
+    .await;
+    submit.assert_error(StatusCode::CONFLICT, "conflict");
+    assert!(submit.text.contains("Capture"));
+    let held: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM capture_evidence_holds WHERE task_id=$1)
+        AND NOT EXISTS(SELECT FROM worker_commands WHERE task_id=$1)
+        AND NOT EXISTS(SELECT FROM capture_evidence_holds WHERE task_id=$2)",
+    )
+    .bind(task)
+    .bind(s.task_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(held);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn design_can_select_a_human_revision_without_collecting_other_task_screenshots() {
+    let Some(db) = migrated_test_db_or_skip("design_revision_source").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let s = setup(&app, "design-revision").await;
+    let mut metadata = screenshot_metadata(
+        320,
+        200,
+        vec![annotation_rect(
+            0.1,
+            0.1,
+            0.2,
+            0.3,
+            Some("Keep the new column"),
+        )],
+    );
+    metadata["task_id"] = json!(s.task_id);
+    metadata["round_kind"] = json!("revision");
+    let uploaded = upload_capture(
+        &app,
+        s.project,
+        &s.session.mutation_headers(),
+        &metadata,
+        Some(&png_bytes(320, 200, 9)),
+        None,
+        None,
+        "revision.png",
+        Some("image/png"),
+    )
+    .await;
+    assert_eq!(uploaded.status, StatusCode::OK, "{}", uploaded.text);
+    let capture = &uploaded.body["capture"];
+    let body = json!({"title":"Revise totals","brief":"Update the invoice.",
+        "source_capture":{"capture_id":capture["id"], "round_id":capture["round_id"]}});
+    let started = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{}/design/studies", s.project),
+        s.session.mutation_headers(),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    let plan: Value =
+        sqlx::query_scalar("SELECT payload FROM design_generation_jobs WHERE study_id::text=$1")
+            .bind(started.body["id"].as_str().unwrap())
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        plan["annotations"],
+        json!(["Checkout layout issue", "Keep the new column"])
+    );
+    assert_eq!(plan["visual_evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        plan["visual_evidence"][0]["artifact_id"],
+        capture["media"]["artifact_id"]
+    );
+    assert!(!plan.to_string().contains("Move button to the left"));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_video_without_a_written_brief_cannot_copy_its_private_pins_into_design() {
+    let Some(db) = migrated_test_db_or_skip("design_private_pins").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let s = setup(&app, "design-video").await;
+    let video = upload_capture(
+        &app,
+        s.project,
+        &s.session.mutation_headers(),
+        &video_metadata(
+            320,
+            180,
+            5000,
+            vec![video_annotation(1200, Some("Private video pin"))],
+        ),
+        Some(&mp4_bytes()),
+        None,
+        None,
+        "clip.mp4",
+        Some("video/mp4"),
+    )
+    .await;
+    assert_eq!(video.status, StatusCode::OK, "{}", video.text);
+    let id = video.body["capture"]["id"].as_str().unwrap();
+    let created = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/captures/{id}/task"),
+        s.session.mutation_headers(),
+        Some(&json!({"title":"Update checkout","kind":"design_study"})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text);
+    let brief: String =
+        sqlx::query_scalar("SELECT brief FROM design_studies WHERE task_id::text=$1")
+            .bind(created.body["task"]["id"].as_str().unwrap())
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(!brief.contains("Private video pin"));
+    assert_eq!(brief, "Update checkout");
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn design_uses_only_the_chosen_proof_text_and_still_requires_both_files() {
+    let Some(db) = migrated_test_db_or_skip("design_proof_source").await else {
+        return;
+    };
+    init_default_visual_config();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let s = setup(&app, "design-proof").await;
+    let proof = upload_proof_round_multipart(
+        &app,
+        s.run_id,
+        &bearer_headers(&s.worker_token),
+        proof_parts(
+            &s.claimed,
+            &proof_metadata(
+                None,
+                vec![annotation_rect(
+                    0.1,
+                    0.2,
+                    0.2,
+                    0.3,
+                    Some("Keep the narrower margin"),
+                )],
+                "After the first review",
+            ),
+            "proof.png",
+            &png_bytes(320, 200, 7),
+            None,
+            None,
+            None,
+        ),
+        Some("design-from-worker-proof"),
+    )
+    .await;
+    assert_eq!(proof.status, StatusCode::OK, "{}", proof.text);
+    let study_request = json!({"title":"Revise this layout", "kind":"design_study", "round_id":proof.body["round"]["id"]});
+    let missing_task_read = create_pat(
+        &app.pool,
+        s.owner,
+        &[s.project],
+        &[
+            "capture:read",
+            "capture:write",
+            "task:write",
+            "artifact:read",
+            "design:write",
+        ],
+        false,
+        "design without the source task",
+    )
+    .await;
+    send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/captures/{}/task", s.capture_id),
+        bearer_headers(&missing_task_read),
+        Some(&study_request),
+    )
+    .await
+    .assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+    assert_eq!(count_rows(&app.pool, "design_studies").await, 0);
+    let saved = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/captures/{}/task", s.capture_id),
+        s.session.mutation_headers(),
+        Some(&study_request),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.text);
+    let task: Uuid = serde_json::from_value(saved.body["task"]["id"].clone()).unwrap();
+    let study: Uuid = sqlx::query_scalar("SELECT id FROM design_studies WHERE task_id=$1")
+        .bind(task)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let post = async |suffix: &str, body: Value| {
+        send_json(
+            &app,
+            Method::POST,
+            &format!(
+                "/api/v1/projects/{}/design/studies/{study}/{suffix}",
+                s.project
+            ),
+            s.session.mutation_headers(),
+            Some(&body),
+        )
+        .await
+    };
+    let approved = post("decisions", json!({"decision":"approve_brief"})).await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
+    let generated = post(
+        "generations",
+        json!({"expected_revision":approved.body["revision"]}),
+    )
+    .await;
+    assert_eq!(generated.status, StatusCode::OK, "{}", generated.text);
+    let (job, plan): (Uuid, Value) =
+        sqlx::query_as("SELECT id,payload FROM design_generation_jobs WHERE study_id=$1")
+            .bind(study)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(plan["brief"], "Revise this layout");
+    assert_eq!(
+        plan["annotations"],
+        json!(["After the first review", "Keep the narrower margin"])
+    );
+    assert_eq!(plan["visual_evidence"].as_array().unwrap().len(), 1);
+    let chosen = &proof.body["artifacts"][0]["artifact_id"];
+    assert_eq!(plan["visual_evidence"][0]["artifact_id"], *chosen);
+    assert!(!plan.to_string().contains("Move button to the left"));
+    let cancelled = post(&format!("generations/{job}/cancel"), json!({})).await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text);
+    let original: Uuid =
+        sqlx::query_scalar("SELECT media_artifact_id FROM visual_captures WHERE id::text=$1")
+            .bind(&s.capture_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    for file in [original, serde_json::from_value(chosen.clone()).unwrap()] {
+        let restore = app.lose_blob(file).await;
+        post("generations", json!({}))
+            .await
+            .assert_error(StatusCode::NOT_FOUND, "not_found");
+        restore();
+    }
+    let restored = post("generations", json!({})).await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.text);
+    assert_eq!(count_rows(&app.pool, "design_generation_jobs").await, 2);
+    assert_eq!(count_rows(&app.pool, "visual_confirmations").await, 0);
+    assert_eq!(count_rows(&app.pool, "review_decisions").await, 0);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn replay_of_an_explicit_proof_requires_the_persisted_selection() {
+    let Some(db) = migrated_test_db_or_skip("proof_missing_selection").await else {
+        return;
+    };
+    init_default_visual_config();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let s = setup(&app, "proof-selection").await;
+    let stored = upload_proof_round_multipart(
+        &app,
+        s.run_id,
+        &bearer_headers(&s.worker_token),
+        proof_parts(
+            &s.claimed,
+            &proof_metadata(None, vec![], "Approved"),
+            "proof.png",
+            &png_bytes(320, 200, 8),
+            None,
+            None,
+            None,
+        ),
+        Some("selected-proof"),
+    )
+    .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.text);
+    let id: Uuid = serde_json::from_value(stored.body["round"]["id"].clone()).unwrap();
+    let submit = async || {
+        let mut headers = s.session.mutation_headers();
+        headers.insert(
+            "idempotency-key",
+            HeaderValue::from_static("selected-proof-task"),
+        );
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/captures/{}/task", s.capture_id),
+            headers,
+            Some(&json!({"title":"Build the selected proof", "round_id":id})),
+        )
+        .await
+    };
+    let saved = submit().await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.text);
+    let round: Uuid = serde_json::from_value(saved.body["round"]["id"].clone()).unwrap();
+    let replace_source = async |source: Option<Uuid>| {
+        sqlx::query(
+            "WITH legacy AS (DELETE FROM visual_task_links WHERE round_id=$1 RETURNING *)
+             INSERT INTO visual_task_links
+               (id,project_id,task_id,capture_id,round_id,kind,created_by_account_id,created_at,source_round_id)
+             SELECT id,project_id,task_id,capture_id,round_id,kind,created_by_account_id,created_at,$2
+             FROM legacy RETURNING id"
+        ).bind(round).bind(source).fetch_one(&app.pool).await.unwrap();
+    };
+    replace_source(None).await;
+    submit()
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "not_found");
+    replace_source(Some(id)).await;
+    assert_eq!(submit().await.body, saved.body);
+    assert_eq!(count_rows(&app.pool, "tasks").await, 2);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn proof_compare_and_overview_hide_soft_deleted_tasks() {
+    let Some(db) = migrated_test_db_or_skip("proof_deleted_task").await else {
+        return;
+    };
+    init_default_visual_config();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let s = setup(&app, "proof-deleted").await;
+    sqlx::query("UPDATE tasks SET deleted_at=now() WHERE id=$1 RETURNING id")
+        .bind(s.task_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let detail = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/tasks/{}/visual-proof", s.task_id),
+        s.session.read_headers(),
+        None,
+    )
+    .await;
+    let overview = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{}/visual-proof", s.project),
+        s.session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(overview.status, StatusCode::OK);
+    assert_eq!(
+        (
+            detail.status,
+            overview.body["total"].as_u64(),
+            overview.body["items"].as_array().unwrap().len()
+        ),
+        (StatusCode::NOT_FOUND, Some(0), 0)
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_proof_replay_requires_the_original_files_and_current_link() {
+    let Some(db) = migrated_test_db_or_skip("proof_replay_bytes").await else {
+        return;
+    };
+    init_default_visual_config();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let s = setup(&app, "proof-bytes").await;
+    let bytes = png_bytes(320, 200, 7);
+    let upload = async || {
+        upload_proof_round_multipart(
+            &app,
+            s.run_id,
+            &bearer_headers(&s.worker_token),
+            proof_parts(
+                &s.claimed,
+                &proof_metadata(None, vec![], "Rendered"),
+                "proof.png",
+                &bytes,
+                None,
+                None,
+                None,
+            ),
+            Some("proof-receipt"),
+        )
+        .await
+    };
+    let stored = upload().await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.text);
+    let path = app
+        .artifact_root
+        .join(atrium_server::artifacts::storage_key_for(
+            &atrium_server::artifacts::sha256_hex(&bytes),
+        ));
+    std::fs::write(&path, vec![8; bytes.len()]).unwrap();
+    let refused = upload().await;
+    refused.assert_error(StatusCode::CONFLICT, "conflict");
+    assert!(refused.body.get("round").is_none());
+    std::fs::write(&path, bytes.as_slice()).unwrap();
+    let ok = upload().await;
+    assert_eq!(ok.body, stored.body);
+    assert_eq!(ok.header("x-atrium-idempotent-replay"), Some("true"));
+    sqlx::query("DELETE FROM visual_round_artifacts WHERE round_id=$1 RETURNING artifact_id")
+        .bind(Uuid::parse_str(stored.body["round"]["id"].as_str().unwrap()).unwrap())
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    upload()
+        .await
+        .assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(
+        count_rows(&app.pool, "visual_proof_round_metadata").await,
+        1
+    );
+    assert_eq!(count_rows(&app.pool, "artifacts").await, 2);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_proof_needs_the_intake_file_when_its_round_is_saved() {
+    let Some(db) = migrated_test_db_or_skip("proof_source_lost").await else {
+        return;
+    };
+    init_default_visual_config();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let s = setup(&app, "proof-source").await;
+    let bytes = png_bytes(320, 200, 7);
+    let upload = async || {
+        upload_proof_round_multipart(
+            &app,
+            s.run_id,
+            &bearer_headers(&s.worker_token),
+            proof_parts(
+                &s.claimed,
+                &proof_metadata(None, vec![], "Rendered"),
+                "proof.png",
+                &bytes,
+                None,
+                None,
+                None,
+            ),
+            Some("proof-source"),
+        )
+        .await
+    };
+    let original = png_bytes(320, 200, 0);
+    let path = app
+        .artifact_root
+        .join(atrium_server::artifacts::storage_key_for(
+            &atrium_server::artifacts::sha256_hex(&original),
+        ));
+    let refused =
+        support::db::during_write(&app.pool, "visual_proof_round_metadata", upload(), async {
+            std::fs::remove_file(&path).unwrap();
+        })
+        .await;
+    refused.assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(count_rows(&app.pool, "visual_rounds").await, 1);
+    assert_eq!(count_rows(&app.pool, "visual_idempotency_keys").await, 0);
+    assert_eq!(count_rows(&app.pool, "artifacts").await, 1);
+    assert_eq!(app.state.artifact_store().scan_stored_blobs().unwrap(), []);
+    std::fs::write(path, original).unwrap();
+    assert_eq!(upload().await.status, StatusCode::OK);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn proof_compare_marks_lost_or_expired_files_unavailable_and_uses_one_connection() {
+    let Some(db) = migrated_test_db_or_skip("proof_compare_integrity").await else {
+        return;
+    };
+    init_default_visual_config();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let s = setup(&app, "compare-integrity").await;
+    let bytes = png_bytes(320, 200, 7);
+    let saved = upload_proof_round_multipart(
+        &app,
+        s.run_id,
+        &bearer_headers(&s.worker_token),
+        proof_parts(
+            &s.claimed,
+            &proof_metadata(None, vec![], "Rendered"),
+            "proof.png",
+            &bytes,
+            None,
+            None,
+            None,
+        ),
+        Some("proof-compare"),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK);
+    let path = app
+        .artifact_root
+        .join(atrium_server::artifacts::storage_key_for(
+            &atrium_server::artifacts::sha256_hex(&bytes),
+        ));
+    let compare = async || {
+        send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/tasks/{}/visual-proof", s.task_id),
+            s.session.read_headers(),
+            None,
+        )
+        .await
+    };
+    std::fs::write(&path, vec![4; bytes.len()]).unwrap();
+    let missing = compare().await;
+    assert_eq!(missing.status, StatusCode::OK);
+    assert_eq!(missing.body["proof_artifacts"][0]["available"], false);
+    assert_eq!(
+        missing.body["rounds"][1]["artifact_details"][0]["available"],
+        false
+    );
+    assert_eq!(missing.body["original_artifacts"][0]["available"], true);
+    std::fs::write(path, bytes).unwrap();
+    sqlx::query(
+        "UPDATE artifacts SET retention_until=now() WHERE kind='capture_media' RETURNING id",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let expired = support::db::with_one_connection(&app.pool, compare()).await;
+    assert_eq!(expired.body["original_artifacts"][0]["available"], false);
+    assert_eq!(
+        expired.body["rounds"][0]["artifact_details"][0]["available"],
+        false
+    );
+    assert_eq!(expired.body["proof_artifacts"][0]["available"], true);
+    assert_eq!(expired.body["automerge_permitted"], false);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn proof_confirmation_requires_live_evidence_on_first_write_and_replay() {
+    let Some(db) = migrated_test_db_or_skip("proof_confirmation_source").await else {
+        return;
+    };
+    init_default_visual_config();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let s = setup(&app, "confirm-source").await;
+    let bytes = png_bytes(320, 200, 7);
+    let stored = upload_proof_round_multipart(
+        &app,
+        s.run_id,
+        &bearer_headers(&s.worker_token),
+        proof_parts(
+            &s.claimed,
+            &proof_metadata(None, vec![], "Rendered"),
+            "proof.png",
+            &bytes,
+            None,
+            None,
+            None,
+        ),
+        Some("proof-confirm"),
+    )
+    .await;
+    assert_eq!(stored.status, StatusCode::OK);
+    let link = format!("/api/v1/tasks/{}/confirm", s.task_id);
+    let confirm = async || {
+        send_json(
+            &app,
+            Method::POST,
+            &link,
+            s.session.mutation_headers(),
+            Some(&json!({"round_id":stored.body["round"]["id"],"note":"Reviewed"})),
+        )
+        .await
+    };
+    let path = app
+        .artifact_root
+        .join(atrium_server::artifacts::storage_key_for(
+            &atrium_server::artifacts::sha256_hex(&bytes),
+        ));
+    let before = count_rows(&app.pool, "events").await;
+    let refused = support::db::during_write(&app.pool, "visual_confirmations", confirm(), async {
+        std::fs::remove_file(&path).unwrap();
+    })
+    .await;
+    refused.assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(count_rows(&app.pool, "visual_confirmations").await, 0);
+    assert_eq!(count_rows(&app.pool, "events").await, before);
+    std::fs::write(&path, &bytes).unwrap();
+    let ok = confirm().await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+    assert_eq!(ok.body["acknowledgement_only"], true);
+    std::fs::write(&path, vec![2; bytes.len()]).unwrap();
+    confirm()
+        .await
+        .assert_error(StatusCode::CONFLICT, "conflict");
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(confirm().await.body, ok.body);
+    assert_eq!(count_rows(&app.pool, "visual_confirmations").await, 1);
+    assert_eq!(count_rows(&app.pool, "events").await, before + 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn proof_confirmation_rolls_back_after_session_revocation_during_audit() {
+    let Some(db) = migrated_test_db_or_skip("proof_confirmation_session").await else {
+        return;
+    };
+    init_default_visual_config();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let s = setup(&app, "confirm-session").await;
+    let stored = upload_proof_round_multipart(
+        &app,
+        s.run_id,
+        &bearer_headers(&s.worker_token),
+        proof_parts(
+            &s.claimed,
+            &proof_metadata(None, vec![], "Rendered"),
+            "proof.png",
+            &png_bytes(320, 200, 7),
+            None,
+            None,
+            None,
+        ),
+        Some("proof-confirm"),
+    )
+    .await;
+    assert_eq!(stored.status, StatusCode::OK);
+    let before = count_rows(&app.pool, "events").await;
+    let result = support::db::during_write(
+        &app.pool,
+        "audit_events",
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/tasks/{}/confirm", s.task_id),
+            s.session.mutation_headers(),
+            Some(&json!({"round_id":stored.body["round"]["id"]})),
+        ),
+        async {
+            sqlx::query("UPDATE sessions SET revoked_at=now() WHERE account_id=$1 RETURNING id")
+                .bind(s.owner)
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    assert_eq!(result.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(count_rows(&app.pool, "visual_confirmations").await, 0);
+    assert_eq!(count_rows(&app.pool, "events").await, before);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn delayed_worker_proof_rolls_back_its_files_if_the_round_expires_before_commit() {
     let Some(db) = migrated_test_db_or_skip("delayed-worker-round").await else {
         return;

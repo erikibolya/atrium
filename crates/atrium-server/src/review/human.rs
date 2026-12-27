@@ -180,6 +180,7 @@ impl ReviewService {
         let outcome = self
             .submit_locked_human_review(&mut tx, task, request)
             .await?;
+        outcome.verify_files().await?;
         outcome.commit(tx, now).await
     }
 
@@ -271,7 +272,7 @@ impl ReviewService {
         if merge_commands > 0 {
             return Err(QueueError::Conflict("Run already has a merge command."));
         }
-        let evidence = crate::design::handoff::check(
+        let evidence = crate::queue::evidence::check(
             tx,
             self.artifacts.as_ref(),
             &task,
@@ -280,10 +281,13 @@ impl ReviewService {
         )
         .await?;
         if let Some(reason) = evidence.reason() {
-            if matches!(evidence, crate::design::handoff::Evidence::Changed) {
-                crate::design::handoff::invalidate_review(tx, &task, run.id, request.now).await?;
-            }
-            return Ok(ReviewWrite::Reconciled(QueueError::Conflict(reason)));
+            evidence
+                .reconcile_review(tx, &task, run.id, request.now)
+                .await?;
+            return Ok(ReviewWrite::Reconciled(
+                QueueError::Conflict(reason),
+                evidence.guard(),
+            ));
         }
 
         let actor = QueueActor::User(request.actor_account_id);
@@ -553,7 +557,7 @@ impl ReviewService {
                         merge_command_id,
                         next_run_command_id: None,
                     }),
-                    evidence.expires_at(),
+                    evidence.guard(),
                 ))
             }
             WireReviewDecisionVerdict::Reject | WireReviewDecisionVerdict::RequestChanges => {
@@ -635,7 +639,7 @@ impl ReviewService {
                         merge_command_id: None,
                         next_run_command_id: gate.next_command_id,
                     }),
-                    evidence.expires_at(),
+                    evidence.guard(),
                 ))
             }
         }

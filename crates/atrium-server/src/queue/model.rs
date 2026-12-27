@@ -493,6 +493,8 @@ pub struct RunRecord {
     pub agent_id: Option<Uuid>,
     /// Temporary externalist agent assigned to execute the run, when assigned.
     pub temporary_agent_id: Option<Uuid>,
+    /// The finished builder's capacity was released while review was suspended.
+    pub agent_released_at: Option<OffsetDateTime>,
     /// Run status from `atrium-core`.
     pub status: RunStatus,
     /// Failure class from `atrium-core` when failed.
@@ -509,6 +511,8 @@ pub struct RunRecord {
     pub head_commit: Option<String>,
     /// Merge commit SHA.
     pub merge_commit: Option<String>,
+    /// Start of a hold on this run's merge retry, cleared at verified claim.
+    pub merge_evidence_held_at: Option<OffsetDateTime>,
     /// Verify command text.
     pub verify_command: Option<String>,
     /// Verify exit code.

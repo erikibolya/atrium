@@ -657,6 +657,70 @@ pub fn sanitize_design_text(input: &str, max_chars: usize) -> String {
     bound_text(&redacted, max_chars)
 }
 
+/// Extracts the user text from a historical Capture brief. The generated
+/// section can include multiline pins from a different round or a video.
+/// Only the verified selection supplies annotations. These markers never
+/// identify a source for lookup or grant permission to read one.
+#[must_use]
+pub fn designer_brief(text: &str, title: &str) -> String {
+    use crate::knowledge::is_canonical_uuid_v7;
+
+    let text = text.trim();
+    if !text.contains("Visual intake capture ")
+        && !text.contains("Approved capture documentation (turn ")
+    {
+        return text.to_owned();
+    }
+    let mut lines = text.lines();
+    let mut kept = Vec::new();
+    while let Some(line) = lines.next() {
+        if let Some((capture, round)) = line
+            .trim()
+            .strip_prefix("Visual intake capture ")
+            .and_then(|value| value.strip_suffix(")."))
+            .and_then(|value| value.split_once(" (round "))
+            && is_canonical_uuid_v7(capture)
+            && is_canonical_uuid_v7(round)
+        {
+            // A partial automatic description may end in the middle of a pin.
+            // Do not interpret that tail as a separately authored instruction.
+            let end = format!("), round {round}.");
+            let mut remaining = lines.clone();
+            let mut after = None;
+            while let Some(candidate) = remaining.next() {
+                if candidate
+                    .trim()
+                    .strip_prefix("Evidence artifacts: media ")
+                    .and_then(|value| value.strip_suffix(&end))
+                    .and_then(|value| value.split_once(" (sha256 "))
+                    .is_some_and(|(media, _)| is_canonical_uuid_v7(media))
+                {
+                    after = Some(remaining.clone());
+                }
+            }
+            let Some(after) = after else { break };
+            lines = after;
+            continue;
+        }
+        if line
+            .trim()
+            .strip_prefix("Approved capture documentation (turn ")
+            .and_then(|value| value.strip_suffix("):"))
+            .is_some_and(is_canonical_uuid_v7)
+        {
+            kept.push("Approved capture documentation:");
+        } else {
+            kept.push(line);
+        }
+    }
+    let cleaned = kept.join("\n");
+    if cleaned.trim().is_empty() {
+        title.trim().to_owned()
+    } else {
+        cleaned.trim().to_owned()
+    }
+}
+
 /// Validates a comment body.
 ///
 /// # Errors
@@ -1892,6 +1956,33 @@ pub fn is_valid_brief_link_screen(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn designer_brief_discards_the_automatic_block_and_preserves_surrounding_edits() {
+        let id = "0197425f-d520-7111-b222-123456789abc";
+        let header = format!("Visual intake capture {id} (round {id}).");
+        let end = format!(
+            "Evidence artifacts: media {id} (sha256 sha256:{}), round {id}.",
+            "e".repeat(64)
+        );
+        let block = format!("{header}\nAnnotation 1 (pin): private\n{end}\nstill private\n{end}");
+        assert_eq!(designer_brief(&block, "Home page"), "Home page");
+        let edited = format!(
+            "Original request\n{block}\nApproved capture documentation (turn {id}):\nHuman revision"
+        );
+        assert_eq!(
+            designer_brief(&edited, "Home page"),
+            "Original request\nApproved capture documentation:\nHuman revision"
+        );
+        assert_eq!(
+            designer_brief(&format!("{header}\nSource URL: private\ncut…"), "Home page"),
+            "Home page"
+        );
+        let plain =
+            "Visual intake capture example\nSummary: edited\nAnnotation 1 (pin): human text";
+        assert_eq!(designer_brief(plain, "Home page"), plain);
+        assert_eq!(designer_brief("", "Home page"), "");
+    }
 
     fn actor_session() -> DesignDecisionActor {
         DesignDecisionActor::session(Uuid::nil(), true)

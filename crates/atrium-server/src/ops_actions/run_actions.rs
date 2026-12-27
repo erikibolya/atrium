@@ -22,6 +22,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::api::access::MutationCredential;
 use crate::api::http::{archived_error, database_error, parse_path_uuid, revision_conflict_error};
 use crate::auth::{Principal, RequestContext};
 use crate::error::{ApiError, ApiResult, ErrorCode};
@@ -33,8 +34,8 @@ use crate::ops_actions::http::{
 use crate::queue::service::{RunActionLocks, lock_run_action_in_tx, recover_locked_run_in_tx};
 use crate::queue::tx::enqueue_admitted_run_task_in_tx;
 use crate::queue::{
-    EnqueueRunTaskRequest, QueueActor, QueueError, RunRecoveryOutcome, TaskTransitionInput,
-    load_run_in_tx, transition_task_in_tx,
+    EnqueueRunTaskRequest, QueueActor, QueueError, TaskTransitionInput, load_run_in_tx,
+    transition_task_in_tx,
 };
 use crate::supervisor::WakeReason;
 
@@ -154,6 +155,7 @@ async fn recover_run(
 ) -> ApiResult<Response> {
     let action_key = "ops.run_recovered";
     let actor = authorize_ops_or_audit(&state, &principal, &context, action_key, true).await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let run_id = parse_path_uuid(&run_id_raw)?;
     let idem_key = parse_idempotency_key(request.headers())?;
     let route = format!("POST /api/v1/ops/actions/runs/{run_id}/recover");
@@ -169,6 +171,7 @@ async fn recover_run(
     if let Some(idem) = &idem {
         match claim_idempotency(&mut tx, idem, now).await? {
             IdempotencyClaim::Replay(value) => {
+                credential.check_global(&state, tx.as_mut()).await?;
                 tx.commit().await.map_err(|error| database_error(&error))?;
                 return json_value_replay_response(value);
             }
@@ -179,11 +182,12 @@ async fn recover_run(
     let (run, task) = (&locks.run, &locks.task);
     let now = state.auth().now();
 
+    let mut guard = None;
     let (response, wake, resource_revision, extra_metadata) = if matches!(
         run.status,
         RunStatus::Starting | RunStatus::Running
     ) {
-        let outcome: RunRecoveryOutcome = recover_locked_run_in_tx(
+        let recovered = recover_locked_run_in_tx(
             &mut tx,
             Some(state.artifact_store()),
             &locks,
@@ -192,6 +196,8 @@ async fn recover_run(
         )
         .await
         .map_err(map_recovery_error)?;
+        guard = recovered.guard;
+        let outcome = recovered.outcome;
         let response = recovery_response(
             outcome.run_id,
             outcome.task_id,
@@ -233,7 +239,7 @@ async fn recover_run(
         && matches!(task.status, TaskStatus::Ready | TaskStatus::Blocked)
     {
         // Semantic idempotent replay: the run was already reconciled as an infrastructure
-        // failure and the task is Ready (queued or held for Design) or Blocked.
+        // failure and the task is Ready (queued or held for evidence) or Blocked.
         let active_command = if task.status == TaskStatus::Ready {
             active_run_task_command_id(&mut tx, run.task_id).await?
         } else {
@@ -241,7 +247,7 @@ async fn recover_run(
         };
         if task.status == TaskStatus::Ready && active_command.is_none()
                 && !sqlx::query_scalar::<_,bool>(
-                    "SELECT EXISTS(SELECT FROM design_implementation_holds h WHERE h.task_id=$1
+                    "SELECT EXISTS(SELECT FROM task_evidence_holds h WHERE h.task_id=$1
                         AND $2=(SELECT id FROM runs WHERE task_id=h.task_id ORDER BY created_at DESC,id DESC LIMIT 1))")
                     .bind(run.task_id).bind(run_id).fetch_one(tx.as_mut()).await
                     .map_err(|error| database_error(&error))?
@@ -304,6 +310,12 @@ async fn recover_run(
         let value = serde_json::to_value(&response).map_err(|_| ApiError::internal_error())?;
         complete_idempotency(&mut tx, idem, &value).await?;
     }
+    // Missing evidence is a valid reason to refund an expired run without
+    // requeueing. A newly funded command must still have its inputs after
+    // the Ops audit and idempotency writes.
+    let guard = guard.unwrap_or_default();
+    guard.verify_files().await?;
+    guard.ensure_current(credential.check_global(&state, tx.as_mut()).await?)?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     if wake {
         crate::supervisor::wake(WakeReason::TaskReady);
@@ -321,6 +333,7 @@ async fn retry_run(
 ) -> ApiResult<Response> {
     let action_key = "ops.run_retried";
     let actor = authorize_ops_or_audit(&state, &principal, &context, action_key, true).await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let run_id = parse_path_uuid(&run_id_raw)?;
     let idem_key = parse_idempotency_key(request.headers())?;
     let route = format!("POST /api/v1/ops/actions/runs/{run_id}/retry");
@@ -336,6 +349,7 @@ async fn retry_run(
     if let Some(idem) = &idem {
         match claim_idempotency(&mut tx, idem, now).await? {
             IdempotencyClaim::Replay(value) => {
+                credential.check_global(&state, tx.as_mut()).await?;
                 tx.commit().await.map_err(|error| database_error(&error))?;
                 return json_value_replay_response(value);
             }
@@ -361,15 +375,8 @@ async fn retry_run(
             );
         }
     }
-    if let Some(reason) =
-        crate::design::handoff::check(&mut tx, Some(state.artifact_store()), task, None, now)
-            .await
-            .map_err(ApiError::from)?
-            .reason()
-    {
-        // Roll back the idempotency claim so the same retry can succeed after repair.
-        return Err(ApiError::new(ErrorCode::Conflict, reason));
-    }
+    // Roll back the idempotency claim so the same retry can succeed after repair.
+    let guard = crate::queue::evidence::require(&mut tx, state.artifact_store(), task, now).await?;
     let actor_queue = QueueActor::User(actor.account_id);
     let (task_status, attempts_used, infra_attempts, new_command_id, replayed) = match task.status {
         TaskStatus::Backlog | TaskStatus::Blocked => {
@@ -478,6 +485,8 @@ async fn retry_run(
         let value = serde_json::to_value(&response).map_err(|_| ApiError::internal_error())?;
         complete_idempotency(&mut tx, idem, &value).await?;
     }
+    guard.verify_files().await?;
+    guard.ensure_current(credential.check_global(&state, tx.as_mut()).await?)?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     if !replayed {
         crate::supervisor::wake(WakeReason::TaskReady);

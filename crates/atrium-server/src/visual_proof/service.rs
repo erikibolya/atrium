@@ -1,30 +1,24 @@
 //! Visual proof services: prompt evidence loading, proof compare read models, project proof
 //! overview and transactional worker proof round creation (P5-06).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use atrium_contracts::capture::{
     Annotation, AnnotationShape, CaptureKind, RoundArtifact, RoundKind,
 };
-use atrium_contracts::common::{ActorKind, ActorRef, TokenUsage};
-use atrium_contracts::domain::{
-    FailureClass as WireFailureClass, FailureReason as WireFailureReason, ReviewFinding,
-    ReviewVerdict as WireReviewVerdict, RunStatus as WireRunStatus, TaskKind,
-};
-use atrium_contracts::ids::{
-    AgentInstanceId, ArtifactId, CaptureId, ProjectId, RoundId, RunId, TaskId, TemporaryAgentId,
-    WorkerId,
-};
+use atrium_contracts::common::{ActorKind, ActorRef};
+use atrium_contracts::domain::{ReviewFinding, ReviewVerdict as WireReviewVerdict, TaskKind};
+use atrium_contracts::ids::{ArtifactId, CaptureId, ProjectId, RoundId, RunId, TaskId};
 use atrium_contracts::proof::{
     MAX_PROOF_COMPARE_ROUNDS, ProofAnnotationDiffView, ProofArtifactView, ProofRoundCreatedPayload,
     ProofRoundRunEvidencePayload, ProofRoundUploadResponse, VisualProofCompareView,
     VisualProofProjectView, VisualProofRoundView, VisualProofTaskSummaryView, VisualProofTaskView,
 };
 use atrium_contracts::reviews::{ReviewDecisionView, ReviewSummaryView};
-use atrium_contracts::runs::{RunView, VerifyResultView};
+use atrium_contracts::runs::VerifyResultView;
 use atrium_contracts::validation::Validate;
-use atrium_contracts::visual::{CaptureView, NeedsAttentionReason, RoundView};
+use atrium_contracts::visual::{CaptureView, NeedsAttentionReason};
 use atrium_core::prompt::{PromptCaps, VisualContext};
 use atrium_core::redaction::RedactionConfig;
 use atrium_core::visual as core_visual;
@@ -39,11 +33,14 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::api::access::{map_queue_error, record_audit_in_tx};
 use crate::api::http::{body_validation_failed, database_error, timestamp_from_datetime};
+use crate::artifacts::{
+    ArtifactRecord, ArtifactStore, map_artifact_row, parse_content_hash, storage_key_for,
+};
 use crate::audit::{AuditActor, AuditRecord};
 use crate::auth::RequestContext;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::delivery::{CommandLeaseRow, Kind};
-use crate::queue::{NewEvent, QueueActor, QueueError, QueueService, RunRecord, append_event_in_tx};
+use crate::queue::{NewEvent, QueueActor, QueueError, QueueService, append_event_in_tx};
 use crate::visual::repo;
 use crate::visual::{ProofRoundArtifactInput, ProofRoundInput, create_proof_round_in_tx};
 
@@ -112,6 +109,8 @@ pub struct NewWorkerProofRoundInput<'a> {
     pub annotations: Vec<Annotation>,
     /// Stored artifact references (already persisted via P4-01).
     pub artifacts: Vec<ProofRoundArtifactInput>,
+    /// Binding of the server request fingerprint and optional idempotency key.
+    pub submission_sha256: &'a str,
     /// Request correlation context for audit.
     pub context: &'a RequestContext,
     /// Explicit server timestamp.
@@ -135,7 +134,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 ///
 /// Returns database/not-found errors.
 pub async fn task_project_id(state: &AppState, task_id: Uuid) -> ApiResult<Uuid> {
-    let row = sqlx::query("SELECT project_id FROM tasks WHERE id = $1")
+    let row = sqlx::query("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
         .bind(task_id)
         .fetch_optional(state.pool())
         .await
@@ -147,7 +146,7 @@ pub async fn task_project_id(state: &AppState, task_id: Uuid) -> ApiResult<Uuid>
         .map_err(|_| ApiError::internal_error())
 }
 
-fn capture_kind_label(kind: CaptureKind) -> &'static str {
+pub(crate) fn capture_kind_label(kind: CaptureKind) -> &'static str {
     match kind {
         CaptureKind::Screenshot => "screenshot",
         CaptureKind::Video => "video",
@@ -184,7 +183,7 @@ fn annotation_to_evidence(
     })
 }
 
-fn annotations_to_evidence(
+pub(crate) fn annotations_to_evidence(
     annotations: &[Annotation],
 ) -> ApiResult<Vec<core_evidence::VisualEvidenceAnnotation>> {
     annotations
@@ -195,10 +194,8 @@ fn annotations_to_evidence(
 
 /// Loads the active (intake/revision) capture evidence for a task in its project only.
 ///
-/// Proof rounds are excluded from the first-prompt context; captures from other projects are
-/// ignored defensively even if a corrupted link exists. Trace excerpts are read from stored
-/// scrubbed JSON artifacts through the shared content-addressed store best-effort; read failures
-/// never fail prompt assembly or leak content.
+/// Only proofs explicitly selected as the input of another task are included.
+/// Fail the entire snapshot if an input or its scrubbed trace cannot be verified.
 ///
 /// # Errors
 ///
@@ -208,120 +205,31 @@ pub async fn load_task_visual_evidence(
     task_id: Uuid,
     limits: &core_evidence::VisualEvidenceLimits,
 ) -> ApiResult<Vec<core_evidence::VisualEvidenceCapture>> {
-    let project_id = task_project_id(state, task_id).await?;
-    let mut connection = state
-        .pool()
-        .acquire()
+    use crate::visual::evidence::{Read, inspect};
+    let mut tx = state.pool().begin().await.map_err(QueueError::from)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(tx.as_mut())
         .await
-        .map_err(|error| database_error(&error))?;
-    task_visual_evidence_in(state, &mut connection, project_id, task_id, limits)
-        .await
-        .map_err(Into::into)
-}
-
-async fn task_visual_evidence_in(
-    state: &AppState,
-    connection: &mut PgConnection,
-    project_id: Uuid,
-    task_id: Uuid,
-    limits: &core_evidence::VisualEvidenceLimits,
-) -> Result<Vec<core_evidence::VisualEvidenceCapture>, QueueError> {
-    let rounds = repo::load_rounds_for_task(connection, task_id).await?;
-    let redaction = RedactionConfig::default();
-    let mut captures = Vec::new();
-    let mut seen_captures = BTreeSet::new();
-    for round in rounds {
-        if round.project_id != project_id || round.kind == RoundKind::Proof {
-            continue;
-        }
-        if !seen_captures.insert(round.capture_id) {
-            continue;
-        }
-        if captures.len() >= limits.max_captures {
-            break;
-        }
-        let Some(row) = repo::load_capture_row(connection, round.capture_id).await? else {
-            continue;
-        };
-        if row.project_id != project_id {
-            continue;
-        }
-        // The worker needs the notes, not the derived file list in the HTTP
-        // view. Preserve any lock error so a shared worker can move on.
-        let notes = repo::load_annotations_for_capture(connection, row.id).await?;
-        let annotations = annotations_to_evidence(&notes)
-            .map_err(|_| QueueError::CorruptRow("visual evidence annotation"))?;
-        let trace_artifact_id = row.trace_artifact_id.or_else(|| {
-            (row.kind == CaptureKind::Trace && row.media_mime == "application/json")
-                .then_some(row.media_artifact_id)
-        });
-        let trace_entries = load_trace_excerpts(
-            state,
-            connection,
-            project_id,
-            trace_artifact_id,
-            limits,
-            &redaction,
-        )
-        .await?
-        .unwrap_or_default();
-        captures.push(core_evidence::VisualEvidenceCapture {
-            capture_id: row.id.to_string(),
-            round_id: Some(round.id.to_string()),
-            kind: capture_kind_label(row.kind).to_owned(),
-            url: row.url,
-            page_title: row.page_title,
-            summary: row.summary,
-            viewport: None,
-            media_width: Some(row.media_width),
-            media_height: Some(row.media_height),
-            media_duration_ms: row.duration_ms,
-            annotations,
-            trace_entries,
-        });
-    }
-    Ok(captures)
-}
-
-async fn load_trace_excerpts(
-    state: &AppState,
-    conn: &mut PgConnection,
-    project: Uuid,
-    artifact_id: Option<Uuid>,
-    limits: &core_evidence::VisualEvidenceLimits,
-    redaction: &RedactionConfig,
-) -> Result<Option<Vec<core_evidence::VisualEvidenceTraceEntry>>, QueueError> {
-    let Some(artifact_id) = artifact_id else {
-        return Ok(None);
-    };
-    let trace: Option<(String, String, i64)> = sqlx::query_as(
-        "SELECT storage_key,sha256,size_bytes FROM artifacts WHERE id=$1 AND project_id=$2
-            AND deleted_at IS NULL AND purged_at IS NULL AND mime='application/json'
-            AND (retention_until IS NULL OR retention_until>$3)",
-    )
-    .bind(artifact_id)
-    .bind(project)
-    .bind(state.auth().now())
-    .fetch_optional(conn)
-    .await?;
-    let Some((key, hash, size)) = trace else {
-        return Ok(None);
-    };
-    let Ok(size) = u64::try_from(size) else {
-        return Ok(None);
-    };
-    let Ok(bytes) = state
-        .artifact_store()
-        .read_blob_verified(&key, &hash, Some(size))
-    else {
-        return Ok(None);
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        return Ok(None);
-    };
-    Ok(Some(
-        core_evidence::select_trace_excerpts(&value, limits, redaction).entries,
+        .map_err(QueueError::from)?;
+    let project_id =
+        sqlx::query_scalar("SELECT project_id FROM tasks WHERE id=$1 AND deleted_at IS NULL")
+            .bind(task_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(QueueError::from)?
+            .ok_or_else(ApiError::not_found)?;
+    let inputs = Box::pin(inspect(
+        tx.as_mut(),
+        Some(state.artifact_store()),
+        project_id,
+        task_id,
+        Read::Snapshot,
+        state.auth().now(),
+        limits,
     ))
+    .await?;
+    tx.commit().await.map_err(QueueError::from)?;
+    Ok(inputs.map_or_else(Vec::new, |value| value.captures))
 }
 
 /// Builds the prompt evidence model, prompt renderer contexts and standalone delimited block.
@@ -355,26 +263,8 @@ pub async fn load_prompt_visual_context(
     task_id: Uuid,
     caps: &PromptCaps,
 ) -> ApiResult<Vec<VisualContext>> {
-    let project = task_project_id(state, task_id).await?;
-    let mut conn = state
-        .pool()
-        .acquire()
-        .await
-        .map_err(|error| database_error(&error))?;
-    prompt_visual_context_in(state, &mut conn, project, task_id, caps)
-        .await
-        .map_err(Into::into)
-}
-
-pub(crate) async fn prompt_visual_context_in(
-    state: &AppState,
-    conn: &mut PgConnection,
-    project: Uuid,
-    task_id: Uuid,
-    caps: &PromptCaps,
-) -> Result<Vec<VisualContext>, QueueError> {
     let limits = core_evidence::VisualEvidenceLimits::from_prompt_caps(caps);
-    let captures = task_visual_evidence_in(state, conn, project, task_id, &limits).await?;
+    let captures = load_task_visual_evidence(state, task_id, &limits).await?;
     Ok(core_evidence::to_prompt_visual_context(
         &captures,
         &limits,
@@ -412,73 +302,104 @@ async fn load_proof_annotations(
     serde_json::from_value::<Vec<Annotation>>(value).map_err(|_| ApiError::internal_error())
 }
 
+/// An upload receipt is prepared before the transaction publishes its staged
+/// files. All reads of existing evidence must verify the physical files.
+enum Files<'a> {
+    Staged,
+    Published(&'a ArtifactStore),
+}
+
+pub(crate) fn proof_artifact_view(
+    artifact: &RoundArtifact,
+    file: &ArtifactRecord,
+    available: bool,
+) -> ProofArtifactView {
+    let dimension = |name: &str| {
+        file.metadata["media"][name]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+    };
+    ProofArtifactView {
+        kind: artifact.kind,
+        artifact_id: artifact.artifact_id,
+        sha256: artifact.sha256.clone(),
+        filename: file.filename.clone(),
+        mime: file.mime.clone(),
+        size_bytes: file.size_bytes,
+        width: dimension("width"),
+        height: dimension("height"),
+        available,
+    }
+}
+
 async fn resolve_artifact_views(
     connection: &mut PgConnection,
+    project: Uuid,
     artifacts: &[RoundArtifact],
+    files: Files<'_>,
+    now: OffsetDateTime,
 ) -> ApiResult<Vec<ProofArtifactView>> {
-    let mut views = Vec::with_capacity(artifacts.len().min(64));
-    for artifact in artifacts.iter().take(64) {
-        let artifact_id = artifact.artifact_id.as_uuid();
-        let row = sqlx::query(
-            "SELECT filename, mime, size_bytes, deleted_at, purged_at, metadata \
-             FROM artifacts WHERE id = $1",
-        )
-        .bind(artifact_id)
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(|error| database_error(&error))?;
-        if let Some(row) = row {
-            let filename: String = row
-                .try_get("filename")
-                .map_err(|_| ApiError::internal_error())?;
-            let mime: String = row
-                .try_get("mime")
-                .map_err(|_| ApiError::internal_error())?;
-            let size_raw: i64 = row
-                .try_get("size_bytes")
-                .map_err(|_| ApiError::internal_error())?;
-            let deleted_at: Option<OffsetDateTime> = row
-                .try_get("deleted_at")
-                .map_err(|_| ApiError::internal_error())?;
-            let purged_at: Option<OffsetDateTime> = row
-                .try_get("purged_at")
-                .map_err(|_| ApiError::internal_error())?;
-            let metadata: Value = row
-                .try_get("metadata")
-                .map_err(|_| ApiError::internal_error())?;
-            let media = metadata.get("media");
-            views.push(ProofArtifactView {
-                kind: artifact.kind,
-                artifact_id: artifact.artifact_id,
-                sha256: artifact.sha256.clone(),
-                filename,
-                mime,
-                size_bytes: u64::try_from(size_raw).unwrap_or(0),
-                width: media
-                    .and_then(|media| media.get("width"))
-                    .and_then(Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok()),
-                height: media
-                    .and_then(|media| media.get("height"))
-                    .and_then(Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok()),
-                available: deleted_at.is_none() && purged_at.is_none(),
-            });
-        } else {
-            views.push(ProofArtifactView {
-                kind: artifact.kind,
-                artifact_id: artifact.artifact_id,
-                sha256: artifact.sha256.clone(),
-                filename: String::new(),
-                mime: "application/octet-stream".to_owned(),
-                size_bytes: 0,
-                width: None,
-                height: None,
-                available: false,
-            });
-        }
+    let ids: Vec<_> = artifacts
+        .iter()
+        .take(64)
+        .map(|a| a.artifact_id.as_uuid())
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(views)
+    let rows = sqlx::query("SELECT * FROM artifacts WHERE project_id=$1 AND id=ANY($2)")
+        .bind(project)
+        .bind(&ids)
+        .fetch_all(connection)
+        .await
+        .map_err(|e| database_error(&e))?;
+    let records = rows
+        .iter()
+        .map(map_artifact_row)
+        .collect::<ApiResult<Vec<_>>>()?;
+    let store = match files {
+        Files::Staged => None,
+        Files::Published(store) => Some(store.clone()),
+    };
+    let artifacts: Vec<_> = artifacts.iter().take(64).cloned().collect();
+    let resolve = move || {
+        artifacts
+            .iter()
+            .map(|item| {
+                let Some(file) = records.iter().find(|f| f.id == item.artifact_id.as_uuid()) else {
+                    return ProofArtifactView {
+                        kind: item.kind,
+                        artifact_id: item.artifact_id,
+                        sha256: item.sha256.clone(),
+                        filename: String::new(),
+                        mime: "application/octet-stream".to_owned(),
+                        width: None,
+                        height: None,
+                        size_bytes: 0,
+                        available: false,
+                    };
+                };
+                let available = !file.is_deleted()
+                    && !file.active_content
+                    && !file.is_retention_expired(now)
+                    && item.sha256.as_str() == file.sha256
+                    && parse_content_hash(&file.sha256)
+                        .is_ok_and(|hash| storage_key_for(hash) == file.storage_key)
+                    && store.as_ref().is_none_or(|store| {
+                        store
+                            .verify_blob(&file.storage_key, &file.sha256, Some(file.size_bytes))
+                            .is_ok()
+                    });
+                proof_artifact_view(item, file, available)
+            })
+            .collect()
+    };
+    match files {
+        Files::Staged => Ok(resolve()),
+        Files::Published(_) => tokio::task::spawn_blocking(resolve)
+            .await
+            .map_err(|_| ApiError::internal_error()),
+    }
 }
 
 fn round_row_to_chain_item(row: &repo::RoundRow) -> core_visual::RoundChainItem {
@@ -535,65 +456,6 @@ fn task_row_to_view(row: &sqlx::postgres::PgRow) -> ApiResult<VisualProofTaskVie
     })
 }
 
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn usage_view(
-    tokens_in: Option<i64>,
-    tokens_out: Option<i64>,
-    cost_usd: Option<f64>,
-) -> Option<TokenUsage> {
-    if tokens_in.is_none() && tokens_out.is_none() && cost_usd.is_none() {
-        return None;
-    }
-    Some(TokenUsage {
-        input_tokens: u64::try_from(tokens_in.unwrap_or(0).max(0)).unwrap_or(0),
-        output_tokens: u64::try_from(tokens_out.unwrap_or(0).max(0)).unwrap_or(0),
-        cost_micros: cost_usd
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .map_or(0, |value| (value * 1_000_000.0).round() as u64),
-    })
-}
-
-fn run_view_from_record(run: &RunRecord, project_id: Uuid) -> ApiResult<RunView> {
-    Ok(RunView {
-        id: RunId::from_uuid(run.id),
-        task_id: TaskId::from_uuid(run.task_id),
-        project_id: ProjectId::from_uuid(project_id),
-        attempt_number: run.attempt_number,
-        worker_id: run.worker_id.map(WorkerId::from_uuid),
-        agent_id: run.agent_id.map(AgentInstanceId::from_uuid),
-        temporary_agent_id: run.temporary_agent_id.map(TemporaryAgentId::from_uuid),
-        status: WireRunStatus::from(run.status),
-        failure_class: run.failure_class.map(WireFailureClass::from),
-        failure_reason: run.failure_reason.map(WireFailureReason::from),
-        branch_name: run.branch_name.clone(),
-        base_branch: run.base_branch.clone(),
-        base_commit: run.base_commit.clone(),
-        head_commit: run.head_commit.clone(),
-        merge_commit: run.merge_commit.clone(),
-        verify_command: run.verify_command.clone(),
-        verify_exit_code: run.verify_exit_code,
-        verify_output: run.verify_output.clone(),
-        usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),
-        escalation: crate::runs::run_escalation_view(run),
-        agent_model: run.agent_model.clone(),
-        agent_model_source: run.agent_model_source.clone(),
-        agent_team_id: run.agent_team_id.map(|value| value.to_string()),
-        reviewer_model: run.reviewer_model.clone(),
-        reviewer_model_source: run.reviewer_model_source.clone(),
-        reviewer_agent_id: run.reviewer_agent_id.map(|value| value.to_string()),
-        reviewer_team_id: run.reviewer_team_id.map(|value| value.to_string()),
-        started_at: run.started_at.map(timestamp_from_datetime).transpose()?,
-        finished_at: run.finished_at.map(timestamp_from_datetime).transpose()?,
-        created_at: timestamp_from_datetime(run.created_at)?,
-        updated_at: timestamp_from_datetime(run.updated_at)?,
-        revision: run.revision,
-    })
-}
-
 fn review_decision_view_local(
     record: &crate::queue::ReviewDecisionRecord,
 ) -> ApiResult<ReviewDecisionView> {
@@ -613,7 +475,7 @@ pub async fn load_task_proof_compare(
 ) -> ApiResult<VisualProofCompareView> {
     let task_row = sqlx::query(
         "SELECT id, project_id, title, kind, status, priority, role_key, revision, \
-                needs_attention_reason FROM tasks WHERE id = $1",
+                needs_attention_reason FROM tasks WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(task_id)
     .fetch_optional(state.pool())
@@ -643,35 +505,7 @@ pub async fn load_task_proof_compare(
         .as_deref()
         .and_then(|id| Uuid::parse_str(id).ok());
 
-    let mut round_views: BTreeMap<Uuid, RoundView> = BTreeMap::new();
-    for row in &round_rows {
-        round_views.insert(
-            row.id,
-            repo::round_view_from_row(&mut connection, row).await?,
-        );
-    }
-    let original_round = original_round_id.and_then(|id| round_views.get(&id).cloned());
-    let latest_proof_round = latest_proof_round_id.and_then(|id| round_views.get(&id).cloned());
-
     let mut capture_cache: HashMap<Uuid, Option<CaptureView>> = HashMap::new();
-    let original_capture = if let Some(round) = &original_round {
-        cached_capture_view(
-            &mut connection,
-            &mut capture_cache,
-            round.round.capture_id.as_uuid(),
-        )
-        .await?
-    } else {
-        None
-    };
-    let original_annotations = original_capture
-        .as_ref()
-        .map_or_default(|capture| capture.capture.annotations.clone());
-    let proof_annotations = if let Some(round) = &latest_proof_round {
-        load_proof_annotations(&mut connection, round.round.id.as_uuid()).await?
-    } else {
-        Vec::new()
-    };
 
     // Build bounded round history (oldest-first), always retaining original/latest proof when
     // the chain exceeds the history cap.
@@ -690,9 +524,7 @@ pub async fn load_task_proof_compare(
         if !included_ids.contains(&row.id) {
             continue;
         }
-        let Some(round_view) = round_views.get(&row.id) else {
-            continue;
-        };
+        let round_view = repo::round_view_from_row(&mut connection, row).await?;
         let annotations = if row.kind == RoundKind::Proof {
             load_proof_annotations(&mut connection, row.id).await?
         } else {
@@ -700,10 +532,16 @@ pub async fn load_task_proof_compare(
                 .await?
                 .map_or_default(|capture| capture.capture.annotations.clone())
         };
-        let artifact_details =
-            resolve_artifact_views(&mut connection, &round_view.round.artifacts).await?;
+        let artifact_details = resolve_artifact_views(
+            &mut connection,
+            project_id,
+            &round_view.round.artifacts,
+            Files::Published(state.artifact_store()),
+            state.auth().now(),
+        )
+        .await?;
         rounds.push(VisualProofRoundView {
-            round: round_view.clone(),
+            round: round_view,
             annotations,
             artifact_details,
             is_original: Some(row.id) == original_round_id,
@@ -711,16 +549,21 @@ pub async fn load_task_proof_compare(
         });
     }
 
-    let original_artifacts = if let Some(round) = &original_round {
-        resolve_artifact_views(&mut connection, &round.round.artifacts).await?
-    } else {
-        Vec::new()
-    };
-    let proof_artifacts = if let Some(round) = &latest_proof_round {
-        resolve_artifact_views(&mut connection, &round.round.artifacts).await?
-    } else {
-        Vec::new()
-    };
+    // Both panes and the corresponding history entry must describe the
+    // same inspection, even if a file disappears during the request.
+    let original = rounds.iter().find(|r| r.is_original);
+    let latest = rounds.iter().find(|r| r.is_latest_proof);
+    let original_round = original.map(|r| r.round.clone());
+    let latest_proof_round = latest.map(|r| r.round.clone());
+    let original_capture = original.and_then(|r| {
+        capture_cache
+            .remove(&r.round.round.capture_id.as_uuid())
+            .flatten()
+    });
+    let original_annotations = original.map_or_default(|r| r.annotations.clone());
+    let proof_annotations = latest.map_or_default(|r| r.annotations.clone());
+    let original_artifacts = original.map_or_default(|r| r.artifact_details.clone());
+    let proof_artifacts = latest.map_or_default(|r| r.artifact_details.clone());
     let confirmations = if let Some(round) = &latest_proof_round {
         repo::load_confirmations_for_round(&mut connection, round.round.id.as_uuid()).await?
     } else {
@@ -762,6 +605,7 @@ pub async fn load_task_proof_compare(
     .fetch_optional(&mut *connection)
     .await
     .map_err(|error| database_error(&error))?;
+    drop(connection);
     let mut latest_run_view = None;
     let mut verify = None;
     let mut review = None;
@@ -769,7 +613,7 @@ pub async fn load_task_proof_compare(
     if let Some(run_id) = run_id {
         let service = QueueService::new(state.pool().clone());
         if let Some(run) = service.get_run(run_id).await.map_err(map_queue_error)? {
-            latest_run_view = Some(run_view_from_record(&run, project_id)?);
+            latest_run_view = Some(crate::api::run_view(&run, project_id)?);
             if run.verify_command.is_some()
                 || run.verify_exit_code.is_some()
                 || run.verify_output.is_some()
@@ -884,7 +728,7 @@ pub async fn load_project_visual_proof(
     now: OffsetDateTime,
 ) -> ApiResult<VisualProofProjectView> {
     let total: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tasks t WHERE t.project_id = $1 AND t.kind <> 'design_study' \
+        "SELECT count(*) FROM tasks t WHERE t.project_id = $1 AND t.deleted_at IS NULL AND t.kind <> 'design_study' \
          AND EXISTS (SELECT 1 FROM visual_rounds r WHERE r.task_id = t.id)",
     )
     .bind(project_id)
@@ -893,7 +737,7 @@ pub async fn load_project_visual_proof(
     .map_err(|error| database_error(&error))?;
     let task_rows = sqlx::query(
         "SELECT t.id, t.project_id, t.title, t.kind, t.status, t.priority, t.revision \
-         FROM tasks t WHERE t.project_id = $1 AND t.kind <> 'design_study' \
+         FROM tasks t WHERE t.project_id = $1 AND t.deleted_at IS NULL AND t.kind <> 'design_study' \
          AND EXISTS (SELECT 1 FROM visual_rounds r WHERE r.task_id = t.id) \
          ORDER BY t.updated_at DESC, t.id DESC LIMIT $2",
     )
@@ -1045,7 +889,7 @@ pub(crate) async fn load_and_validate_lease(
     command.check_registration(connection).await?;
     let (task_id, project_id): (Uuid, Uuid) = sqlx::query_as(
         "SELECT r.task_id, t.project_id FROM runs r JOIN tasks t ON t.id = r.task_id \
-         WHERE r.id = $1",
+         WHERE r.id = $1 AND t.deleted_at IS NULL",
     )
     .bind(run_id)
     .fetch_optional(&mut *connection)
@@ -1307,8 +1151,8 @@ pub async fn create_worker_proof_round_in_tx(
     sqlx::query(
         "INSERT INTO visual_proof_round_metadata \
          (round_id, project_id, task_id, run_id, annotations, source_worker_id, \
-          worker_command_id, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+          worker_command_id, created_at, artifact_refs, submission_sha256) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(round_id)
     .bind(input.project_id)
@@ -1318,6 +1162,8 @@ pub async fn create_worker_proof_round_in_tx(
     .bind(input.worker_id)
     .bind(input.command_id)
     .bind(input.now)
+    .bind(Json(&round.round.artifacts))
+    .bind(input.submission_sha256)
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -1414,7 +1260,14 @@ pub async fn create_worker_proof_round_in_tx(
         }));
     record_audit_in_tx(tx, input.context, audit).await?;
 
-    let artifacts = resolve_artifact_views(tx.as_mut(), &round.round.artifacts).await?;
+    let artifacts = resolve_artifact_views(
+        tx.as_mut(),
+        input.project_id,
+        &round.round.artifacts,
+        Files::Staged,
+        input.now,
+    )
+    .await?;
     Ok(ProofRoundUploadResponse {
         round,
         artifacts,

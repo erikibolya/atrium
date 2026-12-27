@@ -191,6 +191,97 @@ async fn insert_annotation(
 }
 
 #[tokio::test]
+async fn upgrade_from_0088_retains_intake_and_proof_without_inventing_a_source_or_manifest() {
+    let Some(db) = empty_test_db_or_skip("visual_upgrade_sources_0088").await else {
+        return;
+    };
+    let pool = db.pool();
+    let legacy = sqlx::migrate::Migrator::with_migrations(
+        migrations::MIGRATOR
+            .iter()
+            .take_while(|m| m.version <= 88)
+            .cloned()
+            .collect(),
+    );
+    legacy.run(pool).await.unwrap();
+    let (owner, project, task, run, _) = insert_base_rows(pool).await;
+    let media = insert_artifact(pool, project, None, None, owner, "image/png").await;
+    let (capture, original) = insert_capture_and_round(
+        pool,
+        project,
+        None,
+        None,
+        owner,
+        media,
+        "screenshot",
+        "intake",
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    let intake = new_id();
+    let proof = new_id();
+    sqlx::query(
+        "INSERT INTO visual_rounds
+          (id,project_id,task_id,capture_id,kind,round_number,created_by_kind,created_by_id,created_by_account_id)
+         VALUES ($1,$2,$3,$4,'intake',1,'user',$5::uuid::text,$5)",
+    )
+    .bind(intake).bind(project).bind(task).bind(capture).bind(owner)
+    .execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO visual_task_links
+          (id,project_id,task_id,capture_id,round_id,kind,created_by_account_id)
+         VALUES ($1,$2,$3,$4,$5,'created_task',$6)",
+    )
+    .bind(new_id())
+    .bind(project)
+    .bind(task)
+    .bind(capture)
+    .bind(intake)
+    .bind(owner)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO visual_rounds
+          (id,project_id,task_id,capture_id,kind,round_number,run_id,previous_round_id,created_by_kind,created_by_id)
+         VALUES ($1,$2,$3,$4,'proof',2,$5,$6,'worker',$7)",
+    )
+    .bind(proof).bind(project).bind(task).bind(capture).bind(run).bind(intake)
+    .bind(new_id().to_string()).execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO visual_proof_round_metadata(round_id,project_id,task_id,run_id) VALUES ($1,$2,$3,$4)",
+    )
+    .bind(proof).bind(project).bind(task).bind(run)
+    .execute(pool).await.unwrap();
+    for _ in 0..2 {
+        migrations::run(pool).await.unwrap();
+        let preserved: bool = sqlx::query_scalar(
+            "SELECT c.round_id=$1 AND c.media_artifact_id=$2 AND l.source_round_id IS NULL
+               AND p.artifact_refs IS NULL AND p.submission_sha256 IS NULL
+               AND r.capture_review_sha256 IS NULL AND r.merge_evidence_held_at IS NULL
+               AND (SELECT count(*) FROM task_capture_inputs i WHERE i.task_id=l.task_id)=1
+               AND NOT EXISTS(SELECT FROM task_evidence_holds h WHERE h.task_id=l.task_id)
+             FROM visual_captures c JOIN visual_task_links l ON l.capture_id=c.id
+             JOIN visual_proof_round_metadata p ON p.task_id=l.task_id
+             JOIN runs r ON r.id=p.run_id
+             WHERE l.round_id=$3 AND p.round_id=$4 AND r.id=$5",
+        )
+        .bind(original)
+        .bind(media)
+        .bind(intake)
+        .bind(proof)
+        .bind(run)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(preserved);
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn visual_migration_applies_cleanly_and_data_is_immutable() {
     let Some(db) =
         migrated_test_db_or_skip("visual_migration_applies_cleanly_and_data_is_immutable").await

@@ -98,7 +98,7 @@ impl CommandCompletionHook for RunsCompletionHook {
 
 /// No hook effects have been committed. Settle the original usage, keep
 /// verification evidence and refund the attempt without applying a verdict.
-pub(crate) async fn record_unavailable_design_result(
+pub(crate) async fn record_unavailable_result(
     tx: &mut Transaction<'_, Postgres>,
     context: &CompletionContext,
     reason: &'static str,
@@ -1543,7 +1543,9 @@ impl RunsCompletionHook {
                 .await?;
                 if (ready_task.design_handoff_id.is_none()
                     || context.queue_config.artifact_store.is_some())
-                    && !crate::design::handoff::held(tx, &ready_task).await?
+                    && crate::queue::evidence::held(tx, &ready_task)
+                        .await?
+                        .is_none()
                 {
                     next_command_id = enqueue_retry_in_tx(tx, &mut ready_task, actor, now).await?;
                 }
@@ -1573,7 +1575,9 @@ impl RunsCompletionHook {
                     to: RunStatus::Failed,
                     failure_reason: Some(FailureReason::Unexpected),
                     failure_feedback: Some(conflict_message.clone()),
-                    failure_message: Some(conflict_message.clone()),
+                    // The run's verify output belongs to the reviewed commit.
+                    // Report the merge diagnostic in its own event below.
+                    failure_message: None,
                     actor,
                     now,
                 },
@@ -1681,7 +1685,7 @@ impl RunsCompletionHook {
                         to: RunStatus::Failed,
                         failure_reason: Some(reason),
                         failure_feedback: feedback.clone(),
-                        failure_message: diagnostic.clone(),
+                        failure_message: None,
                         actor,
                         now,
                     },
@@ -1699,6 +1703,8 @@ impl RunsCompletionHook {
                         "failure_class": "infrastructure",
                         "outcome": "budget_blocked",
                         "infrastructure_budget_exhausted": true,
+                        "attention_reason": "infrastructure_exhausted",
+                        "next_step": "Check the target branch for the approved commit and record the result before starting another run.",
                         "message": diagnostic,
                         "task_status": blocked_task.status.as_str(),
                         "run_status": failed_run.status.as_str(),
@@ -1820,7 +1826,7 @@ impl RunsCompletionHook {
                 to: RunStatus::Failed,
                 failure_reason: Some(reason),
                 failure_feedback: feedback.clone(),
-                failure_message: diagnostic.clone(),
+                failure_message: None,
                 actor,
                 now,
             },

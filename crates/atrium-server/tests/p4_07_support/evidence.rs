@@ -7,14 +7,33 @@ use p407::{RenderedVariant, artifact_storage_key, blob_path};
 #[path = "evidence/budget.rs"]
 mod budget;
 
+#[path = "evidence/capture_inputs.rs"]
+mod capture_inputs;
+
 #[path = "evidence/retention.rs"]
 mod retention;
 
-struct Work {
+#[path = "evidence/readmission.rs"]
+mod readmission;
+
+fn single_lane(app: &TestApp) -> atrium_server::supervisor::SupervisorService {
+    use atrium_server::supervisor::{SupervisorConfig, SupervisorService};
+    SupervisorService::with_config(
+        app.pool.clone(),
+        SupervisorConfig {
+            base_project_capacity: Some(1),
+            ready_wait_threshold: std::time::Duration::from_secs(60),
+            ..Default::default()
+        },
+    )
+    .with_artifact_store(app.state.artifact_store())
+}
+
+struct Work<R = RenderedVariant> {
     project: Uuid,
     owner: Uuid,
     admin: p207::Session,
-    rendered: RenderedVariant,
+    rendered: R,
     task: Uuid,
     token: String,
     worker: Uuid,
@@ -45,6 +64,25 @@ impl Work {
         let handoff = create_handoff(app, &member, project, rendered.study_id).await;
         assert_eq!(handoff["implementation_task"]["status"], "ready");
         let task = Uuid::parse_str(handoff["implementation_task"]["id"].as_str().unwrap()).unwrap();
+        Self::register(app, manager, project, owner, admin, task, rendered).await
+    }
+
+    async fn lose_preview(&self, app: &TestApp) {
+        let key = artifact_storage_key(app, self.rendered.preview_artifact_id).await;
+        std::fs::remove_file(blob_path(app, &key)).unwrap();
+    }
+}
+
+impl<R> Work<R> {
+    async fn register(
+        app: &TestApp,
+        manager: Uuid,
+        project: Uuid,
+        owner: Uuid,
+        admin: p207::Session,
+        task: Uuid,
+        rendered: R,
+    ) -> Self {
         let token = p406::create_agent_token(
             &app.pool,
             manager,
@@ -77,11 +115,6 @@ impl Work {
             token,
             worker,
         }
-    }
-
-    async fn lose_preview(&self, app: &TestApp) {
-        let key = artifact_storage_key(app, self.rendered.preview_artifact_id).await;
-        std::fs::remove_file(blob_path(app, &key)).unwrap();
     }
 
     async fn claim(&self, app: &TestApp, kind: &str) -> Option<Value> {
@@ -142,7 +175,9 @@ impl Work {
             Some(json!({"code":"merge_conflict","classification":"task","retryable":false,
                 "message":"Merge conflict in src/lib.rs","details":{}}))).await
     }
+}
 
+impl Work {
     async fn recover(&self, app: &TestApp) {
         self.restore(app, false).await;
     }
@@ -187,7 +222,9 @@ impl Work {
             Some(same)
         );
     }
+}
 
+impl<R> Work<R> {
     async fn review(&self, app: &TestApp, command: &Value) -> p207::TestResponse {
         let run = command["run_id"].as_str().unwrap();
         send_json(
@@ -212,7 +249,9 @@ impl Work {
         )
         .await
     }
+}
 
+impl Work {
     async fn assert_fresh_attempt(&self, app: &TestApp, previous: &Value) {
         let persisted:bool = sqlx::query_scalar(
             "SELECT t.status='ready' AND t.attempts_used=0 AND t.infra_attempts=1
@@ -1150,6 +1189,51 @@ async fn a_rebuild_and_missing_preview_never_reserve_a_ready_slot() {
     }
 }
 
+// A run awaiting evidence keeps its assignment for review history. Test the
+// two independently fetched responses the desktop uses for current capacity.
+async fn assert_assignment(
+    app: &TestApp,
+    work: &Work,
+    agent: Uuid,
+    original: &Value,
+    active: Option<&Value>,
+) -> u64 {
+    let read = async |url: String| {
+        let response = send_json(app, Method::GET, &url, work.admin.read_headers(), None).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        response.body
+    };
+    let list = read(format!("/api/v1/projects/{}/runs", work.project)).await;
+    let detail = read(format!("/api/v1/runs/{}", original.as_str().unwrap())).await;
+    let roster = read(format!("/api/v1/projects/{}/agents", work.project)).await;
+    let row = roster["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == json!(agent))
+        .unwrap();
+    assert_eq!(&row["active_run_id"], active.unwrap_or(&Value::Null));
+    let runs = list["items"].as_array().unwrap();
+    let historical = runs.iter().find(|r| &r["id"] == original).unwrap();
+    assert_eq!(historical["agent_id"], json!(agent));
+    assert_eq!(
+        historical["agent_released_at"].is_string(),
+        active != Some(original)
+    );
+    assert_eq!(
+        historical["agent_released_at"],
+        detail["run"]["agent_released_at"]
+    );
+    assert_eq!(historical["revision"], detail["run"]["revision"]);
+    let busy: Vec<_> = runs
+        .iter()
+        .filter(|r| r["agent_id"] == json!(agent) && r["agent_released_at"].is_null())
+        .map(|r| &r["id"])
+        .collect();
+    assert_eq!(busy, active.into_iter().collect::<Vec<_>>());
+    historical["revision"].as_u64().unwrap()
+}
+
 #[tokio::test]
 async fn waiting_design_reviews_do_not_starve_the_only_designer_or_team() {
     use atrium_server::supervisor::{SupervisorConfig, SupervisorService};
@@ -1193,6 +1277,8 @@ async fn waiting_design_reviews_do_not_starve_the_only_designer_or_team() {
             .unwrap();
         let command = work.claim(&app, "run_task").await.unwrap();
         work.finish(&app, &command).await;
+        let run = &command["run_id"];
+        let assigned = assert_assignment(&app, &work, agent, run, Some(run)).await;
         let other = capture::create_task(
             &app.pool,
             work.project,
@@ -1283,11 +1369,26 @@ async fn waiting_design_reviews_do_not_starve_the_only_designer_or_team() {
                 "{view:?}"
             );
         }
+        let freed = assert_assignment(&app, &work, agent, run, None).await;
+        assert_eq!(freed, assigned + 1);
+        let proof: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events WHERE type='run.event' AND run_id=$1
+                         AND resource_revision=$2 AND actor_type='system'
+                         AND payload->>'event_type'='run.agent_released' AND payload->>'agent_id'=$3),
+                    (SELECT count(*) FROM audit_events WHERE action='run.agent_released'
+                         AND target_id=$1 AND actor_type='system' AND outcome='success')",
+        ).bind(serde_json::from_value::<Uuid>(run.clone()).unwrap())
+            .bind(i64::try_from(freed).unwrap()).bind(agent.to_string()).fetch_one(&app.pool).await.unwrap();
+        assert_eq!(proof, (1, 1));
         let fresh = work
             .claim(&app, "run_task")
             .await
             .expect("unrelated designer work");
         assert_eq!(fresh["task_id"], other.to_string());
+        assert_eq!(
+            assert_assignment(&app, &work, agent, run, Some(&fresh["run_id"])).await,
+            freed
+        );
         work.restore(&app, true).await;
         if human {
             let accepted = work.review(&app, &command).await;
@@ -1303,6 +1404,7 @@ async fn waiting_design_reviews_do_not_starve_the_only_designer_or_team() {
             intact,
             "the historical agent and approved run must both be retained"
         );
+        assert_assignment(&app, &work, agent, run, Some(&fresh["run_id"])).await;
         db.cleanup().await.unwrap();
     }
 }

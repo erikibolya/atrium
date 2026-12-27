@@ -604,6 +604,7 @@ async fn a_legacy_capture_brief_sends_the_notes_once_without_intake_metadata_or_
         "Visual intake capture {STUDY_ID} (round {ROUND_ID}).\n\
          Summary: Zjednodušit tabuli\n\
          Source URL: https://private.example.test/board\n\
+         Annotation 0 (pin): Private note from the unselected round.\nDo not include this continuation.\n\
          Annotation 1 (rectangle): Posunout seznam nahoru.\nVedle navigace.\n\
          Annotation 2 (arrow): Přesunout navigaci.\n\
          Annotation 3 (pin): Odstranit druhý nadpis.\n\
@@ -644,6 +645,8 @@ async fn a_legacy_capture_brief_sends_the_notes_once_without_intake_metadata_or_
         "Evidence artifacts:",
         "Visual intake capture",
         "sha256:",
+        "Private note from the unselected round.",
+        "Do not include this continuation.",
     ] {
         assert!(
             !prompt.contains(private),

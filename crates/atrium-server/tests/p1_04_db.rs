@@ -626,13 +626,13 @@ async fn project_lifecycle_settings_archive_and_visibility() {
     assert_eq!(update.body["default_branch"], "release");
     assert_eq!(update.body["review_policy"], "human_approval");
     assert_eq!(update.body["settings"]["budget"]["daily_micros"], 2000);
-    assert_eq!(update.body["revision"], 1);
+    assert_eq!(update.body["revision"], 2);
     assert_eq!(
         update
             .headers
             .get(header::ETAG)
             .and_then(|value| value.to_str().ok()),
-        Some("W/\"1\"")
+        Some("W/\"2\"")
     );
     let updated_rows = project_audit_rows(
         &app,
@@ -648,13 +648,13 @@ async fn project_lifecycle_settings_archive_and_visibility() {
         Method::PATCH,
         &format!("/api/v1/projects/{project_id}"),
         creator_session.mutation_headers(),
-        Some(&json!({"name": "Nope", "expected_revision": 2}).to_string()),
+        Some(&json!({"name": "Nope", "expected_revision": 1}).to_string()),
     )
     .await;
     assert_error(&stale_revision, StatusCode::CONFLICT, "revision_conflict");
-    assert_eq!(stale_revision.body["error"]["details"]["revision"], 1);
+    assert_eq!(stale_revision.body["error"]["details"]["revision"], 2);
     let mut if_match_headers = creator_session.mutation_headers();
-    if_match_headers.insert(header::IF_MATCH, HeaderValue::from_static("W/\"2\""));
+    if_match_headers.insert(header::IF_MATCH, HeaderValue::from_static("W/\"1\""));
     let stale_if_match = send(
         &app,
         Method::PATCH,
@@ -698,6 +698,7 @@ async fn project_lifecycle_settings_archive_and_visibility() {
     .await;
     assert_eq!(archive.status, StatusCode::OK, "{}", archive.text);
     assert_eq!(archive.body["status"], "archived");
+    assert_eq!(archive.body["revision"], 3);
     assert!(archive.body["archived_at"].is_string());
     let archived_rows = project_audit_rows(
         &app,

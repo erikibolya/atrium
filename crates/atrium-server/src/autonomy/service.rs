@@ -2596,7 +2596,7 @@ pub(crate) async fn decide_feature_in_tx(
 
     let actor = QueueActor::User(account_id);
     let review_decision_view_row;
-    let expires_at;
+    let evidence_guard;
     let (task_status_after, run_status_after, merge_command_id, next_run_command_id) =
         match request.decision {
             FeatureDecision::Approve | FeatureDecision::RequestChanges => {
@@ -2624,11 +2624,13 @@ pub(crate) async fn decide_feature_in_tx(
                     .await
                     .map_err(ApiError::from)?;
                 let outcome = match write {
-                    TaskWrite::Recorded(outcome, deadline) => {
-                        expires_at = deadline;
+                    TaskWrite::Recorded(outcome, guard) => {
+                        evidence_guard = guard;
                         outcome
                     }
-                    TaskWrite::Reconciled(error) => return Ok(TaskWrite::Reconciled(error)),
+                    TaskWrite::Reconciled(error, guard) => {
+                        return Ok(TaskWrite::Reconciled(error, guard));
+                    }
                 };
                 review_decision_view_row = outcome.decision;
                 (
@@ -2639,7 +2641,7 @@ pub(crate) async fn decide_feature_in_tx(
                 )
             }
             FeatureDecision::Reject => {
-                expires_at = None;
+                evidence_guard = None;
                 let note_text = note.clone().unwrap_or_default();
                 let decision = insert_review_decision_in_tx(
                     tx,
@@ -2831,7 +2833,7 @@ pub(crate) async fn decide_feature_in_tx(
             replayed: false,
             feature,
         }),
-        expires_at,
+        evidence_guard,
     ))
 }
 

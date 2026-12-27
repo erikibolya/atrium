@@ -26,6 +26,299 @@ fn rfc3339(value: OffsetDateTime) -> String {
 }
 
 #[tokio::test]
+async fn artifact_cannot_restore_an_unreadable_file_or_resurrect_an_expired_one() {
+    let Some(db) = migrated_test_db_or_skip("artifact_live_restore").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "restore", owner).await;
+    let headers = login(&app, "owner@example.test").await.mutation_headers();
+    let bytes = png_bytes();
+    let saved = upload_project_artifact(
+        &app,
+        &project.to_string(),
+        &headers,
+        &[file_part("file", Some("layout.png"), None, &bytes)],
+    )
+    .await;
+    let id = Uuid::parse_str(saved.body["id"].as_str().unwrap()).unwrap();
+    let route = format!("/api/v1/artifacts/{id}");
+    let delete = send_json(&app, Method::DELETE, &route, headers.clone(), None).await;
+    assert_eq!(delete.status, StatusCode::OK);
+    let restore = async || {
+        send_json(
+            &app,
+            Method::POST,
+            &format!("{route}/restore"),
+            headers.clone(),
+            None,
+        )
+        .await
+    };
+    let file = app
+        .artifact_root
+        .join(atrium_server::artifacts::storage_key_for(
+            &atrium_server::artifacts::sha256_hex(&bytes),
+        ));
+    std::fs::write(&file, vec![8; bytes.len()]).unwrap();
+    restore()
+        .await
+        .assert_error(StatusCode::CONFLICT, "conflict");
+    std::fs::write(file, &bytes).unwrap();
+    sqlx::query("UPDATE artifacts SET retention_until=now() WHERE id=$1")
+        .bind(id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    restore()
+        .await
+        .assert_error(StatusCode::CONFLICT, "conflict");
+    let after:(bool,i64,i64)=sqlx::query_as(
+        "SELECT deleted_at IS NOT NULL,revision,(SELECT count(*) FROM events WHERE type='artifact.restored') FROM artifacts WHERE id=$1"
+    ).bind(id).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(after, (true, 2, 0));
+    let extend = send_json(
+        &app,
+        Method::PUT,
+        &format!("{route}/retention"),
+        headers.clone(),
+        Some(&json!({"retention_until":null})),
+    )
+    .await;
+    assert_eq!(extend.status, StatusCode::OK);
+    assert_eq!(restore().await.status, StatusCode::OK);
+    assert_eq!(restore().await.body["revision"], 4);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn artifact_stale_delete() {
+    stale_artifact(Method::DELETE, "").await;
+}
+#[tokio::test]
+async fn artifact_stale_restore() {
+    stale_artifact(Method::POST, "/restore").await;
+}
+#[tokio::test]
+async fn artifact_stale_retention() {
+    stale_artifact(Method::PUT, "/retention").await;
+}
+
+async fn stale_artifact(method: Method, suffix: &str) {
+    let Some(db) = migrated_test_db_or_skip("artifact_stale").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "stale", owner).await;
+    let mut headers = login(&app, "owner@example.test").await.mutation_headers();
+    let saved = upload_project_artifact(
+        &app,
+        &project.to_string(),
+        &headers,
+        &[file_part("file", Some("layout.png"), None, &png_bytes())],
+    )
+    .await;
+    let id = Uuid::parse_str(saved.body["id"].as_str().unwrap()).unwrap();
+    let route = format!("/api/v1/artifacts/{id}");
+    let until = json!({"retention_until":rfc3339(OffsetDateTime::now_utc()+Duration::hours(2))});
+    let changed = if suffix == "/restore" {
+        send_json(&app, Method::DELETE, &route, headers.clone(), None).await
+    } else {
+        send_json(
+            &app,
+            Method::PUT,
+            &format!("{route}/retention"),
+            headers.clone(),
+            Some(&until),
+        )
+        .await
+    };
+    assert_eq!(changed.body["revision"], 2);
+    let snapshot = async || {
+        sqlx::query_scalar::<_,serde_json::Value>(
+        "SELECT jsonb_build_array(to_jsonb(a),(SELECT count(*) FROM events WHERE project_id=$2),
+            (SELECT count(*) FROM audit_events WHERE project_id=$2)) FROM artifacts a WHERE id=$1"
+    ).bind(id).bind(project).fetch_one(&app.pool).await.unwrap()
+    };
+    let before = snapshot().await;
+    let body = (method == Method::PUT).then(|| json!({"retention_until":null}));
+    headers.insert(header::IF_MATCH, HeaderValue::from_static("W/\"1\""));
+    let attempt = send_json(
+        &app,
+        method.clone(),
+        &format!("{route}{suffix}"),
+        headers.clone(),
+        body.as_ref(),
+    )
+    .await;
+    attempt.assert_error(StatusCode::CONFLICT, "revision_conflict");
+    assert_eq!(snapshot().await, before);
+    headers.insert(header::IF_MATCH, HeaderValue::from_static("W/\"2\""));
+    let ok = support::db::with_one_connection(
+        &app.pool,
+        send_json(
+            &app,
+            method,
+            &format!("{route}{suffix}"),
+            headers,
+            body.as_ref(),
+        ),
+    )
+    .await;
+    assert_eq!(ok.body["revision"], 3, "{}", ok.text);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn newly_expired_upload_cannot_publish_a_dead_attachment() {
+    let Some(db) = migrated_test_db_or_skip("upload_expired").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "expired", owner).await;
+    let headers = login(&app, "owner@example.test").await.mutation_headers();
+    let response = upload_project_artifact(
+        &app,
+        &project.to_string(),
+        &headers,
+        &[
+            text_part(
+                "retention_until",
+                &rfc3339(OffsetDateTime::now_utc() - Duration::seconds(1)),
+            ),
+            file_part("file", Some("layout.png"), None, &png_bytes()),
+        ],
+    )
+    .await;
+    response.assert_error(StatusCode::CONFLICT, "conflict");
+    let row_count: i64 = sqlx::query_scalar("SELECT count(*) FROM artifacts")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(row_count, 0);
+    assert_eq!(app.state.artifact_store().scan_stored_blobs().unwrap(), []);
+    assert_eq!(app.state.artifact_store().count_temp_files().unwrap(), 0);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn artifact_late_project_upload_revocation_cannot_publish() {
+    delayed_artifact_upload(false).await;
+}
+
+#[tokio::test]
+async fn artifact_late_run_upload_revocation_cannot_publish() {
+    delayed_artifact_upload(true).await;
+}
+
+async fn delayed_artifact_upload(run_upload: bool) {
+    let Some(db) = migrated_test_db_or_skip("artifact_authorization").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let member = seed_account(&app.pool, "author@example.test", "member").await;
+    let project = seed_project(&app.pool, "artifacts", owner).await;
+    add_membership(&app.pool, project, member, "member", owner).await;
+    let worker = seed_worker(&app.pool, "artifact-worker").await;
+    let run = seed_run_and_lease(&app, project, worker).await;
+    let headers = login(&app, "author@example.test").await.mutation_headers();
+    let parts = [file_part("file", Some("private.png"), None, &png_bytes())];
+    let upload = async || {
+        if run_upload {
+            upload_run_artifact(&app, &run.run_id.to_string(), &headers, &parts).await
+        } else {
+            upload_project_artifact(&app, &project.to_string(), &headers, &parts).await
+        }
+    };
+    let response = support::db::during_write(&app.pool, "audit_events", upload(), async {
+        sqlx::query("UPDATE sessions SET revoked_at=now() WHERE account_id=$1 RETURNING id")
+            .bind(member)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    })
+    .await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    let stored:(i64,i64,i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM artifacts),(SELECT count(*) FROM events WHERE type='artifact.created'),
+          (SELECT count(*) FROM audit_events WHERE action='artifact.created')"
+    ).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(stored, (0, 0, 0));
+    let store = app.state.artifact_store();
+    assert_eq!(store.count_temp_files().unwrap(), 0);
+    assert_eq!(store.scan_stored_blobs().unwrap(), []);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn artifact_late_delete_loses_permission_during_audit() {
+    delayed_metadata(Method::DELETE, "").await;
+}
+
+#[tokio::test]
+async fn artifact_late_restore_loses_permission_during_audit() {
+    delayed_metadata(Method::POST, "/restore").await;
+}
+
+#[tokio::test]
+async fn artifact_late_retention_loses_permission_during_audit() {
+    delayed_metadata(Method::PUT, "/retention").await;
+}
+
+async fn delayed_metadata(method: Method, suffix: &str) {
+    let Some(db) = migrated_test_db_or_skip("artifact_metadata_permission").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let member = seed_account(&app.pool, "author@example.test", "member").await;
+    let project = seed_project(&app.pool, "artifacts", owner).await;
+    add_membership(&app.pool, project, member, "member", owner).await;
+    let headers = login(&app, "author@example.test").await.mutation_headers();
+    let stored = upload_project_artifact(
+        &app,
+        &project.to_string(),
+        &headers,
+        &[file_part("file", Some("layout.png"), None, &png_bytes())],
+    )
+    .await;
+    assert_eq!(stored.status, StatusCode::CREATED);
+    let id = Uuid::parse_str(stored.body["id"].as_str().unwrap()).unwrap();
+    let root = format!("/api/v1/artifacts/{id}");
+    if suffix == "/restore" {
+        let deleted = send_json(&app, Method::DELETE, &root, headers.clone(), None).await;
+        assert_eq!(deleted.status, StatusCode::OK);
+    }
+    let snapshot = async || {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT jsonb_build_array(a.revision,a.deleted_at,a.retention_until,
+           (SELECT count(*) FROM events WHERE project_id=$2),
+           (SELECT count(*) FROM audit_events WHERE project_id=$2)) FROM artifacts a WHERE id=$1",
+        )
+        .bind(id)
+        .bind(project)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
+    };
+    let before = snapshot().await;
+    let body = (method == Method::PUT)
+        .then(|| json!({"retention_until":rfc3339(OffsetDateTime::now_utc()+Duration::hours(2))}));
+    let response = support::db::during_write(&app.pool, "audit_events",
+        send_json(&app, method, &format!("{root}{suffix}"), headers, body.as_ref()), async {
+            sqlx::query("UPDATE project_memberships SET role='viewer' WHERE project_id=$1 AND account_id=$2 RETURNING role")
+                .bind(project).bind(member).fetch_one(&app.pool).await.unwrap();
+        }).await;
+    response.assert_error(StatusCode::FORBIDDEN, "forbidden");
+    assert_eq!(snapshot().await, before);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn artifact_http_auth_matrix_pat_agent_archived_csrf_headers_and_errors() {
     let Some(db) = migrated_test_db_or_skip(
         "artifact_http_auth_matrix_pat_agent_archived_csrf_headers_and_errors",

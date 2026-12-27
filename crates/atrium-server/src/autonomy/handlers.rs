@@ -576,6 +576,7 @@ async fn decide_feature(
         now,
     )
     .await?;
+    write.verify_files().await?;
     let checked = credential
         .check(&state, tx.as_mut(), project_id, Capability::TaskReview)
         .await?;

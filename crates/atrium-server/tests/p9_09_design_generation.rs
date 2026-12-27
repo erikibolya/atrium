@@ -20,6 +20,8 @@ mod admission;
 mod cancel_capture;
 #[path = "p5_02_support/mod.rs"]
 mod capture;
+#[path = "p9_09_support/capture_source.rs"]
+mod capture_source;
 #[path = "p9_09_support/isolated_generation.rs"]
 mod isolated_generation;
 #[path = "p9_09_support/limits.rs"]
@@ -2936,11 +2938,14 @@ async fn fail_generation_infrastructure(
     )
     .await;
     assert_eq!(failed.status, StatusCode::OK, "{}", failed.text);
-    sqlx::query_scalar("SELECT id FROM design_generation_jobs WHERE study_id = $1")
-        .bind(study)
-        .fetch_one(&app.pool)
-        .await
-        .expect("job id")
+    sqlx::query_scalar(
+        "SELECT id FROM design_generation_jobs WHERE study_id = $1 AND command_id = $2",
+    )
+    .bind(study)
+    .bind(Uuid::parse_str(command_id).unwrap())
+    .fetch_one(&app.pool)
+    .await
+    .expect("job id")
 }
 
 #[tokio::test]

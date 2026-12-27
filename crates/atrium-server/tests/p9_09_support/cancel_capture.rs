@@ -1,5 +1,5 @@
 use super::{
-    Method, Row, StatusCode, Uuid, capture, claim_worker_with_kinds,
+    Method, Row, StatusCode, TestApp, Uuid, capture, claim_worker_with_kinds,
     configure_priced_design_budget, create_agent_token, json, migrated_test_db_or_skip, p406,
     register_worker_with_kinds, request_render, sample_variant, send_json, study_child_url,
     submit_design_result, tick,
@@ -7,15 +7,25 @@ use super::{
 
 #[tokio::test]
 async fn delayed_generation_claim_cannot_outlive_its_required_capture() {
-    delayed_capture_claim("design.generate").await;
+    delayed_capture_claim("design.generate", false).await;
 }
 
 #[tokio::test]
 async fn delayed_render_claim_cannot_outlive_its_required_capture() {
-    delayed_capture_claim("design.render").await;
+    delayed_capture_claim("design.render", false).await;
 }
 
-async fn delayed_capture_claim(kind: &str) {
+#[tokio::test]
+async fn capture_removed_during_generation_claim_does_not_spend_an_attempt() {
+    delayed_capture_claim("design.generate", true).await;
+}
+
+#[tokio::test]
+async fn capture_removed_during_render_claim_does_not_spend_an_attempt() {
+    delayed_capture_claim("design.render", true).await;
+}
+
+async fn delayed_capture_claim(kind: &str, remove: bool) {
     let Some(db) = migrated_test_db_or_skip("delayed_design_capture").await else {
         return;
     };
@@ -96,7 +106,12 @@ async fn delayed_capture_claim(kind: &str) {
         (status,_,_)=&mut pending => panic!("missing {kind} claim audit: {status}"),
         ()=super::wait_for_lock_wait(&app.pool,"INSERT INTO audit_events",None,"claim with required source")=>{}
     }
-    clock.advance(super::Duration::seconds(2));
+    let restore = if remove {
+        Some(app.lose_blob(asset).await)
+    } else {
+        clock.advance(super::Duration::seconds(2));
+        None
+    };
     editing.commit().await.unwrap();
     assert_eq!(
         pending.await.0,
@@ -113,6 +128,9 @@ async fn delayed_capture_claim(kind: &str) {
     .await
     .unwrap();
     assert!(preserved);
+    if let Some(restore) = restore {
+        restore();
+    }
     sqlx::query("UPDATE artifacts SET retention_until=NULL WHERE id=$1")
         .bind(asset)
         .execute(&app.pool)
@@ -130,7 +148,7 @@ async fn manual_render_cannot_bypass_a_required_capture_on_replay_retry_or_claim
     let Some(db) = migrated_test_db_or_skip("capture_render_required").await else {
         return;
     };
-    let app = capture::default_app(&db);
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
     let (_, manager, _, _, _, _, project, _, _, session, ..) =
         p406::seed_design_project(&app).await;
     let upload = capture::upload_capture(
@@ -283,6 +301,11 @@ async fn capture_expiring_during_variant_publication_keeps_only_the_generation_r
 }
 
 #[tokio::test]
+async fn capture_removed_during_variant_publication_keeps_only_the_generation_receipt() {
+    expire_capture_after_claim(Delivery::Removed).await;
+}
+
+#[tokio::test]
 async fn upload_expiring_during_generation_publication_keeps_one_receipt_and_no_partial_variants() {
     use super::*;
     let Some(db) = migrated_test_db_or_skip("expiring_generation_output").await else {
@@ -382,7 +405,7 @@ async fn absent_capture_blob_blocks_study_replay_dispatch_and_new_requests() {
     let Some(db) = migrated_test_db_or_skip("design_missing_capture_file").await else {
         return;
     };
-    let app = capture::default_app(&db);
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
     let (_, manager, _, _, _, _, project, _, owner, ..) = p406::seed_design_project(&app).await;
     let upload = capture::upload_capture(
         &app,
@@ -461,6 +484,7 @@ async fn absent_capture_blob_blocks_study_replay_dispatch_and_new_requests() {
 enum Delivery {
     Success,
     DuringPublication,
+    Removed,
     Corrupt,
     WorkerError,
     LostLease,
@@ -470,6 +494,7 @@ async fn expire_capture_after_claim(delivery: Delivery) {
     let name = match delivery {
         Delivery::Success => "capture_lost_during_success",
         Delivery::DuringPublication => "capture_expired_while_publishing",
+        Delivery::Removed => "capture_removed_while_publishing",
         Delivery::Corrupt => "capture_corrupt_during_success",
         Delivery::WorkerError => "capture_lost_during_generation",
         Delivery::LostLease => "capture_lost_during_lease_recovery",
@@ -570,7 +595,7 @@ async fn expire_capture_after_claim(delivery: Delivery) {
             "the entire lease must be deferred when the source is being edited"
         );
         retention.commit().await.unwrap();
-    } else if delivery != Delivery::DuringPublication {
+    } else if !matches!(delivery, Delivery::DuringPublication | Delivery::Removed) {
         sqlx::query("UPDATE artifacts SET retention_until=now()-interval '1 minute' WHERE id=$1")
             .bind(asset)
             .execute(&app.pool)
@@ -601,7 +626,12 @@ async fn expire_capture_after_claim(delivery: Delivery) {
             error.clone(),
             result.as_ref().map(|_| usage.clone()),
         );
-        let reported = if delivery == Delivery::DuringPublication && submission == 0 {
+        let reported = if delivery == Delivery::Removed && submission == 0 {
+            super::support::db::during_write(&app.pool, "design_variants", pending, async {
+                let _lost = app.lose_blob(asset).await;
+            })
+            .await
+        } else if delivery == Delivery::DuringPublication && submission == 0 {
             super::support::db::expire_during_write(
                 &app.pool,
                 &clock,
@@ -633,7 +663,7 @@ async fn expire_capture_after_claim(delivery: Delivery) {
         saved.1,
         if matches!(
             delivery,
-            Delivery::Success | Delivery::Corrupt | Delivery::DuringPublication
+            Delivery::Success | Delivery::Corrupt | Delivery::DuringPublication | Delivery::Removed
         ) {
             "succeeded"
         } else {
@@ -678,31 +708,46 @@ async fn expire_capture_after_claim(delivery: Delivery) {
 
 #[tokio::test]
 async fn cancel_capture_task_with_claimed_generation() {
-    cancel_capture("design.generate", true, false).await;
+    cancel_capture("design.generate", AtCancellation::Claimed).await;
 }
 
 #[tokio::test]
 async fn cancel_capture_task_with_claimed_render() {
-    cancel_capture("design.render", true, false).await;
+    cancel_capture("design.render", AtCancellation::Claimed).await;
 }
 
 #[tokio::test]
 async fn cancel_capture_task_before_generation_dispatch() {
-    cancel_capture("design.generate", false, false).await;
+    cancel_capture("design.generate", AtCancellation::BeforeDispatch).await;
 }
 
 #[tokio::test]
 async fn task_cancellation_stops_superseded_work_without_rewriting_later_edits() {
     for kind in ["design.generate", "design.render"] {
-        cancel_capture(kind, true, true).await;
+        cancel_capture(kind, AtCancellation::Superseded).await;
     }
 }
 
-async fn cancel_capture(kind: &str, claim: bool, superseded: bool) {
+#[tokio::test]
+async fn task_cancellation_preserves_the_original_lease_receipt_when_a_link_is_missing() {
+    for kind in ["design.generate", "design.render"] {
+        cancel_capture(kind, AtCancellation::Unlinked).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtCancellation {
+    BeforeDispatch,
+    Claimed,
+    Superseded,
+    Unlinked,
+}
+
+async fn cancel_capture(kind: &str, state: AtCancellation) {
     let Some(db) = migrated_test_db_or_skip("cancel_capture_design").await else {
         return;
     };
-    let app = capture::default_app(&db);
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
     let (_, manager, _, _, _, _, project, _, session, ..) = p406::seed_design_project(&app).await;
     configure_priced_design_budget(&app.pool, project).await;
     let uploaded = capture::upload_capture(
@@ -759,7 +804,7 @@ async fn cancel_capture(kind: &str, claim: bool, superseded: bool) {
     };
     assert_eq!(requested.status, StatusCode::OK, "{}", requested.text);
     let job = Uuid::parse_str(requested.body["job"]["id"].as_str().unwrap()).unwrap();
-    if !claim {
+    if state == AtCancellation::BeforeDispatch {
         let cancelled = send_json(
             &app,
             Method::POST,
@@ -801,6 +846,19 @@ async fn cancel_capture(kind: &str, claim: bool, superseded: bool) {
     let original:(String,i64)=sqlx::query_as(
         "SELECT r.state,s.revision FROM design_rounds r JOIN design_studies s ON s.id=r.study_id WHERE s.id=$1")
         .bind(study).fetch_one(&app.pool).await.unwrap();
+    let superseded = state == AtCancellation::Superseded;
+    if state == AtCancellation::Unlinked {
+        let unlink = if generation {
+            "UPDATE design_generation_jobs SET command_id=NULL WHERE id=$1"
+        } else {
+            "UPDATE design_render_jobs SET command_id=NULL WHERE id=$1"
+        };
+        sqlx::query(sqlx::AssertSqlSafe(unlink))
+            .bind(job)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    }
     if superseded {
         sqlx::query("UPDATE design_studies SET revision=revision+1, state='draft',status='draft',brief='New brief'
             WHERE id=$1").bind(study).execute(&app.pool).await.unwrap();

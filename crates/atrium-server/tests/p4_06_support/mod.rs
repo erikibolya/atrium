@@ -372,6 +372,39 @@ async fn post_artifact(
     .await
 }
 
+async fn extend_lease(app: &TestApp, token: &str, worker: Uuid, command: &Value) -> TestResponse {
+    let lease = command["lease_id"].as_str().unwrap();
+    send_json(
+        app,
+        Method::POST,
+        &format!("/api/v1/worker/leases/{lease}/extend"),
+        worker_headers(token),
+        Some(&json!({"worker_id":worker,"lease_token":command["lease_token"],"extend_ms":180_000})),
+    )
+    .await
+}
+
+pub async fn assert_lease_inactive(app: &TestApp, token: &str, worker: Uuid, command: &Value) {
+    let id = command["command_id"].as_str().unwrap();
+    let lease = command["lease_id"].as_str().unwrap();
+    let secret = command["lease_token"].as_str().unwrap();
+    for reply in [
+        extend_lease(app, token, worker, command).await,
+        send_command_events(app, token, worker, id, lease, secret).await,
+        post_artifact(
+            app,
+            token,
+            command,
+            "stale.html",
+            "preview_html",
+            b"<html>stale</html>",
+        )
+        .await,
+    ] {
+        reply.assert_error(axum::http::StatusCode::CONFLICT, "lease_lost");
+    }
+}
+
 /// A lease token alone cannot authorize further work on a different attempt.
 /// Check the real endpoints and then restore the original binding so that the
 /// caller can continue through normal result delivery.
@@ -383,16 +416,6 @@ pub async fn check_attempt_binding(app: &TestApp, token: &str, worker: Uuid, com
     let command_id = Uuid::parse_str(id).unwrap();
     let attempt = i32::try_from(command["attempt"].as_u64().unwrap()).unwrap();
     let key = command["idempotency_key"].as_str().unwrap();
-    let renew = async || {
-        send_json(
-            app,
-            Method::POST,
-            &format!("/api/v1/worker/leases/{lease}/extend"),
-            worker_headers(token),
-            Some(&json!({"worker_id":worker,"lease_token":secret,"extend_ms":180_000})),
-        )
-        .await
-    };
     let snapshot = async || {
         sqlx::query_scalar::<_,Value>(
         "SELECT jsonb_build_array(c.status,c.result IS NULL,c.lease_expires_at,c.lease_renewed_at,
@@ -418,30 +441,14 @@ pub async fn check_attempt_binding(app: &TestApp, token: &str, worker: Uuid, com
         (attempt, format!("{key}:stale")),
     ] {
         edit(n, &k).await;
-        let renewal = renew().await;
-        let events = send_command_events(app, token, worker, id, lease, secret).await;
-        let upload = post_artifact(
-            app,
-            token,
-            command,
-            "stale.html",
-            "preview_html",
-            b"<html>stale</html>",
-        )
-        .await;
-        assert_eq!(
-            [renewal.status, events.status, upload.status],
-            [StatusCode::CONFLICT; 3],
-            "attempt mismatch: {} {n} {k}",
-            command["kind"]
-        );
-        for reply in [renewal, events, upload] {
-            reply.assert_error(StatusCode::CONFLICT, "lease_lost");
-        }
+        assert_lease_inactive(app, token, worker, command).await;
         assert_eq!(snapshot().await, before);
     }
     edit(attempt, key).await;
-    assert_eq!(renew().await.status, StatusCode::OK);
+    assert_eq!(
+        extend_lease(app, token, worker, command).await.status,
+        StatusCode::OK
+    );
     assert_eq!(
         send_command_events(app, token, worker, id, lease, secret)
             .await

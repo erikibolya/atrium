@@ -899,6 +899,53 @@ fn design_preview_documents_bytes_descriptors_and_rebuilds() {
 }
 
 #[test]
+fn hub_write_preconditions_and_wait_reasons_are_discoverable() {
+    let api = parse(&export_openapi());
+    let project = "/api/v1/projects/{project_id}";
+    let task = "/api/v1/tasks/{task_id}";
+    for (base, method, suffix) in [
+        (project, "patch", ""),
+        (project, "delete", ""),
+        (project, "post", "/archive"),
+        (project, "post", "/restore"),
+        (project, "post", "/permanent-delete"),
+        (task, "patch", ""),
+        (task, "delete", ""),
+        (task, "post", "/permanent-delete"),
+    ] {
+        let op = &api["paths"][format!("{base}{suffix}")][method];
+        assert!(
+            op["parameters"].as_array().is_some_and(|p| p
+                .iter()
+                .any(|e| e["in"] == "header" && e["name"] == "If-Match" && e["required"] == false)),
+            "missing If-Match: {method} {base}{suffix}"
+        );
+        assert!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].is_string()
+        );
+    }
+    let schemas = &api["components"]["schemas"];
+    for field in ["design_waiting_count", "capture_waiting_count"] {
+        assert!(
+            schemas["ReadyWaitView"]["properties"][field].is_object(),
+            "{field}"
+        );
+    }
+    assert!(
+        schemas["PermanentDeleteProjectRequest"]["properties"]["expected_replacement_revision"]
+            .is_object()
+    );
+    for suffix in ["archive", "restore"] {
+        let op = &api["paths"][format!("{project}/{suffix}")]["post"];
+        assert_eq!(op["requestBody"]["required"], false);
+        assert_eq!(
+            op["responses"]["200"]["headers"]["ETag"]["schema"]["type"],
+            "string"
+        );
+    }
+}
+
+#[test]
 fn openapi_document_is_complete_and_self_consistent() {
     let openapi = parse(&export_openapi());
     assert_eq!(openapi["openapi"], "3.1.0");
@@ -1000,6 +1047,15 @@ fn openapi_document_is_complete_and_self_consistent() {
         assert!(components["securitySchemes"].get(scheme).is_some());
     }
     let schemas = components["schemas"].as_object().unwrap();
+    let recovery = &schemas["FailureSummaryView"]["properties"]["merge_reconciliation_required"];
+    assert_eq!(recovery["type"], "boolean");
+    assert_eq!(recovery["default"], false);
+    let run = &schemas["RunView"]["properties"];
+    assert!(run["merge_evidence_held_at"].is_object());
+    assert!(run["agent_released_at"].is_object());
+    for private in ["capture_review_sha256", "design_review_sha256"] {
+        assert!(run.get(private).is_none());
+    }
     for expected in [
         "ApiErrorEnvelope",
         "LoginRequest",

@@ -11,6 +11,14 @@ use sqlx::{Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// Only prompt preparation sees the verified Capture excerpts. The raw
+/// queue result carries neither the excerpts nor the artifact store.
+pub(crate) struct ClaimInputs<'a> {
+    pub claim: ClaimedCommand,
+    pub teams: Option<&'a [Uuid]>,
+    pub evidence: &'a super::evidence::Evidence,
+}
+
 /// Prepare the value the caller will receive before publishing the lease.
 /// The HTTP implementation also records the exact prompts for both roles.
 #[async_trait::async_trait]
@@ -19,8 +27,7 @@ pub(crate) trait PrepareClaim: Sync {
     async fn prepare(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        claim: ClaimedCommand,
-        teams: Option<&[Uuid]>,
+        inputs: ClaimInputs<'_>,
     ) -> Result<Self::Output, QueueError>;
 }
 
@@ -32,10 +39,9 @@ impl PrepareClaim for RawClaim {
     async fn prepare(
         &self,
         _: &mut Transaction<'_, Postgres>,
-        claim: ClaimedCommand,
-        _: Option<&[Uuid]>,
+        inputs: ClaimInputs<'_>,
     ) -> Result<ClaimedCommand, QueueError> {
-        Ok(claim)
+        Ok(inputs.claim)
     }
 }
 

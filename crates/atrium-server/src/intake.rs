@@ -1,7 +1,8 @@
 //! Unified "Talk to Aria" goal/task intake (`POST /api/v1/projects/{project_id}/intake`).
 //!
 //! Creates one task/goal from the composer message, stores optional base64 attachments as
-//! task-linked artifacts and immediately queues the task. When no explicit role/kind is chosen
+//! task-linked artifacts and queues the task unless the author needs approval. The task,
+//! attachments and admission share one transaction. When no explicit role/kind is chosen
 //! the task is assigned to the canonical `orchestrator` role so the worker plans and splits it
 //! into specialist child tasks.
 
@@ -22,18 +23,21 @@ use base64::engine::general_purpose::STANDARD;
 use serde::de::DeserializeOwned;
 
 use crate::AppState;
-use crate::api::access::{authorize_project, require_actor};
+use crate::api::access::{
+    MutationCredential, authorize_project, lock_and_authorize_project, require_project_actor,
+};
 use crate::api::http::{
     body_validation_failed, database_error, is_json_content_type, json_response, parse_path_uuid,
     payload_too_large_error, validate_body,
 };
 use crate::api::tasks::task_view;
 use crate::artifacts::model::{ArtifactActor, IngestInput};
-use crate::artifacts::service::ArtifactService;
+use crate::artifacts::service::{ArtifactService, PendingBlob, require_unexpired};
 use crate::artifacts::storage::{StagedUpload, validate_filename};
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult, ErrorCode};
+use crate::queue::service::TaskWrite;
 use crate::queue::{CreateTaskInput, QueueService, QueueTaskRequest, create_task_in_tx};
 
 /// Maximum JSON body accepted by the intake endpoint (base64 overhead included).
@@ -204,7 +208,8 @@ async fn create_intake(
     Path(project_id_raw): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let project_id = parse_path_uuid(&project_id_raw)?;
     authorize_project(
         &state,
@@ -252,7 +257,6 @@ async fn create_intake(
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .or_else(|| is_goal.then(|| DEFAULT_GOAL_ACCEPTANCE.to_owned()));
-    let now = state.auth().now();
     let title = derive_title(&body.message);
     let description = body.message.trim().to_owned();
 
@@ -261,6 +265,15 @@ async fn create_intake(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
+    lock_and_authorize_project(
+        tx.as_mut(),
+        &actor,
+        project_id,
+        Capability::TaskWrite,
+        &["task:write"],
+    )
+    .await?;
+    let now = state.auth().now();
     let task = create_task_in_tx(
         &mut tx,
         &CreateTaskInput {
@@ -281,12 +294,6 @@ async fn create_intake(
     )
     .await
     .map_err(ApiError::from)?;
-    let held = crate::queue::tx::pending_approver(&mut tx, task.id)
-        .await
-        .map_err(ApiError::from)?
-        .is_some();
-    tx.commit().await.map_err(|error| database_error(&error))?;
-
     let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
     let artifact_actor = ArtifactActor::User {
         account_id: actor.account_id,
@@ -296,9 +303,12 @@ async fn create_intake(
             .map(atrium_contracts::ids::PatId::as_uuid),
     };
     let mut artifacts = Vec::with_capacity(decoded.len());
+    let mut blobs = Vec::with_capacity(decoded.len());
+    let mut expires = None;
     for (attachment, upload) in decoded.iter().zip(staged) {
-        let view = service
-            .ingest_staged_user(
+        let (view, blob) = service
+            .stage_user_in_tx(
+                &mut tx,
                 upload,
                 IngestInput {
                     project_id,
@@ -312,33 +322,57 @@ async fn create_intake(
                 },
                 now,
                 Some(&context),
+                None,
             )
             .await?;
+        if let Some(end) = view.retention_until {
+            let end = crate::api::http::datetime_from_timestamp(end)?;
+            expires = Some(expires.map_or(end, |current| std::cmp::min(current, end)));
+        }
         artifacts.push(view.artifact);
+        blobs.push(blob);
     }
 
-    if held {
-        let response = GoalIntakeResponse {
-            task: task_view(&task)?,
-            artifacts,
-        };
-        return json_response(StatusCode::CREATED, &response, Some(task.revision));
-    }
-    let queue_service = QueueService::new(state.pool().clone());
-    let queued = queue_service
-        .queue_task(&QueueTaskRequest {
+    let write = if task.pending_approver_id.is_some() {
+        TaskWrite::Recorded(Box::new(task), None)
+    } else {
+        let enqueue = QueueTaskRequest {
             task_id: task.id,
             expected_revision: Some(task.revision),
             payload: Some(serde_json::json!({})),
             priority: None,
             actor: actor.queue_actor(),
-            now,
-        })
-        .await
-        .map_err(ApiError::from)?;
+            now: state.auth().now(),
+        };
+        match QueueService::for_server(&state)
+            .queue_locked_task(&mut tx, task, &enqueue)
+            .await?
+        {
+            TaskWrite::Recorded(queued, expires) => {
+                TaskWrite::Recorded(Box::new(queued.task), expires)
+            }
+            // This task has never been visible. A refusal must roll back
+            // creation as well as dispatch so the same form can be retried.
+            TaskWrite::Reconciled(error, _) => return Err(error.into()),
+        }
+    };
+    let access = credential
+        .access(&state, tx.as_mut(), project_id, Capability::TaskWrite)
+        .await?;
+    if let TaskWrite::Recorded(task, _) = &write {
+        access.submission(task)?;
+    }
+    require_unexpired(expires, access.checked_at)?;
+    let published = PendingBlob::publish_all(service.store(), blobs)?;
+    let checked = credential
+        .check(&state, tx.as_mut(), project_id, Capability::TaskQueue)
+        .await?;
+    require_unexpired(expires, checked)?;
+    published.before_commit();
+    let task = write.commit(tx, checked).await?;
     let response = GoalIntakeResponse {
-        task: task_view(&queued.task)?,
+        task: task_view(&task)?,
         artifacts,
     };
-    json_response(StatusCode::CREATED, &response, Some(queued.task.revision))
+    json_response(StatusCode::CREATED, &response, Some(task.revision))
 }

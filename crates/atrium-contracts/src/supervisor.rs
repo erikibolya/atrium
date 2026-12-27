@@ -211,6 +211,9 @@ pub struct ReadyWaitView {
     /// Subset of the primary dependency waits requiring a Design preview or source.
     #[serde(default)]
     pub design_waiting_count: u32,
+    /// Primary dependency waits missing a human Capture input. May overlap Design waits.
+    #[serde(default)]
+    pub capture_waiting_count: u32,
     /// Oldest Ready task timestamp among the tasks contributing to the primary cause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_oldest_ready_at: Option<Timestamp>,

@@ -136,6 +136,20 @@ usage during cleanup. The loop's own deadline and worker lease still apply.
   separate. The server checks the job, command, attempt number and key at
   claim, renewal, event delivery and upload. A mismatch on a running job
   returns `lease_lost`. Refresh the job before deciding how to proceed.
+- A lost reply can be recovered with the original request key. For active
+  and retryable jobs, the server verifies the saved plan against the study
+  and its selected notes. A later revision can supersede an earlier plan.
+  Inconsistent content at the same revision requires investigation. If the
+  original Capture is unavailable, restore it first. When a cancellation
+  says it succeeded but the plan could not be verified, reload the study
+  and check its state before taking further action.
+- If a generation stays queued, check the last dispatch, claim and reservation
+  together. A missing command link alone cannot authorize another paid call.
+  Before a retry, the server checks the previous lease and its closed
+  reservation. For expiry or repricing before claim, it checks the cancelled
+  command and released funds. A busy historical row defers the affected
+  admission so another study can proceed. Under a one-preview authorization,
+  failure of the selected job leaves the project on hold.
 - Inspect the current job via `GET …/design/studies/{study_id}/generations`.
   `metadata.availability` is a read-time snapshot for queued and failed jobs. It uses
   recent workers with valid project claim grants and exposes no worker names or sessions.
@@ -202,15 +216,29 @@ usage during cleanup. The loop's own deadline and worker lease still apply.
    Missing links can be recovered from the complete publication. If a file
    expires during acknowledgement the server returns 409 and discards the
    new receipt. Refresh and retry after checking the source.
+6. A rebuild can start without saved command references only before its
+   first dispatch. Each later attempt checks the preceding render and
+   command. If the renderer is unavailable, their identifiers stay intact.
+   A broken link hides the unverifiable rebuild and blocks replay and retry.
+   A failure preserves the variant, approval and other studies' previews.
 
 ### What happens to an existing implementation
 
+- **Separate task inputs.** A design preview and the implementation's own
+  Capture submissions can go missing independently. Rebuilding the preview
+  preserves the renderer's receipt. If a required screenshot or trace is
+  still absent, restore it before expecting the task to run. The server
+  rechecks both sources after any new reservation, including after a failed
+  rebuild or an expired render lease. An unclaimed command can wait without
+  a reservation until all its inputs return.
 - **Missing files.** Restore the original objects and metadata, including the
   source Capture where required. The server checks the files against the
   original publication, current links and recorded hashes. A Ready task can
   keep its queued command and verification pin while it waits. It releases
   its unused estimate. A finished builder releases its assignment for other
-  work while the original run retains its agent and team history.
+  work while the original run retains its agent and team history. The review
+  still counts as active. Check `agent_released_at` and the system
+  `run.agent_released` event when comparing the run with the team roster.
 - **Identical recovery.** An active supervisor pass rechecks the original
   files. A complete rebuild can also replace storage IDs. A review remains
   valid only when the server can prove that its run saw the same selection,
@@ -225,6 +253,10 @@ usage during cleanup. The loop's own deadline and worker lease still apply.
   preview, including after a lost lease. Once Git has merged the change,
   the recorded commit is retained. Recover the evidence and obtain a fresh
   observation for the current acceptance request before marking the task Done.
+  A queued retry with an unknown or mismatched review fingerprint keeps the
+  approval, releases the builder for other work and records
+  `merge.evidence_unverified`. Check the original run and branch history.
+  Never replace its recorded inputs with the contents of a newer preview.
 - **Budget changes.** A completed render keeps its receipt. A failed rebuild
   can resume the previous implementation only if the original files still
   pass verification. A concurrent cancellation or budget update defers

@@ -378,15 +378,52 @@ pub(super) enum Proof<'a> {
     Inspect(Option<&'a crate::artifacts::ArtifactStore>),
 }
 
+struct InputWait {
+    design: bool,
+    capture: bool,
+}
+
+impl InputWait {
+    async fn load(
+        tx: &mut Transaction<'_, Postgres>,
+        row: &sqlx::postgres::PgRow,
+        proof: Proof<'_>,
+        project: Uuid,
+        task: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<Self, SupervisorError> {
+        let mut wait = Self {
+            design: row.try_get("held")?,
+            capture: row.try_get("capture_held")?,
+        };
+        if let Proof::Inspect(store) = proof {
+            if !wait.design
+                && row
+                    .try_get::<Option<Uuid>, _>("design_handoff_id")?
+                    .is_some()
+            {
+                wait.design = crate::design::handoff::waiting(tx, store, task, now).await?;
+            }
+            if !wait.capture && row.try_get::<bool, _>("capture_required")? {
+                wait.capture =
+                    crate::queue::evidence::capture_waiting(tx, store, project, task, now).await?;
+            }
+        }
+        Ok(wait)
+    }
+}
+
 async fn load_ready_tasks_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     proof: Proof<'_>,
     now: OffsetDateTime,
-) -> Result<Vec<(ReadyWaitTask, bool)>, SupervisorError> {
+) -> Result<Vec<(ReadyWaitTask, InputWait)>, SupervisorError> {
     let rows = sqlx::query(
         "SELECT t.id, t.description, t.created_at, t.design_handoff_id, \
                 EXISTS(SELECT FROM design_implementation_holds h WHERE h.task_id=t.id) AS held, \
+                EXISTS(SELECT FROM capture_evidence_holds h WHERE h.task_id=t.id) AS capture_held, \
+                EXISTS(SELECT FROM task_capture_inputs i WHERE i.task_id=t.id) AS capture_required, \
                 COALESCE(( \
                     SELECT max(e.occurred_at) FROM events e \
                     WHERE e.task_id = t.id AND e.type = 'task.status_changed' \
@@ -450,16 +487,9 @@ async fn load_ready_tasks_in_tx(
         let description: String = row.try_get("description")?;
         let ready_since: OffsetDateTime = row.try_get("ready_since")?;
         let has_budget_wait: bool = row.try_get("has_budget_wait")?;
-        let mut design_wait: bool = row.try_get("held")?;
-        if !design_wait
-            && row
-                .try_get::<Option<Uuid>, _>("design_handoff_id")?
-                .is_some()
-            && let Proof::Inspect(store) = proof
-        {
-            design_wait = crate::design::handoff::waiting(tx, store, task_id, now).await?;
-        }
-        let has_open_dependency = design_wait
+        let wait = InputWait::load(tx, row, proof, project_id, task_id, now).await?;
+        let has_open_dependency = wait.design
+            || wait.capture
             || row.try_get::<bool, _>("has_open_dependency")?
             || has_open_brief_dependency(task_id, &description, &origins_by_task, &links_by_scope);
         tasks.push((
@@ -469,7 +499,7 @@ async fn load_ready_tasks_in_tx(
                 has_open_dependency,
                 has_open_budget_wait: has_budget_wait,
             },
-            design_wait,
+            wait,
         ));
     }
     Ok(tasks)
@@ -568,20 +598,21 @@ async fn load_occupancy_in_tx(
              WHERE t.project_id=$1 AND t.deleted_at IS NULL AND r.status='waiting_for_approval') \
             + (SELECT count(*) FROM tasks t WHERE t.project_id=$1 AND t.deleted_at IS NULL AND t.status='review'), \
             count(*) FILTER (WHERE reviewing), \
-            COALESCE(array_agg(design_task) FILTER (WHERE reviewing AND design_task IS NOT NULL),'{}'::uuid[]) \
+            COALESCE(array_agg(input_task) FILTER (WHERE reviewing AND input_task IS NOT NULL),'{}'::uuid[]) \
          FROM ( \
-            SELECT t.deleted_at IS NULL AND t.status='review' AS reviewing, NULL::uuid AS design_task \
+            SELECT t.deleted_at IS NULL AND t.status='review' AS reviewing, NULL::uuid AS input_task \
             FROM worker_commands wc LEFT JOIN tasks t ON t.id=wc.task_id \
             WHERE wc.project_id = $1 \
               AND wc.status IN ('claimed', 'running') \
               AND command_lease_deadline(wc.lease_expires_at, wc.lease_renewed_at, $3) > $2 \
             UNION ALL \
             SELECT t.deleted_at IS NULL AND (t.status='review' OR r.status='waiting_for_approval'), \
-                   CASE WHEN t.design_handoff_id IS NOT NULL THEN t.id END \
+                   CASE WHEN t.design_handoff_id IS NOT NULL OR EXISTS ( \
+                     SELECT FROM task_capture_inputs i WHERE i.task_id=t.id) THEN t.id END \
             FROM runs r JOIN tasks t ON t.id = r.task_id \
             WHERE t.project_id = $1 \
               AND r.status IN ('starting', 'running', 'waiting_for_approval') \
-              AND NOT EXISTS (SELECT FROM design_implementation_holds h WHERE h.task_id=r.task_id) \
+              AND NOT EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=r.task_id) \
               AND NOT EXISTS ( \
                 SELECT 1 FROM worker_commands wc2 \
                 WHERE wc2.run_id = r.id \
@@ -600,7 +631,9 @@ async fn load_occupancy_in_tx(
     let mut missing = 0;
     if let Proof::Inspect(store) = proof {
         for task in unleased {
-            if crate::design::handoff::waiting(tx, store, task, now).await? {
+            if crate::design::handoff::waiting(tx, store, task, now).await?
+                || crate::queue::evidence::capture_waiting(tx, store, project_id, task, now).await?
+            {
                 missing += 1;
             }
         }
@@ -645,6 +678,7 @@ fn project_cap(
 #[derive(Debug, Clone, Copy, Default)]
 struct EvaluationFacts {
     design_waiting_count: u32,
+    capture_waiting_count: u32,
     in_flight: u32,
     free_slots: u32,
     workers_active: u32,
@@ -686,7 +720,11 @@ async fn evaluate_project_snapshot_in_tx(
     let ready = load_ready_tasks_in_tx(tx, context.project_id, proof, now).await?;
     let design_waits: BTreeSet<_> = ready
         .iter()
-        .filter_map(|(task, waiting)| waiting.then_some(task.task_id))
+        .filter_map(|(task, waiting)| waiting.design.then_some(task.task_id))
+        .collect();
+    let capture_waits: BTreeSet<_> = ready
+        .iter()
+        .filter_map(|(task, waiting)| waiting.capture.then_some(task.task_id))
         .collect();
     let worker_snapshot =
         load_worker_snapshot_in_tx(tx, context.project_id, now, config.heartbeat_threshold(now))
@@ -722,31 +760,11 @@ async fn evaluate_project_snapshot_in_tx(
         tasks: ready.into_iter().map(|(task, _)| task).collect(),
     };
     let mut evaluation = evaluate_ready_wait(&input);
-    let mut design_waiting_count = 0;
-    if evaluation.cause == Some(ReadyWaitCause::Dependencies) {
-        design_waiting_count = u32::try_from(
-            evaluation
-                .pickup_task_ids
-                .iter()
-                .filter(|id| design_waits.contains(id))
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
-        if design_waiting_count > 0 {
-            if design_waiting_count == evaluation.primary_task_count {
-                "The approved Design references are missing or being rebuilt."
-                    .clone_into(&mut evaluation.explanation);
-                "Check the approved preview in Design. Wait for a running rebuild or restore the missing files."
-                    .clone_into(&mut evaluation.recommendation);
-            } else {
-                evaluation
-                    .recommendation
-                    .push_str(" Also check missing or rebuilding previews in Design.");
-            }
-        }
-    }
+    let (design_waiting_count, capture_waiting_count) =
+        explain_inputs(&mut evaluation, &design_waits, &capture_waits);
     let facts = EvaluationFacts {
         design_waiting_count,
+        capture_waiting_count,
         in_flight,
         free_slots,
         workers_active,
@@ -755,6 +773,51 @@ async fn evaluate_project_snapshot_in_tx(
         review_occupied_lanes,
     };
     Ok((evaluation, facts))
+}
+
+fn explain_inputs(
+    evaluation: &mut ReadyWaitEvaluation,
+    design: &BTreeSet<Uuid>,
+    capture: &BTreeSet<Uuid>,
+) -> (u32, u32) {
+    if evaluation.cause != Some(ReadyWaitCause::Dependencies) {
+        return (0, 0);
+    }
+    let count = |ids: &BTreeSet<Uuid>| {
+        u32::try_from(
+            evaluation
+                .pickup_task_ids
+                .iter()
+                .filter(|id| ids.contains(id))
+                .count(),
+        )
+        .unwrap_or(u32::MAX)
+    };
+    let design = count(design);
+    let capture = count(capture);
+    if design > 0 && design == evaluation.primary_task_count {
+        "The approved Design references are missing or being rebuilt."
+            .clone_into(&mut evaluation.explanation);
+        "Check the approved preview in Design. Wait for a running rebuild or restore the missing files."
+            .clone_into(&mut evaluation.recommendation);
+    } else if capture > 0 && capture == evaluation.primary_task_count {
+        "A required Capture input is unavailable.".clone_into(&mut evaluation.explanation);
+        "Restore the original Capture files and annotations."
+            .clone_into(&mut evaluation.recommendation);
+    }
+    if design > 0 && design < evaluation.primary_task_count {
+        evaluation
+            .recommendation
+            .push_str(" Also check missing or rebuilding previews in Design.");
+    }
+    if capture > 0
+        && (capture < evaluation.primary_task_count || design == evaluation.primary_task_count)
+    {
+        evaluation
+            .recommendation
+            .push_str(" Also restore the original Capture files and annotations.");
+    }
+    (design, capture)
 }
 
 async fn evaluate_project_in_tx(
@@ -1346,6 +1409,7 @@ pub(crate) async fn read_project_in_tx(
         long_waiting_count: evaluation.long_waiting_count,
         primary_task_count: evaluation.primary_task_count,
         design_waiting_count: facts.design_waiting_count,
+        capture_waiting_count: facts.capture_waiting_count,
         primary_oldest_ready_at: evaluation
             .primary_oldest_ready_at_ms
             .map(timestamp)

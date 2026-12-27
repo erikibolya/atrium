@@ -2,7 +2,7 @@
 //! generation attempt. Render and merge do not start model calls.
 
 use super::{
-    CommandKind, CommandLeaseRow, Delivery, Kind, QueueError, cover_run_lease_in_tx, handoff,
+    CommandKind, CommandLeaseRow, Delivery, Kind, QueueError, cover_run_lease_in_tx, evidence,
     lock_task_in_tx,
 };
 use crate::artifacts::ArtifactStore;
@@ -52,14 +52,14 @@ impl<'a> Funding<'a> {
         command: &CommandLeaseRow,
         store: Option<&ArtifactStore>,
         delivery: Delivery<'_>,
-    ) -> Result<handoff::Evidence, QueueError> {
+    ) -> Result<evidence::Evidence, QueueError> {
         let Self::Run {
             task,
             run,
             phase: Some(_),
         } = self
         else {
-            return Ok(handoff::Evidence::Eligible(None));
+            return Ok(evidence::Evidence::empty());
         };
         // A competing admission may release expired reservations before
         // reconciling task waits. Serialize before taking the task lock.
@@ -67,7 +67,7 @@ impl<'a> Funding<'a> {
         let task = lock_task_in_tx(tx, *task)
             .await?
             .ok_or(QueueError::LeaseLost)?;
-        handoff::check(tx, store, &task, Some(*run), delivery.now()).await
+        evidence::check(tx, store, &task, Some(*run), delivery.now()).await
     }
 
     pub(super) async fn hold(

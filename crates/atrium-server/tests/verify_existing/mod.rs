@@ -1512,6 +1512,38 @@ async fn exercise(slug: &str) {
             assert_ne!(retry.command.id, first.command.id);
             assert_eq!(retry.command.run_id, Some(run));
             assert_eq!(retry.command.payload, first.command.payload);
+            // After a lost lease an old backup can contain a different
+            // verification setting. Invalidating the pin does not tell us
+            // whether the previous worker already moved the branch.
+            let expired = retry.lease_expires_at;
+            let report = queue.recover_expired(expired).await.unwrap();
+            assert!(report.recovered_commands[0].new_command_id.is_some());
+            sqlx::query("UPDATE projects SET verify_command='git status' WHERE id=$1")
+                .bind(project)
+                .execute(pool)
+                .await
+                .unwrap();
+            support::idle_heartbeat(&queue, worker_id, expired).await;
+            let after_restore = atrium_server::queue::ClaimContext {
+                now: expired,
+                ..takeover
+            };
+            assert!(queue.claim_next(&after_restore).await.unwrap().is_none());
+            let reconciled: bool = sqlx::query_scalar(
+                "SELECT t.status='blocked' AND t.needs_attention_reason='merge_reconciliation_required'
+                    AND r.status='failed' AND r.merge_commit IS NULL AND r.head_commit=$2
+                    AND r.verify_exit_code=0 AND t.infra_attempts=2
+                    AND (SELECT count(*) FROM review_decisions WHERE run_id=r.id AND source='human' AND verdict='approve')=1
+                    AND EXISTS(SELECT FROM events WHERE run_id=r.id AND payload->>'event_type'='merge.failed'
+                        AND payload->>'attention_reason'=t.needs_attention_reason)
+                    AND NOT EXISTS(SELECT FROM worker_commands WHERE run_id=r.id AND status IN ('queued','claimed','running'))
+                 FROM runs r JOIN tasks t ON t.id=r.task_id WHERE r.id=$1",
+            ).bind(run).bind(&sha).fetch_one(pool).await.unwrap();
+            assert!(
+                reconciled,
+                "A previous merge lease requires a branch check after a settings change"
+            );
+            assert!(!repo.join("implementation.txt").exists());
             return;
         }
         assert!(

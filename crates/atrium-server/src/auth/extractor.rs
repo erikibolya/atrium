@@ -116,6 +116,28 @@ pub struct Principal {
 }
 
 impl Principal {
+    /// Retain the identity of the authenticating secret across a delayed write
+    /// or stream without keeping the original request headers.
+    pub(crate) fn credential_digest(&self, headers: &axum::http::HeaderMap) -> ApiResult<String> {
+        match self.kind {
+            PrincipalKind::Session => Ok(hash_secret(
+                &cookie_value(headers, SESSION_COOKIE_NAME).ok_or_else(session_expired_error)?,
+            )),
+            PrincipalKind::Pat | PrincipalKind::AgentToken => bearer_digest(headers),
+        }
+    }
+
+    /// Only interactive sessions have no project allowlist. An empty token
+    /// allowlist grants no project access, including for a global administrator.
+    pub(crate) fn allowed_project_ids(&self) -> Option<Vec<Uuid>> {
+        (self.kind != PrincipalKind::Session).then(|| {
+            self.project_ids
+                .iter()
+                .map(|project| project.as_uuid())
+                .collect()
+        })
+    }
+
     /// SQL allowlist for a team-restricted credential. Absence means project scope.
     pub(crate) fn allowed_team_ids(&self) -> Option<Vec<Uuid>> {
         (!self.team_ids.is_empty())

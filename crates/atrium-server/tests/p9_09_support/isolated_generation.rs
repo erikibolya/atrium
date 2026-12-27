@@ -68,6 +68,11 @@ async fn capture_expiring_during_preview_selection_cannot_start_the_project() {
 }
 
 #[tokio::test]
+async fn capture_removed_during_preview_selection_cannot_start_the_project() {
+    delayed_selection("removed").await;
+}
+
+#[tokio::test]
 async fn delayed_preview_selection_rejects_an_expired_start_window() {
     delayed_selection("deadline").await;
 }
@@ -133,7 +138,9 @@ async fn delayed_selection(mode: &str) {
         support::db::expire_during_write(&app.pool, &clock, asset, "audit_events", request).await
     } else {
         support::db::during_write(&app.pool, "audit_events", request, async {
-            if mode == "deadline" {
+            if mode == "removed" {
+                let _lost = app.lose_blob(asset).await;
+            } else if mode == "deadline" {
                 clock.set(until);
             } else {
                 sqlx::query("UPDATE sessions SET revoked_at=now() WHERE revoked_at IS NULL")
@@ -162,6 +169,56 @@ async fn delayed_selection(mode: &str) {
          FROM project_loops WHERE project_id=$1")
         .bind(project).fetch_one(&app.pool).await.unwrap();
     assert!(intact);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn scanning_project_drains_leaves_paused_preview_resume_available() {
+    let Some(db) = migrated_test_db_or_skip("paused_preview_drain_scan").await else {
+        return;
+    };
+    let now = OffsetDateTime::now_utc();
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, _, _, _, _, _, project, _, session, ..) = p406::seed_design_project(&app).await;
+    let paused = action(
+        &app,
+        project,
+        session.mutation_headers(),
+        "pause",
+        json!({"expected_revision":1}),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text);
+    let mut scan = app.pool.begin().await.unwrap();
+    let drained = atrium_server::supervisor::evaluate_project_drains_in_tx(&mut scan, now)
+        .await
+        .unwrap();
+    assert_eq!(drained.len(), 0);
+    // Keep the planner's transaction open until the separate HTTP request
+    // has finished. The paused project has no drain state to reconcile.
+    let until = selection(&Value::Null, 2, now + Duration::minutes(5))["deadline_at"].clone();
+    let resumed = action(
+        &app,
+        project,
+        session.mutation_headers(),
+        "resume",
+        json!({"expected_revision":2,"resume_all_tasks":true,"deadline_at":until}),
+    )
+    .await;
+    scan.commit().await.unwrap();
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.text);
+    let saved = read_loop(&app, project, session.read_headers()).await;
+    assert_eq!(saved["state"], "active");
+    assert_eq!(saved["revision"], 3);
+    assert_eq!(saved["deadline_at"], until);
+    let updates: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE project_id=$1 AND type='loop.updated'",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(updates, 2);
     db.cleanup().await.unwrap();
 }
 
@@ -965,6 +1022,80 @@ async fn concurrent_preview_claims_issue_one_lease_and_keep_the_second_study_on_
 }
 
 #[tokio::test]
+async fn damaged_selected_preview_releases_only_its_own_reservation_and_pauses() {
+    let Some(db) = migrated_test_db_or_skip("preview_command_owner").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let (token, worker) = register_generation_worker_token(&app, manager, project).await;
+    configure_priced_design_budget(&app.pool, project).await;
+    let kept = create_study(&app, &member, project, "Earlier", Some("Keep held")).await;
+    let other: Uuid = serde_json::from_value(kept.body["generation_job_id"].clone()).unwrap();
+    let chosen = create_study(&app, &member, project, "Selected", Some("One only")).await;
+    let id: Uuid = serde_json::from_value(chosen.body["id"].clone()).unwrap();
+    let job: Uuid = serde_json::from_value(chosen.body["generation_job_id"].clone()).unwrap();
+    tick(&app).await;
+    let selected = send_json(
+        &app,
+        Method::GET,
+        &p406::study_url(project, id),
+        admin.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(selected.status, StatusCode::OK);
+    for (name, body) in [
+        ("pause", json!({"expected_revision":1})),
+        (
+            "resume",
+            selection(
+                &selected.body,
+                2,
+                OffsetDateTime::now_utc() + Duration::minutes(10),
+            ),
+        ),
+    ] {
+        let response = action(&app, project, admin.mutation_headers(), name, body).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    }
+    let (own, foreign): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT a.command_id,b.command_id FROM design_generation_jobs a
+            JOIN design_generation_jobs b ON b.id=$2 WHERE a.id=$1",
+    )
+    .bind(job)
+    .bind(other)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE design_generation_jobs SET command_id=$2 WHERE id=$1")
+        .bind(job)
+        .bind(foreign)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let (status, _, _) = claim_generation(&app, &token, worker).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    tick(&app).await;
+    let paused = read_loop(&app, project, admin.read_headers()).await;
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(paused["only_generation_job_id"], json!(job));
+    let safe: bool = sqlx::query_scalar(
+        "SELECT a.state='failed' AND a.command_id=$3 AND a.failure_code='generation_plan_invalid'
+             AND a.attempt=0 AND c.status='cancelled' AND b.state='queued' AND b.command_id=$4
+             AND b.attempt=0 AND d.status='queued'
+             AND NOT EXISTS(SELECT FROM budget_reservations WHERE design_generation_job_id=a.id AND status='active')
+             AND EXISTS(SELECT FROM budget_reservations WHERE design_generation_job_id=b.id AND status='active')
+             AND NOT EXISTS(SELECT FROM worker_commands WHERE lease_id IS NOT NULL)
+         FROM design_generation_jobs a JOIN design_generation_jobs b ON b.id=$2
+         JOIN worker_commands c ON c.id=$3 JOIN worker_commands d ON d.id=$4 WHERE a.id=$1",
+    ).bind(job).bind(other).bind(own).bind(foreign).fetch_one(&app.pool).await.unwrap();
+    assert!(safe);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_disappearing_selection_never_makes_the_next_job_eligible() {
     let Some(db) = migrated_test_db_or_skip("preview_missing").await else {
         return;
@@ -1511,7 +1642,7 @@ async fn expired_legacy_source_blocks_generation_before_selection_dispatch_and_r
     let Some(db) = migrated_test_db_or_skip("preview_expired").await else {
         return;
     };
-    let app = capture::default_app(&db);
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
     let (_, manager, _, _, _, _, project, _, owner, admin, ..) =
         p406::seed_design_project(&app).await;
     let (token, worker) = register_generation_worker_token(&app, manager, project).await;
@@ -1685,7 +1816,7 @@ async fn a_failed_legacy_study_reuses_its_three_notes_without_reopening_the_canc
     let Some(db) = migrated_test_db_or_skip("preview_legacy").await else {
         return;
     };
-    let app = capture::default_app(&db);
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
     let (_, manager, _, _, _, _, project, _, owner, admin, ..) =
         p406::seed_design_project(&app).await;
     let (token, worker) = managed_designer(&app, manager, project).await;

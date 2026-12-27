@@ -1,7 +1,7 @@
 //! Transactional visual capture/proof/intake/comments/notifications/confirm/STOP services
 //! (P5-02 / P5-07).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use atrium_contracts::capture::{
@@ -10,9 +10,7 @@ use atrium_contracts::capture::{
 };
 use atrium_contracts::common::{ActorRef, CursorPage};
 use atrium_contracts::domain::{TaskKind as WireTaskKind, TaskStatus as WireTaskStatus};
-use atrium_contracts::ids::{
-    AccountId, ArtifactId, CaptureId, ProjectId, RoundId, RunId, Sha256Hash, TaskId,
-};
+use atrium_contracts::ids::{AccountId, CaptureId, ProjectId, RoundId, RunId, TaskId};
 use atrium_contracts::tasks::TaskView;
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::{Validate, ValidationIssue, sort_issues};
@@ -24,8 +22,7 @@ use atrium_contracts::visual::{
     NeedsAttentionCountView, NeedsAttentionItemView, NeedsAttentionReason, NeedsAttentionView,
     NotificationCreatedPayload, NotificationKind, NotificationListQuery, NotificationPage,
     NotificationView, ProofCompareSummaryView, RoundListQuery, RoundPage, RoundView,
-    StopTaskRequest, StopTaskResponse, UpdateCommentRequest, UploadPartMetadata,
-    VisualConfirmationView,
+    StopTaskRequest, StopTaskResponse, UpdateCommentRequest, VisualConfirmationView,
 };
 use atrium_core::redaction::{RedactionConfig, bound_text};
 use atrium_core::visual as core_visual;
@@ -42,28 +39,32 @@ use crate::AppState;
 use crate::api::access::{Actor, MutationCredential, record_audit_in_tx};
 use crate::api::http::{
     CursorPosition, body_validation_failed, conflict_error, database_error, datetime_from_micros,
-    datetime_from_timestamp, datetime_micros, decode_cursor, encode_cursor, forbidden_error,
+    datetime_from_timestamp, decode_cursor, encode_cursor, forbidden_error,
     timestamp_from_datetime, validation_failed_error,
 };
-use crate::artifacts::ArtifactStoreError;
+use crate::artifacts::StagedUpload;
+use crate::artifacts::service::PendingBlob;
 use crate::audit::{AuditActor, AuditRecord};
 use crate::auth::RequestContext;
+use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::model::{CancelTaskRequest, CreateTaskInput, QueueActor, TaskRecord};
 use crate::queue::rows::{TASK_COLUMNS, map_task_row};
+use crate::queue::service::TaskWrite;
 use crate::queue::{
-    EnqueueRunTaskRequest, NewEvent, QueueError, TaskTransitionInput, append_event_in_tx,
-    create_task_in_tx, enqueue_run_task_in_tx, lock_task_in_tx, transition_task_in_tx,
+    NewEvent, QueueError, QueueService, QueueTaskRequest, append_event_in_tx, create_task_in_tx,
+    lock_task_in_tx,
 };
-use crate::visual::media::{
-    ParsedCaptureUpload, ScrubbedTraceDocument, detect_and_validate_media, parse_and_scrub_trace,
-    visual_config,
-};
+use crate::visual::media::{ParsedCaptureUpload, visual_config};
 use crate::visual::repo::{
     self, IdempotencyBegin, NewAnnotationRow, NewCaptureRow, NewRoundRow, RoundRow,
 };
+use crate::visual::{evidence, write::CaptureWrite};
+
+mod upload;
 
 const MAX_NEEDS_ATTENTION_ITEMS: usize = 200;
+pub(super) const CONFIRM_SCOPES: &[&str] = &["capture:write", "task:review", "run:write"];
 
 /// Input for creating a bounded/redacted account notification idempotently.
 #[derive(Debug, Clone)]
@@ -107,18 +108,6 @@ fn validation_from_core(issues: Vec<core_visual::VisualIssue>) -> ApiError {
         .map(|issue| ValidationIssue::body(issue.path, issue.code, issue.message))
         .collect();
     body_validation_failed(issues)
-}
-
-fn storage_error(error: &ArtifactStoreError) -> ApiError {
-    tracing::error!(
-        error = %crate::audit::redact_log_message(&error.to_string()),
-        "visual artifact storage operation failed"
-    );
-    ApiError::new(
-        ErrorCode::DependencyUnavailable,
-        "Artifact storage is temporarily unavailable.",
-    )
-    .with_retry_after_ms(1_000)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -227,17 +216,18 @@ fn validate_metadata_for_config(
 }
 
 fn upload_request_hash(
-    metadata: &CaptureUploadMetadata,
     upload: &ParsedCaptureUpload,
+    media: Option<&StagedUpload>,
 ) -> ApiResult<String> {
-    let metadata_bytes = serde_json::to_vec(metadata).map_err(|_| ApiError::internal_error())?;
+    let metadata_bytes =
+        serde_json::to_vec(&upload.metadata).map_err(|_| ApiError::internal_error())?;
     let mut hasher = Sha256::new();
     hasher.update(metadata_bytes);
     hasher.update(b"\nmedia:");
-    if let Some(media) = &upload.media {
-        hasher.update(sha256_hex(media).as_bytes());
+    if let Some(media) = media {
+        hasher.update(media.sha256_hex().as_bytes());
         hasher.update(b":");
-        hasher.update(media.len().to_string().as_bytes());
+        hasher.update(media.size_bytes().to_string().as_bytes());
     } else {
         hasher.update(b"none");
     }
@@ -406,18 +396,16 @@ fn annotation_parts(
 ///
 /// Returns validation/not-found/conflict/payload errors or database/storage errors.
 #[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn create_capture_upload(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+pub(super) async fn create_capture_upload(
+    write: &CaptureWrite<'_>,
     task_override: Option<Uuid>,
     upload: ParsedCaptureUpload,
     idempotency_key: Option<String>,
     route: &str,
     now: OffsetDateTime,
 ) -> ApiResult<ServiceOutcome<CaptureUploadResponse>> {
+    let (state, actor, context, project_id) =
+        (write.state, write.actor, write.context, write.project_id);
     let config = visual_config();
     let caps = &config.caps;
     validate_metadata_for_config(&upload.metadata, caps)?;
@@ -450,22 +438,42 @@ pub(crate) async fn create_capture_upload(
         )]));
     }
 
-    let request_hash = upload_request_hash(&metadata, &upload)?;
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
+    let mut prepared = upload::PreparedUpload::prepare(state.artifact_store(), upload).await?;
+    let mut tx = write.begin().await?;
+    let capability = if task_id.is_some() {
+        Capability::TaskWrite
+    } else {
+        Capability::CaptureWrite
+    };
+    // Validate the route and metadata on replay too. Hold the task through
+    // allocation of the next immutable round and publication of both files.
+    if let Some(task) = task_id {
+        if repo::lock_task_row(tx.as_mut(), task).await? != Some(project_id) {
+            return Err(ApiError::not_found());
+        }
+        if let Some(run) = run_id {
+            sqlx::query("SELECT id FROM runs WHERE id=$1 AND task_id=$2 FOR KEY SHARE")
+                .bind(run)
+                .bind(task)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|error| database_error(&error))?
+                .ok_or_else(ApiError::not_found)?;
+        }
+    }
     let begin = begin_idempotency(
         &mut tx,
         actor,
         route,
         idempotency_key.as_deref(),
-        &request_hash,
+        &prepared.request_hash,
         now,
     )
     .await?;
     if let Some(cached) = decode_replay::<CaptureUploadResponse>(begin)? {
+        let expiry =
+            evidence::upload(&mut tx, write, &cached, &prepared.parts, task_id, run_id).await?;
+        write.check(&mut tx, capability, None, expiry).await?;
         tx.rollback()
             .await
             .map_err(|error| database_error(&error))?;
@@ -475,88 +483,13 @@ pub(crate) async fn create_capture_upload(
         });
     }
 
-    // Validate task/run links in the same project (hidden cross-project links are 404).
-    if let Some(task_id) = task_id {
-        let task_project: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1")
-                .bind(task_id)
-                .fetch_optional(tx.as_mut())
-                .await
-                .map_err(|error| database_error(&error))?;
-        if task_project != Some(project_id) {
-            return Err(ApiError::not_found());
-        }
+    // A replay adds no inputs. A new human round would change the proof of
+    // a merge that may already have advanced the target branch.
+    if let Some(task) = task_id
+        && crate::queue::tx::merge_in_progress(&mut tx, task).await?
+    {
+        return Err(crate::queue::QueueError::MergeStarted.into());
     }
-    if let Some(run_id) = run_id {
-        let row = sqlx::query("SELECT r.task_id, t.project_id FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1")
-            .bind(run_id)
-            .fetch_optional(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
-        let Some(row) = row else {
-            return Err(ApiError::not_found());
-        };
-        let run_task: Uuid = row
-            .try_get("task_id")
-            .map_err(|_| ApiError::internal_error())?;
-        let run_project: Uuid = row
-            .try_get("project_id")
-            .map_err(|_| ApiError::internal_error())?;
-        if run_project != project_id || Some(run_task) != task_id {
-            return Err(ApiError::not_found());
-        }
-    }
-
-    let redaction = RedactionConfig::default();
-    // Validate and scrub trace first (before storing any blob).
-    let scrubbed_trace: Option<ScrubbedTraceDocument> = match &upload.trace {
-        Some(bytes) => Some(parse_and_scrub_trace(bytes, caps, &redaction)?),
-        None => None,
-    };
-    let trace_fallback = metadata.kind == CaptureKind::Trace && upload.media.is_none();
-    let media_bytes: Vec<u8>;
-    let media_mime: String;
-    let media_width: u32;
-    let media_height: u32;
-    if let Some(bytes) = &upload.media {
-        let detected = detect_and_validate_media(
-            metadata.kind,
-            metadata.media.width,
-            metadata.media.height,
-            bytes,
-            config,
-        )?;
-        media_mime = detected.mime;
-        media_width = detected.width;
-        media_height = detected.height;
-        media_bytes = bytes.clone();
-    } else if trace_fallback {
-        let trace = scrubbed_trace.as_ref().ok_or_else(|| {
-            body_validation_failed(vec![ValidationIssue::body(
-                "/trace",
-                "required",
-                "Trace part is required.",
-            )])
-        })?;
-        media_mime = "application/json".to_owned();
-        media_width = metadata.media.width.max(1);
-        media_height = metadata.media.height.max(1);
-        media_bytes = trace.canonical_bytes.clone();
-    } else {
-        return Err(body_validation_failed(vec![ValidationIssue::body(
-            "/media",
-            "required",
-            "A media file part is required.",
-        )]));
-    }
-    if metadata.kind == CaptureKind::Trace && scrubbed_trace.is_none() {
-        return Err(body_validation_failed(vec![ValidationIssue::body(
-            "/trace",
-            "required",
-            "A trace JSON part is required for trace captures.",
-        )]));
-    }
-
     let sanitized_summary = metadata
         .summary
         .as_deref()
@@ -589,77 +522,25 @@ pub(crate) async fn create_capture_upload(
 
     let capture_id = Uuid::now_v7();
     let round_id = Uuid::now_v7();
-    let media_artifact_id = Uuid::now_v7();
-    let media_sha_hex = sha256_hex(&media_bytes);
-    let media_storage_key = state
+    let expiry = state
         .artifact_store()
-        .store_blob(&media_sha_hex, &media_bytes)
-        .map_err(|error| storage_error(&error))?;
-    let media_sha_prefixed = format!("sha256:{media_sha_hex}");
-    let media_size = u64::try_from(media_bytes.len()).map_err(|_| ApiError::internal_error())?;
-
-    let trace_artifact_id = if let Some(trace) = &scrubbed_trace {
-        if trace_fallback {
-            Some(media_artifact_id)
-        } else {
-            let trace_id = Uuid::now_v7();
-            let trace_hex = sha256_hex(&trace.canonical_bytes);
-            let trace_key = state
-                .artifact_store()
-                .store_blob(&trace_hex, &trace.canonical_bytes)
-                .map_err(|error| storage_error(&error))?;
-            let trace_size = u64::try_from(trace.canonical_bytes.len())
-                .map_err(|_| ApiError::internal_error())?;
-            repo::insert_artifact_in_tx(
-                &mut tx,
-                trace_id,
-                project_id,
-                task_id,
-                run_id,
-                Some(actor.account_id),
-                generated_filename("application/json", true),
-                "application/json",
-                trace_size,
-                &format!("sha256:{trace_hex}"),
-                &trace_key,
-                "capture_trace",
-                now,
-            )
-            .await?;
-            Some(trace_id)
-        }
-    } else {
-        None
-    };
-
-    let media_artifact_kind = if trace_fallback {
-        "capture_trace"
-    } else {
-        "capture_media"
-    };
-    repo::insert_artifact_in_tx(
-        &mut tx,
-        media_artifact_id,
-        project_id,
-        task_id,
-        run_id,
-        Some(actor.account_id),
-        generated_filename(&media_mime, trace_fallback),
-        &media_mime,
-        media_size,
-        &media_sha_prefixed,
-        &media_storage_key,
-        media_artifact_kind,
-        now,
-    )
-    .await?;
+        .config()
+        .default_retention()
+        .map(|window| now.checked_add(window).ok_or_else(ApiError::internal_error))
+        .transpose()?;
+    let pending = prepared
+        .record(&mut tx, write, task_id, run_id, now, expiry)
+        .await?;
+    let media = prepared
+        .parts
+        .first()
+        .ok_or_else(ApiError::internal_error)?;
+    let media_artifact_id = media.artifact_id.as_uuid();
+    let trace_part = prepared.parts.iter().find(|part| part.part_name == "trace");
+    let trace_artifact_id = trace_part.map(|part| part.artifact_id.as_uuid());
 
     // Allocate round number under the task row lock.
     let (round_number, previous_round_id) = if let Some(task_id) = task_id {
-        let locked = repo::lock_task_row(tx.as_mut(), task_id).await?;
-        if locked != Some(project_id) {
-            return Err(ApiError::not_found());
-        }
         match repo::latest_round_number_for_task(tx.as_mut(), task_id).await? {
             Some((number, id)) => (number.saturating_add(1), Some(id)),
             None => (1, None),
@@ -682,8 +563,8 @@ pub(crate) async fn create_capture_upload(
             page_title: sanitized_page_title,
             viewport: metadata.viewport.clone(),
             media_artifact_id,
-            media_width,
-            media_height,
+            media_width: metadata.media.width.max(1),
+            media_height: metadata.media.height.max(1),
             duration_ms: metadata.media.duration_ms,
             fps: metadata.media.fps,
             frame_count: metadata.media.frame_count,
@@ -743,45 +624,34 @@ pub(crate) async fn create_capture_upload(
         .await?;
     }
 
-    let mut links: Vec<(RoundArtifactKind, Uuid)> = Vec::new();
-    match metadata.kind {
-        CaptureKind::Screenshot => links.push((RoundArtifactKind::Screenshot, media_artifact_id)),
-        CaptureKind::Video => links.push((RoundArtifactKind::Video, media_artifact_id)),
-        CaptureKind::Trace => {
-            if !trace_fallback && upload.media.is_some() {
-                links.push((RoundArtifactKind::Screenshot, media_artifact_id));
-            }
-        }
-    }
-    if let Some(trace_id) = trace_artifact_id
-        && !links
-            .iter()
-            .any(|(kind, id)| *kind == RoundArtifactKind::Trace && *id == trace_id)
-    {
-        links.push((RoundArtifactKind::Trace, trace_id));
-    }
-    for (ordinal, (kind, artifact_id)) in links.into_iter().enumerate() {
+    for (ordinal, part) in prepared.parts.iter().enumerate() {
+        let kind = if part.part_name == "trace" {
+            RoundArtifactKind::Trace
+        } else if metadata.kind == CaptureKind::Video {
+            RoundArtifactKind::Video
+        } else {
+            RoundArtifactKind::Screenshot
+        };
         repo::insert_round_artifact_in_tx(
             &mut tx,
             round_id,
             i32::try_from(ordinal).map_err(|_| ApiError::internal_error())?,
             kind,
-            artifact_id,
+            part.artifact_id.as_uuid(),
             now,
         )
         .await?;
     }
 
-    if let Some(trace) = &scrubbed_trace {
-        let trace_id = trace_artifact_id.unwrap_or(media_artifact_id);
+    if let (Some(trace), Some(part)) = (&prepared.trace, trace_part) {
         repo::insert_trace_metadata_in_tx(
             &mut tx,
             capture_id,
-            trace_id,
-            trace.summary.console_count,
-            trace.summary.network_count,
-            trace.summary.action_count,
-            trace.canonical_bytes.len(),
+            part.artifact_id.as_uuid(),
+            trace.console_count,
+            trace.network_count,
+            trace.action_count,
+            usize::try_from(part.size_bytes).map_err(|_| ApiError::internal_error())?,
             &json!({
                 "scrubbed": true,
                 "headers_removed": true,
@@ -793,39 +663,6 @@ pub(crate) async fn create_capture_upload(
             now,
         )
         .await?;
-    }
-
-    let mut uploaded_parts = Vec::new();
-    if upload.media.is_some() {
-        uploaded_parts.push(UploadPartMetadata {
-            part_name: "media".to_owned(),
-            artifact_id: ArtifactId::from_uuid(media_artifact_id),
-            mime: media_mime.clone(),
-            size_bytes: media_size,
-            sha256: Sha256Hash::parse(&media_sha_prefixed)
-                .map_err(|_| ApiError::internal_error())?,
-        });
-    }
-    if let Some(trace) = &scrubbed_trace {
-        let trace_id = trace_artifact_id.unwrap_or(media_artifact_id);
-        let trace_sha = if trace_fallback {
-            media_sha_prefixed.clone()
-        } else {
-            sha256_prefixed(&trace.canonical_bytes)
-        };
-        if !uploaded_parts
-            .iter()
-            .any(|part| part.artifact_id.as_uuid() == trace_id)
-        {
-            uploaded_parts.push(UploadPartMetadata {
-                part_name: "trace".to_owned(),
-                artifact_id: ArtifactId::from_uuid(trace_id),
-                mime: "application/json".to_owned(),
-                size_bytes: u64::try_from(trace.canonical_bytes.len())
-                    .map_err(|_| ApiError::internal_error())?,
-                sha256: Sha256Hash::parse(&trace_sha).map_err(|_| ApiError::internal_error())?,
-            });
-        }
     }
 
     // Events and audit (ids/metadata only; never raw notes/trace/secrets).
@@ -867,6 +704,13 @@ pub(crate) async fn create_capture_upload(
     append_event_in_tx(&mut tx, &round_event)
         .await
         .map_err(crate::api::access::map_queue_error)?;
+    let capture_view = repo::load_capture_view(tx.as_mut(), capture_id)
+        .await?
+        .ok_or_else(ApiError::internal_error)?;
+    let round_view = repo::load_round_view(tx.as_mut(), round_id)
+        .await?
+        .ok_or_else(ApiError::internal_error)?;
+    let input_hash = evidence::upload_fingerprint(&capture_view.capture, &round_view.round)?;
     let audit = AuditRecord::custom(format_audit_actor(actor), "capture.created")
         .with_project_id(project_id)
         .with_target_ref("capture", capture_id)
@@ -875,11 +719,12 @@ pub(crate) async fn create_capture_upload(
             "round_id": round_id.to_string(),
             "kind": capture_kind_str(metadata.kind),
             "source": capture_source_str(metadata.source),
-            "media_mime": media_mime,
-            "media_size_bytes": media_size,
-            "media_sha256": media_sha_prefixed,
+            "media_mime": media.mime,
+            "media_size_bytes": media.size_bytes,
+            "media_sha256": media.sha256,
+            "input_sha256": input_hash,
             "annotation_count": sanitized_annotations.len(),
-            "trace_attached": scrubbed_trace.is_some(),
+            "trace_attached": trace_part.is_some(),
             "task_id": task_id.map(|id| id.to_string()),
             "run_id": run_id.map(|id| id.to_string()),
         }));
@@ -896,18 +741,16 @@ pub(crate) async fn create_capture_upload(
         }));
     record_audit_in_tx(&mut tx, context, round_audit).await?;
 
-    let capture_view = repo::load_capture_view(tx.as_mut(), capture_id)
-        .await?
-        .ok_or_else(ApiError::internal_error)?;
-    let round_view = repo::load_round_view(tx.as_mut(), round_id)
-        .await?
-        .ok_or_else(ApiError::internal_error)?;
     let response = CaptureUploadResponse {
         capture: capture_view,
         round: round_view,
-        uploaded_parts,
+        uploaded_parts: prepared.parts,
     };
     complete_idempotency(&mut tx, actor, route, idempotency_key.as_deref(), &response).await?;
+    write.check(&mut tx, capability, None, expiry).await?;
+    let published = PendingBlob::publish_all(state.artifact_store(), pending)?;
+    write.check(&mut tx, capability, None, expiry).await?;
+    published.before_commit();
     tx.commit().await.map_err(|error| database_error(&error))?;
     Ok(ServiceOutcome {
         value: response,
@@ -921,39 +764,13 @@ async fn copy_round_artifacts_in_tx(
     target_round_id: Uuid,
     now: OffsetDateTime,
 ) -> ApiResult<()> {
-    let rows = sqlx::query(
-        "SELECT kind, artifact_id FROM visual_round_artifacts WHERE round_id = $1 ORDER BY ordinal ASC",
-    )
-    .bind(source_round_id)
-    .fetch_all(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    for (ordinal, row) in rows.iter().enumerate() {
-        let kind_raw: String = row
-            .try_get("kind")
-            .map_err(|_| ApiError::internal_error())?;
-        let artifact_id: Uuid = row
-            .try_get("artifact_id")
-            .map_err(|_| ApiError::internal_error())?;
-        let kind = match kind_raw.as_str() {
-            "annotated_png" => RoundArtifactKind::AnnotatedPng,
-            "screenshot" => RoundArtifactKind::Screenshot,
-            "video" => RoundArtifactKind::Video,
-            "contact_sheet" => RoundArtifactKind::ContactSheet,
-            "trace" => RoundArtifactKind::Trace,
-            "manifest" => RoundArtifactKind::Manifest,
-            _ => return Err(ApiError::internal_error()),
-        };
-        repo::insert_round_artifact_in_tx(
-            tx,
-            target_round_id,
-            i32::try_from(ordinal).map_err(|_| ApiError::internal_error())?,
-            kind,
-            artifact_id,
-            now,
-        )
-        .await?;
-    }
+    // Keep ordinals intact. The linked receipt check verifies the complete
+    // immutable set against the original and the physical files after audit.
+    sqlx::query(
+        "INSERT INTO visual_round_artifacts(round_id,ordinal,kind,artifact_id,created_at)
+         SELECT $2,ordinal,kind,artifact_id,$3 FROM visual_round_artifacts WHERE round_id=$1 ORDER BY ordinal",
+    ).bind(source_round_id).bind(target_round_id).bind(now)
+        .execute(tx.as_mut()).await.map_err(|error| database_error(&error))?;
     Ok(())
 }
 
@@ -963,26 +780,30 @@ async fn copy_round_artifacts_in_tx(
 ///
 /// Returns validation/not-found/conflict errors or database errors.
 #[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn attach_capture_to_task(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
+pub(super) async fn attach_capture_to_task(
+    write: &CaptureWrite<'_>,
     task_id: Uuid,
     request: &CreateRoundRequest,
     idempotency_key: Option<String>,
     route: &str,
     now: OffsetDateTime,
 ) -> ApiResult<ServiceOutcome<RoundView>> {
+    let (actor, context) = (write.actor, write.context);
     request.validate().map_err(body_validation_failed)?;
     let round_kind = atrium_contracts::visual::human_submit_round_kind(request.kind)
         .map_err(|issue| body_validation_failed(vec![issue]))?;
     let request_hash = json_request_hash(&(task_id, request))?;
-    let mut tx = state
-        .pool()
-        .begin()
+    let mut tx = write.begin().await?;
+    let task = lock_task_in_tx(&mut tx, task_id)
         .await
-        .map_err(|error| database_error(&error))?;
+        .map_err(crate::api::access::map_queue_error)?
+        .filter(|task| task.project_id == write.project_id)
+        .ok_or_else(ApiError::not_found)?;
+    let capture_id = request.capture_id.as_uuid();
+    let capture = repo::load_capture_row(tx.as_mut(), capture_id)
+        .await?
+        .filter(|row| row.project_id == write.project_id)
+        .ok_or_else(ApiError::not_found)?;
     let begin = begin_idempotency(
         &mut tx,
         actor,
@@ -993,6 +814,19 @@ pub(crate) async fn attach_capture_to_task(
     )
     .await?;
     if let Some(cached) = decode_replay::<RoundView>(begin)? {
+        let (_, expiry) = evidence::linked(
+            &mut tx,
+            write,
+            &capture,
+            capture.round_id,
+            task_id,
+            &cached.round,
+            IntakeLinkKind::Attached,
+        )
+        .await?;
+        write
+            .check(&mut tx, Capability::TaskWrite, None, expiry)
+            .await?;
         tx.rollback()
             .await
             .map_err(|error| database_error(&error))?;
@@ -1001,21 +835,13 @@ pub(crate) async fn attach_capture_to_task(
             replayed: true,
         });
     }
-    let task = lock_task_in_tx(&mut tx, task_id)
-        .await
-        .map_err(crate::api::access::map_queue_error)?
-        .ok_or_else(ApiError::not_found)?;
-    let capture_id = request.capture_id.as_uuid();
-    let capture = repo::load_capture_row(tx.as_mut(), capture_id)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    if capture.project_id != task.project_id {
-        return Err(ApiError::not_found());
-    }
     if let Some(existing_task) = capture.task_id
         && existing_task != task_id
     {
         return Err(conflict_error("Capture is already linked to another task."));
+    }
+    if crate::queue::tx::merge_in_progress(&mut tx, task_id).await? {
+        return Err(crate::queue::QueueError::MergeStarted.into());
     }
     let sanitized_summary = request
         .summary
@@ -1058,6 +884,7 @@ pub(crate) async fn attach_capture_to_task(
         task_id,
         capture_id,
         round_id,
+        capture.round_id,
         IntakeLinkKind::Attached,
         Some(actor.account_id),
         now,
@@ -1091,6 +918,7 @@ pub(crate) async fn attach_capture_to_task(
             "capture_id": capture_id.to_string(),
             "round_id": round_id.to_string(),
             "kind": "attached",
+            "source_round_id": capture.round_id,
         }),
         now,
     )
@@ -1121,6 +949,19 @@ pub(crate) async fn attach_capture_to_task(
         &round_view,
     )
     .await?;
+    let (_, expiry) = evidence::linked(
+        &mut tx,
+        write,
+        &capture,
+        capture.round_id,
+        task_id,
+        &round_view.round,
+        IntakeLinkKind::Attached,
+    )
+    .await?;
+    write
+        .check(&mut tx, Capability::TaskWrite, None, expiry)
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     Ok(ServiceOutcome {
         value: round_view,
@@ -1220,24 +1061,63 @@ fn build_capture_context_description(capture: &CaptureView, round_id: Uuid) -> S
 ///
 /// Returns validation/not-found/conflict errors or database errors.
 #[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn create_task_from_capture(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
+pub(super) async fn create_task_from_capture(
+    write: &CaptureWrite<'_>,
     capture_id: Uuid,
     request: &CreateTaskFromCaptureRequest,
     idempotency_key: Option<String>,
     route: &str,
     now: OffsetDateTime,
 ) -> ApiResult<ServiceOutcome<CreateTaskFromCaptureResponse>> {
+    let (state, actor, context) = (write.state, write.actor, write.context);
     request.validate().map_err(body_validation_failed)?;
     let request_hash = json_request_hash(&(capture_id, request))?;
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
+    let mut tx = write.begin().await?;
+    let capture_row = repo::load_capture_row(tx.as_mut(), capture_id)
+        .await?
+        .filter(|row| row.project_id == write.project_id)
+        .ok_or_else(ApiError::not_found)?;
+    let source_round_id = request
+        .round_id
+        .map_or(capture_row.round_id, RoundId::as_uuid);
+    let kind = request.kind.map_or(TaskKind::VisualTask, TaskKind::from);
+    let study = kind == TaskKind::DesignStudy;
+    if study {
+        // This route also publishes a Studio draft. Authorize the same source
+        // as a direct Studio request, before consulting the receipt. An upload
+        // may have acquired a task link since the first request; only the
+        // selected round identifies a pre-existing task permission to check.
+        crate::api::access::authorize_project_conn(
+            tx.as_mut(),
+            actor,
+            write.project_id,
+            Capability::DesignWrite,
+            &["design:write"],
+        )
+        .await?;
+    }
+    if study || source_round_id != capture_row.round_id {
+        let source = repo::load_round_row(tx.as_mut(), source_round_id)
+            .await?
+            .filter(|round| round.project_id == write.project_id && round.capture_id == capture_id)
+            .ok_or_else(ApiError::not_found)?;
+        if study {
+            crate::design::generation::authorize_source(
+                &mut tx,
+                actor,
+                write.project_id,
+                crate::design::generation::Source::RoundTask(source.task_id),
+            )
+            .await?;
+        }
+    }
+    let capability = if study {
+        Capability::DesignWrite
+    } else if request.queue {
+        Capability::TaskQueue
+    } else {
+        Capability::TaskWrite
+    };
     if let Some(draft) = &request.approved_draft {
         super::conversation::authorize_draft(tx.as_mut(), capture_id, actor, draft).await?;
     }
@@ -1251,22 +1131,24 @@ pub(crate) async fn create_task_from_capture(
     )
     .await?;
     if let Some(mut cached) = decode_replay::<CreateTaskFromCaptureResponse>(begin)? {
-        cached.link = repo::load_created_task_link(
-            tx.as_mut(),
-            capture_id,
-            actor.account_id,
-            cached.task.id.as_uuid(),
-            cached.round.round.id.as_uuid(),
-        )
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-        if cached.link.project_id != cached.task.project_id
-            || cached.round.round.project_id != cached.link.project_id
-            || cached.round.round.capture_id != cached.link.capture_id
-            || cached.round.round.task_id != Some(cached.link.task_id)
+        if cached.task.project_id.as_uuid() != write.project_id
+            || TaskKind::from(cached.task.kind) != kind
+            || cached.task.created_by.map(AccountId::as_uuid) != Some(actor.account_id)
         {
             return Err(ApiError::not_found());
         }
+        let (link, expiry) = evidence::linked(
+            &mut tx,
+            write,
+            &capture_row,
+            source_round_id,
+            cached.task.id.as_uuid(),
+            &cached.round.round,
+            IntakeLinkKind::CreatedTask,
+        )
+        .await?;
+        cached.link = link;
+        write.check(&mut tx, capability, None, expiry).await?;
         tx.rollback()
             .await
             .map_err(|error| database_error(&error))?;
@@ -1289,22 +1171,7 @@ pub(crate) async fn create_task_from_capture(
             "Check the project for an existing task from this capture.",
         ));
     }
-    let capture_row = repo::load_capture_row(tx.as_mut(), capture_id)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
     let capture_view = repo::capture_view_from_row(tx.as_mut(), &capture_row).await?;
-    let source_round_id = if let Some(round_id) = request.round_id {
-        let round = repo::load_round_row(tx.as_mut(), round_id.as_uuid())
-            .await?
-            .ok_or_else(ApiError::not_found)?;
-        if round.project_id != capture_row.project_id || round.capture_id != capture_id {
-            return Err(ApiError::not_found());
-        }
-        round.id
-    } else {
-        capture_row.round_id
-    };
-    let kind = request.kind.map_or(TaskKind::VisualTask, TaskKind::from);
     let title = sanitize_text(
         request.title.trim(),
         atrium_contracts::tasks::MAX_TASK_TITLE_CHARS,
@@ -1366,49 +1233,49 @@ pub(crate) async fn create_task_from_capture(
     let mut task = create_task_in_tx(&mut tx, &task_input)
         .await
         .map_err(crate::api::access::map_queue_error)?;
-    let queue_now = request.queue
-        && crate::queue::tx::pending_approver(&mut tx, task.id)
-            .await
-            .map_err(crate::api::access::map_queue_error)?
-            .is_none();
+    let queue_now = request.queue && task.pending_approver_id.is_none();
     if queue_now {
-        let ready = transition_task_in_tx(
-            &mut tx,
-            &TaskTransitionInput {
-                task_id: task.id,
-                expected_status: Some(task.status),
-                expected_revision: Some(task.revision),
-                to: TaskStatus::Ready,
-                reason: Some("capture_intake_queued".to_owned()),
-                attempt_budget: None,
-                actor: actor.queue_actor(),
-                now,
-            },
-        )
-        .await
-        .map_err(crate::api::access::map_queue_error)?;
-        let _ = ready;
-        enqueue_run_task_in_tx(
-            &mut tx,
-            &EnqueueRunTaskRequest {
-                task_id: task.id,
-                idempotency_key: None,
-                payload: json!({}),
-                priority: None,
-                actor: actor.queue_actor(),
-                now,
-            },
-        )
-        .await
-        .map_err(crate::api::access::map_queue_error)?;
-        task = lock_task_in_tx(&mut tx, task.id)
-            .await
-            .map_err(crate::api::access::map_queue_error)?
-            .ok_or_else(ApiError::internal_error)?;
+        let enqueue = QueueTaskRequest {
+            task_id: task.id,
+            expected_revision: Some(task.revision),
+            payload: None,
+            priority: None,
+            actor: actor.queue_actor(),
+            now: state.auth().now(),
+        };
+        task = match QueueService::for_server(state)
+            .queue_locked_task(&mut tx, task, &enqueue)
+            .await?
+        {
+            TaskWrite::Recorded(queued, _) => queued.task,
+            TaskWrite::Reconciled(error, _) => return Err(error.into()),
+        };
     }
     let mut study_id: Option<Uuid> = None;
     if task.kind == TaskKind::DesignStudy {
-        let brief: String = task.description.chars().take(16_000).collect();
+        // The task's automatic description includes the source URL, trace
+        // references and even pins on videos or on a different proof round.
+        // Studio selects screenshot notes from the verified round separately.
+        let mut brief = request
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map_or_else(|| task.title.clone(), |text| sanitize_text(text, 16_000));
+        if let Some(draft) = &request.approved_draft {
+            let _ = write!(
+                &mut brief,
+                "\nApproved capture documentation:\n{}",
+                draft.documentation
+            );
+        }
+        if brief.chars().count() > 16_000 {
+            return Err(body_validation_failed(vec![ValidationIssue::body(
+                "/description",
+                "too_long",
+                "Shorten the brief or the approved documentation.",
+            )]));
+        }
         let created_study = crate::design::service::insert_study_for_task_in_tx(
             &mut tx,
             task.project_id,
@@ -1492,6 +1359,7 @@ pub(crate) async fn create_task_from_capture(
         task.id,
         capture_id,
         round_id,
+        source_round_id,
         IntakeLinkKind::CreatedTask,
         Some(actor.account_id),
         now,
@@ -1525,6 +1393,7 @@ pub(crate) async fn create_task_from_capture(
             "capture_id": capture_id.to_string(),
             "round_id": round_id.to_string(),
             "kind": "created_task",
+            "source_round_id": source_round_id,
         }),
         now,
     )
@@ -1552,16 +1421,25 @@ pub(crate) async fn create_task_from_capture(
     let round_view = repo::load_round_view(tx.as_mut(), round_id)
         .await?
         .ok_or_else(ApiError::internal_error)?;
-    let link_view =
-        repo::load_created_task_link(tx.as_mut(), capture_id, actor.account_id, task.id, round_id)
-            .await?
-            .ok_or_else(ApiError::internal_error)?;
+    let (link_view, expiry) = evidence::linked(
+        &mut tx,
+        write,
+        &capture_row,
+        source_round_id,
+        task.id,
+        &round_view.round,
+        IntakeLinkKind::CreatedTask,
+    )
+    .await?;
     let response = CreateTaskFromCaptureResponse {
         task: task_view,
         round: round_view,
         link: link_view,
     };
     complete_idempotency(&mut tx, actor, route, idempotency_key.as_deref(), &response).await?;
+    write
+        .check(&mut tx, capability, Some(&task), expiry)
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     Ok(ServiceOutcome {
         value: response,
@@ -2130,28 +2008,24 @@ pub(crate) async fn delete_comment(
 /// # Errors
 ///
 /// Returns validation/not-found/conflict/database errors.
-#[allow(clippy::too_many_lines)]
-pub(crate) async fn confirm_proof(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
+pub(super) async fn confirm_proof(
+    write: &CaptureWrite<'_>,
     task_id: Uuid,
     request: &ConfirmProofRequest,
-    now: OffsetDateTime,
 ) -> ApiResult<ConfirmProofResponse> {
     request.validate().map_err(body_validation_failed)?;
     let note = request
         .note
         .as_deref()
         .map(|text| sanitize_text(text, atrium_contracts::visual::MAX_CONFIRM_NOTE_CHARS));
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
+    let actor = write.actor;
+    let mut tx = write
+        .begin_for(Capability::RunAction, CONFIRM_SCOPES)
+        .await?;
     let task = lock_task_in_tx(&mut tx, task_id)
         .await
         .map_err(crate::api::access::map_queue_error)?
+        .filter(|t| t.project_id == write.project_id)
         .ok_or_else(ApiError::not_found)?;
     let round_id = request.round_id.as_uuid();
     let round = repo::load_round_row(tx.as_mut(), round_id).await?;
@@ -2176,62 +2050,51 @@ pub(crate) async fn confirm_proof(
             conflict_error("Only the latest proof round can be confirmed.")
         }
     })?;
-    let existing = sqlx::query(
-        "SELECT project_id, task_id, round_id, actor_account_id, note, created_at \
-         FROM visual_confirmations WHERE round_id = $1 AND actor_account_id = $2",
-    )
-    .bind(round_id)
-    .bind(actor.account_id)
-    .fetch_optional(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    if let Some(row) = existing {
-        tx.commit().await.map_err(|error| database_error(&error))?;
-        let confirmation = VisualConfirmationView {
-            round_id: RoundId::from_uuid(
-                row.try_get("round_id")
-                    .map_err(|_| ApiError::internal_error())?,
-            ),
-            task_id: TaskId::from_uuid(
-                row.try_get("task_id")
-                    .map_err(|_| ApiError::internal_error())?,
-            ),
-            project_id: ProjectId::from_uuid(
-                row.try_get("project_id")
-                    .map_err(|_| ApiError::internal_error())?,
-            ),
-            actor_account_id: AccountId::from_uuid(
-                row.try_get("actor_account_id")
-                    .map_err(|_| ApiError::internal_error())?,
-            ),
-            note: row
-                .try_get("note")
-                .map_err(|_| ApiError::internal_error())?,
-            acknowledgement_only: true,
-            created_at: timestamp_from_datetime(
-                row.try_get("created_at")
-                    .map_err(|_| ApiError::internal_error())?,
-            )?,
-        };
-        return Ok(ConfirmProofResponse {
-            confirmation,
-            acknowledgement_only: true,
-        });
+    if !core_visual::validate_round_chain(&chain).is_empty() {
+        return Err(conflict_error("The visual evidence history is incomplete."));
     }
+    let existing = repo::load_confirmations_for_round(tx.as_mut(), round_id)
+        .await?
+        .into_iter()
+        .find(|c| c.actor_account_id.as_uuid() == actor.account_id);
+    let confirmation = match existing {
+        Some(c) if c.project_id.as_uuid() == task.project_id && c.task_id.as_uuid() == task_id => c,
+        Some(_) => return Err(ApiError::not_found()),
+        None => record_confirmation(&mut tx, write, task_id, round_id, note.as_deref()).await?,
+    };
+    let expiry = evidence::confirmation(tx.as_mut(), write.state.artifact_store(), &round).await?;
+    write
+        .check(&mut tx, Capability::RunAction, None, expiry)
+        .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    Ok(ConfirmProofResponse {
+        confirmation,
+        acknowledgement_only: true,
+    })
+}
+
+async fn record_confirmation(
+    tx: &mut Transaction<'_, Postgres>,
+    write: &CaptureWrite<'_>,
+    task_id: Uuid,
+    round_id: Uuid,
+    note: Option<&str>,
+) -> ApiResult<VisualConfirmationView> {
+    let (actor, project_id, now) = (write.actor, write.project_id, write.state.auth().now());
     let confirmation = repo::insert_confirmation_in_tx(
-        &mut tx,
+        tx,
         Uuid::now_v7(),
-        task.project_id,
+        project_id,
         task_id,
         round_id,
         actor.account_id,
-        note.as_deref(),
+        note,
         now,
     )
     .await?;
     let event = NewEvent::new(
         "proof.confirmed",
-        Some(task.project_id),
+        Some(project_id),
         actor.queue_actor(),
         json!({
             "task_id": task_id.to_string(),
@@ -2243,11 +2106,11 @@ pub(crate) async fn confirm_proof(
     )
     .with_links(Some(task_id), None, None)
     .with_resource("round", round_id.to_string(), None);
-    append_event_in_tx(&mut tx, &event)
+    append_event_in_tx(tx, &event)
         .await
         .map_err(crate::api::access::map_queue_error)?;
     let audit = AuditRecord::custom(format_audit_actor(actor), "proof.confirmed")
-        .with_project_id(task.project_id)
+        .with_project_id(project_id)
         .with_target_ref("round", round_id)
         .with_metadata(json!({
             "task_id": task_id.to_string(),
@@ -2258,12 +2121,8 @@ pub(crate) async fn confirm_proof(
             "merge_performed": false,
             "review_changed": false,
         }));
-    record_audit_in_tx(&mut tx, context, audit).await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    Ok(ConfirmProofResponse {
-        confirmation,
-        acknowledgement_only: true,
-    })
+    record_audit_in_tx(tx, write.context, audit).await?;
+    Ok(confirmation)
 }
 
 /// Stops a task's active run/queued handoff via existing core/queue cancel transitions.
@@ -2439,7 +2298,7 @@ pub async fn load_proof_compare_summary(
         .acquire()
         .await
         .map_err(|error| database_error(&error))?;
-    let task_row = sqlx::query("SELECT project_id FROM tasks WHERE id = $1")
+    let task_row = sqlx::query("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
         .bind(task_id)
         .fetch_optional(&mut *connection)
         .await
@@ -2743,89 +2602,22 @@ pub async fn create_proof_round(
 
 /// Loads bounded, delimited, untrusted visual evidence for a task's intake captures.
 ///
-/// This is the prompt provider seam consumed by P5-06/P2-05 renderers; it returns `None` when
-/// the task has no intake capture with annotations/notes or evidence.
+/// Use the same verified snapshot as the worker prompt renderer. A pool
+/// alone cannot verify the selected files or their retention deadline.
 ///
 /// # Errors
 ///
-/// Returns database/internal errors.
+/// Returns a conflict for incomplete evidence or an error reading the task.
 pub async fn load_visual_prompt_context(
-    pool: &PgPool,
+    state: &AppState,
     task_id: Uuid,
     limits: &core_visual::VisualContextLimits,
 ) -> ApiResult<Option<String>> {
-    let mut connection = pool
-        .acquire()
-        .await
-        .map_err(|error| database_error(&error))?;
-    let rounds = sqlx::query(
-        "SELECT id, capture_id FROM visual_rounds WHERE task_id = $1 \
-         ORDER BY round_number ASC LIMIT 20",
-    )
-    .bind(task_id)
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(|error| database_error(&error))?;
-    let mut captures = Vec::new();
-    let mut seen_captures = BTreeSet::new();
-    for row in &rounds {
-        let round_id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
-        let capture_id: Uuid = row
-            .try_get("capture_id")
-            .map_err(|_| ApiError::internal_error())?;
-        if !seen_captures.insert(capture_id) {
-            continue;
-        }
-        let Some(capture_row) = repo::load_capture_row(&mut connection, capture_id).await? else {
-            continue;
-        };
-        let capture_view = repo::capture_view_from_row(&mut connection, &capture_row).await?;
-        let mut annotations = Vec::with_capacity(capture_view.capture.annotations.len());
-        for annotation in &capture_view.capture.annotations {
-            let annotation_type = match &annotation.shape {
-                AnnotationShape::Rectangle { .. } => "rectangle",
-                AnnotationShape::Ellipse { .. } => "ellipse",
-                AnnotationShape::Arrow { .. } => "arrow",
-                AnnotationShape::Freehand { .. } => "freehand",
-                AnnotationShape::Pin { .. } => "pin",
-            };
-            let geometry =
-                serde_json::to_value(&annotation.shape).map_err(|_| ApiError::internal_error())?;
-            let style =
-                serde_json::to_value(&annotation.style).map_err(|_| ApiError::internal_error())?;
-            let time = annotation
-                .time
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .map_err(|_| ApiError::internal_error())?;
-            annotations.push(core_visual::VisualPromptAnnotation {
-                id: annotation.id.to_string(),
-                annotation_type: annotation_type.to_owned(),
-                geometry,
-                style,
-                time,
-                note: annotation.note.clone(),
-            });
-        }
-        captures.push(core_visual::VisualPromptCapture {
-            capture_id: capture_id.to_string(),
-            round_id: Some(round_id.to_string()),
-            kind: capture_kind_str(capture_row.kind).to_owned(),
-            url: capture_view.capture.url.clone(),
-            page_title: capture_view.capture.page_title.clone(),
-            summary: capture_view.capture.summary.clone(),
-            annotations,
-        });
-    }
-    if captures.is_empty() {
-        return Ok(None);
-    }
-    let caps = &visual_config().caps;
-    let redaction = RedactionConfig::default();
-    Ok(Some(core_visual::build_visual_prompt_context(
-        &captures, limits, caps, &redaction,
-    )))
+    let limits = atrium_core::visual_evidence::VisualEvidenceLimits::default()
+        .with_max_bytes(limits.max_bytes);
+    let evidence =
+        crate::visual_proof::load_visual_prompt_evidence(state, task_id, &limits).await?;
+    Ok((!evidence.captures.is_empty()).then_some(evidence.block.text))
 }
 
 /// Needs-attention projection derived from the same task/run/round snapshot as the board.
@@ -3035,6 +2827,16 @@ fn capture_list_scope(project_id: Uuid, query: &CaptureListQuery) -> String {
     )
 }
 
+fn finish_page<T>(
+    scope: &str,
+    (items, next): (Vec<T>, Option<CursorPosition>),
+) -> ApiResult<CursorPage<T>> {
+    let cursor = next
+        .map(|position| encode_cursor(scope, position))
+        .transpose()?;
+    Ok(CursorPage::new(items, cursor))
+}
+
 /// Lists captures for a project with cursor pagination and filters.
 ///
 /// # Errors
@@ -3071,7 +2873,7 @@ pub async fn list_captures(
         .created_before
         .map(datetime_from_timestamp)
         .transpose()?;
-    let (items, has_more) = repo::list_capture_views(
+    let page = repo::list_capture_views(
         &mut connection,
         project_id,
         query.task_id.map(TaskId::as_uuid),
@@ -3085,24 +2887,7 @@ pub async fn list_captures(
         limit,
     )
     .await?;
-    let next_cursor = if has_more {
-        items
-            .last()
-            .map(|item| {
-                let created_at = datetime_from_timestamp(item.capture.created_at)?;
-                encode_cursor(
-                    &scope,
-                    CursorPosition {
-                        key: datetime_micros(created_at)?,
-                        id: item.capture.id.as_uuid(),
-                    },
-                )
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    Ok(CursorPage::new(items, next_cursor))
+    finish_page(&scope, page)
 }
 
 /// Lists rounds for a task with cursor pagination and optional kind filter.
@@ -3136,27 +2921,9 @@ pub async fn list_rounds_for_task(
         .acquire()
         .await
         .map_err(|error| database_error(&error))?;
-    let (items, has_more) =
-        repo::list_round_views_for_task(&mut connection, task_id, query.kind, before, limit)
-            .await?;
-    let next_cursor = if has_more {
-        items
-            .last()
-            .map(|item| {
-                let created_at = datetime_from_timestamp(item.round.created_at)?;
-                encode_cursor(
-                    &scope,
-                    CursorPosition {
-                        key: datetime_micros(created_at)?,
-                        id: item.round.id.as_uuid(),
-                    },
-                )
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    Ok(CursorPage::new(items, next_cursor))
+    let page = repo::list_round_views_for_task(&mut connection, task_id, query.kind, before, limit)
+        .await?;
+    finish_page(&scope, page)
 }
 
 trait RoundListQueryExt {
@@ -3202,7 +2969,7 @@ pub async fn list_comments_page(
         .acquire()
         .await
         .map_err(|error| database_error(&error))?;
-    let (items, has_more) = repo::list_comments(
+    let page = repo::list_comments(
         &mut connection,
         project_id,
         target_kind,
@@ -3211,24 +2978,7 @@ pub async fn list_comments_page(
         limit,
     )
     .await?;
-    let next_cursor = if has_more {
-        items
-            .last()
-            .map(|item| {
-                let created_at = datetime_from_timestamp(item.created_at)?;
-                encode_cursor(
-                    &scope,
-                    CursorPosition {
-                        key: datetime_micros(created_at)?,
-                        id: item.id.as_uuid(),
-                    },
-                )
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    Ok(CursorPage::new(items, next_cursor))
+    finish_page(&scope, page)
 }
 
 /// Lists notifications for an account with cursor pagination and unread filter.
@@ -3236,14 +2986,17 @@ pub async fn list_comments_page(
 /// # Errors
 ///
 /// Returns cursor/validation/database errors.
-pub async fn list_notifications_page(
+pub(super) async fn list_notifications_page(
     state: &AppState,
-    account_id: Uuid,
+    actor: &Actor<'_>,
     query: &NotificationListQuery,
 ) -> ApiResult<NotificationPage> {
     query.validate().map_err(body_validation_failed)?;
     let unread_only = query.unread_only.unwrap_or(false);
-    let scope = format!("notifications:v1:account={account_id}:unread={unread_only}");
+    let scope = format!(
+        "notifications:v1:account={}:unread={unread_only}",
+        actor.account_id
+    );
     let cursor = query
         .cursor
         .as_deref()
@@ -3260,26 +3013,8 @@ pub async fn list_notifications_page(
         .acquire()
         .await
         .map_err(|error| database_error(&error))?;
-    let (items, has_more) =
-        repo::list_notifications(&mut connection, account_id, unread_only, before, limit).await?;
-    let next_cursor = if has_more {
-        items
-            .last()
-            .map(|item| {
-                let created_at = datetime_from_timestamp(item.created_at)?;
-                encode_cursor(
-                    &scope,
-                    CursorPosition {
-                        key: datetime_micros(created_at)?,
-                        id: item.id.as_uuid(),
-                    },
-                )
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    Ok(CursorPage::new(items, next_cursor))
+    let page = repo::list_notifications(&mut connection, actor, unread_only, before, limit).await?;
+    finish_page(&scope, page)
 }
 
 /// Returns the unread notification count for an account.
@@ -3287,13 +3022,16 @@ pub async fn list_notifications_page(
 /// # Errors
 ///
 /// Returns database errors.
-pub async fn notification_unread_count(state: &AppState, account_id: Uuid) -> ApiResult<u64> {
+pub(super) async fn notification_unread_count(
+    state: &AppState,
+    actor: &Actor<'_>,
+) -> ApiResult<u64> {
     let mut connection = state
         .pool()
         .acquire()
         .await
         .map_err(|error| database_error(&error))?;
-    repo::unread_notification_count(&mut connection, account_id).await
+    repo::unread_notification_count(&mut connection, actor).await
 }
 
 /// Marks one own notification read (other accounts' ids return None -> 404).
@@ -3301,18 +3039,23 @@ pub async fn notification_unread_count(state: &AppState, account_id: Uuid) -> Ap
 /// # Errors
 ///
 /// Returns database errors.
-pub async fn mark_notification_read(
+pub(super) async fn mark_notification_read(
     state: &AppState,
-    account_id: Uuid,
+    actor: &Actor<'_>,
+    credential: &MutationCredential<'_>,
     notification_id: Uuid,
     now: OffsetDateTime,
 ) -> ApiResult<Option<NotificationView>> {
-    let mut connection = state
+    let mut tx = state
         .pool()
-        .acquire()
+        .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    repo::mark_notification_read(&mut connection, notification_id, account_id, now).await
+    let notification =
+        repo::mark_notification_read(tx.as_mut(), notification_id, actor, now).await?;
+    credential.check_global(state, tx.as_mut()).await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    Ok(notification)
 }
 
 /// Marks all own notifications read.
@@ -3320,19 +3063,23 @@ pub async fn mark_notification_read(
 /// # Errors
 ///
 /// Returns database errors.
-pub async fn mark_all_notifications_read(
+pub(super) async fn mark_all_notifications_read(
     state: &AppState,
-    account_id: Uuid,
+    actor: &Actor<'_>,
+    credential: &MutationCredential<'_>,
     up_to: Option<Timestamp>,
     now: OffsetDateTime,
 ) -> ApiResult<u64> {
     let up_to = up_to.map(datetime_from_timestamp).transpose()?;
-    let mut connection = state
+    let mut tx = state
         .pool()
-        .acquire()
+        .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    repo::mark_all_notifications_read(&mut connection, account_id, up_to, now).await
+    let count = repo::mark_all_notifications_read(tx.as_mut(), actor, up_to, now).await?;
+    credential.check_global(state, tx.as_mut()).await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    Ok(count)
 }
 
 /// Returns artifact ids/sha for a capture's media/trace (used by tests/integration).

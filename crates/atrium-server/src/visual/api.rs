@@ -48,6 +48,7 @@ use crate::visual::service::{
     create_task_from_capture, delete_comment, edit_comment, is_project_manager,
     load_needs_attention,
 };
+use crate::visual::write::CaptureWrite;
 
 /// Returns the visual router merged by [`crate::build_router`].
 pub fn router() -> Router<AppState> {
@@ -315,9 +316,10 @@ async fn upload_capture(
     .await?;
     check_upload_rate_limit(&state, &actor)?;
     let idempotency_key = parse_idempotency_key(request.headers())?;
+    let write = CaptureWrite::new(&state, &actor, &context, project_id, request.headers())?;
     let config = visual_config();
     let upload = read_capture_multipart(&state, request, config).await?;
-    if let Some(task_id) = upload.metadata.task_id {
+    if upload.metadata.task_id.is_some() {
         authorize_project(
             &state,
             &actor,
@@ -326,24 +328,10 @@ async fn upload_capture(
             &["task:write"],
         )
         .await?;
-        // Cross-project task links are hidden (404) inside the service; role/PAT checks happen
-        // before reading state changes.
-        let _ = task_id;
     }
     let now = state.auth().now();
     let route = format!("POST /api/v1/projects/{project_id}/captures");
-    let outcome = create_capture_upload(
-        &state,
-        &actor,
-        &context,
-        project_id,
-        None,
-        upload,
-        idempotency_key,
-        &route,
-        now,
-    )
-    .await?;
+    let outcome = create_capture_upload(&write, None, upload, idempotency_key, &route, now).await?;
     json_response_replay(&outcome.value, outcome.replayed, None)
 }
 
@@ -496,6 +484,7 @@ async fn create_task_from_capture_handler(
     )
     .await?;
     let idempotency_key = parse_idempotency_key(request.headers())?;
+    let write = CaptureWrite::new(&state, &actor, &context, row.project_id, request.headers())?;
     let body: CreateTaskFromCaptureRequest = read_json_body(request).await?;
     body.validate().map_err(body_validation_failed)?;
     if body.queue {
@@ -515,17 +504,8 @@ async fn create_task_from_capture_handler(
     require_pat_has_all_scopes(&actor, &required_scopes)?;
     let now = state.auth().now();
     let route = format!("POST /api/v1/captures/{capture_id}/task");
-    let outcome = create_task_from_capture(
-        &state,
-        &actor,
-        &context,
-        capture_id,
-        &body,
-        idempotency_key,
-        &route,
-        now,
-    )
-    .await?;
+    let outcome =
+        create_task_from_capture(&write, capture_id, &body, idempotency_key, &route, now).await?;
     let response: CreateTaskFromCaptureResponse = outcome.value;
     json_response_replay(&response, outcome.replayed, Some(response.task.revision))
 }
@@ -558,6 +538,7 @@ async fn attach_capture_handler(
     .await?;
     require_pat_has_all_scopes(&actor, &["task:write", "capture:write"])?;
     let idempotency_key = parse_idempotency_key(request.headers())?;
+    let write = CaptureWrite::new(&state, &actor, &context, row.project_id, request.headers())?;
     let body: AttachCaptureRequest = read_json_body(request).await?;
     body.validate().map_err(body_validation_failed)?;
     let task_id = body.task_id.as_uuid();
@@ -572,17 +553,9 @@ async fn attach_capture_handler(
     };
     let now = state.auth().now();
     let route = format!("POST /api/v1/captures/{capture_id}/attach");
-    let outcome = attach_capture_to_task(
-        &state,
-        &actor,
-        &context,
-        task_id,
-        &create_round,
-        idempotency_key,
-        &route,
-        now,
-    )
-    .await?;
+    let outcome =
+        attach_capture_to_task(&write, task_id, &create_round, idempotency_key, &route, now)
+            .await?;
     json_response_replay(&outcome.value, outcome.replayed, None)
 }
 
@@ -605,6 +578,7 @@ async fn create_round_for_task(
     )
     .await?;
     require_pat_has_all_scopes(&actor, &["task:write", "capture:write"])?;
+    let write = CaptureWrite::new(&state, &actor, &context, project_id, request.headers())?;
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -627,35 +601,17 @@ async fn create_round_for_task(
             )]));
         }
         let route = format!("POST /api/v1/tasks/{task_id}/rounds");
-        let outcome = create_capture_upload(
-            &state,
-            &actor,
-            &context,
-            project_id,
-            Some(task_id),
-            upload,
-            idempotency_key,
-            &route,
-            now,
-        )
-        .await?;
+        let outcome =
+            create_capture_upload(&write, Some(task_id), upload, idempotency_key, &route, now)
+                .await?;
         return json_response_replay(&outcome.value, outcome.replayed, None);
     }
     let idempotency_key = parse_idempotency_key(request.headers())?;
     let body: CreateRoundRequest = read_json_body(request).await?;
     body.validate().map_err(body_validation_failed)?;
     let route = format!("POST /api/v1/tasks/{task_id}/rounds");
-    let outcome = attach_capture_to_task(
-        &state,
-        &actor,
-        &context,
-        task_id,
-        &body,
-        idempotency_key,
-        &route,
-        now,
-    )
-    .await?;
+    let outcome =
+        attach_capture_to_task(&write, task_id, &body, idempotency_key, &route, now).await?;
     json_response_replay(&outcome.value, outcome.replayed, None)
 }
 
@@ -760,14 +716,13 @@ async fn confirm_proof_handler(
         &actor,
         project_id,
         Capability::RunAction,
-        &["capture:write", "task:review", "run:write"],
+        service::CONFIRM_SCOPES,
     )
     .await?;
+    let write = CaptureWrite::new(&state, &actor, &context, project_id, request.headers())?;
     let body: ConfirmProofRequest = read_json_body(request).await?;
     body.validate().map_err(body_validation_failed)?;
-    let now = state.auth().now();
-    let response: ConfirmProofResponse =
-        confirm_proof(&state, &actor, &context, task_id, &body, now).await?;
+    let response: ConfirmProofResponse = confirm_proof(&write, task_id, &body).await?;
     json_ok(&response, None)
 }
 
@@ -1086,7 +1041,7 @@ async fn list_notifications(
         unread_only: parse_query_flag(&params, "unread_only")?,
     };
     query.validate().map_err(query_validation_failed)?;
-    let page = service::list_notifications_page(&state, actor.account_id, &query).await?;
+    let page = service::list_notifications_page(&state, &actor, &query).await?;
     json_ok(&page, None)
 }
 
@@ -1095,7 +1050,7 @@ async fn get_unread_notification_count(
     principal: Principal,
 ) -> ApiResult<Response> {
     let actor = require_visual_actor(&principal)?;
-    let unread_count = service::notification_unread_count(&state, actor.account_id).await?;
+    let unread_count = service::notification_unread_count(&state, &actor).await?;
     json_ok(&NotificationUnreadCountView { unread_count }, None)
 }
 
@@ -1103,12 +1058,14 @@ async fn mark_notification_read_handler(
     State(state): State<AppState>,
     principal: Principal,
     Path(notification_id): Path<String>,
+    request: Request,
 ) -> ApiResult<Response> {
     let actor = require_visual_actor(&principal)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let notification_id = parse_path_uuid(&notification_id)?;
     let now = state.auth().now();
     let notification =
-        service::mark_notification_read(&state, actor.account_id, notification_id, now)
+        service::mark_notification_read(&state, &actor, &credential, notification_id, now)
             .await?
             .ok_or_else(ApiError::not_found)?;
     json_ok(&NotificationReadResponse { notification }, None)
@@ -1120,10 +1077,11 @@ async fn mark_all_notifications_read_handler(
     request: Request,
 ) -> ApiResult<Response> {
     let actor = require_visual_actor(&principal)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: NotificationMarkAllReadRequest = read_json_body_or_default(request).await?;
     let now = state.auth().now();
     let marked_count =
-        service::mark_all_notifications_read(&state, actor.account_id, body.up_to, now).await?;
+        service::mark_all_notifications_read(&state, &actor, &credential, body.up_to, now).await?;
     json_ok(&NotificationMarkAllReadResponse { marked_count }, None)
 }
 

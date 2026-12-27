@@ -252,6 +252,226 @@ fn assert_header_contains(header_text: &str, expected: &str) {
 }
 
 #[tokio::test]
+async fn passive_streams_cannot_outlive_idle_expiry_or_project_deletion() {
+    let Some(db) = migrated_test_db_or_skip("sse_idle_expiry").await else {
+        return;
+    };
+    let clock = std::sync::Arc::new(atrium_server::auth::ManualClock::new(
+        OffsetDateTime::now_utc(),
+    ));
+    let app = TestApp::with_clock(&db, 4096, clock.clone());
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "sse-idle", owner).await;
+    let server = LiveServer::spawn(&app).await;
+    for idle in [true, false] {
+        let session = login(&app, "owner@example.test").await;
+        let cookie = [("Cookie", session.cookie.clone())];
+        let base = format!("/api/v1/projects/{project}");
+        let (status, _, mut all) = SseStream::connect(&server, "/api/v1/me/events", &cookie).await;
+        assert_eq!(status, 200);
+        let (status, _, mut scoped) =
+            SseStream::connect(&server, &format!("{base}/events"), &cookie).await;
+        assert_eq!(status, 200);
+        for stream in [&mut all, &mut scoped] {
+            assert!(
+                stream
+                    .wait_for_text("keepalive", Duration::from_secs(2))
+                    .await
+            );
+        }
+        if idle {
+            clock.set(clock.current() + atrium_server::auth::DEFAULT_SESSION_IDLE_TIMEOUT);
+        } else {
+            let deleted = send_json(
+                &app,
+                Method::DELETE,
+                &base,
+                session.mutation_headers(),
+                None,
+            )
+            .await;
+            assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text);
+        }
+        for stream in [&mut all, &mut scoped] {
+            assert!(
+                stream.wait_closed(Duration::from_secs(2)).await,
+                "idle={idle}"
+            );
+            assert!(
+                stream.frames().is_empty(),
+                "a hidden project event was delivered"
+            );
+        }
+    }
+    drop(server);
+    drop(app);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn changing_membership_or_token_stops_delivery_before_the_next_batch() {
+    for change in [
+        "membership",
+        "demotion",
+        "project_grant",
+        "rotation",
+        "events_scope",
+        "session",
+    ] {
+        let Some(db) = migrated_test_db_or_skip("sse_access_change").await else {
+            return;
+        };
+        // A nonempty batch needs its own check even with a long idle recheck interval.
+        let mut config = short_sse_config();
+        config.auth_recheck_interval = Duration::from_secs(60);
+        let app = TestApp::with_sse(&db, 4096, config);
+        let pool = &app.pool;
+        let owner = seed_account(pool, "owner@example.test", "owner").await;
+        let global = change == "demotion";
+        let member = seed_account(
+            pool,
+            "member@example.test",
+            if global { "admin" } else { "member" },
+        )
+        .await;
+        let project = seed_project(pool, "sse-current", owner).await;
+        if !global {
+            add_membership(pool, project, member, "viewer", owner).await;
+        }
+        let admin = login(&app, "owner@example.test").await;
+        let credentials = if matches!(change, "membership" | "demotion" | "session") {
+            ("Cookie", login(&app, "member@example.test").await.cookie)
+        } else {
+            let pat = create_pat(pool, member, &[project], &["events:read"], true, "live").await;
+            ("Authorization", format!("Bearer {pat}"))
+        };
+        let server = LiveServer::spawn(&app).await;
+        let (status, _, mut all) = SseStream::connect(
+            &server,
+            "/api/v1/me/events",
+            std::slice::from_ref(&credentials),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, _, mut scoped) = SseStream::connect(
+            &server,
+            &format!("/api/v1/projects/{project}/events"),
+            &[credentials],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let original = create_task(&app, &admin, project, "Visible").await;
+        for stream in [&mut all, &mut scoped] {
+            assert!(
+                stream
+                    .wait_for_text(&original.to_string(), Duration::from_secs(3))
+                    .await
+            );
+        }
+        let sql = match change {
+            "membership" => "DELETE FROM project_memberships WHERE account_id=$1",
+            "demotion" => "UPDATE accounts SET global_role='member' WHERE id=$1",
+            "project_grant" => {
+                "DELETE FROM personal_access_token_projects WHERE token_id IN (SELECT id FROM personal_access_tokens WHERE account_id=$1)"
+            }
+            "rotation" => {
+                "UPDATE personal_access_tokens SET token_hash=repeat('a',64) WHERE account_id=$1"
+            }
+            "events_scope" => {
+                "UPDATE personal_access_tokens SET scopes=ARRAY['project:read'] WHERE account_id=$1"
+            }
+            _ => "UPDATE sessions SET revoked_at=now() WHERE account_id=$1",
+        };
+        assert_eq!(
+            sqlx::query(sql)
+                .bind(member)
+                .execute(pool)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        let private = create_task(&app, &admin, project, "Hidden after permission loss").await;
+        for stream in [&mut all, &mut scoped] {
+            let closed = stream.wait_closed(Duration::from_secs(2)).await;
+            assert!(
+                !stream.buffer.contains(&private.to_string()),
+                "delivered after {change}"
+            );
+            assert!(closed, "still open after {change}");
+        }
+        drop(server);
+        drop(app);
+        db.cleanup().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn project_stream_delivers_the_joined_revision_and_membership_updates() {
+    let Some(db) = migrated_test_db_or_skip("sse_project_change").await else {
+        return;
+    };
+    let app = TestApp::with_sse(&db, 4096, short_sse_config());
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let viewer = seed_account(&app.pool, "view@example.test", "member").await;
+    let project = seed_project(&app.pool, "sse-visible", owner).await;
+    add_membership(&app.pool, project, viewer, "viewer", owner).await;
+    let admin = login(&app, "owner@example.test").await;
+    let session = login(&app, "view@example.test").await;
+    let server = LiveServer::spawn(&app).await;
+    let base = format!("/api/v1/projects/{project}");
+    let (status, _, mut stream) = SseStream::connect(
+        &server,
+        &format!("{base}/events"),
+        &[("Cookie", session.cookie)],
+    )
+    .await;
+    assert_eq!(status, 200);
+    for (path, body) in [
+        (
+            base.clone(),
+            json!({"description":"Private detail","expected_revision":1}),
+        ),
+        (
+            format!("{base}/memberships/{viewer}"),
+            json!({"role":"member"}),
+        ),
+    ] {
+        let response = send_json(
+            &app,
+            Method::PATCH,
+            &path,
+            admin.mutation_headers(),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    }
+    assert!(
+        stream
+            .wait_for_text("membership.updated", Duration::from_secs(2))
+            .await
+    );
+    let frames = stream.frames();
+    assert_eq!(frames.len(), 2);
+    let first: Value = serde_json::from_str(&frames[0].data).unwrap();
+    assert_eq!(first["type"], "project.updated");
+    assert_eq!(
+        first["resource"],
+        json!({"kind":"project","id":project,"revision":2})
+    );
+    assert_eq!(first["payload"]["changed_fields"], json!(["description"]));
+    assert!(!stream.buffer.contains("Private detail"));
+    let second: Value = serde_json::from_str(&frames[1].data).unwrap();
+    assert_eq!(second["payload"]["role"], "member");
+    assert_eq!(second["payload"]["account_id"], json!(viewer));
+    drop(stream);
+    drop(server);
+    drop(app);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn sse_replays_live_tails_resumes_without_gaps_or_duplicates() {
     let Some(db) =
         migrated_test_db_or_skip("sse_replays_live_tails_resumes_without_gaps_or_duplicates").await

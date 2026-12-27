@@ -241,7 +241,7 @@ async fn load_job_in_tx(
         .bind(project_id)
         .fetch_optional(tx.as_mut())
         .await
-        .map_err(super::cancel::design_lock_error)?;
+        .map_err(QueueError::from)?;
     row.as_ref().map(map_job_row).transpose()
 }
 
@@ -304,50 +304,19 @@ async fn append_study_event(
 
 /// Cancels an active automatically-requested generation job for a study (used when a human
 /// edits the brief or supersedes automatic generation with an explicit render request).
-pub(crate) async fn cancel_active_auto_generation_in_tx(
+async fn cancel_active_auto_generation_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     study_id: Uuid,
     now: OffsetDateTime,
-) -> ApiResult<Option<Uuid>> {
-    let row = sqlx::query(
-        "SELECT id, command_id FROM design_render_jobs \
-         WHERE study_id = $1 AND state IN ('queued', 'running') AND auto_generated \
-         ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE NOWAIT",
+) -> ApiResult<()> {
+    super::cancel::settle_legacy_render(
+        tx,
+        study_id,
+        super::cancel::LegacyRender::Cancelled("Automatic generation was superseded."),
+        now,
     )
-    .bind(study_id)
-    .fetch_optional(tx.as_mut())
     .await
-    .map_err(super::cancel::design_lock_error)?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let job_id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
-    let command_id: Option<Uuid> = row
-        .try_get("command_id")
-        .map_err(|_| ApiError::internal_error())?;
-    if let Some(command_id) = command_id {
-        sqlx::query(
-            "UPDATE worker_commands SET status = 'cancelled', finished_at = $1, updated_at = $1, \
-             lease_token_hash = NULL WHERE id = (SELECT id FROM worker_commands
-              WHERE id=$2 AND kind='design.render' AND status IN ('queued','claimed','running') FOR UPDATE NOWAIT)",
-        )
-        .bind(now)
-        .bind(command_id)
-        .execute(tx.as_mut())
-        .await
-        .map_err(super::cancel::design_lock_error)?;
-    }
-    sqlx::query(
-        "UPDATE design_render_jobs SET state = 'cancelled', failure_class = 'infrastructure', \
-         failure_code = 'cancelled', failure_message = 'Automatic generation was superseded.', \
-         retryable = false, finished_at = $1, updated_at = $1 WHERE id = $2",
-    )
-    .bind(now)
-    .bind(job_id)
-    .execute(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    Ok(Some(job_id))
+    .map_err(map_queue_error)
 }
 
 /// Encodes the deterministic first automatic generation job in a transaction. Used by the
@@ -483,20 +452,16 @@ async fn persist_created_study(
         StudyOrigin::Studio(source) => (None, source),
     };
     if let Some(source) = capture {
-        crate::design::generation::authorize_source(tx, actor, project_id, None).await?;
-        let valid: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM visual_captures \
-             WHERE project_id=$1 AND id=$2 AND round_id=$3 AND kind='screenshot')",
+        super::generation::authorize_source(
+            tx,
+            actor,
+            project_id,
+            super::generation::Source::Screenshot {
+                capture: source.capture_id.as_uuid(),
+                round: source.round_id.as_uuid(),
+            },
         )
-        .bind(project_id)
-        .bind(source.capture_id.as_uuid())
-        .bind(source.round_id.as_uuid())
-        .fetch_one(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
-        if !valid {
-            return Err(ApiError::not_found());
-        }
+        .await?;
     }
     // Both origin types have been authorized and validated under the project lock.
     if let Some(key) = key
@@ -1082,7 +1047,7 @@ pub(crate) async fn update_brief(
         None => study.brief.clone(),
     };
     if study.state == DesignStudyState::Generating {
-        let _ = cancel_active_auto_generation_in_tx(&mut tx, study_id, now).await?;
+        cancel_active_auto_generation_in_tx(&mut tx, study_id, now).await?;
     }
     let clear_approval = study.brief_approved_by.is_some();
     let status = legacy_status_label(new_state);
@@ -1790,7 +1755,7 @@ pub(crate) async fn record_decision(
                 )
                 .await?;
                 if study.state == DesignStudyState::Generating {
-                    let _ = cancel_active_auto_generation_in_tx(&mut tx, study_id, now).await?;
+                    cancel_active_auto_generation_in_tx(&mut tx, study_id, now).await?;
                 }
                 let previous_round = latest_round_in_tx(&mut tx, study_id, true).await?;
                 let next_number = previous_round
@@ -2235,7 +2200,8 @@ pub(crate) fn checked_render_plan(
     job: &super::model::RenderJobRecord,
 ) -> Option<&DesignRenderCommandPayload> {
     let plan = job.payload.as_ref()?;
-    (plan.validate().is_ok()
+    (job.command_bound
+        && plan.validate().is_ok()
         && render_limits_within_caps(&plan.limits, SERVER_RENDER_CAPS.wall_timeout_ms).is_empty()
         && render_plan_hash(plan).ok()? == job.plan_hash)
         .then_some(plan)
@@ -2610,7 +2576,7 @@ pub(crate) async fn request_render(
     .await?;
     if let Some(active) = active_job_in_tx(&mut tx, study_id).await? {
         if active.auto_generated {
-            let _ = cancel_active_auto_generation_in_tx(&mut tx, study_id, now).await?;
+            cancel_active_auto_generation_in_tx(&mut tx, study_id, now).await?;
         } else {
             return Err(conflict_error(
                 "A render or preview rebuild is still active.",
@@ -2927,7 +2893,7 @@ pub(crate) async fn list_render_jobs(
     };
     let mut items = Vec::with_capacity(records.len());
     for record in &records {
-        if record.payload.is_some() {
+        if checked_render_plan(record).is_some() {
             items.push(job_view(record)?);
         }
     }
@@ -3546,7 +3512,7 @@ async fn ensure_handoff_in_tx(
     .bind(study_id)
     .fetch_all(tx.as_mut())
     .await
-    .map_err(super::cancel::design_lock_error)?;
+    .map_err(QueueError::from)?;
 
     // Reused explicit keys are checked against the ledger first so keys that replayed an
     // auto-created handoff are also remembered for conflict detection.
@@ -3566,13 +3532,30 @@ async fn ensure_handoff_in_tx(
         return handoff_response_in_tx(tx, &existing, true, Some((inspection, now))).await;
     }
 
-    if let Some(existing) = load_handoff_by_key_in_tx(tx, project_id, &key, true).await? {
-        if existing.request_hash != request_fingerprint {
-            return Err(ApiError::new(
-                ErrorCode::IdempotencyConflict,
-                "Idempotency key was reused with a different handoff request.",
+    let existing =
+        if let Some(existing) = load_handoff_by_key_in_tx(tx, project_id, &key, true).await? {
+            if existing.request_hash != request_fingerprint {
+                return Err(ApiError::new(
+                    ErrorCode::IdempotencyConflict,
+                    "Idempotency key was reused with a different handoff request.",
+                ));
+            }
+            Some(existing)
+        } else {
+            load_handoff_by_study_in_tx(tx, project_id, study_id).await?
+        };
+    if let Some(existing) = existing {
+        if existing.decision_id != decision.id
+            || existing.variant_id != variant_id
+            || existing.request_hash != request_fingerprint
+        {
+            return Err(conflict_error(
+                "Study already has an implementation handoff.",
             ));
         }
+        // Distinguish an already missing preview (return the existing task
+        // with a warning) from loss while saving the new receipt (roll back).
+        let response = handoff_response_in_tx(tx, &existing, true, Some((inspection, now))).await?;
         if let Some(explicit_key) = explicit_key {
             record_handoff_idempotency_key_in_tx(
                 tx,
@@ -3584,31 +3567,7 @@ async fn ensure_handoff_in_tx(
             )
             .await?;
         }
-        return handoff_response_in_tx(tx, &existing, true, Some((inspection, now))).await;
-    }
-    if let Some(existing) = load_handoff_by_study_in_tx(tx, project_id, study_id).await? {
-        if existing.decision_id != decision.id || existing.variant_id != variant_id {
-            return Err(conflict_error(
-                "Study already has an implementation handoff.",
-            ));
-        }
-        if existing.request_hash != request_fingerprint {
-            return Err(conflict_error(
-                "Study already has an implementation handoff.",
-            ));
-        }
-        if let Some(explicit_key) = explicit_key {
-            record_handoff_idempotency_key_in_tx(
-                tx,
-                project_id,
-                explicit_key,
-                existing.id,
-                &existing.request_hash,
-                now,
-            )
-            .await?;
-        }
-        return handoff_response_in_tx(tx, &existing, true, Some((inspection, now))).await;
+        return Ok(response);
     }
 
     if active_job_in_tx(tx, study_id).await?.is_some() {
@@ -3814,6 +3773,7 @@ async fn ensure_handoff_in_tx(
         }),
     )
     .await?;
+    write.check_submission(tx, &task).await?;
     let record = load_handoff_by_key_in_tx(tx, project_id, &key, false)
         .await?
         .ok_or_else(ApiError::internal_error)?;

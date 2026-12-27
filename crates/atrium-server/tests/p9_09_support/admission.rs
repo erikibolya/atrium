@@ -353,6 +353,15 @@ async fn running_generation_requires_the_issued_attempt_for_events_renewal_and_u
 
 #[tokio::test]
 async fn late_generation_usage_requires_the_original_attempt_and_reservation() {
+    check_late_generation_usage(false).await;
+}
+
+#[tokio::test]
+async fn late_generation_usage_survives_a_stale_command_pointer_on_the_running_retry() {
+    check_late_generation_usage(true).await;
+}
+
+async fn check_late_generation_usage(stale_pointer: bool) {
     let Some(db) = migrated_test_db_or_skip("late_design_attempt").await else {
         return;
     };
@@ -361,7 +370,7 @@ async fn late_generation_usage_requires_the_original_attempt_and_reservation() {
         p406::seed_design_project(&app).await;
     configure_priced_design_budget(&app.pool, project).await;
     let (token, worker) = register_generation_worker_token(&app, manager, project).await;
-    let (_, job, original) =
+    let (study, job, original) =
         start_claimed_design_generation(&app, &member, project, "Late", &token, worker).await;
     let id: Uuid = serde_json::from_value(original["command_id"].clone()).unwrap();
     let key = original["idempotency_key"].as_str().unwrap();
@@ -380,6 +389,15 @@ async fn late_generation_usage_requires_the_original_attempt_and_reservation() {
     let (code, body, text) = claim_generation(&app, &token, worker).await;
     assert_eq!(code, StatusCode::OK, "{text}");
     assert_eq!(body["command"]["attempt"], 2);
+    let active: Uuid = serde_json::from_value(body["command"]["command_id"].clone()).unwrap();
+    if stale_pointer {
+        sqlx::query("UPDATE design_generation_jobs SET command_id=$2 WHERE id=$1")
+            .bind(job)
+            .bind(id)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    }
     let unrelated = create_study(
         &app,
         &member,
@@ -417,10 +435,10 @@ async fn late_generation_usage_requires_the_original_attempt_and_reservation() {
     let retry = async || {
         sqlx::query_scalar::<_,Value>(
         "SELECT jsonb_build_array(j.state,j.attempt,j.command_id,c.lease_id,b.id,b.status,b.updated_at)
-         FROM design_generation_jobs j JOIN worker_commands c ON c.id=j.command_id
+         FROM design_generation_jobs j JOIN worker_commands c ON c.id=$2 AND c.status='running'
           JOIN budget_reservations b ON b.design_generation_job_id=j.id AND b.status='active'
-         WHERE j.id=$1"
-    ).bind(job).fetch_one(&app.pool).await.unwrap()
+         WHERE j.id=$1 AND b.reservation_key='design-generate:'||j.id::text||':command:'||c.id::text"
+    ).bind(job).bind(active).fetch_one(&app.pool).await.unwrap()
     };
     let before = retry().await;
     for (attempt, bad_key) in [
@@ -438,6 +456,28 @@ async fn late_generation_usage_requires_the_original_attempt_and_reservation() {
         assert_eq!(before, retry().await);
     }
     edit(1, key).await;
+    // Both command columns can agree on the wrong attempt. The original
+    // claim receipt remains bound to attempt one, even during attempt two.
+    let active_key = body["command"]["idempotency_key"].as_str().unwrap();
+    sqlx::query("UPDATE worker_commands SET idempotency_key='renamed-retry' WHERE id=$1")
+        .bind(active)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    edit(2, active_key).await;
+    report().await;
+    assert!(
+        ledger().await.is_empty(),
+        "a late result cannot move to the retry's attempt"
+    );
+    assert_eq!(before, retry().await);
+    edit(1, key).await;
+    sqlx::query("UPDATE worker_commands SET idempotency_key=$2 WHERE id=$1")
+        .bind(active)
+        .bind(active_key)
+        .execute(&app.pool)
+        .await
+        .unwrap();
     let old_key:String = sqlx::query_scalar(
         "SELECT reservation_key FROM budget_reservations WHERE design_generation_job_id=$1 AND status='released'"
     ).bind(job).fetch_one(&app.pool).await.unwrap();
@@ -453,6 +493,38 @@ async fn late_generation_usage_requires_the_original_attempt_and_reservation() {
         assert_eq!(ledger().await, vec![(job, 1, 25)]);
         assert_eq!(design_budget_events(&app, project).await, (1, 1));
         assert_eq!(before, retry().await);
+    }
+    if stale_pointer {
+        let revision: i64 =
+            sqlx::query_scalar("SELECT study_revision FROM design_generation_jobs WHERE id=$1")
+                .bind(job)
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+        let stopped = send_json(
+            &app,
+            Method::POST,
+            &study_child_url(project, study, &format!("/generations/{job}/cancel")),
+            member.mutation_headers(),
+            Some(&json!({"expected_revision":revision})),
+        )
+        .await;
+        assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.text);
+        assert_eq!(stopped.body["job"]["command_id"], json!(active));
+        let receipts: bool = sqlx::query_scalar(
+            "SELECT a.status='failed' AND a.result->>'server_recovered'='true'
+                AND b.status='cancelled' AND b.lease_token_hash IS NOT NULL
+                AND NOT EXISTS (SELECT FROM budget_reservations WHERE status='active')
+             FROM worker_commands a JOIN worker_commands b ON b.id=$2 WHERE a.id=$1",
+        )
+        .bind(id)
+        .bind(active)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        assert!(receipts);
+        report().await;
+        assert_eq!(ledger().await, vec![(job, 1, 25)]);
     }
     db.cleanup().await.unwrap();
 }

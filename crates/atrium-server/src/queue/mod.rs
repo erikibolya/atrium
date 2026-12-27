@@ -47,6 +47,7 @@ pub(crate) mod contention;
 pub(crate) mod delivery;
 pub mod dependencies;
 pub mod error;
+pub(crate) mod evidence;
 pub mod model;
 pub mod rows;
 pub mod service;

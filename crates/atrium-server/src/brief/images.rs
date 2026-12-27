@@ -28,14 +28,16 @@ use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::access::{Actor, authorize_project, lock_and_authorize_project, require_actor};
+use crate::api::access::{
+    Actor, MutationCredential, authorize_project, lock_and_authorize_project, require_actor,
+};
 use crate::api::http::{
     body_validation_failed, check_expected_revision, database_error, json_ok, json_response,
     parse_if_match, parse_path_uuid, payload_too_large_error, read_json_body,
@@ -43,9 +45,9 @@ use crate::api::http::{
 };
 use crate::artifacts::{
     ALLOWED_MIME_TYPES, ARTIFACT_COLUMNS, ArtifactActor, ArtifactInspectionError, ArtifactRecord,
-    ArtifactService, ArtifactStoreError, IngestInput, StagedUpload, StoredBlobCheck,
-    StoredBlobProbe, ascii_filename_fallback, encode_content_disposition_filename,
-    map_artifact_row, validate_filename,
+    ArtifactService, ArtifactStoreError, StagedUpload, StoredBlobCheck, StoredBlobProbe,
+    ascii_filename_fallback, encode_content_disposition_filename, map_artifact_row,
+    validate_filename,
 };
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
@@ -55,6 +57,7 @@ use crate::brief::{
 use crate::error::{ApiError, ApiResult, ErrorCode};
 
 mod preview;
+mod publication;
 
 const READ_SCOPES: &[&str] = &["task:read", "project:read"];
 const WRITE_SCOPES: &[&str] = &["task:write"];
@@ -183,7 +186,7 @@ async fn load_image(
 }
 
 async fn load_regions(
-    pool: &PgPool,
+    connection: &mut PgConnection,
     image_id: Uuid,
     image_width: u32,
     image_height: u32,
@@ -193,7 +196,7 @@ async fn load_regions(
          FROM brief_image_regions WHERE image_id = $1 ORDER BY position ASC, id ASC",
     )
     .bind(image_id)
-    .fetch_all(pool)
+    .fetch_all(connection)
     .await
     .map_err(|error| database_error(&error))?;
     let mut regions = Vec::with_capacity(rows.len());
@@ -309,26 +312,43 @@ fn artifact_unavailable_reason(
 
 async fn build_image_view(
     state: &AppState,
+    conn: &mut PgConnection,
     record: &ImageRecord,
     now: OffsetDateTime,
     verify_blobs: bool,
 ) -> ApiResult<BriefImageView> {
-    let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
-    let original = service.get_artifact(record.artifact_id).await?;
+    let sql =
+        format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE project_id=$1 AND id IN ($2,$3)");
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(record.project_id)
+        .bind(record.artifact_id)
+        .bind(record.preview_artifact_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| database_error(&e))?;
+    let files = rows
+        .iter()
+        .map(map_artifact_row)
+        .collect::<ApiResult<Vec<_>>>()?;
+    let original = files
+        .iter()
+        .find(|f| {
+            f.id == record.artifact_id
+                && f.sha256 == record.sha256
+                && f.size_bytes == record.size_bytes
+                && f.mime == record.mime
+        })
+        .cloned();
     let unavailable_reason =
         artifact_unavailable_reason(state, original, record.project_id, now, verify_blobs);
     let available = unavailable_reason.is_none();
-    let preview_record = match record.preview_artifact_id {
-        Some(id) => service
-            .get_artifact(id)
-            .await?
-            .filter(|row| row.project_id == record.project_id),
-        None => None,
-    };
+    let preview_record = files
+        .into_iter()
+        .find(|f| Some(f.id) == record.preview_artifact_id);
     let preview_available = record.preview_artifact_id.is_some()
         && artifact_unavailable_reason(state, preview_record, record.project_id, now, verify_blobs)
             .is_none();
-    let regions = load_regions(state.pool(), record.id, record.width, record.height).await?;
+    let regions = load_regions(conn, record.id, record.width, record.height).await?;
     let base = format!(
         "/api/v1/projects/{}/briefs/{}/images/{}",
         record.project_id, record.brief_id, record.id
@@ -696,7 +716,7 @@ async fn existing_brief_image(
 ) -> ApiResult<Option<ImageRecord>> {
     let sql = format!(
         "SELECT {IMAGE_COLUMNS} FROM brief_images \
-         WHERE brief_id = $1 AND project_id = $2 AND sha256 = $3"
+         WHERE brief_id = $1 AND project_id = $2 AND sha256 = $3 FOR UPDATE"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(brief_id)
@@ -706,84 +726,6 @@ async fn existing_brief_image(
         .await
         .map_err(|error| database_error(&error))?;
     row.as_ref().map(map_image_row).transpose()
-}
-
-async fn find_reusable_artifact(
-    state: &AppState,
-    connection: &mut sqlx::PgConnection,
-    project_id: Uuid,
-    sha256: &str,
-    now: OffsetDateTime,
-) -> ApiResult<Option<Uuid>> {
-    let sql = format!(
-        "SELECT {ARTIFACT_COLUMNS} FROM artifacts \
-         WHERE project_id = $1 AND sha256 = $2 AND deleted_at IS NULL AND purged_at IS NULL \
-         ORDER BY created_at ASC, id ASC LIMIT 20"
-    );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(project_id)
-        .bind(sha256)
-        .fetch_all(connection)
-        .await
-        .map_err(|error| database_error(&error))?;
-    for row in rows {
-        let record = map_artifact_row(&row)?;
-        if artifact_unavailable_reason(state, Some(record.clone()), project_id, now, true).is_none()
-        {
-            return Ok(Some(record.id));
-        }
-    }
-    Ok(None)
-}
-
-async fn lock_import_content_hashes(
-    tx: &mut Transaction<'_, Postgres>,
-    hashes: &[String],
-) -> ApiResult<()> {
-    let mut unique: Vec<&str> = hashes.iter().map(String::as_str).collect();
-    unique.sort_unstable();
-    unique.dedup();
-    for hash in unique {
-        crate::artifacts::service::acquire_blob_lock(tx, hash).await?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn resolve_uploaded_artifact(
-    state: &AppState,
-    tx: &mut Transaction<'_, Postgres>,
-    staged: StagedUpload,
-    filename: &str,
-    kind: &str,
-    source: &str,
-    project_id: Uuid,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    now: OffsetDateTime,
-    expected_sha256: &str,
-) -> ApiResult<Uuid> {
-    if let Some(existing) =
-        find_reusable_artifact(state, tx.as_mut(), project_id, expected_sha256, now).await?
-    {
-        drop(staged);
-        return Ok(existing);
-    }
-    let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
-    let input = IngestInput {
-        project_id,
-        task_id: None,
-        run_id: None,
-        filename: filename.to_owned(),
-        kind: Some(kind.to_owned()),
-        source: source.to_owned(),
-        retention_until: None,
-        actor: artifact_actor(actor),
-    };
-    let view = service
-        .ingest_staged_user_in_tx(tx, staged, input, now, Some(context))
-        .await?;
-    Ok(view.artifact.id.as_uuid())
 }
 
 async fn import_image(
@@ -834,6 +776,7 @@ async fn import_image(
         ));
     }
 
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let upload = parse_image_upload(&state, request).await?;
     let title = validate_image_title(upload.fields.get("title").map(String::as_str))?;
     let regions = parse_regions_field(upload.fields.get("regions").map(String::as_str))?;
@@ -871,7 +814,7 @@ async fn import_image(
 
     // Validate the optional preview before ingesting the original so invalid previews leave no
     // orphan artifact behind.
-    let mut preview_staged: Option<(StagedUpload, String, String)> = None;
+    let mut preview_staged = None;
     let mut generated_preview = false;
     if let Some(mut preview) = upload.preview {
         preview.finish().map_err(|error| storage_failure(&error))?;
@@ -906,22 +849,17 @@ async fn import_image(
             let fallback_name = format!("brief-image-preview.{extension}");
             let preview_name =
                 validate_filename(Some(&preview_name)).unwrap_or_else(|_| fallback_name.clone());
-            preview_staged = Some((preview, preview_name, preview_sha));
+            preview_staged = Some((preview, preview_name, preview_inspected.mime));
         }
     }
 
-    let mut lock_hashes = vec![sha256.clone()];
-    if let Some((_, _, preview_sha)) = preview_staged.as_ref() {
-        lock_hashes.push(preview_sha.clone());
-    }
     let mut tx = state
         .pool()
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    // Serialize content-addressed artifact reuse/insertion and attachment creation. The project
-    // row lock matches the generic artifact writer's order; per-content locks are taken in sorted
-    // order so concurrent imports (including swapped original/preview hashes) cannot deadlock.
+    // The global quota lock precedes every shared content lock, even on a
+    // reimport which may add a new, independently encoded preview.
     // Re-authorize and re-check the brief state inside the transaction: membership/role/project
     // changes or a review/archive transition can commit while the multipart body is in flight.
     lock_and_authorize_project(
@@ -955,34 +893,36 @@ async fn import_image(
             "Brief is in review and read-only.",
         ));
     }
-    lock_import_content_hashes(&mut tx, &lock_hashes).await?;
+    crate::artifacts::service::lock_total_quota(&mut tx).await?;
     let now = state.auth().now();
+    let mut files = publication::Publication::new(&state, &actor, &context, project_id, credential);
 
     // Repeated import of identical bytes returns the existing attachment without creating any
     // duplicate artifact/attachment/region rows, even when the requests arrive concurrently.
     if let Some(mut existing) =
         existing_brief_image(tx.as_mut(), project_id, brief_id, &sha256).await?
     {
+        files
+            .reuse(
+                &mut tx,
+                existing.artifact_id,
+                Some(original),
+                Some(inspected.mime),
+            )
+            .await?;
+        if let Some(id) = existing.preview_artifact_id {
+            let candidate = preview_staged.take().map(|(file, _, _)| file);
+            files.reuse(&mut tx, id, candidate, None).await?;
+        }
         // A pre-fix upload may lack a preview. Only repair it from the exact
         // original bytes, never by substituting an arbitrary reimport's image.
         if generated_preview
             && existing.preview_artifact_id.is_none()
-            && let Some((preview, name, hash)) = preview_staged
+            && let Some((preview, name, mime)) = preview_staged
         {
-            let preview_id = resolve_uploaded_artifact(
-                &state,
-                &mut tx,
-                preview,
-                &name,
-                "brief_image_preview",
-                "brief_image_preview",
-                project_id,
-                &actor,
-                &context,
-                now,
-                &hash,
-            )
-            .await?;
+            let preview_id = files
+                .stage(&mut tx, preview, &name, "brief_image_preview", mime)
+                .await?;
             let sql = format!(
                 "UPDATE brief_images SET preview_artifact_id=$1, revision=revision+1, updated_at=$2
                  WHERE id=$3 AND preview_artifact_id IS NULL RETURNING {IMAGE_COLUMNS}"
@@ -1016,8 +956,7 @@ async fn import_image(
                 }),
             ).await?;
         }
-        tx.commit().await.map_err(|error| database_error(&error))?;
-        let view = build_image_view(&state, &existing, now, true).await?;
+        let view = files.commit(tx, &existing).await?;
         return json_ok(
             &BriefImageImportResponse {
                 image: view.clone(),
@@ -1040,36 +979,14 @@ async fn import_image(
         ));
     }
 
-    let artifact_id = resolve_uploaded_artifact(
-        &state,
-        &mut tx,
-        original,
-        &filename,
-        "brief_image",
-        "brief_image",
-        project_id,
-        &actor,
-        &context,
-        now,
-        &sha256,
-    )
-    .await?;
-    let mut preview_artifact_id: Option<Uuid> = None;
-    if let Some((preview, preview_name, preview_sha)) = preview_staged {
-        let preview_id = resolve_uploaded_artifact(
-            &state,
-            &mut tx,
-            preview,
-            &preview_name,
-            "brief_image_preview",
-            "brief_image_preview",
-            project_id,
-            &actor,
-            &context,
-            now,
-            &preview_sha,
-        )
+    let artifact_id = files
+        .stage(&mut tx, original, &filename, "brief_image", inspected.mime)
         .await?;
+    let mut preview_artifact_id: Option<Uuid> = None;
+    if let Some((preview, preview_name, mime)) = preview_staged {
+        let preview_id = files
+            .stage(&mut tx, preview, &preview_name, "brief_image_preview", mime)
+            .await?;
         if preview_id != artifact_id {
             preview_artifact_id = Some(preview_id);
         }
@@ -1101,27 +1018,10 @@ async fn import_image(
         .fetch_optional(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
-    let Some(row) = inserted else {
-        tx.rollback()
-            .await
-            .map_err(|error| database_error(&error))?;
-        let mut connection = state
-            .pool()
-            .acquire()
-            .await
-            .map_err(|error| database_error(&error))?;
-        let existing = existing_brief_image(&mut connection, project_id, brief_id, &sha256)
-            .await?
-            .ok_or_else(ApiError::internal_error)?;
-        let view = build_image_view(&state, &existing, now, true).await?;
-        return json_ok(
-            &BriefImageImportResponse {
-                image: view.clone(),
-                deduplicated: true,
-            },
-            Some(view.revision),
-        );
-    };
+    // Compliant writers serialize on the brief. If an external import won
+    // the unique constraint, discard all pending metadata and retry cleanly.
+    let row = inserted
+        .ok_or_else(|| crate::api::http::conflict_error("The image changed. Repeat the import."))?;
     let record = map_image_row(&row)?;
     if let Some(regions) = regions.as_deref() {
         insert_regions_in_tx(&mut tx, image_id, brief_id, project_id, regions, now).await?;
@@ -1163,8 +1063,7 @@ async fn import_image(
         }),
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    let view = build_image_view(&state, &record, now, true).await?;
+    let view = files.commit(tx, &record).await?;
     json_response(
         StatusCode::CREATED,
         &BriefImageImportResponse {
@@ -1199,7 +1098,6 @@ async fn list_images(
     load_brief_in_tx(&mut connection, project_id, brief_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    drop(connection);
     let sql = format!(
         "SELECT {IMAGE_COLUMNS} FROM brief_images \
          WHERE brief_id = $1 AND project_id = $2 ORDER BY created_at ASC, id ASC"
@@ -1207,7 +1105,7 @@ async fn list_images(
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(brief_id)
         .bind(project_id)
-        .fetch_all(state.pool())
+        .fetch_all(&mut *connection)
         .await
         .map_err(|error| database_error(&error))?;
     let now = state.auth().now();
@@ -1216,7 +1114,7 @@ async fn list_images(
         let record = map_image_row(row)?;
         // Metadata list responses only probe filesystem metadata; content is read and hash
         // verified on demand when a client selects/downloads one image.
-        items.push(build_image_view(&state, &record, now, false).await?);
+        items.push(build_image_view(&state, &mut connection, &record, now, false).await?);
     }
     json_ok(&CursorPage::from_items(items), None)
 }
@@ -1238,8 +1136,15 @@ async fn get_image(
         READ_SCOPES,
     )
     .await?;
-    let record = load_image(&state, project_id, brief_id, image_id).await?;
-    let view = build_image_view(&state, &record, state.auth().now(), true).await?;
+    let mut connection = state
+        .pool()
+        .acquire()
+        .await
+        .map_err(|e| database_error(&e))?;
+    let record = load_image_in_tx(&mut connection, project_id, brief_id, image_id, false)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let view = build_image_view(&state, &mut connection, &record, state.auth().now(), true).await?;
     json_response(StatusCode::OK, &view, Some(view.revision))
 }
 
@@ -1268,6 +1173,7 @@ async fn update_image(
         WRITE_SCOPES,
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: UpdateBriefImageRequest = read_json_body(request).await?;
     validate_body(&body)?;
     let brief = lock_brief_in_tx(&mut tx, project_id, brief_id)
@@ -1349,14 +1255,17 @@ async fn update_image(
         }),
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
     let updated = ImageRecord {
         title: new_title,
         revision: new_revision,
         updated_at: now,
         ..current
     };
-    let view = build_image_view(&state, &updated, now, true).await?;
+    let view = build_image_view(&state, tx.as_mut(), &updated, state.auth().now(), true).await?;
+    credential
+        .check(&state, tx.as_mut(), project_id, Capability::TaskWrite)
+        .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
     json_response(StatusCode::OK, &view, Some(view.revision))
 }
 

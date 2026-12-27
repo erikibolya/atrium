@@ -22,7 +22,6 @@ use crate::AppState;
 use crate::audit::AuditRecord;
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
-use crate::design::artifacts::Inspection;
 use crate::error::{ApiError, ApiResult};
 use crate::queue::tx::enqueue_admitted_run_task_in_tx;
 use crate::queue::{
@@ -100,22 +99,15 @@ pub(super) async fn verify_existing(
     let task = lock_target(&mut tx, &actor, task_id, None).await?;
     let now = state.auth().now();
     let project = task.project_id;
-    let mut inspection = Inspection::locked(Some(state.artifact_store()));
-    let admission = admit(
-        &mut tx,
-        &actor,
-        &context,
-        task,
-        &body,
-        if_match,
-        &mut inspection,
-        now,
-    )
-    .await?;
+    let guard = crate::queue::evidence::require(&mut tx, state.artifact_store(), &task, now)
+        .await
+        .map_err(map_queue_error)?;
+    let admission = admit(&mut tx, &actor, &context, task, &body, if_match, now).await?;
+    guard.verify_files().await?;
     let checked = credential
         .check(&state, tx.as_mut(), project, Capability::ProjectUpdate)
         .await?;
-    inspection.ensure_current(checked)?;
+    guard.ensure_current(checked)?;
     admission.check_window(&mut tx, checked).await?;
     tx.commit().await.map_err(|e| database_error(&e))?;
     json_ok(&admission.response, Some(admission.revision))
@@ -246,7 +238,6 @@ fn missing_reservation() -> ApiError {
 
 /// Both HTTP paths use this transaction, including approval checks, the model
 /// budget, the active loop selection and the single durable audit event.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn admit(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor<'_>,
@@ -254,20 +245,11 @@ pub(super) async fn admit(
     task: TaskRecord,
     body: &VerifyExistingRequest,
     if_match: Option<u64>,
-    inspection: &mut Inspection<'_>,
     now: time::OffsetDateTime,
 ) -> ApiResult<Admission> {
     validate_body(body)?;
     let task_id = task.id;
     let settings = eligible_settings(tx, &task, now).await?;
-    let evidence =
-        crate::design::handoff::check(tx, Some(inspection.require_store()?), &task, None, now)
-            .await
-            .map_err(map_queue_error)?;
-    if let Some(reason) = evidence.reason() {
-        return Err(conflict_error(reason));
-    }
-    inspection.include_deadline(evidence.expires_at());
     if let Some(id) = queued_replay(tx, &task, body, &settings, if_match).await? {
         let hold = crate::queue::tx::recheck_run_admission_in_tx(tx, &task, now)
             .await

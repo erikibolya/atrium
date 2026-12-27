@@ -551,6 +551,17 @@ async fn create_task(
 ) -> ApiResult<Response> {
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::TaskWrite,
+        &["task:write"],
+    )
+    .await?;
+    let body: CreateTaskRequest = read_json_body(request).await?;
+    validate_body(&body)?;
     let mut tx = state
         .pool()
         .begin()
@@ -564,8 +575,6 @@ async fn create_task(
         &["task:write"],
     )
     .await?;
-    let body: CreateTaskRequest = read_json_body(request).await?;
-    validate_body(&body)?;
     let team_id = body.team_id.map(atrium_contracts::ids::TeamId::as_uuid);
     actor.require_team(team_id)?;
     let dependencies: Vec<Uuid> = body
@@ -614,6 +623,10 @@ async fn create_task(
     let task = create_task_with_dependencies_in_tx(&mut tx, &input, &dependencies)
         .await
         .map_err(map_queue_error)?;
+    credential
+        .access(&state, tx.as_mut(), project_id, Capability::TaskWrite)
+        .await?
+        .submission(&task)?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     json_ok(&task_view(&task)?, Some(task.revision))
 }
@@ -655,6 +668,17 @@ async fn update_task(
     let actor = require_actor(&principal)?;
     let task_id = parse_path_uuid(&task_id)?;
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
+    load_task_authorized(
+        &state,
+        &actor,
+        task_id,
+        Capability::TaskWrite,
+        &["task:write"],
+    )
+    .await?;
+    let body: UpdateTaskRequest = read_json_body(request).await?;
+    validate_body(&body)?;
     let mut tx = state
         .pool()
         .begin()
@@ -668,8 +692,6 @@ async fn update_task(
         &["task:write"],
     )
     .await?;
-    let body: UpdateTaskRequest = read_json_body(request).await?;
-    validate_body(&body)?;
     check_expected_revision(body.expected_revision, if_match, task.revision)?;
     let dependencies = body.depends_on_task_ids.map(|value| {
         value
@@ -719,6 +741,10 @@ async fn update_task(
     actor
         .scope_task_views(&mut tx, std::slice::from_mut(&mut updated))
         .await?;
+    credential
+        .access(&state, tx.as_mut(), task.project_id, Capability::TaskWrite)
+        .await?
+        .edit(&updated)?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     json_ok(&task_view(&updated)?, Some(updated.revision))
 }
@@ -731,9 +757,12 @@ async fn delete_task(
     principal: Principal,
     context: RequestContext,
     Path(task_id): Path<String>,
+    request: Request,
 ) -> ApiResult<Response> {
     let actor = require_actor(&principal)?;
     let task_id = parse_path_uuid(&task_id)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
+    let if_match = parse_if_match(request.headers())?;
     let mut tx = state
         .pool()
         .begin()
@@ -750,6 +779,7 @@ async fn delete_task(
     )
     .await?;
     actor.require_delete_scope(&mut tx, &task).await?;
+    check_expected_revision(None, if_match, task.revision)?;
     if task.kind == atrium_core::TaskKind::DesignStudy {
         return Err(conflict_error(
             "Legacy DesignStudio tasks are preserved and cannot be deleted.",
@@ -873,8 +903,22 @@ async fn delete_task(
     .await
     .map_err(map_queue_error)?;
 
+    credential
+        .check(
+            &state,
+            tx.as_mut(),
+            task.project_id,
+            Capability::ProjectArchive,
+        )
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
-    json_ok(&json!({ "deleted": true, "task_id": task.id }), None)
+    json_ok(
+        &atrium_contracts::lifecycle::DeleteTaskResponse {
+            deleted: true,
+            task_id: atrium_contracts::ids::TaskId::from_uuid(task.id),
+        },
+        None,
+    )
 }
 
 async fn queue_task(
@@ -929,6 +973,7 @@ async fn queue_task(
         )
         .await
         .map_err(map_queue_error)?;
+    write.verify_files().await?;
     let checked = credential
         .check(&state, tx.as_mut(), task.project_id, Capability::TaskQueue)
         .await?;

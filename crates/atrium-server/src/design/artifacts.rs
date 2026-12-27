@@ -8,8 +8,11 @@ use sqlx::PgConnection;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::artifacts::{ARTIFACT_COLUMNS, ArtifactRecord, ArtifactStore, map_artifact_row};
+use crate::artifacts::{
+    ARTIFACT_COLUMNS, ArtifactRecord, ArtifactStore, VerifiedFiles, map_artifact_row,
+};
 use crate::preview::serving::inspect_artifact_record;
+use crate::queue::evidence::Guard;
 use crate::queue::{CompleteCommandRequest, QueueError};
 
 use super::worker::render_artifact_kind_label;
@@ -24,7 +27,10 @@ pub(crate) struct Inspection<'a> {
     pub(super) locked: bool,
     /// Locks protect metadata, but the earliest retention deadline can pass
     /// while a claim is preparing prompts, waiting for funding or auditing.
-    pub(super) expires_at: Option<OffsetDateTime>,
+    pub(super) files: Option<VerifiedFiles>,
+    /// A rebuild can also fund the linked implementation. Its own Capture
+    /// inputs are independent of the source image and the renderer's files.
+    pub(super) admission: Option<Guard>,
 }
 
 impl<'a> Inspection<'a> {
@@ -32,12 +38,45 @@ impl<'a> Inspection<'a> {
         Self {
             store,
             locked: true,
-            expires_at: None,
+            files: None,
+            admission: None,
         }
     }
 
     pub(crate) fn expired(&self, now: OffsetDateTime) -> bool {
-        self.expires_at.is_some_and(|end| end <= now)
+        self.files.as_ref().is_some_and(|files| files.expired(now))
+            || self
+                .admission
+                .as_ref()
+                .is_some_and(|guard| guard.ensure_current(now).is_err())
+    }
+
+    /// Dispatch and lease recovery commit an entire batch together. Keep
+    /// both the study source and any implementation admission until then.
+    pub(super) fn into_guards(self) -> impl Iterator<Item = Guard> {
+        self.files
+            .map(Guard::design)
+            .into_iter()
+            .chain(self.admission)
+    }
+
+    pub(crate) async fn available(&self) -> Result<bool, QueueError> {
+        if let Some(guard) = &self.admission
+            && !guard.available().await?
+        {
+            return Ok(false);
+        }
+        match &self.files {
+            Some(files) => files.available().await,
+            None => Ok(true),
+        }
+    }
+
+    pub(crate) async fn verify_files(&self) -> Result<(), QueueError> {
+        if !self.available().await? {
+            return Err(QueueError::Conflict(super::handoff::UNAVAILABLE));
+        }
+        Ok(())
     }
 
     pub(crate) fn ensure_current(&self, now: OffsetDateTime) -> crate::error::ApiResult<()> {
@@ -54,17 +93,18 @@ impl<'a> Inspection<'a> {
             .ok_or(QueueError::Internal("design artifact store"))
     }
 
-    pub(crate) fn include_deadline(&mut self, deadline: Option<OffsetDateTime>) {
-        if let Some(end) = deadline {
-            self.expires_at = Some(self.limit(end));
-        }
+    fn include(&mut self, store: &ArtifactStore, record: &ArtifactRecord) {
+        self.files
+            .get_or_insert_with(|| VerifiedFiles::new(store))
+            .include(record);
     }
 
     pub(super) fn snapshot(store: &'a ArtifactStore) -> Self {
         Self {
             store: Some(store),
             locked: false,
-            expires_at: None,
+            files: None,
+            admission: None,
         }
     }
 
@@ -73,7 +113,10 @@ impl<'a> Inspection<'a> {
     }
 
     pub(super) fn limit(&self, deadline: OffsetDateTime) -> OffsetDateTime {
-        self.expires_at.map_or(deadline, |end| end.min(deadline))
+        self.files
+            .as_ref()
+            .and_then(|files| files.expires_at)
+            .map_or(deadline, |end| end.min(deadline))
     }
 }
 
@@ -121,7 +164,7 @@ pub(crate) async fn load_project_artifact(
     let record = map_artifact_row(&row).map_err(|_| QueueError::CorruptRow("design artifact"))?;
     let available = inspect(store, record, now).await?;
     if let Some(record) = &available {
-        inspection.include_deadline(record.retention_until);
+        inspection.include(store, record);
     }
     Ok(available)
 }
@@ -169,7 +212,7 @@ pub(crate) async fn resolve_manifest(
         let Some(record) = inspect(store, record, now).await? else {
             return Ok(None);
         };
-        inspection.include_deadline(record.retention_until);
+        inspection.include(store, &record);
         resolved.insert(artifact.path.clone(), record);
     }
     for variant in &manifest.variants {

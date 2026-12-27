@@ -933,6 +933,8 @@ fn run_review_artifact_loop_audit_health_dtos() {
         base_commit: Some("9f2c1ab".to_owned()),
         head_commit: None,
         merge_commit: None,
+        merge_evidence_held_at: None,
+        agent_released_at: None,
         verify_command: Some("cargo test".to_owned()),
         verify_exit_code: None,
         verify_output: None,
@@ -1029,10 +1031,20 @@ fn run_review_artifact_loop_audit_health_dtos() {
             reason: FailureReason::VerifyFailed,
             message: Some("verify failed".to_owned()),
             provider_auth_required: false,
+            merge_reconciliation_required: false,
         }),
         artifacts: Vec::new(),
     };
     assert_roundtrip(&evidence);
+    let mut legacy = serde_json::to_value(&evidence).unwrap();
+    legacy["failure"]
+        .as_object_mut()
+        .unwrap()
+        .remove("merge_reconciliation_required");
+    assert_eq!(
+        serde_json::from_value::<RunEvidenceView>(legacy).unwrap(),
+        evidence
+    );
     let detail = RunDetailView { run, evidence };
     assert_roundtrip(&detail);
 

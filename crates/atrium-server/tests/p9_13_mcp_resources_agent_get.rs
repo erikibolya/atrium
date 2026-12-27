@@ -279,6 +279,36 @@ async fn mcp_resources_are_scoped_and_agent_get_matches_roster_list() {
             .contains("untrusted data")
     );
 
+    // Both MCP projections must report the HTTP edit, including its revision.
+    let (writer, _) = create_pat(
+        pool,
+        owner,
+        &[project_a],
+        &["project:write"],
+        false,
+        "editor",
+    )
+    .await;
+    let edit = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/projects/{project_a}"),
+        bearer_headers(&writer),
+        Some(&json!({"description":"Updated via HTTP","expected_revision":1})),
+    )
+    .await;
+    assert_eq!(edit.status, StatusCode::OK, "{}", edit.text);
+    let project_tool = tool_call(
+        &app,
+        &owner_token,
+        41,
+        "atrium_project_get",
+        json!({"project_id":project_a}),
+    )
+    .await;
+    assert_eq!(tool_data(&project_tool)["revision"], 2);
+    let list_tool = tool_call(&app, &owner_token, 42, "atrium_project_list", json!({})).await;
+    assert_eq!(tool_data(&list_tool)["items"][0]["revision"], 2);
     // resources/read: projects array respects allowlist and includes archived rows.
     let projects_read = post(
         &app,
@@ -296,6 +326,7 @@ async fn mcp_resources_are_scoped_and_agent_get_matches_roster_list() {
         .as_str()
         .expect("projects text");
     let projects_json: Value = serde_json::from_str(projects_text).expect("projects json");
+    assert_eq!(projects_json[0]["revision"], 2);
     let project_ids: Vec<&str> = projects_json
         .as_array()
         .expect("project array")
@@ -329,6 +360,10 @@ async fn mcp_resources_are_scoped_and_agent_get_matches_roster_list() {
         let project_json: Value = serde_json::from_str(text).expect("project json");
         assert_eq!(project_json["id"], project.to_string());
         assert_eq!(project_json["name"], expected_name);
+        if project == project_a {
+            assert_eq!(project_json["description"], "Updated via HTTP");
+            assert_eq!(project_json["revision"], 2);
+        }
     }
     let hidden = post(
         &app,

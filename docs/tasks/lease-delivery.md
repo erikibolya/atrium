@@ -64,6 +64,28 @@ the previous secret, even when the token ID stays the same.
   has its own savepoint. A lock conflict defers that candidate until another
   pass; a database constraint error is surfaced. A lost task lease refunds
   the attempt. A private Capture turn always requires a new user request.
+  When evidence changes during a sweep, roll back that batch and recheck
+  once against the current clock. A second change defers those leases until
+  the next sweep. Other batches can still proceed.
+- **Merge recovery:** a lost merge lease leaves the Git outcome uncertain.
+  Preserve the original approval, run and retry. A missing historical input
+  fingerprint blocks delivery, even with readable files. Inspect the Git
+  history and the original evidence. A task in this state must leave room
+  for other work. Only a verified claim of the same retry may report
+  `merge.evidence_verified`. Terminal failures clear `merge_evidence_held_at`
+  and record `merge.failed` at the terminal revision.
+- **Unavailable merge:** an archived project, a task kind ineligible for
+  merge or a changed existing-commit verification can stop a retry. After
+  an issued lease, record `merge_reconciliation_required`, fail the run
+  and keep the original approval and verify output. Preserve the merge
+  diagnostic in the receipt and event. A legacy audit already in Review
+  has one recovery transition to Blocked. Check the target branch before
+  [authorizing a new run](AT-S17.md#unknown-merge-outcome). The same check
+  applies after a final timeout or lease loss exhausts merge retries.
+- **Studio drafts after upgrade:** cancel a queued implementation command for
+  a supporting Design task and release its reservation. An issued lease cannot
+  renew or publish. On expiry, refund the attempt, block the obsolete run and
+  preserve the draft. Standalone historical Design tasks keep human review.
 - **Publication:** if a lease expires while saving a result, the server undoes
   the provisional state, review and follow-up commands. An authenticated
   late delivery can settle observed usage against its original command once.

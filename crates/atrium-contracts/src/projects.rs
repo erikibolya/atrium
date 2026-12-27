@@ -426,7 +426,7 @@ fn validate_project_config(
     }
 }
 
-/// `POST /api/v1/projects/{id}/archive` request body.
+/// Optional project revision for archive, restore and soft delete.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArchiveProjectRequest {

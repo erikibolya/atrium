@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use atrium_contracts::common::{Metadata, TokenUsage};
 use atrium_contracts::domain::ProtocolFailureClass;
-use atrium_contracts::ids::{Sha256Hash, is_canonical_uuid_v7};
+use atrium_contracts::ids::Sha256Hash;
 use atrium_contracts::renderer::{
     AdapterDescriptor, RENDERER_PROTOCOL_VERSION, RenderAction, RenderArtifact, RenderArtifactKind,
     RenderLimits, RenderManifest, RenderProject, RenderRequest, RenderVariantManifest,
@@ -445,80 +445,6 @@ fn collect_repository_context(root: &Path, content_redaction: &RedactionConfig) 
     out
 }
 
-/// Older Capture tasks have a machine-generated preamble in the saved brief.
-/// Keep its user text (including edits) while stripping the internal references.
-/// Only the server can select evidence. Nothing in this text is a lookup key.
-fn prompt_brief(payload: &DesignGenerateCommandPayload) -> String {
-    let brief = &payload.brief;
-    if !brief.contains("Visual intake capture ")
-        && !brief.contains("Approved capture documentation (turn ")
-    {
-        return brief.clone();
-    }
-    let mut parts = Vec::new();
-    let mut field = String::new();
-    let mut intake = false;
-    let mut flush = |text: &mut String| {
-        let value = text.trim();
-        if !value.is_empty() && !payload.annotations.iter().any(|note| note.trim() == value) {
-            parts.push(value.to_owned());
-        }
-        text.clear();
-    };
-    for line in brief.lines() {
-        if line
-            .strip_prefix("Visual intake capture ")
-            .and_then(|value| value.strip_suffix(")."))
-            .and_then(|value| value.split_once(" (round "))
-            .is_some_and(|(capture, round)| {
-                is_canonical_uuid_v7(capture) && is_canonical_uuid_v7(round)
-            })
-        {
-            flush(&mut field);
-            intake = true;
-            continue;
-        }
-        if line
-            .strip_prefix("Approved capture documentation (turn ")
-            .and_then(|value| value.strip_suffix("):"))
-            .is_some_and(is_canonical_uuid_v7)
-        {
-            flush(&mut field);
-            intake = false;
-            field.push_str("Approved capture documentation:");
-            continue;
-        }
-        if intake {
-            if line
-                .strip_prefix("Evidence artifacts: media ")
-                .and_then(|value| value.split_once(" (sha256 "))
-                .is_some_and(|(media, _)| is_canonical_uuid_v7(media))
-            {
-                flush(&mut field);
-                intake = false;
-                continue;
-            }
-            if line.starts_with("Source URL: ") {
-                flush(&mut field);
-                continue;
-            }
-            if let Some(value) = line.strip_prefix("Summary: ").or_else(|| {
-                line.strip_prefix("Annotation ")?
-                    .split_once("): ")
-                    .map(|(_, value)| value)
-            }) {
-                flush(&mut field);
-                field.push_str(value);
-                continue;
-            }
-        }
-        field.push('\n');
-        field.push_str(line);
-    }
-    flush(&mut field);
-    parts.join("\n")
-}
-
 fn build_generation_prompt(
     payload: &DesignGenerateCommandPayload,
     repo_context: &[String],
@@ -550,7 +476,8 @@ fn build_generation_prompt(
     prompt.push_str("\nStudy title:\n");
     prompt.push_str(&content_redaction.redact_text(&payload.study_title));
     prompt.push_str("\n\nStudy brief:\n");
-    prompt.push_str(&content_redaction.redact_text(&prompt_brief(payload)));
+    let brief = atrium_core::design::designer_brief(&payload.brief, &payload.study_title);
+    prompt.push_str(&content_redaction.redact_text(&brief));
     prompt.push_str("\n\nCapture annotations/notes:\n");
     if payload.annotations.is_empty() {
         prompt.push_str("(none)\n");

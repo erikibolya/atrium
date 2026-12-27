@@ -1458,6 +1458,54 @@ async fn design_study_and_visual_task_never_automerge_human_policy_behaviour() {
         "Run is already completed."
     );
 
+    // Even an internal enqueue or a command left by an older server must
+    // respect the policy on this reviewed design. A visual task below may
+    // still merge its implementation after explicit human approval.
+    let service = QueueService::new(app.pool.clone());
+    let now = OffsetDateTime::now_utc();
+    let result = service
+        .enqueue_merge_run(&atrium_server::queue::EnqueueMergeRunRequest {
+            run_id: design_run,
+            idempotency_key: None,
+            payload: json!({}),
+            priority: None,
+            actor: QueueActor::System,
+            now,
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(atrium_server::queue::QueueError::Conflict(_))
+    ));
+    sqlx::query(
+        "INSERT INTO worker_commands(id,project_id,task_id,run_id,kind,status,idempotency_key,payload)
+         VALUES ($1,$2,$3,$4,'merge_run','queued','legacy-design-merge','{}')",
+    ).bind(new_id()).bind(project).bind(design_task).bind(design_run)
+        .execute(&app.pool).await.unwrap();
+    let worker_id = seed_worker(&app.pool, "design-merge").await;
+    let claimed = service
+        .claim_next(&ClaimContext {
+            worker_id,
+            allowed_project_ids: vec![project],
+            supported_kinds: vec![CommandKind::MergeRun],
+            available_slots: 1,
+            now,
+        })
+        .await
+        .unwrap();
+    assert!(claimed.is_none());
+    let safe: bool = sqlx::query_scalar(
+        "SELECT c.status='cancelled' AND c.claimed_at IS NULL AND r.merge_commit IS NULL
+            AND r.status='succeeded' AND t.status='done'
+         FROM worker_commands c JOIN runs r ON r.id=c.run_id JOIN tasks t ON t.id=r.task_id
+         WHERE c.run_id=$1 AND c.kind='merge_run'",
+    )
+    .bind(design_run)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(safe);
+
     // VisualTask under full autonomy + verify + reviewer approve also waits for a human; an
     // explicit human approval may then enqueue merge_run.
     let (visual_task, visual_run, _) =

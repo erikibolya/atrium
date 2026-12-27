@@ -115,6 +115,7 @@ pub(super) async fn classify(
     let project_id = parse_path_uuid(&project_id)?;
     let brief_id = parse_path_uuid(&brief_id)?;
     let if_match = parse_if_match(request.headers())?;
+    let credential = super::MutationCredential::new(&principal, request.headers())?;
     let body: ClassifyBriefRequest = read_json_body(request).await?;
     let mut tx = state
         .pool()
@@ -161,6 +162,9 @@ pub(super) async fn classify(
     let current = item(&row)?;
     check_expected_revision(Some(body.expected_revision), if_match, current.revision)?;
     if current.is_primary == body.is_primary && current.is_reference == body.is_reference {
+        credential
+            .check(&state, tx.as_mut(), project_id, Capability::ProjectUpdate)
+            .await?;
         return json_response_with_etag(&current, current.revision);
     }
     let change = ClassificationChange {
@@ -182,6 +186,9 @@ pub(super) async fn classify(
     }
     let result = change
         .apply(&mut tx, brief_id, body.is_primary, body.is_reference)
+        .await?;
+    credential
+        .check(&state, tx.as_mut(), project_id, Capability::ProjectUpdate)
         .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     json_response_with_etag(&result, result.revision)

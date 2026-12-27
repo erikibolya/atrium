@@ -462,6 +462,162 @@ async fn no_manual_claim(app: &TestApp, token: &str, worker: Uuid) {
 }
 
 #[tokio::test]
+async fn manual_render_reads_and_replay_reject_a_changed_plan_or_request() {
+    let Some(db) = migrated_test_db_or_skip("render_corrupt_replay").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member, ..) =
+        p406::seed_design_project(&app).await;
+    let (study, _, _, job, revision) = failed_render(&app, manager, project, &member).await;
+    let url = study_child_url(project, study, "/renders");
+    let request = render_request(vec![sample_variant("desktop", "Desktop", 1440, 900)], "dev");
+    for column in ["source_ref", "request_id"] {
+        sqlx::query(
+            "UPDATE design_render_jobs SET
+               source_ref=CASE WHEN $2='source_ref' THEN 'other-source' ELSE 'dev' END,
+               request_id=CASE WHEN $2='request_id' THEN gen_random_uuid() ELSE request_id END
+             WHERE study_id=$1",
+        )
+        .bind(study)
+        .bind(column)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+        let replay = request_render(
+            &app,
+            member.mutation_headers(),
+            project,
+            study,
+            &request,
+            Some("manual:original"),
+        )
+        .await;
+        let detail = send_json(
+            &app,
+            Method::GET,
+            &format!("{url}/{job}"),
+            member.read_headers(),
+            None,
+        )
+        .await;
+        for read in [replay, detail] {
+            assert_eq!(read.status, StatusCode::CONFLICT, "{column}");
+            assert!(!read.text.contains("other-source"));
+        }
+        let list = send_json(&app, Method::GET, &url, member.read_headers(), None).await;
+        assert_eq!(list.status, StatusCode::OK);
+        assert_eq!(list.body["items"], json!([]));
+        let retry = send_json(
+            &app,
+            Method::POST,
+            &format!("{url}/{job}/retry"),
+            member.mutation_headers(),
+            Some(&json!({"expected_revision":revision})),
+        )
+        .await;
+        assert_eq!(retry.status, StatusCode::CONFLICT, "{column}");
+        let retained: (i64, i64) = sqlx::query_as(
+            "SELECT revision, (SELECT count(*) FROM worker_commands) FROM design_studies WHERE id=$1",
+        ).bind(study).fetch_one(&app.pool).await.unwrap();
+        assert_eq!(retained, (i64::try_from(revision).unwrap(), 1));
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_displaced_render_command_does_not_block_its_study_or_take_a_neighbours_lease() {
+    let Some(db) = migrated_test_db_or_skip("render_command_owner").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member, ..) =
+        p406::seed_design_project(&app).await;
+    let token = create_agent_token(
+        &app.pool,
+        manager,
+        project,
+        &["worker:register", "worker:claim", "worker:result"],
+    )
+    .await;
+    let worker = register_design_worker(&app, &token).await;
+    let request = render_request(vec![sample_variant("desktop", "Desktop", 1440, 900)], "dev");
+    let queue = async |title: &str| {
+        let created = create_study(&app, &member, project, title, Some("Approved brief")).await;
+        let study = serde_json::from_value(created.body["id"].clone()).unwrap();
+        let posted = request_render(
+            &app,
+            member.mutation_headers(),
+            project,
+            study,
+            &request,
+            Some(title),
+        )
+        .await;
+        assert_eq!(posted.status, StatusCode::OK, "{}", posted.text);
+        let job: Uuid = serde_json::from_value(posted.body["job"]["id"].clone()).unwrap();
+        let command: Uuid =
+            serde_json::from_value(posted.body["job"]["command_id"].clone()).unwrap();
+        (study, job, command)
+    };
+    let (study, job, own) = queue("displaced").await;
+    let (_, other, foreign) = queue("unrelated").await;
+    sqlx::query("UPDATE design_render_jobs SET command_id=$2 WHERE id=$1")
+        .bind(job)
+        .bind(foreign)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let replay = request_render(
+        &app,
+        member.mutation_headers(),
+        project,
+        study,
+        &request,
+        Some("displaced"),
+    )
+    .await;
+    let url = study_child_url(project, study, "/renders");
+    let detail = send_json(
+        &app,
+        Method::GET,
+        &format!("{url}/{job}"),
+        member.read_headers(),
+        None,
+    )
+    .await;
+    let list = send_json(&app, Method::GET, &url, member.read_headers(), None).await;
+    let claim = claim_design_render(&app, &token, worker).await;
+    assert_eq!(claim["command_id"], json!(foreign));
+    let safe: bool = sqlx::query_scalar(
+        "SELECT a.state='failed' AND a.command_id=$3 AND a.failure_class='configuration'
+             AND a.attempt=0 AND NOT a.retryable AND s.state='brief_approved'
+             AND c.status='cancelled' AND c.lease_id IS NULL AND b.command_id=$4
+             AND b.state='running' AND d.status='running' AND b.attempt=1
+             AND EXISTS(SELECT FROM events WHERE type='design.round_failed'
+                AND payload->>'job_id'=a.id::text AND payload->>'command_id'=$3::uuid::text)
+         FROM design_render_jobs a JOIN design_render_jobs b ON b.id=$2
+         JOIN design_studies s ON s.id=a.study_id JOIN worker_commands c ON c.id=$3
+         JOIN worker_commands d ON d.id=$4 WHERE a.id=$1",
+    )
+    .bind(job)
+    .bind(other)
+    .bind(own)
+    .bind(foreign)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(safe, "A damaged render must release the correct study");
+    for response in [replay, detail] {
+        assert_eq!(response.status, StatusCode::CONFLICT);
+        assert!(!response.text.contains(&foreign.to_string()));
+    }
+    assert_eq!(list.status, StatusCode::OK);
+    assert_eq!(list.body["items"], json!([]));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn manual_render_validates_both_copies_before_lease_and_keeps_other_studies_available() {
     let Some(db) = migrated_test_db_or_skip("p406_render_bad_command").await else {
         return;

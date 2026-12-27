@@ -26,8 +26,32 @@ use crate::projects::http::{BASELINE_REVISION, database_error, timestamp_from_da
 pub const PROJECT_COLUMNS: &str = concat!(
     "p.id, p.name, p.slug, p.description, p.status, p.archived_at, p.default_branch, ",
     "p.repository_url, p.verify_command, p.review_policy, p.settings, p.created_by, ",
-    "p.created_at, p.updated_at"
+    "p.created_at, p.updated_at, p.revision"
 );
+
+/// Generation and rebuild can be queued before a worker command exists.
+/// The caller holds the project lock. Any active job prevents deletion.
+pub(crate) async fn pending_preview_job(
+    conn: &mut PgConnection,
+    project: Uuid,
+) -> ApiResult<Option<(Uuid, String)>> {
+    sqlx::query_as(
+        "SELECT id,source FROM (
+            SELECT id,created_at,'design_generation' AS source FROM design_generation_jobs
+              WHERE project_id=$1 AND state IN ('queued','running')
+            UNION ALL
+            SELECT id,created_at,'design_render' FROM design_render_jobs
+              WHERE project_id=$1 AND state IN ('queued','running')
+            UNION ALL
+            SELECT id,created_at,'preview_rebuild' FROM preview_rebuild_jobs
+              WHERE project_id=$1 AND state IN ('queued','running')
+         ) AS pending ORDER BY created_at,id LIMIT 1",
+    )
+    .bind(project)
+    .fetch_optional(conn)
+    .await
+    .map_err(|error| database_error(&error))
+}
 
 /// Active role columns used by all role queries (table alias `r`).
 pub const ROLE_COLUMNS: &str = concat!(
@@ -78,6 +102,7 @@ impl From<StoreError> for ApiError {
 #[derive(Debug, Clone)]
 pub struct ProjectRow {
     pub id: Uuid,
+    pub revision: u64,
     pub name: String,
     pub slug: String,
     pub description: String,
@@ -115,7 +140,7 @@ impl ProjectRow {
             review_policy: self.review_policy,
             settings: self.settings.clone(),
             created_by: AccountId::from_uuid(self.created_by),
-            revision: BASELINE_REVISION,
+            revision: self.revision,
             created_at: timestamp_from_datetime(self.created_at)?,
             updated_at: timestamp_from_datetime(self.updated_at)?,
         })
@@ -330,6 +355,8 @@ pub fn project_from_row(row: &PgRow) -> Result<ProjectRow, StoreError> {
     let settings: Json<Value> = row.try_get("settings")?;
     Ok(ProjectRow {
         id: row.try_get("id")?,
+        revision: u64::try_from(row.try_get::<i64, _>("revision")?)
+            .map_err(|_| StoreError::CorruptRow)?,
         name: row.try_get("name")?,
         slug: row.try_get("slug")?,
         description: row.try_get("description")?,

@@ -1,6 +1,7 @@
 //! Project membership list/add/update/remove handlers.
 
 use atrium_contracts::common::PageQuery;
+use atrium_contracts::events::KnownEventType;
 use atrium_contracts::projects::{
     AddMembershipRequest, MembershipPage, MembershipView, ProjectRole, UpdateMembershipRequest,
 };
@@ -9,10 +10,12 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::get;
 use serde_json::json;
-use sqlx::Postgres;
-use sqlx::QueryBuilder;
+use sqlx::{Postgres, QueryBuilder, Transaction};
+use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::AppState;
+use crate::api::access::MutationCredential;
 use crate::audit::{AuditAction, AuditRecord};
 use crate::auth::Principal;
 use crate::auth::RequestContext;
@@ -26,6 +29,78 @@ use crate::projects::http::{
     parse_path_uuid, parse_query, query_validation_failed, read_json_body,
 };
 use crate::projects::store;
+use crate::queue::{NewEvent, QueueActor, append_event_in_tx};
+
+/// A manager may relinquish their own role while another manager remains.
+/// Check the old role under the row lock before applying that specific edit.
+async fn lock_target(
+    tx: &mut Transaction<'_, Postgres>,
+    project: &store::ProjectRow,
+    actor: &super::access::Actor<'_>,
+    account: Uuid,
+) -> ApiResult<ProjectRole> {
+    let role: String = sqlx::query_scalar(
+        "SELECT role FROM project_memberships WHERE project_id=$1 AND account_id=$2 FOR UPDATE",
+    )
+    .bind(project.id)
+    .bind(account)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?
+    .ok_or_else(ApiError::not_found)?;
+    let role = store::parse_project_role(&role).ok_or_else(ApiError::internal_error)?;
+    if actor.account_id == account {
+        super::access::authorize(
+            actor,
+            Some(role),
+            project.status,
+            Capability::MembershipManage,
+        )?;
+    }
+    Ok(role)
+}
+
+struct MemberChange {
+    kind: KnownEventType,
+    project: Uuid,
+    account: Uuid,
+    role: ProjectRole,
+    now: OffsetDateTime,
+}
+
+impl MemberChange {
+    async fn commit(
+        self,
+        mut tx: Transaction<'_, Postgres>,
+        state: &AppState,
+        actor: Uuid,
+        credential: &MutationCredential<'_>,
+    ) -> ApiResult<()> {
+        let event = NewEvent::new(
+            self.kind.as_str(),
+            Some(self.project),
+            QueueActor::User(actor),
+            json!({"account_id":self.account,"role":self.role}),
+            self.now,
+        )
+        .with_resource("membership", self.account.to_string(), None);
+        append_event_in_tx(&mut tx, &event).await?;
+        if self.account == actor && self.kind != KnownEventType::MembershipAdded {
+            // lock_target holds our original membership until commit.
+            credential.check_global(state, tx.as_mut()).await?;
+        } else {
+            credential
+                .check(
+                    state,
+                    tx.as_mut(),
+                    self.project,
+                    Capability::MembershipManage,
+                )
+                .await?;
+        }
+        tx.commit().await.map_err(|error| database_error(&error))
+    }
+}
 
 async fn list_memberships(
     State(state): State<AppState>,
@@ -125,6 +200,7 @@ async fn add_membership(
         Capability::MembershipManage,
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: AddMembershipRequest = read_json_body(request).await?;
     let account_id = body.account_id.as_uuid();
     let Some(account) = store::fetch_account(tx.as_mut(), account_id).await? else {
@@ -169,8 +245,16 @@ async fn add_membership(
             "task_approver_id": membership.task_approver_id,
         }));
     record_audit_in_tx(&mut tx, &context, audit).await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
     let view: MembershipView = membership.to_view()?;
+    MemberChange {
+        kind: KnownEventType::MembershipAdded,
+        project: project_id,
+        account: account_id,
+        role: membership.role,
+        now,
+    }
+    .commit(tx, &state, actor.account_id, &credential)
+    .await?;
     json_ok(&view, None)
 }
 
@@ -189,18 +273,16 @@ async fn update_membership(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    lock_and_authorize(
+    let project = lock_and_authorize(
         tx.as_mut(),
         project_id,
         &actor,
         Capability::MembershipManage,
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: UpdateMembershipRequest = read_json_body(request).await?;
-    let Some(old_role) = store::fetch_membership_role(tx.as_mut(), project_id, account_id).await?
-    else {
-        return Err(ApiError::not_found());
-    };
+    let old_role = lock_target(&mut tx, &project, &actor, account_id).await?;
     if old_role == ProjectRole::Manager && body.role != ProjectRole::Manager {
         let remaining = store::count_managers(tx.as_mut(), project_id, Some(account_id)).await?;
         if remaining == 0 {
@@ -240,8 +322,16 @@ async fn update_membership(
             "task_approver_id": membership.task_approver_id,
         }));
     record_audit_in_tx(&mut tx, &context, audit).await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
     let view: MembershipView = membership.to_view()?;
+    MemberChange {
+        kind: KnownEventType::MembershipUpdated,
+        project: project_id,
+        account: account_id,
+        role: membership.role,
+        now,
+    }
+    .commit(tx, &state, actor.account_id, &credential)
+    .await?;
     json_ok(&view, None)
 }
 
@@ -250,8 +340,10 @@ async fn remove_membership(
     principal: Principal,
     context: RequestContext,
     Path((project_id, account_id)): Path<(String, String)>,
+    request: Request,
 ) -> ApiResult<Response> {
     let actor = require_actor(&principal)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let project_id = parse_path_uuid(&project_id)?;
     let account_id = parse_path_uuid(&account_id)?;
     let mut tx = state
@@ -259,17 +351,14 @@ async fn remove_membership(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    lock_and_authorize(
+    let project = lock_and_authorize(
         tx.as_mut(),
         project_id,
         &actor,
         Capability::MembershipManage,
     )
     .await?;
-    let Some(old_role) = store::fetch_membership_role(tx.as_mut(), project_id, account_id).await?
-    else {
-        return Err(ApiError::not_found());
-    };
+    let old_role = lock_target(&mut tx, &project, &actor, account_id).await?;
     if old_role == ProjectRole::Manager {
         let remaining = store::count_managers(tx.as_mut(), project_id, Some(account_id)).await?;
         if remaining == 0 {
@@ -296,7 +385,15 @@ async fn remove_membership(
             "role": project_role_str(old_role),
         }));
     record_audit_in_tx(&mut tx, &context, audit).await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    MemberChange {
+        kind: KnownEventType::MembershipRemoved,
+        project: project_id,
+        account: account_id,
+        role: old_role,
+        now: state.auth().now(),
+    }
+    .commit(tx, &state, actor.account_id, &credential)
+    .await?;
     Ok(no_content_response())
 }
 

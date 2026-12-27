@@ -35,6 +35,20 @@ pub struct TestApp {
 }
 
 impl TestApp {
+    /// Simulate storage loss independently of a lock on the artifact row.
+    pub async fn lose_blob(&self, id: Uuid) -> impl FnOnce() + use<> {
+        let key: String = sqlx::query_scalar("SELECT storage_key FROM artifacts WHERE id=$1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        assert!(atrium_server::artifacts::is_valid_storage_key(&key));
+        let path = self.artifact_root.join(key);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        move || std::fs::write(path, bytes).unwrap()
+    }
+
     pub fn new(db: &TestDatabase, artifact_max_bytes: u64) -> Self {
         Self::with_sse(db, artifact_max_bytes, short_sse_config())
     }

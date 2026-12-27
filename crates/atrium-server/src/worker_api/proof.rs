@@ -47,6 +47,7 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::tokens::grant::Check;
 use crate::tokens::principal_has_any_scope;
 use crate::visual::ProofRoundArtifactInput;
+use crate::visual::evidence::{self, ProofFiles};
 use crate::visual::media::visual_config;
 use crate::visual::repo::{self, IdempotencyBegin};
 use crate::visual_proof::service::{
@@ -656,6 +657,13 @@ async fn upload_proof_round(
         .collect::<ApiResult<Vec<_>>>()?;
     let prepared = prepare_artifacts(&state, &metadata, files)?;
     let request_hash = proof_upload_request_hash(run_id, &metadata, &prepared)?;
+    let submission = service::sha256_hex(
+        format!(
+            "{request_hash}:{}",
+            idempotency_key.as_deref().unwrap_or_default()
+        )
+        .as_bytes(),
+    );
     let route = format!("POST /api/v1/worker/runs/{run_id}/proof-rounds");
     let actor_key = format!("worker:{worker_uuid}");
     let artifact_service =
@@ -682,10 +690,38 @@ async fn upload_proof_round(
         .await?
         {
             IdempotencyBegin::New => {}
-            IdempotencyBegin::Replay { body, .. } => {
-                upload.check(Check::Delivery).await?;
+            IdempotencyBegin::Replay { body, status } => {
                 let response: atrium_contracts::proof::ProofRoundUploadResponse =
-                    serde_json::from_value(body).map_err(|_| ApiError::internal_error())?;
+                    serde_json::from_value(body).map_err(|_| {
+                        crate::api::http::conflict_error("The proof receipt is incomplete.")
+                    })?;
+                if status != 200
+                    || response.artifacts.len() != prepared.len()
+                    || !response
+                        .artifacts
+                        .iter()
+                        .zip(&prepared)
+                        .all(|(stored, requested)| {
+                            stored.kind == requested.kind
+                                && stored.filename == requested.filename
+                                && stored.sha256.as_str() == requested.sha256
+                                && stored.size_bytes == requested.size_bytes
+                        })
+                {
+                    return Err(crate::api::http::conflict_error(
+                        "The proof receipt does not match the submission.",
+                    ));
+                }
+                upload.evidence_expires_at = evidence::worker_proof(
+                    upload.tx.as_mut(),
+                    state.artifact_store(),
+                    &worker_ctx,
+                    &response,
+                    &submission,
+                    ProofFiles::Published,
+                )
+                .await?;
+                upload.check(Check::Delivery).await?;
                 return proof_json_ok(&response, true);
             }
             IdempotencyBegin::Conflict => {
@@ -729,6 +765,7 @@ async fn upload_proof_round(
             source_client: metadata.source_client.clone(),
             annotations: sanitized_annotations,
             artifacts: artifact_inputs,
+            submission_sha256: &submission,
             context: &context,
             now: final_now,
         },
@@ -739,6 +776,15 @@ async fn upload_proof_round(
         repo::complete_idempotency_in_tx(&mut upload.tx, &actor_key, &route, key, 200, &body)
             .await?;
     }
+    upload.evidence_expires_at = evidence::worker_proof(
+        upload.tx.as_mut(),
+        state.artifact_store(),
+        &worker_ctx,
+        &response,
+        &submission,
+        ProofFiles::Staged,
+    )
+    .await?;
     upload.commit().await?;
     proof_json_ok(&response, false)
 }

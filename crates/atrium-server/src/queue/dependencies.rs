@@ -129,23 +129,23 @@ pub async fn validate_task_dependency_ids(
     if dependencies.is_empty() {
         return Ok(());
     }
-    let rows =
-        sqlx::query("SELECT id, project_id FROM tasks WHERE id = ANY($1) AND deleted_at IS NULL")
-            .bind(dependencies)
-            .fetch_all(&mut *conn)
-            .await?;
-    if rows.len() != dependencies.len() {
+    // Hidden Design records must never be either end of a new edge.
+    // An empty replacement above can still remove historical mistakes.
+    let valid: bool = sqlx::query_scalar(
+        "SELECT count(*)=cardinality($1) AND NOT EXISTS(
+            SELECT FROM tasks WHERE id=$3 AND kind='design_study'
+         ) FROM tasks WHERE id=ANY($1::uuid[]) AND project_id=$2
+           AND deleted_at IS NULL AND kind <> 'design_study'",
+    )
+    .bind(dependencies)
+    .bind(project_id)
+    .bind(task_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !valid {
         return Err(QueueError::Validation(
-            "Task dependencies must exist in the same project.",
+            "Dependencies must link board tasks in the same project.",
         ));
-    }
-    for row in &rows {
-        let dependency_project: Uuid = row.try_get("project_id")?;
-        if dependency_project != project_id {
-            return Err(QueueError::Validation(
-                "Task dependencies must exist in the same project.",
-            ));
-        }
     }
     if let Some(task_id) = task_id {
         let creates_cycle: bool = sqlx::query_scalar(

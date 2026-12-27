@@ -301,6 +301,30 @@ pub async fn wait_for_lock_wait(
     .unwrap_or_else(|_| panic!("timed out waiting for {context}"));
 }
 
+/// When the only write lock held here is on a fixture row, identify the
+/// actual waiter by blocker PID. This also covers a query through a view
+/// and statements longer than PostgreSQL's activity text buffer.
+pub async fn wait_for_row_waiter(tx: &mut sqlx::Transaction<'_, Postgres>, context: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks
+                 WHERE NOT granted AND locktype IN ('transactionid','tuple')
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(tx.as_mut())
+            .await
+            .expect("observe the row lock's waiter");
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {context}"));
+}
+
 /// Let evidence expire during a real write, after it was read under a
 /// shared lock. Neither a background sweeper nor a racing UPDATE is needed.
 pub async fn expire_during_write<T>(

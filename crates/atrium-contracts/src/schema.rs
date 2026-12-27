@@ -64,14 +64,14 @@ use crate::environments::{
 use crate::errors::{ApiErrorBody, ApiErrorEnvelope, ErrorCode, ErrorDetails};
 use crate::events::{
     ArtifactCreatedPayload, AuditCreatedPayload, BudgetBoostExpiredPayload, BudgetExhaustedPayload,
-    BudgetUpdatedPayload, CaptureEventPayload, DesignDecisionEventPayload, DesignStudyEventPayload,
-    DesignVariantReadyPayload, EVENT_CATALOG, EventEnvelope, EventResource,
-    KnowledgeActivatedPayload, KnowledgeProposedPayload, KnowledgeSupersededPayload,
+    BudgetUpdatedPayload, CaptureEventPayload, CaptureEvidencePayload, DesignDecisionEventPayload,
+    DesignStudyEventPayload, DesignVariantReadyPayload, EVENT_CATALOG, EventEnvelope,
+    EventResource, KnowledgeActivatedPayload, KnowledgeProposedPayload, KnowledgeSupersededPayload,
     LoopUpdatedPayload, MembershipEventPayload, OpsEventPayload, ProjectEventPayload,
     RawEventEnvelope, ReviewDecisionPayload, RoundCreatedPayload, RunCreatedPayload,
     RunEventPayload, RunStatusChangedPayload, StreamResetPayload, StreamResetReason,
-    TaskCreatedPayload, TaskStatusChangedPayload, TaskUpdatedPayload, TokenEventPayload,
-    WorkerEventPayload,
+    TaskCreatedPayload, TaskDeletedPayload, TaskStatusChangedPayload, TaskUpdatedPayload,
+    TokenEventPayload, WorkerEventPayload,
 };
 use crate::feedback::{
     TaskFeedbackUpdatedEventPayload, TaskSplitEventPayload, TaskUnblockedEventPayload,
@@ -488,6 +488,7 @@ fn register_event_payload_types(generator: &mut SchemaGenerator) {
     let _ = register_type::<MembershipEventPayload>(generator);
     let _ = register_type::<TokenEventPayload>(generator);
     let _ = register_type::<TaskCreatedPayload>(generator);
+    let _ = register_type::<TaskDeletedPayload>(generator);
     let _ = register_type::<TaskUpdatedPayload>(generator);
     let _ = register_type::<TaskStatusChangedPayload>(generator);
     let _ = register_type::<RunCreatedPayload>(generator);
@@ -498,6 +499,7 @@ fn register_event_payload_types(generator: &mut SchemaGenerator) {
     let _ = register_type::<ArtifactCreatedPayload>(generator);
     let _ = register_type::<LoopUpdatedPayload>(generator);
     let _ = register_type::<CaptureEventPayload>(generator);
+    let _ = register_type::<CaptureEvidencePayload>(generator);
     let _ = register_type::<RoundCreatedPayload>(generator);
     let _ = register_type::<DesignStudyEventPayload>(generator);
     let _ = register_type::<DesignGenerationJobEventPayload>(generator);
@@ -1276,13 +1278,29 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "projects",
         "Update project settings",
     );
-    doc.add_post::<ArchiveProjectRequest, ProjectView>(
-        "/api/v1/projects/{project_id}/archive",
-        "projects_archive",
+    doc.add_delete::<crate::lifecycle::DeleteProjectResponse>(
+        "/api/v1/projects/{project_id}",
+        "projects_delete",
         "projects",
-        "Archive a project (soft archive)",
-        "200",
+        "Soft-delete an idle project",
     );
+    for (path, operation, label) in [
+        (
+            "/api/v1/projects/{project_id}/archive",
+            "projects_archive",
+            "Archive a project (soft archive)",
+        ),
+        (
+            "/api/v1/projects/{project_id}/restore",
+            "projects_restore",
+            "Restore an archived project",
+        ),
+    ] {
+        doc.add_post::<ArchiveProjectRequest, ProjectView>(
+            path, operation, "projects", label, "200",
+        );
+        doc.paths[path]["post"]["requestBody"]["required"] = json!(false);
+    }
     doc.add_post::<PermanentDeleteProjectRequest, PermanentDeleteProjectResponse>(
         "/api/v1/projects/{project_id}/permanent-delete",
         "projects_permanent_delete",
@@ -1290,6 +1308,24 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "Permanently delete a project with exact-name confirmation",
         "200",
     );
+    for (path, method) in [
+        ("/api/v1/projects", "post"),
+        ("/api/v1/projects/{project_id}", "get"),
+        ("/api/v1/projects/{project_id}", "patch"),
+        ("/api/v1/projects/{project_id}", "delete"),
+        ("/api/v1/projects/{project_id}/archive", "post"),
+        ("/api/v1/projects/{project_id}/restore", "post"),
+    ] {
+        let op = &mut doc.paths[path][method];
+        if method != "get" && path != "/api/v1/projects" {
+            revisioned(op);
+        }
+        op["responses"]["200"]["headers"]["ETag"] = json!({
+            "description":"Project revision after this operation.",
+            "schema":{"type":"string","example":"W/\"3\""}
+        });
+    }
+    revisioned(&mut doc.paths["/api/v1/projects/{project_id}/permanent-delete"]["post"]);
     doc.add_get::<MembershipPage>(
         "/api/v1/projects/{project_id}/memberships",
         "memberships_list",
@@ -1592,6 +1628,12 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "tasks",
         "Update a task",
     );
+    doc.add_delete::<crate::lifecycle::DeleteTaskResponse>(
+        "/api/v1/tasks/{task_id}",
+        "tasks_delete",
+        "tasks",
+        "Soft-delete an inactive task",
+    );
     doc.add_post::<TaskQueueRequest, TaskQueueResponse>(
         "/api/v1/tasks/{task_id}/queue",
         "tasks_queue",
@@ -1620,6 +1662,12 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "Permanently delete a task with exact-title confirmation",
         "200",
     );
+    for method in ["delete", "patch"] {
+        revisioned(&mut doc.paths["/api/v1/tasks/{task_id}"][method]);
+    }
+    for suffix in ["queue", "cancel", "permanent-delete"] {
+        revisioned(&mut doc.paths[&format!("/api/v1/tasks/{{task_id}}/{suffix}")]["post"]);
+    }
     doc.add_get::<crate::runs::RunPage>(
         "/api/v1/tasks/{task_id}/runs",
         "tasks_runs_list",

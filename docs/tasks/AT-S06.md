@@ -38,9 +38,13 @@ per-brief deduplication for journey previews.
   the preview independently so loss of one blob leaves the other readable. This path
   accepts static PNGs up to 4,194,304 pixels, limits the decoder to 16 MiB and permits
   two concurrent encoders. Larger images need a separate thumbnail. Re-importing the
-  exact original with a preview can fill a missing preview on a legacy attachment.
-  The attachment keeps its ID, title and annotations. The first repair advances its
-  revision once, even with concurrent imports.
+   exact original with a preview can fill a missing preview on a legacy attachment.
+   The attachment keeps its ID, title and annotations. The first repair advances its
+   revision once, even with concurrent imports.
+- If an existing attachment has lost its bytes, an exact re-import can repair
+  those bytes with the same digest, length and media type. Preserve the regions
+  and revision. Reject expired or deleted records and conflicting bytes already
+  present at the destination. Check both file quotas and access at publication.
 - Original and preview downloads require both Brief read access and `ArtifactRead`.
   A PAT needs `task:read` or `project:read` plus `artifact:read`. Uploads require
   `TaskWrite` and `ArtifactWrite` and both `task:write` and `artifact:write` on a

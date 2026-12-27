@@ -40,6 +40,53 @@ async fn untouched(app: &TestApp, study: Uuid) {
 }
 
 #[tokio::test]
+async fn approval_requirement_changed_during_handoff_cannot_start_a_task() {
+    let Some(db) = migrated_test_db_or_skip("approval_during_handoff").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (owner, manager, author, _, _, _, project, _, _, _, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>Draft</body></html>",
+    )
+    .await;
+    let approve = || {
+        decide(
+            &app,
+            &member,
+            project,
+            &rendered,
+            json!({"decision":"approve_variant"}),
+        )
+    };
+    let stale = support::db::during_write(&app.pool, "design_handoffs", approve(), async {
+        sqlx::query("UPDATE project_memberships SET task_approver_id=$3 WHERE project_id=$1 AND account_id=$2 RETURNING role")
+            .bind(project).bind(author).bind(owner).fetch_one(&app.pool).await.unwrap();
+    }).await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    untouched(&app, rendered.study_id).await;
+    let retry = approve().await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text);
+    let result: (String, Option<Uuid>, i64, i64) = sqlx::query_as(
+        "SELECT status,pending_approver_id,
+         (SELECT count(*) FROM worker_commands WHERE kind='run_task'),
+         (SELECT count(*) FROM budget_reservations WHERE status='active')
+         FROM tasks WHERE design_study_id=$1",
+    )
+    .bind(rendered.study_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(result, ("backlog".to_owned(), Some(owner), 0, 0));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn preview_expiring_during_handoff_cannot_approve_or_fund_an_implementation() {
     delayed_approval(true).await;
 }

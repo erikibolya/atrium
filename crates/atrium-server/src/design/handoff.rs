@@ -34,32 +34,20 @@ pub(crate) enum Evidence {
     Eligible(Option<Verified>),
     Missing,
     Rebuilding,
-    Changed,
+    /// The current files cannot authorize the old review, but must still
+    /// survive publication of a replacement builder command.
+    Changed(crate::artifacts::VerifiedFiles),
 }
 
 /// Keep the prompt inputs and run fingerprint from the same locked snapshot.
 pub(crate) struct Verified {
     pub hash: String,
     pub references: Vec<HandoffReferenceInput>,
-    pub expires_at: Option<OffsetDateTime>,
+    pub files: crate::artifacts::VerifiedFiles,
     pending: bool,
 }
 
 impl Evidence {
-    pub(crate) fn expires_at(&self) -> Option<OffsetDateTime> {
-        match self {
-            Self::Eligible(Some(verified)) => verified.expires_at,
-            _ => None,
-        }
-    }
-
-    pub(crate) fn ensure_current(&self, now: OffsetDateTime) -> Result<(), QueueError> {
-        if self.expires_at().is_some_and(|end| end <= now) {
-            return Err(QueueError::Conflict(UNAVAILABLE));
-        }
-        Ok(())
-    }
-
     /// The caller's acceptance request predates the restored publication.
     pub(crate) fn restored(&self) -> bool {
         matches!(self, Self::Eligible(Some(verified)) if verified.pending)
@@ -69,7 +57,7 @@ impl Evidence {
         match self {
             Self::Eligible(_) => None,
             Self::Missing => Some(UNAVAILABLE),
-            Self::Changed => Some(CHANGED),
+            Self::Changed(_) => Some(CHANGED),
             Self::Rebuilding => Some("Wait for the design preview rebuild to finish."),
         }
     }
@@ -230,7 +218,9 @@ pub(super) async fn queue_if_approved(
         },
     )
     .await?;
-    if !try_lock_admission(tx, task).await? {
+    if crate::queue::evidence::held(tx, task).await?.is_some()
+        || !try_lock_admission(tx, task).await?
+    {
         return Ok(false);
     }
     match enqueue_admitted_run_task_in_tx(
@@ -362,7 +352,7 @@ pub(crate) async fn check(
                 .fetch_one(tx.as_mut())
                 .await?;
         if claimed.as_ref() != Some(&verified.hash) {
-            return Ok(Evidence::Changed);
+            return Ok(Evidence::Changed(verified.files));
         }
     }
     if verified.pending {
@@ -535,7 +525,10 @@ async fn verified_evidence(
     Ok(Some(Verified {
         hash,
         references: refs,
-        expires_at: store.expires_at,
+        files: store
+            .files
+            .clone()
+            .ok_or(QueueError::CorruptRow("design evidence files"))?,
         pending: cached["pending_rebuild"] == true,
     }))
 }
@@ -723,19 +716,13 @@ pub(crate) async fn guard_rebuild(
     .bind(project)
     .bind(variant)
     .fetch_optional(tx.as_mut())
-    .await
-    .map_err(super::cancel::design_lock_error)?;
-    if let Some(task) = task {
-        let started:bool=sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM runs r JOIN worker_commands c ON c.run_id=r.id
-             WHERE r.task_id=$1 AND r.status IN ('running','waiting_for_approval')
-               AND c.kind='merge_run' AND (c.claimed_at IS NOT NULL OR c.status IN ('claimed','running')))")
-            .bind(task).fetch_one(tx.as_mut()).await?;
-        if started {
-            return Err(QueueError::Conflict(
-                "Reconcile the in-progress merge before rebuilding the preview.",
-            ));
-        }
+    .await?;
+    if let Some(task) = task
+        && crate::queue::tx::merge_in_progress(tx, task).await?
+    {
+        return Err(QueueError::Conflict(
+            "Reconcile the in-progress merge before rebuilding the preview.",
+        ));
     }
     Ok(())
 }
@@ -746,12 +733,11 @@ pub(crate) async fn invalidate_review(
     tx: &mut Transaction<'_, Postgres>,
     task: &TaskRecord,
     run: Uuid,
+    reason: &'static str,
     now: OffsetDateTime,
 ) -> Result<(), QueueError> {
-    if task.status != TaskStatus::Review || task.design_handoff_id.is_none() {
-        return Err(QueueError::Conflict(
-            "The design implementation is not in review.",
-        ));
+    if task.status != TaskStatus::Review {
+        return Err(QueueError::Conflict("The task is not in review."));
     }
     let queued: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM worker_commands WHERE run_id=$1 AND task_id=$2 AND kind='merge_run'
@@ -760,8 +746,7 @@ pub(crate) async fn invalidate_review(
     .bind(run)
     .bind(task.id)
     .fetch_all(tx.as_mut())
-    .await
-    .map_err(super::cancel::design_lock_error)?;
+    .await?;
     crate::queue::tx::require_unstarted_merge(tx, &[run]).await?;
     for command in queued {
         crate::queue::cancel_command_in_tx(tx, command, QueueActor::System, now).await?;
@@ -772,7 +757,7 @@ pub(crate) async fn invalidate_review(
         task.id,
         atrium_core::FailureReason::ArtifactIoFailed,
         None,
-        Some(CHANGED),
+        Some(reason),
         atrium_core::RunStatus::Failed,
         QueueActor::System,
         now,
@@ -780,10 +765,42 @@ pub(crate) async fn invalidate_review(
     .await
 }
 
+/// An identical publication can retain a pending review. Keep the comparison
+/// against the run's original fingerprint independent of any Capture hold.
+async fn recheck_rebuilt_review(
+    tx: &mut Transaction<'_, Postgres>,
+    task: &TaskRecord,
+    handoff: Uuid,
+    variant: Uuid,
+    review: &Value,
+    refs: &[HandoffReferenceInput],
+    now: OffsetDateTime,
+) -> Result<(), QueueError> {
+    let current: Option<(Uuid, Option<String>, Uuid)> = sqlx::query_as(
+        "SELECT r.id,r.design_review_sha256,h.study_id FROM runs r
+         JOIN design_handoffs h ON h.implementation_task_id=r.task_id AND h.id=$2
+         WHERE r.task_id=$1 AND r.status IN ('waiting_for_approval','running') FOR UPDATE OF r",
+    )
+    .bind(task.id)
+    .bind(handoff)
+    .fetch_optional(tx.as_mut())
+    .await?;
+    if let Some((run, claimed, study_id)) = current {
+        let rebuilt = super::service::load_variant_in_tx(tx, study_id, variant, false)
+            .await?
+            .ok_or(QueueError::NotFound("rebuilt variant"))?;
+        if claimed != Some(fingerprint(handoff, &rebuilt, review, refs)?) {
+            invalidate_review(tx, task, run, CHANGED, now).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Publish only a complete, verified rebuild. The worker already owns the
 /// study and variant. Like the queue, lock the task before writing the handoff.
 pub(crate) async fn repair(
     tx: &mut Transaction<'_, Postgres>,
+    inspection: &mut Inspection<'_>,
     project: Uuid,
     variant: Uuid,
     refs: &[HandoffReferenceInput],
@@ -853,36 +870,23 @@ pub(crate) async fn repair(
     .with_links(Some(task_id), None, None)
     .with_resource("task", task_id.to_string(), Some(task.revision));
     append_event_in_tx(tx, &event).await?;
-    if task.status == TaskStatus::Review && !has_plan {
-        let current: Option<(Uuid, Option<String>)> = sqlx::query_as(
-            "SELECT id,design_review_sha256 FROM runs WHERE task_id=$1
-             AND status IN ('waiting_for_approval','running') FOR UPDATE",
-        )
-        .bind(task_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
-        if let Some((run, claimed)) = current {
-            let study_id: Uuid =
-                sqlx::query_scalar("SELECT study_id FROM design_handoffs WHERE id=$1")
-                    .bind(id)
-                    .fetch_one(tx.as_mut())
-                    .await?;
-            let rebuilt = super::service::load_variant_in_tx(tx, study_id, variant, false)
-                .await?
-                .ok_or(QueueError::NotFound("rebuilt variant"))?;
-            if claimed != Some(fingerprint(id, &rebuilt, &review, refs)?) {
-                invalidate_review(tx, &task, run, now).await?;
-            }
-        }
+    if has_plan {
+        return Ok(Some(id));
     }
-    if waiting && !has_plan {
+    // Missing implementation inputs must still retire a superseded review.
+    // Both the retry and a first queue admission consult the resulting holds.
+    let ready = task.status == TaskStatus::Ready
+        && task.pending_approver_id.is_none()
+        && task.queue_epoch > 0;
+    let eligible = (waiting || ready || task.status == TaskStatus::Review)
+        && recovery::can_readmit(tx, inspection, &task, now).await?;
+    if task.status == TaskStatus::Review {
+        recheck_rebuilt_review(tx, &task, id, variant, &review, refs, now).await?;
+    }
+    if waiting {
         queue_if_approved(tx, &task, id, QueueActor::System, now).await?;
     }
-    if !has_plan
-        && task.status == TaskStatus::Ready
-        && task.pending_approver_id.is_none()
-        && task.queue_epoch > 0
-    {
+    if ready && eligible {
         recovery::readmit(tx, &task, now).await?;
     }
     Ok(Some(id))

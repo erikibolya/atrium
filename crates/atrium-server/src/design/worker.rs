@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{generate_session_token, hash_secret};
 use crate::design::artifacts::{Inspection, resolve_manifest};
-use crate::design::model::{JOB_SELECT, VARIANT_SELECT, map_job_row};
+use crate::design::model::VARIANT_SELECT;
 use crate::queue::claim::{ClaimAttempt, ClaimScan, ClaimTarget, WorkerSlot};
 use crate::queue::delivery::{CommandLeaseRow, Kind};
 use crate::queue::error::QueueError;
@@ -42,7 +42,10 @@ use crate::queue::{
 };
 use crate::tokens::grant::{Check, Credential};
 
+mod binding;
 mod guard;
+use binding::load_job_by_command;
+pub(super) use binding::owned_render_command;
 use guard::Target;
 pub(super) use guard::manual_current;
 
@@ -97,24 +100,6 @@ pub(super) async fn lock_study(
     super::service::load_study(tx.as_mut(), project_id, study_id).await
 }
 
-async fn load_job_by_command(
-    tx: &mut Transaction<'_, Postgres>,
-    command: &CommandLeaseRow,
-) -> Result<Option<crate::design::model::RenderJobRecord>, QueueError> {
-    let sql = format!(
-        "SELECT {JOB_SELECT} FROM design_render_jobs WHERE command_id=$1 AND project_id=$2 FOR UPDATE"
-    );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(command.id)
-        .bind(command.project_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
-    row.as_ref()
-        .map(map_job_row)
-        .transpose()
-        .map_err(|_| QueueError::CorruptRow("design_render_job"))
-}
-
 pub(crate) async fn active_job(
     tx: &mut Transaction<'_, Postgres>,
     command: &CommandLeaseRow,
@@ -122,7 +107,7 @@ pub(crate) async fn active_job(
     let job = load_job_by_command(tx, command)
         .await?
         .ok_or(QueueError::LeaseLost)?;
-    let rebuild = crate::preview::rebuild::lock_preview_rebuild_for_design_job(tx, job.id).await?;
+    let rebuild = crate::preview::rebuild::lock_preview_rebuild_for_design_job(tx, &job).await?;
     if !guard::matches_command(command, &job, rebuild.as_ref()) {
         return Err(QueueError::LeaseLost);
     }
@@ -198,6 +183,7 @@ async fn claim_render_once(
         "SELECT c.id, c.kind FROM worker_commands c ",
         "JOIN projects p ON p.id=c.project_id AND p.status='active' AND p.deleted_at IS NULL ",
         "LEFT JOIN design_render_jobs j ON j.command_id=c.id AND c.kind='design.render' ",
+        "AND j.project_id=c.project_id AND j.state='queued' AND c.payload->>'request_id'=j.request_id::text ",
         "WHERE c.status = 'queued' ",
         "AND c.project_id = ANY($1) ",
         "AND c.kind = ANY($2) AND c.kind <> 'design.generate' ",
@@ -279,7 +265,15 @@ async fn claim_render_once(
             .bind(now)
             .execute(tx.as_mut())
             .await?;
-            tx.commit().await?;
+            if crate::queue::evidence::Guard::all_available(inspection.admission.as_slice(), || {
+                credential.now()
+            })
+            .await?
+            {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
             return Ok(ClaimAttempt::Stale);
         }
         Target::Rebuild(rebuild) => {
@@ -380,16 +374,17 @@ async fn claim_render_once(
         lease_expires_at,
         CommandPayload::DesignRender(payload),
     )?;
-    if !ClaimTarget::Render
-        .permitted(
-            &mut tx,
-            &slot,
-            Some(credential),
-            job.project_id,
-            now,
-            inspection.limit(lease_expires_at),
-        )
-        .await?
+    if !inspection.available().await?
+        || !ClaimTarget::Render
+            .permitted(
+                &mut tx,
+                &slot,
+                Some(credential),
+                job.project_id,
+                now,
+                inspection.limit(lease_expires_at),
+            )
+            .await?
     {
         tx.rollback().await?;
         return Ok(ClaimAttempt::Stale);
@@ -405,7 +400,7 @@ pub(crate) async fn expire_render_in_tx(
     command_id: Uuid,
     store: Option<&crate::artifacts::ArtifactStore>,
     now: OffsetDateTime,
-) -> Result<(), QueueError> {
+) -> Result<Vec<crate::queue::evidence::Guard>, QueueError> {
     let row = CommandLeaseRow::lock(tx, command_id, DEFAULT_LEASE_TTL).await?;
     let Some(job) = load_job_by_command(tx, &row).await? else {
         sqlx::query(
@@ -416,7 +411,7 @@ pub(crate) async fn expire_render_in_tx(
         .bind(command_id)
         .execute(tx.as_mut())
         .await?;
-        return Ok(());
+        return Ok(Vec::new());
     };
     let stored = json!({
         "lease_id": row.lease_id,
@@ -440,43 +435,43 @@ pub(crate) async fn expire_render_in_tx(
     let study = lock_study(tx, job.study_id)
         .await?
         .ok_or(QueueError::CorruptRow("design_study"))?;
-    let status =
-        match guard::validate(tx, &row, &job, &study, &mut Inspection::locked(store), now).await? {
-            Target::Rejected(status) => status,
-            Target::Rebuild(rebuild) => {
-                crate::preview::rebuild::record_rebuild_failure_in_tx(
-                    tx,
-                    store,
-                    &job,
-                    &rebuild,
-                    "lease_expired",
-                    Some("infrastructure"),
-                    true,
-                    "Render lease expired on the worker.",
-                    false,
-                    row.worker_id,
-                    now,
-                )
-                .await?;
-                CommandStatus::Failed
-            }
-            Target::Manual => {
-                fail_job_in_tx(
-                    tx,
-                    &job,
-                    &study,
-                    "lease_expired",
-                    Some("infrastructure"),
-                    true,
-                    "Render lease expired on the worker.",
-                    Failure::Execution,
-                    None,
-                    now,
-                )
-                .await?;
-                CommandStatus::Failed
-            }
-        };
+    let mut inspection = Inspection::locked(store);
+    let status = match guard::validate(tx, &row, &job, &study, &mut inspection, now).await? {
+        Target::Rejected(status) => status,
+        Target::Rebuild(rebuild) => {
+            crate::preview::rebuild::record_rebuild_failure_in_tx(
+                tx,
+                &mut inspection,
+                &job,
+                &rebuild,
+                "lease_expired",
+                Some("infrastructure"),
+                true,
+                "Render lease expired on the worker.",
+                false,
+                row.worker_id,
+                now,
+            )
+            .await?;
+            CommandStatus::Failed
+        }
+        Target::Manual => {
+            fail_job_in_tx(
+                tx,
+                &job,
+                &study,
+                "lease_expired",
+                Some("infrastructure"),
+                true,
+                "Render lease expired on the worker.",
+                Failure::Execution,
+                None,
+                now,
+            )
+            .await?;
+            CommandStatus::Failed
+        }
+    };
     sqlx::query(
         "UPDATE worker_commands SET status = $4, result = $1, finished_at = $2, \
                  updated_at = $2, lease_token_hash = NULL \
@@ -488,7 +483,7 @@ pub(crate) async fn expire_render_in_tx(
     .bind(status.as_str())
     .execute(tx.as_mut())
     .await?;
-    Ok(())
+    Ok(inspection.into_guards().collect())
 }
 
 pub(crate) fn render_artifact_kind_label(
@@ -614,7 +609,7 @@ pub(super) async fn fail_job_in_tx(
     sqlx::query(
         "UPDATE design_render_jobs SET state = $1, failure_class = $2, failure_code = $3, \
          failure_message = $4, retryable = $5, infrastructure_attempts = $6, task_attempts = $7, \
-         finished_at = $8, updated_at = $8 WHERE id = $9",
+         finished_at = $8, updated_at = $8, command_id=$10 WHERE id = $9",
     )
     .bind(final_state)
     .bind(failure_class)
@@ -625,6 +620,7 @@ pub(super) async fn fail_job_in_tx(
     .bind(i32::try_from(task_attempts).unwrap_or(i32::MAX))
     .bind(now)
     .bind(job.id)
+    .bind(job.command_id)
     .execute(tx.as_mut())
     .await?;
     if failure != Failure::Superseded {
@@ -689,6 +685,7 @@ pub(super) async fn fail_job_in_tx(
             "job_id": job.id,
             "study_id": job.study_id,
             "round_id": job.round_id,
+            "command_id": job.command_id,
             "failure_code": failure_code,
             "failure_class": failure_class,
             "retryable": retry_allowed,

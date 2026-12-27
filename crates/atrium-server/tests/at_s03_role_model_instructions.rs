@@ -1064,81 +1064,105 @@ async fn claim_during_routing_edits(
     token: &str,
     worker: Uuid,
 ) -> RunTaskPayload {
-    // The claim transaction has committed by the time the envelope loads feedback.
-    // Pause before model/agent resolution while PATCH runs on another connection.
+    // Both prompts are now prepared inside the claim transaction. An edit
+    // started during assembly must wait, then see the active assignment.
+    let queue = QueueService::new(app.pool.clone());
+    let initial = queue.get_task(task).await.unwrap().unwrap();
+    let path = format!("/api/v1/tasks/{task}");
     let mut barrier = app.pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE review_decisions IN ACCESS EXCLUSIVE MODE")
         .execute(barrier.as_mut())
         .await
         .unwrap();
-    let ((_, payload), ()) = tokio::join!(claim_payload(app, token, worker), async {
+    let ((_, payload), conflict) = tokio::join!(claim_payload(app, token, worker), async {
         support::db::wait_for_lock_wait(&app.pool, "FROM review_decisions", None, "envelope").await;
-        let queue = QueueService::new(app.pool.clone());
-        let before = queue.get_task(task).await.unwrap().unwrap();
-        let path = format!("/api/v1/tasks/{task}");
-        assert_ne!(before.team_id, Some(team));
-        let outsider = login(app, "routing-outsider@example.test").await;
-        let denied = send_json(
-            app,
-            Method::PATCH,
-            &path,
-            outsider.mutation_headers(),
-            Some(&json!({"role_key":"reviewer"})),
-        )
-        .await;
-        assert_eq!(denied.status, StatusCode::NOT_FOUND, "{}", denied.text);
-        let unknown = send_json(
+        let visible = queue.get_task(task).await.unwrap().unwrap();
+        assert_eq!(visible.revision, initial.revision);
+        assert_eq!(visible.attempts_used, 0);
+        let change = json!({"role_key":"reviewer", "title":"must roll back"});
+        let edit = send_json(
             app,
             Method::PATCH,
             &path,
             session.mutation_headers(),
-            Some(&json!({"team_id":Uuid::now_v7()})),
-        )
-        .await;
-        assert_eq!(
-            unknown.body["error"]["code"], "validation_failed",
-            "{}",
-            unknown.text
+            Some(&change),
         );
-        for change in [
-            json!({"role_key":"reviewer", "title":"must roll back"}),
-            json!({"role_key":null}),
-            json!({"team_id":team}),
-            json!({"required_capabilities":["gpu"]}),
-        ] {
-            let result = send_json(
-                app,
-                Method::PATCH,
-                &path,
-                session.mutation_headers(),
-                Some(&change),
-            )
-            .await;
-            assert_eq!(
-                result.status,
-                StatusCode::CONFLICT,
-                "{change}: {}",
-                result.text
-            );
+        tokio::pin!(edit);
+        tokio::select! {
+            result = &mut edit => panic!("routing edit raced the claim: {}", result.status),
+            () = support::db::wait_for_lock_wait(
+                &app.pool, "FROM projects p JOIN tasks t", Some(false), "routing edit"
+            ) => {}
         }
-        let after = queue.get_task(task).await.unwrap().unwrap();
-        assert_eq!(after.revision, before.revision);
-        assert_eq!(after.title, before.title);
-        assert_eq!(after.role_key.as_deref(), Some("programmer"));
-        assert_eq!(after.team_id, before.team_id);
-        assert_eq!(after.required_capabilities, before.required_capabilities);
+        barrier.commit().await.unwrap();
+        edit.await
+    });
+    assert_eq!(conflict.status, StatusCode::CONFLICT, "{}", conflict.text);
+    let before = queue.get_task(task).await.unwrap().unwrap();
+    assert_eq!(before.title, initial.title);
+    assert_eq!(before.attempts_used, 1);
+    assert_eq!(before.role_key, initial.role_key);
+    assert_ne!(before.team_id, Some(team));
+    let outsider = login(app, "routing-outsider@example.test").await;
+    let denied = send_json(
+        app,
+        Method::PATCH,
+        &path,
+        outsider.mutation_headers(),
+        Some(&json!({"role_key":"reviewer"})),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::NOT_FOUND, "{}", denied.text);
+    let unknown = send_json(
+        app,
+        Method::PATCH,
+        &path,
+        session.mutation_headers(),
+        Some(&json!({"team_id":Uuid::now_v7()})),
+    )
+    .await;
+    assert_eq!(
+        unknown.body["error"]["code"], "validation_failed",
+        "{}",
+        unknown.text
+    );
+    for change in [
+        json!({"role_key":"reviewer", "title":"must roll back"}),
+        json!({"role_key":null}),
+        json!({"team_id":team}),
+        json!({"required_capabilities":["gpu"]}),
+    ] {
         let result = send_json(
             app,
             Method::PATCH,
             &path,
             session.mutation_headers(),
-            Some(&json!({"priority":7,"role_key":"programmer","required_capabilities":[]})),
+            Some(&change),
         )
         .await;
-        assert_eq!(result.status, StatusCode::OK, "{}", result.text);
-        assert_eq!(queue.get_task(task).await.unwrap().unwrap().priority, 7);
-        barrier.commit().await.unwrap();
-    });
+        assert_eq!(
+            result.status,
+            StatusCode::CONFLICT,
+            "{change}: {}",
+            result.text
+        );
+    }
+    let after = queue.get_task(task).await.unwrap().unwrap();
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.title, before.title);
+    assert_eq!(after.role_key.as_deref(), Some("programmer"));
+    assert_eq!(after.team_id, before.team_id);
+    assert_eq!(after.required_capabilities, before.required_capabilities);
+    let result = send_json(
+        app,
+        Method::PATCH,
+        &path,
+        session.mutation_headers(),
+        Some(&json!({"priority":7,"role_key":"programmer","required_capabilities":[]})),
+    )
+    .await;
+    assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+    assert_eq!(queue.get_task(task).await.unwrap().unwrap().priority, 7);
     payload
 }
 

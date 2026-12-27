@@ -68,7 +68,6 @@ async fn rebuild_current(
         || rebuild.project_id != job.project_id
         || rebuild.study_id != job.study_id
         || rebuild.round_id != Some(job.round_id)
-        || rebuild.command_id != job.command_id
         || !matches!(
             rebuild.state,
             PreviewRebuildState::Queued | PreviewRebuildState::Running
@@ -127,6 +126,7 @@ pub(super) fn matches_command(
         if next != 1
             || rebuild.attempt == 0
             || rebuild.state != expected
+            || rebuild.design_render_job_id != Some(job.id)
             || rebuild.command_id != job.command_id
             || rebuild.project_id != job.project_id
             || rebuild.study_id != job.study_id
@@ -167,7 +167,7 @@ pub(super) async fn validate(
     {
         return Ok(Target::Rejected(CommandStatus::Cancelled));
     }
-    let rebuild = lock_preview_rebuild_for_design_job(tx, job.id).await?;
+    let rebuild = lock_preview_rebuild_for_design_job(tx, job).await?;
     let current = if let Some(rebuild) = &rebuild {
         rebuild_current(tx, job, study, rebuild).await?
     } else {
@@ -215,7 +215,7 @@ pub(super) async fn validate(
     if let Some(rebuild) = rebuild {
         record_rebuild_failure_in_tx(
             tx,
-            inspection.store,
+            inspection,
             job,
             &rebuild,
             code,

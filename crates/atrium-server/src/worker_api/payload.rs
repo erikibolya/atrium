@@ -34,7 +34,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::api::http::timestamp_from_datetime;
 use crate::knowledge::{ActiveKnowledgeProvider, KnowledgeServiceError};
-use crate::queue::{ClaimedCommand, CommandKind as QueueCommandKind, QueueError, TaskRecord};
+use crate::queue::claim::ClaimInputs;
+use crate::queue::{CommandKind as QueueCommandKind, QueueError, TaskRecord};
 
 /// Maximum serialized redacted project settings embedded in a command payload.
 const MAX_EMBEDDED_SETTINGS_BYTES: usize = 32 * 1024;
@@ -606,12 +607,13 @@ async fn resolve_phase(
 async fn build_run_task_payload(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
-    claimed: &ClaimedCommand,
+    inputs: &ClaimInputs<'_>,
     project: ProjectContext,
     task: &TaskRecord,
     run: &crate::queue::RunRecord,
-    teams: Option<&[Uuid]>,
 ) -> Result<RunTaskPayload, QueueError> {
+    let claimed = &inputs.claim;
+    let teams = inputs.teams;
     let command = &claimed.command;
     let limits = state.config().run_task_limits(project.agent_timeout_ms);
     let feedback =
@@ -774,14 +776,7 @@ async fn build_run_task_payload(
             caps.total_bytes += 2 * (caps.task_description_bytes + caps.acceptance_criteria_bytes);
         }
     }
-    let visual_context = crate::visual_proof::service::prompt_visual_context_in(
-        state,
-        tx,
-        task.project_id,
-        task.id,
-        &caps,
-    )
-    .await?;
+    let visual_context = inputs.evidence.visual_context();
     let attachments = load_task_attachments(tx, task.project_id, task.id).await?;
     let evidence = if task.role_key.as_deref() == Some(ORCHESTRATOR_ROLE_KEY) {
         orchestrator_evidence(tx, task.project_id, task.team_id, task.id, teams).await?
@@ -999,10 +994,9 @@ impl crate::queue::claim::PrepareClaim for WorkerEnvelope<'_> {
     async fn prepare(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        claimed: ClaimedCommand,
-        teams: Option<&[Uuid]>,
+        inputs: ClaimInputs<'_>,
     ) -> Result<CommandEnvelope, QueueError> {
-        build_command_envelope(self.0, tx, &claimed, teams).await
+        build_command_envelope(self.0, tx, &inputs).await
     }
 }
 
@@ -1015,9 +1009,10 @@ impl crate::queue::claim::PrepareClaim for WorkerEnvelope<'_> {
 async fn build_command_envelope(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
-    claimed: &ClaimedCommand,
-    teams: Option<&[Uuid]>,
+    inputs: &ClaimInputs<'_>,
 ) -> Result<CommandEnvelope, QueueError> {
+    let claimed = &inputs.claim;
+    let teams = inputs.teams;
     let command = &claimed.command;
     let project = load_project_context(tx, command.project_id).await?;
     if let Some(settings) = command.payload.get("verification_settings")
@@ -1042,8 +1037,7 @@ async fn build_command_envelope(
         .ok_or(QueueError::NotFound("worker command task"))?;
     let (kind, payload) = match command.kind {
         QueueCommandKind::RunTask => {
-            let payload =
-                build_run_task_payload(state, tx, claimed, project, &task, run, teams).await?;
+            let payload = build_run_task_payload(state, tx, inputs, project, &task, run).await?;
             (
                 atrium_contracts::worker::CommandKind::RunTask,
                 CommandPayload::RunTask(payload),

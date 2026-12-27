@@ -135,6 +135,19 @@ Mitigations:
   insufficient_scope`. Lists omit inaccessible rows; counts/summaries use the same ACL filter.
 - Authorization matrices per role × route/action are centralized (not re-implemented per handler)
   and tested; project membership changes are audited and immediate.
+- A PAT with an empty project allowlist has no project access, including for
+  a global administrator. Showing roles in the session profile requires
+  `project:read` and a current grant. Global Ops writes still recheck the
+  initiating token's precise grants, account and expiry.
+- Open event streams revalidate the original credential, role and visible
+  projects before delivery, after backpressure and while idle. Close on
+  revoked access. Apply project visibility to account events, notification
+  lists, unread totals and read receipts. An orphaned notification with an
+  original project in its payload retains that restriction.
+- Desktop caches belong to one profile, server and account. Share only the
+  necessary authorization fields between modules. Purge unavailable project
+  data on loss of access, discard late responses, and check visibility again
+  after waiting for OS notification permission.
 - Workers/agents see only projects in their allowlist and only command payloads for their
   assigned runs; worker endpoints reject PAT/session and validate `worker_id` binding. No client
   or worker accesses Postgres directly. Postgres is not exposed beyond loopback/private network.
@@ -236,6 +249,10 @@ Mitigations:
   response can be replayed for 23 h 55 min. A clock rollback past the start or an
   expired request requires an explicit check in Studio before replacement. The
   server rechecks access and source availability. Exports omit this private state.
+  Capture intake for a study requires `design:write` in addition to the intake
+  permissions. Read the original round under lock and require `capture:read`,
+  `artifact:read` and, for task-owned uploads, `task:read` and the original
+  team grant. An independent study can still have a task-owned source.
 - Atrium Ops (web): admin-only routes/API; strict CSP, no third-party scripts; served by server
   under the app origin or dedicated origin; token/session admin actions require CSRF + audit.
 - Preview/variant HTML is never rendered directly in the app WebView without sandboxing/CSP
@@ -250,6 +267,25 @@ insecure direct object URL access.
 
 Mitigations:
 
+- Hub, Brief and Capture check the initiating credential again after audit
+  and file publication. A queued submission must still have its original
+  approval requirement. An existing receipt never grants new permissions.
+- Verify every human Capture round, its selected source, original upload,
+  redacted trace and ordered media before dispatch. Compare the full input
+  identity with the run, independently of Design approval and prompt length.
+  Treat all excerpts as untrusted text. Reserve space for the closing delimiter
+  when truncating escaped UTF-8. Never reconstruct a historical review hash
+  from the current files.
+- Recheck actual bytes and the earliest retention deadline after a tentative
+  admission, including a retry created by settlement or recovery. A charge
+  for work already performed can survive a missing input. The missing input
+  prevents a new paid command, approval or final acceptance.
+- Charge the combined size of all parts under the project and total quota
+  locks. Store only a scrubbed trace. A trace-only capture has one file.
+  Verify staging path, type, length and digest again during publication.
+  On a known rejection, remove only newly installed, unshared blobs under
+  their content locks. After an uncertain database commit, defer to garbage
+  collection. A referenced purged record stays as historical metadata.
 - Uploads stream to server with hard caps enforced **before and during** buffering/decoding
   (central config: images e.g. 25 MiB, video e.g. 500 MiB, trace/JSON e.g. 5 MiB, renderer
   artifacts bounded by manifest limits, request body cap): reject with `413 payload_too_large` /
@@ -302,6 +338,12 @@ Mitigations:
   + reviewer policy + server checks (branch, base, commit, dirty-tree, no force-push, never
   `main` without human release approval); review feedback/signature logic lives in `atrium-core`.
   Design Studio is human-only; visual proof never bypasses gates.
+- A Studio draft cannot run as an implementation, consume its pending approval
+  through the queue, or serve as a hidden prerequisite. Refuse even a previously
+  issued worker lease for the backing task. Audit and Design tasks cannot merge.
+  When an issued merge can no longer be retried after archival or a change in
+  task eligibility, require a reviewer session, current revision and evidence
+  about the target branch before another run. A PAT cannot authorize this step.
 - A Design decision binds the account, credential, current round, approved brief and
   variant revision. Returning a full handoff requires both Design and task read access.
   Every linked task and artifact must belong to the same project. An ambiguous legacy

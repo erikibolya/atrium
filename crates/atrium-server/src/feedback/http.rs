@@ -165,8 +165,9 @@ async fn update_retry_guidance(
     .await
     .map_err(FeedbackError::into_api_error)?;
     credential
-        .check(&state, tx.as_mut(), task.project_id, Capability::TaskWrite)
-        .await?;
+        .access(&state, tx.as_mut(), task.project_id, Capability::TaskWrite)
+        .await?
+        .edit(&outcome.task)?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     let response = RetryGuidanceResponse {
         task: task_view_from_record(&outcome.task).map_err(FeedbackError::into_api_error)?,
@@ -216,6 +217,7 @@ async fn unblock_task(
     )
     .await
     .map_err(FeedbackError::into_api_error)?;
+    write.verify_files().await?;
     let checked = credential
         .check(&state, tx.as_mut(), task.project_id, Capability::TaskReview)
         .await?;
@@ -267,9 +269,14 @@ async fn split_task(
     )
     .await
     .map_err(FeedbackError::into_api_error)?;
-    credential
-        .check(&state, tx.as_mut(), task.project_id, Capability::TaskWrite)
+    let access = credential
+        .access(&state, tx.as_mut(), task.project_id, Capability::TaskWrite)
         .await?;
+    if !outcome.replayed {
+        for (_, child) in &outcome.children {
+            access.submission(child)?;
+        }
+    }
     tx.commit().await.map_err(|error| database_error(&error))?;
     let revision = outcome.parent.revision;
     let response = split_response_from_outcome(&outcome).map_err(FeedbackError::into_api_error)?;

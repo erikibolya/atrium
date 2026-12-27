@@ -68,20 +68,23 @@ pub const MAX_IDEMPOTENCY_KEY_CHARS: usize = 200;
 /// Project `settings` key selecting the reviewer-configuration-failure policy.
 pub const REVIEWER_CONFIG_FAILURE_POLICY_SETTING_KEY: &str = "reviewer_config_failure_policy";
 
-async fn unblock_guidance<'e>(
-    executor: impl sqlx::Executor<'e, Database = Postgres>,
+async fn unblock_guidance(
+    conn: &mut sqlx::PgConnection,
     task: &TaskRecord,
 ) -> Result<Option<UnblockGuidance>, FeedbackError> {
     let reason = task.needs_attention_reason.as_deref();
+    if crate::queue::tx::exhausted_merge(conn, task).await? {
+        return Ok(Some(UnblockGuidance::Evidence));
+    }
     if ReviewFeedbackPolicy::requires_guidance(reason) {
-        return Ok(Some(if reason == Some("external_dependency") {
+        return Ok(Some(if ReviewFeedbackPolicy::requires_evidence(reason) {
             UnblockGuidance::Evidence
         } else {
             UnblockGuidance::RevisedScope
         }));
     }
     if task.status != TaskStatus::Blocked
-        || crate::review::gate::prior_recovery_unblocks(executor, task.id).await?
+        || crate::review::gate::prior_recovery_unblocks(conn, task.id).await?
             < ReviewFeedbackPolicy::RECOVERY_LIMIT
     {
         return Ok(None);
@@ -265,7 +268,11 @@ impl FeedbackService {
             project_id: ProjectId::from_uuid(task.project_id),
             task_status: WireTaskStatus::from(task.status),
             task_revision: task.revision,
-            unblock_guidance: unblock_guidance(&self.pool, &task).await?,
+            unblock_guidance: if task.status == TaskStatus::Blocked {
+                unblock_guidance(&mut *self.pool.acquire().await?, &task).await?
+            } else {
+                None
+            },
             retry_guidance: redact_optional_bounded(task.retry_guidance.as_deref(), 16_000),
             last_feedback_signature: redact_optional_bounded(
                 task.last_feedback_signature.as_deref(),
@@ -466,7 +473,7 @@ impl FeedbackService {
         .await?
         {
             TaskWrite::Recorded(outcome, _) => Ok(*outcome),
-            TaskWrite::Reconciled(error) => Err(error.into()),
+            TaskWrite::Reconciled(error, _) => Err(error.into()),
         }
     }
 
@@ -535,11 +542,12 @@ impl FeedbackService {
                 current: task.revision,
             });
         }
-        let evidence = crate::design::handoff::check(tx, store, &task, None, now).await?;
+        let evidence = crate::queue::evidence::check(tx, store, &task, None, now).await?;
         if let Some(reason) = evidence.reason() {
-            return Ok(TaskWrite::Reconciled(crate::queue::QueueError::Conflict(
-                reason,
-            )));
+            return Ok(TaskWrite::Reconciled(
+                crate::queue::QueueError::Conflict(reason),
+                evidence.guard(),
+            ));
         }
         let requirement = unblock_guidance(tx.as_mut(), &task).await?.filter(|kind| {
             *kind != UnblockGuidance::ExtraAttempts || request.grant_extra_attempts > 0
@@ -558,7 +566,7 @@ impl FeedbackService {
             {
                 return Err(FeedbackError::Conflict(
                     if kind == UnblockGuidance::Evidence {
-                        "External evidence required. Use a reviewer session, current revision and 'Guidance: <supplied evidence>'."
+                        "Evidence required. Use a reviewer session, current revision and 'Guidance: <supplied evidence>'."
                     } else {
                         "Scope/budget escalation: split remaining reviewer findings into child tasks via /split, or use a reviewer session, current revision and 'Guidance: <revised scope>'."
                     },
@@ -719,7 +727,7 @@ impl FeedbackService {
                 next_command_id,
                 replayed: false,
             }),
-            evidence.expires_at(),
+            evidence.guard(),
         ))
     }
 

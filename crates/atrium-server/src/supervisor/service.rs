@@ -103,17 +103,14 @@ pub struct SupervisorService {
     pool: PgPool,
     config: SupervisorConfig,
     artifacts: Option<crate::artifacts::ArtifactStore>,
+    clock: Option<std::sync::Arc<dyn crate::auth::Clock>>,
 }
 
 impl SupervisorService {
     /// Creates a service with default supervisor configuration.
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self {
-            pool,
-            config: SupervisorConfig::default(),
-            artifacts: None,
-        }
+        Self::with_config(pool, SupervisorConfig::default())
     }
 
     /// Creates a service with explicit configuration.
@@ -123,7 +120,22 @@ impl SupervisorService {
             pool,
             config,
             artifacts: None,
+            clock: None,
         }
+    }
+
+    /// Recheck retention at publication in a running server. Standalone
+    /// ticks without a clock use their explicit timestamp throughout.
+    #[must_use]
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn crate::auth::Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn current(&self, now: OffsetDateTime) -> OffsetDateTime {
+        self.clock
+            .as_ref()
+            .map_or(now, |clock| now.max(clock.now()))
     }
 
     /// Validate Capture sources and Design handoffs in the server's artifact store.
@@ -215,11 +227,23 @@ impl SupervisorService {
     pub async fn tick(&self, now: OffsetDateTime) -> Result<TickOutcome, SupervisorError> {
         // The serialized tick owns the planner, Design dispatch and budget
         // futures. Keep their combined state off each caller's task stack.
-        Box::pin(self.tick_inner(now)).await
+        // The entire failed plan is still private to its transaction. Replan
+        // once so another project can use the slot freed by missing evidence.
+        for _ in 0..2 {
+            if let Some(tick) = Box::pin(self.tick_inner(self.current(now))).await? {
+                return Ok(tick);
+            }
+        }
+        Err(SupervisorError::Conflict(
+            "Task evidence changed while publishing the plan.",
+        ))
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn tick_inner(&self, now: OffsetDateTime) -> Result<TickOutcome, SupervisorError> {
+    async fn tick_inner(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<Option<TickOutcome>, SupervisorError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(SUPERVISOR_ADVISORY_LOCK_KEY)
@@ -269,7 +293,7 @@ impl SupervisorService {
             crate::queue::dependencies::defer_waiting_estimates(&mut tx, None, now).await?;
         }
         advance_generating_studies_in_tx(&mut tx, now, self.config.agent_timeout_ms).await?;
-        crate::design::generation::dispatch_pending_generation_jobs_in_tx(
+        let mut funded = crate::design::generation::dispatch_pending_generation_jobs_in_tx(
             &mut tx,
             self.artifacts.as_ref(),
             now,
@@ -295,6 +319,7 @@ impl SupervisorService {
         .await?;
         let ReadySnapshot {
             ready_tasks,
+            guards,
             in_flight_by_project,
             in_flight_by_team,
             existing_commands,
@@ -813,13 +838,22 @@ impl SupervisorService {
             super::ready_wait::Proof::Planned,
         )
         .await?;
+        funded.extend(
+            guards
+                .into_iter()
+                .filter_map(|(id, guard)| allowed.contains(&id).then_some(guard)),
+        );
+        if !crate::queue::evidence::Guard::all_available(&funded, || self.current(now)).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         tx.commit().await?;
 
         let plan = match published_plan {
             Some(plan) => Some(plan),
             None => self.load_plan_by_sequence(plan_sequence).await?,
         };
-        Ok(TickOutcome {
+        Ok(Some(TickOutcome {
             published: should_publish,
             plan,
             enqueued_command_ids,
@@ -832,7 +866,7 @@ impl SupervisorService {
                 .map(|completion| completion.project_id)
                 .collect(),
             deploy_drain,
-        })
+        }))
     }
 
     /// Loads the latest immutable plan snapshot (if any).
@@ -1478,11 +1512,16 @@ pub async fn evaluate_project_drains_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     now: OffsetDateTime,
 ) -> Result<Vec<ProjectDrainCompletion>, SupervisorError> {
+    // A routine scan must leave unrelated loop controls available. A writer
+    // with either row can finish first: the next tick observes its committed
+    // state, including stale drain bookkeeping left by a direct transition.
     let rows = sqlx::query(
         "SELECT pl.project_id, pl.state, pl.revision \
          FROM project_loops pl JOIN projects p ON p.id = pl.project_id \
          WHERE p.status = 'active' AND p.deleted_at IS NULL \
-         ORDER BY pl.project_id FOR UPDATE OF pl",
+           AND (pl.state = 'draining' OR EXISTS ( \
+             SELECT FROM supervisor_project_drains d WHERE d.project_id=pl.project_id)) \
+         ORDER BY pl.project_id FOR SHARE OF p SKIP LOCKED FOR UPDATE OF pl SKIP LOCKED",
     )
     .fetch_all(tx.as_mut())
     .await?;
@@ -1969,6 +2008,7 @@ async fn pause_finished_selections_in_tx(
 
 struct ReadySnapshot {
     ready_tasks: Vec<ReadyTaskRow>,
+    guards: BTreeMap<Uuid, crate::queue::evidence::Guard>,
     in_flight_by_project: BTreeMap<Uuid, u32>,
     in_flight_by_team: BTreeMap<(Uuid, Uuid), u32>,
     existing_commands: BTreeMap<Uuid, Uuid>,
@@ -1985,7 +2025,8 @@ async fn idle_commands_in_tx(
     busy: &[Uuid],
     now: OffsetDateTime,
 ) -> Result<Vec<Uuid>, SupervisorError> {
-    Ok(sqlx::query_scalar(
+    let binding = crate::design::generation::matches_attempt();
+    let sql = format!(
         "SELECT c.id FROM worker_commands c
          LEFT JOIN projects p ON p.id=c.project_id
          LEFT JOIN project_loops l ON l.project_id=c.project_id
@@ -1996,12 +2037,13 @@ async fn idle_commands_in_tx(
                 OR c.kind NOT IN ('run_task','merge_run')))
             OR (l.only_generation_job_id IS NOT NULL AND NOT EXISTS (
                 SELECT FROM design_generation_jobs j WHERE j.id=l.only_generation_job_id
-                  AND j.command_id=c.id AND j.project_id=l.project_id))
+                  AND j.project_id=l.project_id AND j.state='queued'
+                  AND j.attempt=l.generation_attempts_used AND {binding}))
             OR EXISTS (SELECT FROM project_schedules ps WHERE ps.project_id=c.project_id AND ps.enabled
                        AND NOT atrium_schedule_open(ps.timezone,ps.windows,ps.manual_override_until,$2))
             OR c.dependency_deferred_at IS NOT NULL
             OR (c.kind IN ('run_task','merge_run') AND (
-                EXISTS (SELECT FROM design_implementation_holds h WHERE h.task_id=c.task_id)
+                EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=c.task_id)
                 OR EXISTS (SELECT FROM open_task_dependencies d WHERE d.task_id=c.task_id)
                 OR EXISTS (SELECT FROM tasks t WHERE t.id=c.task_id AND t.pending_approver_id IS NOT NULL)))
             OR (c.task_id=ANY($1) AND c.kind='run_task' AND NOT EXISTS(SELECT FROM budget_reservations b
@@ -2009,11 +2051,12 @@ async fn idle_commands_in_tx(
                  AND b.status='active' AND b.phase='run'
                  AND b.reservation_key LIKE 'run-estimate:' || c.task_id::text || ':rev:%'
                  AND (b.expires_at IS NULL OR b.expires_at>$2))))",
-    )
-    .bind(busy)
-    .bind(now)
-    .fetch_all(tx.as_mut())
-    .await?)
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(busy)
+        .bind(now)
+        .fetch_all(tx.as_mut())
+        .await?)
 }
 
 /// A claim locks the command before the task. A budget writer locks the
@@ -2027,7 +2070,7 @@ async fn lock_ready_candidates(
                 "SELECT id FROM tasks \
                  WHERE status = 'ready' AND deleted_at IS NULL AND kind <> 'design_study' AND project_id = ANY($1) \
                    AND pending_approver_id IS NULL \
-                   AND NOT EXISTS (SELECT FROM design_implementation_holds h WHERE h.task_id=tasks.id) \
+                   AND NOT EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=tasks.id) \
                    AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=tasks.project_id \
                        AND (pl.only_generation_job_id IS NOT NULL OR pl.only_task_id <> tasks.id)) \
                    AND NOT EXISTS (SELECT FROM open_task_dependencies d WHERE d.task_id=tasks.id) \
@@ -2054,14 +2097,16 @@ async fn lock_ready_candidates(
             ORDER BY p.id FOR NO KEY UPDATE OF p SKIP LOCKED
          ), locked_tasks AS MATERIALIZED (
          SELECT t.id,t.project_id,t.team_id,t.role_key,t.kind,t.priority,t.created_at,
-                t.design_handoff_id,CASE WHEN c.dependency_deferred_at IS NULL THEN c.id END AS command_id
+                (t.design_handoff_id IS NOT NULL OR EXISTS(
+                    SELECT FROM task_capture_inputs i WHERE i.task_id=t.id)) AS needs_evidence,
+                CASE WHEN c.dependency_deferred_at IS NULL THEN c.id END AS command_id
          FROM tasks t JOIN available a ON a.id=t.project_id
          LEFT JOIN worker_commands c ON c.task_id=t.id AND c.kind='run_task'
               AND c.status IN ('queued','claimed','running')
          WHERE t.id=ANY($1) AND t.status='ready' AND t.deleted_at IS NULL AND t.pending_approver_id IS NULL
            AND (c.id IS NULL OR c.id=ANY($2))
            AND NOT EXISTS (SELECT FROM open_task_dependencies d WHERE d.task_id=t.id)
-           AND NOT EXISTS (SELECT FROM design_implementation_holds h WHERE h.task_id=t.id)
+            AND NOT EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=t.id)
          ORDER BY t.id FOR UPDATE OF t SKIP LOCKED
          )
          SELECT t.* FROM locked_tasks t
@@ -2088,25 +2133,26 @@ async fn load_ready_snapshot_locked_in_tx(
 ) -> Result<ReadySnapshot, SupervisorError> {
     let (task_rows, mut busy) = lock_ready_candidates(tx, active_project_ids).await?;
     let mut ready_tasks = Vec::with_capacity(task_rows.len());
+    let mut guards = BTreeMap::new();
     let mut existing_commands = BTreeMap::new();
     for row in task_rows {
         let task_id = row.try_get("id")?;
-        if row
-            .try_get::<Option<Uuid>, _>("design_handoff_id")?
-            .is_some()
-        {
+        if row.try_get::<bool, _>("needs_evidence")? {
             let task = crate::queue::load_task_in_tx(tx, task_id)
                 .await?
                 .ok_or(SupervisorError::CorruptRow)?;
             let mut candidate = Candidate::begin(tx).await?;
             let result =
-                crate::design::handoff::check(&mut candidate.tx, store, &task, None, now).await;
+                crate::queue::evidence::check(&mut candidate.tx, store, &task, None, now).await;
             let Some(evidence) = candidate.finish(result).await? else {
                 busy.push(task_id);
                 continue;
             };
             if evidence.reason().is_some() {
                 continue;
+            }
+            if let Some(guard) = evidence.guard() {
+                guards.insert(task_id, guard);
             }
         }
         if let Some(command) = row.try_get("command_id")? {
@@ -2124,7 +2170,7 @@ async fn load_ready_snapshot_locked_in_tx(
     }
     let idle_commands = idle_commands_in_tx(tx, &busy, now).await?;
     let in_flight_rows = sqlx::query(
-            "SELECT project_id, COUNT(*)::bigint AS active FROM ( \
+        "SELECT project_id, COUNT(*)::bigint AS active FROM ( \
                 SELECT wc.id AS lane_id, wc.project_id \
                 FROM worker_commands wc \
                   WHERE wc.status IN ('queued', 'claimed', 'running') \
@@ -2133,16 +2179,16 @@ async fn load_ready_snapshot_locked_in_tx(
                 SELECT r.id AS lane_id, t.project_id \
                 FROM runs r JOIN tasks t ON t.id = r.task_id \
                 WHERE r.status IN ('starting', 'running', 'waiting_for_approval') \
-                  AND NOT EXISTS (SELECT FROM design_implementation_holds h WHERE h.task_id=r.task_id) \
+                  AND NOT EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=r.task_id) \
                   AND NOT EXISTS ( \
                     SELECT 1 FROM worker_commands wc2 \
                     WHERE wc2.run_id = r.id AND wc2.status IN ('queued', 'claimed', 'running') \
                   ) \
              ) lanes GROUP BY project_id ORDER BY project_id",
-        )
-        .bind(&idle_commands)
-        .fetch_all(tx.as_mut())
-        .await?;
+    )
+    .bind(&idle_commands)
+    .fetch_all(tx.as_mut())
+    .await?;
     let mut in_flight = BTreeMap::new();
     for row in &in_flight_rows {
         let project_id: Uuid = row.try_get("project_id")?;
@@ -2156,7 +2202,7 @@ async fn load_ready_snapshot_locked_in_tx(
         Vec::new()
     } else {
         sqlx::query(
-                "SELECT t.project_id, t.team_id, COUNT(*)::bigint AS active FROM ( \
+            "SELECT t.project_id, t.team_id, COUNT(*)::bigint AS active FROM ( \
                     SELECT wc.id AS lane_id, wc.task_id \
                     FROM worker_commands wc \
                       WHERE wc.status IN ('queued', 'claimed', 'running') \
@@ -2165,7 +2211,7 @@ async fn load_ready_snapshot_locked_in_tx(
                     SELECT r.id AS lane_id, r.task_id \
                     FROM runs r \
                     WHERE r.status IN ('starting', 'running', 'waiting_for_approval') \
-                      AND NOT EXISTS (SELECT FROM design_implementation_holds h WHERE h.task_id=r.task_id) \
+                      AND NOT EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=r.task_id) \
                       AND NOT EXISTS ( \
                         SELECT 1 FROM worker_commands wc2 \
                         WHERE wc2.run_id = r.id AND wc2.status IN ('queued', 'claimed', 'running') \
@@ -2174,11 +2220,11 @@ async fn load_ready_snapshot_locked_in_tx(
                  WHERE t.team_id IS NOT NULL AND t.project_id = ANY($1) \
                    AND t.deleted_at IS NULL \
                  GROUP BY t.project_id, t.team_id ORDER BY t.project_id, t.team_id",
-            )
-            .bind(active_project_ids)
-            .bind(&idle_commands)
-            .fetch_all(tx.as_mut())
-            .await?
+        )
+        .bind(active_project_ids)
+        .bind(&idle_commands)
+        .fetch_all(tx.as_mut())
+        .await?
     };
     let mut in_flight_by_team = BTreeMap::new();
     for row in &team_in_flight_rows {
@@ -2192,6 +2238,7 @@ async fn load_ready_snapshot_locked_in_tx(
     }
     Ok(ReadySnapshot {
         ready_tasks,
+        guards,
         in_flight_by_project: in_flight,
         in_flight_by_team,
         existing_commands,

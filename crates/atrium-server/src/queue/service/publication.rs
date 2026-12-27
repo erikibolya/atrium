@@ -3,11 +3,11 @@
 
 use super::{
     Check, CommandCompletionHook, CommandKind, CommandLeaseRow, CompleteCommandRequest,
-    CompletionContext, CompletionOutcome, Delivery, Kind, QueueError, handoff, lock_task_in_tx,
+    CompletionContext, CompletionOutcome, Delivery, Kind, QueueError, evidence, lock_task_in_tx,
 };
 use crate::artifacts::ArtifactStore;
 use crate::design::{artifacts::Inspection, generation, worker};
-use crate::runs::completion::record_unavailable_design_result;
+use crate::runs::completion::record_unavailable_result;
 use serde_json::Value;
 use sqlx::{Acquire, Postgres, Transaction};
 use time::OffsetDateTime;
@@ -41,7 +41,7 @@ impl Publication<'_> {
             .filter(|t| t.project_id == context.project_id)
             .ok_or(QueueError::NotFound("task"))?;
         let is_run = context.kind == CommandKind::RunTask;
-        let evidence = handoff::check(
+        let evidence = evidence::check(
             tx,
             context.queue_config.artifact_store.as_ref(),
             &task,
@@ -49,27 +49,34 @@ impl Publication<'_> {
             self.delivery.now(),
         )
         .await?;
-        if is_run && let Some(reason) = evidence.reason() {
-            record_unavailable_design_result(tx, context, reason).await?;
-        } else if let Some(deadline) = evidence.expires_at() {
+        let refusal = if is_run { evidence.reason() } else { None };
+        if let Some(guard) = evidence.guard() {
             let mut effects = tx.begin().await?;
-            hook.on_completed(context, &mut effects).await?;
+            if let Some(reason) = refusal {
+                // A changed but complete input can immediately fund a fresh
+                // run. Guard this refund and retry just like a normal verdict.
+                record_unavailable_result(&mut effects, context, reason).await?;
+            } else {
+                hook.on_completed(context, &mut effects).await?;
+            }
+            let mut lost = guard.missing_files().await?;
             let checked = self.authorize(&mut effects).await?;
-            if checked < deadline || !self.lease.active(checked) {
+            lost.include(guard.expired(checked));
+            if lost.reason().is_none() || !self.lease.active(checked) {
                 // The caller handles lease loss, including late usage.
                 effects.commit().await?;
                 return Ok(checked);
             }
             if is_run {
                 effects.rollback().await?;
-                handoff::hold(tx, &task, checked).await?;
-                record_unavailable_design_result(tx, context, handoff::UNAVAILABLE).await?;
+                let reason = lost.suspend(tx, &task, checked).await?;
+                record_unavailable_result(tx, context, reason).await?;
             } else {
                 effects.commit().await?;
                 // Preserve the Git outcome, including conflict guidance. A
                 // conflict may just have created a new builder command. It
                 // cannot outlive the evidence that funded its admission.
-                handoff::hold(tx, &task, checked).await?;
+                lost.suspend(tx, &task, checked).await?;
                 super::super::tx::cancel_queued_run_in_tx(
                     tx,
                     task.id,
@@ -79,6 +86,8 @@ impl Publication<'_> {
                 )
                 .await?;
             }
+        } else if let Some(reason) = refusal {
+            record_unavailable_result(tx, context, reason).await?;
         } else {
             hook.on_completed(context, tx).await?;
         }
@@ -126,8 +135,9 @@ impl Publication<'_> {
                 }
                 Kind::Task(_) => return Err(QueueError::Internal("design command kind")),
             };
+            let available = inspection.available().await?;
             let checked = self.authorize(&mut effects).await?;
-            if !inspection.expired(checked) || !self.lease.active(checked) {
+            if (available && !inspection.expired(checked)) || !self.lease.active(checked) {
                 effects.commit().await?;
                 return Ok((outcome, checked));
             }
@@ -136,7 +146,7 @@ impl Publication<'_> {
             now = self.delivery.now();
         }
         Err(QueueError::Conflict(
-            "Design evidence expired during publication.",
+            "Design evidence became unavailable during publication.",
         ))
     }
 }

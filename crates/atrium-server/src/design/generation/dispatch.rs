@@ -7,7 +7,12 @@ use uuid::Uuid;
 
 use crate::queue::QueueError;
 
-pub(super) const PENDING: &str = "((j.state='queued' AND j.command_id IS NULL)
+// A lost pointer can hide a queued command. Let claim quarantine that
+// command. Legitimate pre-claim expiry frees its key for a new dispatch.
+pub(super) const PENDING: &str = "((j.state='queued' AND j.command_id IS NULL
+    AND NOT EXISTS (SELECT FROM worker_commands c WHERE c.status='queued'
+        AND c.kind='design.generate' AND c.project_id=j.project_id
+        AND c.idempotency_key='design.generate:'||j.id::text||':attempt:'||(j.attempt::bigint+1)::text))
     OR (j.state='failed' AND j.retryable AND j.failure_class='infrastructure'
         AND j.infrastructure_attempts < $1))";
 
