@@ -118,11 +118,15 @@ pub(crate) fn lease_lost_error() -> ApiError {
 /// Only a rolled-back delivery with a transient PostgreSQL lock conflict
 /// invites replay. A stale lease, changed grant or uncertain commit does not.
 pub(crate) fn delivery_error(error: crate::queue::QueueError) -> ApiError {
+    delivery_error_after(error, 250)
+}
+
+pub(crate) fn delivery_error_after(error: crate::queue::QueueError, delay_ms: u64) -> ApiError {
     match error {
         crate::queue::QueueError::Database(ref db) if crate::queue::error::lock_unavailable(db) => {
             ApiError::new(ErrorCode::Conflict, "Worker delivery is temporarily busy.")
                 .with_retryable(true)
-                .with_retry_after_ms(250)
+                .with_retry_after_ms(delay_ms)
         }
         other => other.into(),
     }

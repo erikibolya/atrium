@@ -1109,6 +1109,7 @@ mod tests {
             "command_result",
             "lease_heartbeat",
             "checkout_sync_result",
+            "quota",
         ] {
             for other in [
                 response("conflict", false, Some(250)),
@@ -1275,7 +1276,11 @@ fn map_api_error(response: &RawResponse, operation: &'static str) -> ClientError
     if response.status == 409
         && (!matches!(
             operation,
-            "command_events" | "command_result" | "lease_heartbeat" | "checkout_sync_result"
+            "command_events"
+                | "command_result"
+                | "lease_heartbeat"
+                | "checkout_sync_result"
+                | "quota"
         ) || parsed.as_ref().and_then(delivery_retry_ms).is_none())
     {
         return ClientError::Conflict { code, message };

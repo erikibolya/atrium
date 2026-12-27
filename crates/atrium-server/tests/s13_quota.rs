@@ -119,6 +119,8 @@ async fn delayed_quota_reading_requires_the_current_grant_and_lease() {
             "stale worker recorded telemetry"
         );
         assert_eq!(response.body["error"]["code"], "lease_lost");
+        assert_eq!(response.body["error"]["retryable"], false);
+        assert!(response.body["error"]["details"]["retry_after_ms"].is_null());
         let rows: i64 =
             sqlx::query_scalar("SELECT count(*) FROM subscription_quota WHERE run_id=$1")
                 .bind(run)
@@ -237,6 +239,29 @@ async fn subscription_http() {
             for res in [r, s] {
                 assert_eq!(res.status, StatusCode::OK, "{}", res.text);
                 assert!(!res.text.contains(&claim.lease_token));
+            }
+            if n == 0 && edge == "before" {
+                // Replaying an existing reading still requires the live grant.
+                let mut lock = pool.begin().await.unwrap();
+                sqlx::query("SELECT id FROM agent_tokens WHERE worker_id=$1 FOR KEY SHARE")
+                    .bind(worker)
+                    .fetch_one(lock.as_mut())
+                    .await
+                    .unwrap();
+                let busy = post().await;
+                assert_eq!(busy.status, StatusCode::CONFLICT);
+                assert_eq!(busy.body["error"]["code"], "conflict");
+                assert_eq!(busy.body["error"]["retryable"], true);
+                assert_eq!(busy.body["error"]["details"]["retry_after_ms"], 40);
+                let mut changed = report.clone();
+                changed["boundary"]["at_ms"] = json!(t - 1);
+                let conflict =
+                    send_json(&app, Method::POST, &route, headers.clone(), Some(&changed)).await;
+                assert_eq!(conflict.status, StatusCode::CONFLICT);
+                assert_eq!(conflict.body["error"]["retryable"], false);
+                assert!(conflict.body["error"]["details"]["retry_after_ms"].is_null());
+                lock.rollback().await.unwrap();
+                assert_eq!(post().await.status, StatusCode::OK);
             }
             if n < 3 {
                 let mut manual = json!({"run_id":run,"edge":edge,"reading":reading});

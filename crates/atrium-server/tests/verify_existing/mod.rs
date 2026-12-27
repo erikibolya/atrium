@@ -74,6 +74,11 @@ async fn verify_existing_merge_head_swap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_existing_retries_the_same_quota_boundary_under_grant_contention() {
+    Box::pin(exercise("adopt-quota")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verify_existing_changed_project_check_prevents_approval() {
     Box::pin(exercise("adopt-check")).await;
 }
@@ -1031,6 +1036,77 @@ async fn verify_existing_admission_guards_and_legacy_worker() {
     assert_eq!(attempts, 0);
 }
 
+#[derive(Default)]
+struct QuotaProbe {
+    replies: Mutex<Vec<(u16, [u8; 32])>>,
+}
+
+impl QuotaProbe {
+    async fn forward(
+        &self,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+        pool: &PgPool,
+    ) -> axum::response::Response {
+        use atrium_contracts::quota::{Edge, Report};
+        use sha2::{Digest, Sha256};
+
+        if !request.uri().path().ends_with("/quota") {
+            return next.run(request).await;
+        }
+        let (parts, body) = request.into_parts();
+        let bytes = axum::body::to_bytes(body, 8192).await.unwrap();
+        let report: Report = serde_json::from_slice(&bytes).unwrap();
+        let digest = Sha256::digest(&bytes).into();
+        let request = axum::extract::Request::from_parts(parts, bytes.into());
+        if report.edge != Edge::After {
+            return next.run(request).await;
+        }
+        // A key-share lock permits the authentication timestamp update, but
+        // conflicts with the final FOR UPDATE NOWAIT on the token. Exercise
+        // the independent project grant check on the next delivery.
+        let attempt = self.replies.lock().unwrap().len();
+        let response = if attempt < 2 {
+            let mut lock = pool.begin().await.unwrap();
+            let sql = if attempt == 0 {
+                "SELECT id FROM agent_tokens WHERE worker_id IS NOT NULL FOR KEY SHARE"
+            } else {
+                "SELECT project_id FROM agent_token_projects FOR UPDATE"
+            };
+            sqlx::query(sql).fetch_one(lock.as_mut()).await.unwrap();
+            let response = next.run(request).await;
+            let edges: Vec<bool> =
+                sqlx::query_scalar("SELECT after_phase FROM subscription_quota WHERE run_id=$1")
+                    .bind(report.run_id)
+                    .fetch_all(lock.as_mut())
+                    .await
+                    .unwrap();
+            lock.commit().await.unwrap();
+            assert_eq!(edges, [false], "a busy grant must roll back the insert");
+            response
+        } else {
+            next.run(request).await
+        };
+        self.replies
+            .lock()
+            .unwrap()
+            .push((response.status().as_u16(), digest));
+        response
+    }
+
+    fn assert_replayed(&self) {
+        let replies = self.replies.lock().unwrap();
+        let statuses: Vec<_> = replies.iter().map(|(status, _)| *status).collect();
+        assert!(
+            statuses.starts_with(&[409, 409]),
+            "quota replies: {statuses:?}"
+        );
+        assert_eq!(statuses.last(), Some(&200), "{statuses:?}");
+        assert!(statuses[..statuses.len() - 1].iter().all(|s| *s == 409));
+        assert!(replies.iter().all(|(_, hash)| *hash == replies[0].1));
+    }
+}
+
 async fn exercise(slug: &str) {
     let Some(db) = migrated_test_db_or_skip(slug).await else {
         return;
@@ -1222,7 +1298,18 @@ async fn exercise(slug: &str) {
         .await;
         assert_eq!(queued.status, 200, "{}", queued.text);
     }
-    let server = LiveServer::spawn(app.router.clone()).await;
+    let quota_probe = Arc::new(QuotaProbe::default());
+    let mut router = app.router.clone();
+    if slug == "adopt-quota" {
+        let probe = quota_probe.clone();
+        let db_pool = pool.clone();
+        router = router.layer(axum::middleware::from_fn(move |request, next| {
+            let probe = probe.clone();
+            let db_pool = db_pool.clone();
+            async move { probe.forward(request, next, &db_pool).await }
+        }));
+    }
+    let server = LiveServer::spawn(router).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let mut previous = None;
     if slug == "adopt-resume" {
@@ -1312,6 +1399,7 @@ async fn exercise(slug: &str) {
         slug,
         "adopt-ok"
             | "adopt-swap"
+            | "adopt-quota"
             | "adopt-resume"
             | "adopt-check"
             | "adopt-postcheck"
@@ -1392,6 +1480,9 @@ async fn exercise(slug: &str) {
     let quota: Vec<(bool,bool,String)> = sqlx::query_as(
         "SELECT after_phase,orchestration,model FROM subscription_quota WHERE run_id=$1 ORDER BY after_phase"
     ).bind(run).fetch_all(pool).await.unwrap();
+    if slug == "adopt-quota" {
+        quota_probe.assert_replayed();
+    }
     assert_eq!(
         quota,
         [
