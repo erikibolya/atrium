@@ -34,6 +34,7 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::delivery::{CommandLeaseRow, UPLOAD_SCOPES};
 use crate::queue::{NewEvent, append_event_in_tx};
 use crate::tokens::grant::{Check, Credential};
+use crate::worker_api::http::delivery_error;
 
 /// Result page default and max limit for artifact lists.
 pub const ARTIFACT_LIST_DEFAULT_LIMIT: u32 = 50;
@@ -481,7 +482,8 @@ impl WorkerUpload<'_> {
             self.now = self
                 .command
                 .authorize_active(&mut self.tx, credential, UPLOAD_SCOPES, check)
-                .await?;
+                .await
+                .map_err(delivery_error)?;
         } else if !self.command.active(self.now) {
             return Err(lease_lost_error());
         }
@@ -510,7 +512,10 @@ impl WorkerUpload<'_> {
             if lock_project_status(&mut self.tx, command_project).await? == "archived" {
                 return Err(archived_error());
             }
-            self.command.design_job(&mut self.tx).await?;
+            self.command
+                .design_job(&mut self.tx)
+                .await
+                .map_err(delivery_error)?;
         }
         self.service
             .enforce_quota_in_tx(&mut self.tx, command_project, size_i64, 1)

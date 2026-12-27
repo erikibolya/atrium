@@ -1251,6 +1251,155 @@ async fn oversized_manual_render_rejects_jsonb_overhead_without_superseding_the_
 }
 
 #[tokio::test]
+async fn configured_renderer_policy_applies_to_registration_heartbeat_study_and_claim() {
+    use atrium_server::updates::{
+        EXPECTED_COMMIT_ENV, EXPECTED_RENDERERS_ENV, EXPECTED_VERSION_ENV,
+    };
+    let Some(db) = migrated_test_db_or_skip("p406_expected_renderer").await else {
+        return;
+    };
+    let app = TestApp::with_settings(
+        &db,
+        1024 * 1024,
+        p207::short_sse_config(),
+        std::sync::Arc::new(atrium_server::auth::SystemClock),
+        |name| match name {
+            EXPECTED_COMMIT_ENV => Some("abc1234".to_owned()),
+            EXPECTED_VERSION_ENV => Some("0.1.0".to_owned()),
+            EXPECTED_RENDERERS_ENV => Some(
+                json!([{"name":"static-html","adapter_version":"0.2.0","protocol_versions":[1,2]}])
+                    .to_string(),
+            ),
+            _ => None,
+        },
+    );
+    let (_, manager, _, _, _, _, project, _, owner, _, member, ..) =
+        p406::seed_design_project(&app).await;
+    let created = create_study(&app, &member, project, "Renderer update", Some("Preview")).await;
+    let study = serde_json::from_value(created.body["id"].clone()).unwrap();
+    let render = request_render(
+        &app,
+        member.mutation_headers(),
+        project,
+        study,
+        &render_request(vec![sample_variant("desktop", "Desktop", 1440, 900)], "dev"),
+        None,
+    )
+    .await;
+    assert_eq!(render.status, StatusCode::OK, "{}", render.text);
+    let token = create_agent_token(
+        &app.pool,
+        manager,
+        project,
+        &["worker:register", "worker:claim", "worker:heartbeat"],
+    )
+    .await;
+    let worker = register_design_worker(&app, &token).await;
+    let read = async || {
+        let detail = send_json(
+            &app,
+            Method::GET,
+            &study_url(project, study),
+            member.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(detail.status, StatusCode::OK, "{}", detail.text);
+        detail.body["render_availability"]["adapters"].clone()
+    };
+    let evidence = async || {
+        sqlx::query_as::<_,(bool,bool,bool,bool,i64,i64)>(
+        "SELECT w.stale_build,b.stale_build,b.stale_renderer,b.design_render_allowed,
+              (SELECT count(*) FROM events WHERE type='worker.stale_build' AND worker_id=w.id),
+              (SELECT count(*) FROM audit_events WHERE action='worker.stale_build' AND target_id=w.id)
+         FROM workers w JOIN worker_build_status b ON b.worker_id=w.id WHERE w.id=$1")
+        .bind(worker).fetch_one(&app.pool).await.unwrap()
+    };
+    let beat = async |version: &str, commit: &str, protocols: Option<Vec<u32>>| {
+        let mut body = json!({"worker_id":worker,"status":"idle","load":{"used_slots":0,"capacity_slots":1},
+            "version":version,"build_commit":commit,"capabilities_digest":"sha256:fixture"});
+        if let Some(protocols) = protocols {
+            body["capabilities"] = json!({"command_kinds":["design.render"],"sandboxes":["process"],"toolchains":[],
+                "renderers":[{"name":"static-html","adapter_version":"0.2.0","protocol_versions":protocols}],
+                "opencode":{"version":"0.15.2"}});
+        }
+        let response = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/worker/heartbeat",
+            p406::worker_headers(&token),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        response.body["stale_build"].as_bool().unwrap()
+    };
+    no_manual_claim(&app, &token, worker).await;
+    assert_eq!(read().await, json!([]));
+    assert_eq!(evidence().await, (false, false, true, false, 1, 1));
+    assert!(!beat("0.1.0", "abc1234", None).await);
+    let refresh = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ops/updates/stale-builds/refresh",
+        owner.mutation_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(refresh.status, StatusCode::OK, "{}", refresh.text);
+    assert_eq!(refresh.body["workers"][0]["stale_renderer"], true);
+    assert_eq!(evidence().await, (false, false, true, false, 1, 1));
+    assert!(!beat("0.1.0", "abc1234", Some(vec![1])).await);
+    assert_eq!(evidence().await, (false, false, true, false, 2, 2));
+    no_manual_claim(&app, &token, worker).await;
+    assert!(beat("0.0.9", "abc1234", Some(vec![1, 2])).await);
+    assert_eq!(evidence().await, (true, true, false, false, 3, 3));
+    assert_eq!(read().await, json!([]));
+    no_manual_claim(&app, &token, worker).await;
+    assert!(beat("0.1.0", "", None).await);
+    let snapshot = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/ops/updates/stale-builds",
+        owner.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        snapshot.body["workers"][0]["build_status"], "unknown",
+        "{}",
+        snapshot.text
+    );
+    assert_eq!(evidence().await, (true, true, false, false, 4, 4));
+    no_manual_claim(&app, &token, worker).await;
+    assert!(!beat("0.1.0", "abc1234", None).await);
+    assert_eq!(evidence().await, (false, false, false, true, 4, 4));
+    assert_eq!(read().await, json!(["static-html"]));
+    // Both policies are compatible with this binary. The old assessment
+    // cannot authorize the first claim under a different renderer policy.
+    let changed = TestApp::with_settings(
+        &db,
+        1024 * 1024,
+        p207::short_sse_config(),
+        std::sync::Arc::new(atrium_server::auth::SystemClock),
+        |name| match name {
+            EXPECTED_COMMIT_ENV => Some("abc1234".to_owned()),
+            EXPECTED_VERSION_ENV => Some("0.1.0".to_owned()),
+            EXPECTED_RENDERERS_ENV => Some(
+                json!([{"name":"static-html","adapter_version":"0.2.0","protocol_versions":[1]}])
+                    .to_string(),
+            ),
+            _ => None,
+        },
+    );
+    no_manual_claim(&changed, &token, worker).await;
+    let command = claim_design_render(&app, &token, worker).await;
+    assert_eq!(command["command_id"], render.body["job"]["command_id"]);
+    assert_eq!(command["attempt"], 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn only_current_authorized_renderers_and_the_actual_gate_are_visible_on_the_study() {
     let Some(db) = migrated_test_db_or_skip("p406_render_availability").await else {
         return;
@@ -1286,6 +1435,20 @@ async fn only_current_authorized_renderers_and_the_actual_gate_are_visible_on_th
     )
     .await;
     let worker = register_design_worker(&app, &token).await;
+    assert_eq!(read().await, available);
+    // Old servers could store an assessment even for ambiguous registrations.
+    // Preserve the row but require a new assessment before advertising it.
+    sqlx::query("DELETE FROM worker_build_status WHERE worker_id=$1")
+        .bind(worker)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await, none);
+    sqlx::query("INSERT INTO worker_build_status(worker_id,build_status,renderer_status,renderers,evaluated_at)
+                 SELECT id,'unknown','unknown',capabilities->'renderers',now() FROM workers WHERE id=$1")
+        .bind(worker).execute(&app.pool).await.unwrap();
+    assert_eq!(read().await, none);
+    assert_eq!(register_design_worker(&app, &token).await, worker);
     assert_eq!(read().await, available);
     // A worker with a foreign project token, restricted team or no claim grant is invisible.
     sqlx::query("UPDATE agent_token_projects SET project_id=$1 WHERE token_id IN (SELECT id FROM agent_tokens WHERE worker_id=$2)")
@@ -1340,6 +1503,30 @@ async fn only_current_authorized_renderers_and_the_actual_gate_are_visible_on_th
     .execute(&app.pool)
     .await
     .unwrap();
+    // Historical malformed and duplicate registrations cannot advertise a preview.
+    assert_eq!(read().await, none);
+    let renderers = json!([
+        {"name":"playwright-web","adapter_version":"0.1.0","protocol_versions":[1,2]},
+        {"name":"static-html","adapter_version":"0.1.0","protocol_versions":[1]},
+        {"name":"blazor-static","adapter_version":"0.1.0","protocol_versions":[2]}
+    ]);
+    sqlx::query(
+        "UPDATE workers SET capabilities=jsonb_set(capabilities,'{renderers}',$2) WHERE id=$1",
+    )
+    .bind(worker)
+    .bind(renderers)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let refresh = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ops/updates/stale-builds/refresh",
+        owner.mutation_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(refresh.status, StatusCode::OK);
     let ready = json!(["static-html", "playwright-web"]);
     assert_eq!(read().await, json!({"adapters":ready}));
     sqlx::query("INSERT INTO project_schedules(project_id,enabled,timezone,windows) VALUES($1,true,'UTC','[]')")

@@ -224,7 +224,15 @@ pub fn export_worker_schema() -> String {
         register_type::<HeartbeatResponse>(&mut generator),
         register_type::<ClaimRequest>(&mut generator),
         register_type::<ClaimResponse>(&mut generator),
-        register_type::<crate::updates::WorkerCheckoutSyncClaimRequest>(&mut generator),
+        // Direct-only checkout and update claims both accept {worker_id}.
+        // Group the overlapping envelopes into one alternative.
+        json!({"anyOf":[
+            register_type::<crate::updates::WorkerCheckoutSyncClaimRequest>(&mut generator),
+            register_type::<crate::updates::WorkerUpdateClaimRequest>(&mut generator)
+        ]}),
+        register_type::<crate::updates::WorkerUpdateJobResponse>(&mut generator),
+        register_type::<crate::updates::WorkerUpdateStateReport>(&mut generator),
+        register_type::<crate::updates::WorkerUpdateStateResponse>(&mut generator),
         register_type::<crate::updates::WorkerCheckoutSyncClaimResponse>(&mut generator),
         register_type::<crate::updates::WorkerCheckoutSyncResultRequest>(&mut generator),
         register_type::<crate::updates::WorkerCheckoutSyncResultResponse>(&mut generator),
@@ -815,7 +823,7 @@ fn build_operation(
         "tags": [tag],
         "summary": summary,
     });
-    if tag == "design" {
+    if matches!(tag, "design" | "environments") {
         operation["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
     }
     if !parameters.is_empty()
@@ -880,6 +888,103 @@ fn pagination_params() -> Vec<(&'static str, Value)> {
         ),
         ("cursor", json!({"type": "string"})),
     ]
+}
+
+fn signed_update_paths(doc: &mut OpenApiDoc) {
+    use crate::updates::{
+        ScheduleUpdateRequest, ScheduleUpdateResponse, StaleBuildSnapshot, UpdateJobListResponse,
+        UpdateJobView, WorkerUpdateClaimRequest, WorkerUpdateJobResponse, WorkerUpdateStateReport,
+        WorkerUpdateStateResponse,
+    };
+    let claim = "/api/v1/worker/update-jobs/claim";
+    let state = "/api/v1/worker/update-jobs/{job_id}/state";
+    doc.add_post::<WorkerUpdateClaimRequest, WorkerUpdateJobResponse>(
+        claim,
+        "update_job_claim",
+        "worker",
+        "Claim an active signed update after all command and checkout leases end",
+        "200",
+    );
+    doc.paths[claim]["post"]["responses"]["204"] = json!({"description":"No eligible job"});
+    doc.add_post::<WorkerUpdateStateReport, WorkerUpdateStateResponse>(
+        state,
+        "update_job_state",
+        "worker",
+        "Report a transition or repeat its committed evidence for the current delivery",
+        "200",
+    );
+    for path in [claim, state] {
+        doc.paths[path]["post"]["security"] = json!([{"bearerAgentToken":[]}]);
+    }
+    let updates = "/api/v1/ops/updates";
+    let detail = "/api/v1/ops/updates/{job_id}";
+    let builds = "/api/v1/ops/updates/stale-builds";
+    let refresh = "/api/v1/ops/updates/stale-builds/refresh";
+    doc.add_get::<UpdateJobListResponse>(
+        updates,
+        "update_job_list",
+        "ops",
+        "List recent signed worker updates",
+        &[(
+            "limit",
+            json!({"type":"integer","minimum":1,"maximum":200,"default":50}),
+        )],
+    );
+    doc.add_get::<UpdateJobView>(
+        detail,
+        "update_job_get",
+        "ops",
+        "Inspect one worker update and its recorded evidence",
+        &[],
+    );
+    doc.add_post::<ScheduleUpdateRequest, ScheduleUpdateResponse>(
+        updates,
+        "update_job_schedule",
+        "ops",
+        "Schedule signed updates as a global owner or administrator",
+        "200",
+    );
+    doc.paths[updates]["post"]["parameters"] = json!([{
+        "name":"Idempotency-Key","in":"header","required":false,
+        "schema":{"type":"string","minLength":1,"maxLength":200}
+    }]);
+    for path in [state, updates] {
+        doc.paths[path]["post"]["responses"]["200"]["headers"] = json!({
+            "X-Atrium-Idempotent-Replay":{"description":"Present on an exact replay","schema":{"type":"boolean"}}
+        });
+    }
+    doc.add_get::<StaleBuildSnapshot>(
+        builds,
+        "stale_builds",
+        "ops",
+        "Inspect worker and renderer freshness",
+        &[],
+    );
+    let snapshot = doc.schemas.reference::<StaleBuildSnapshot>();
+    doc.insert(
+        "post",
+        refresh,
+        build_operation(
+            refresh,
+            "refresh_stale_builds",
+            "ops",
+            "Recalculate worker and renderer freshness",
+            None,
+            None,
+            "200",
+            Some(("application/json", snapshot)),
+            &[],
+        ),
+    );
+    for (path, method) in [
+        (updates, "get"),
+        (updates, "post"),
+        (detail, "get"),
+        (builds, "get"),
+        (refresh, "post"),
+    ] {
+        doc.paths[path][method]["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
+    }
 }
 
 fn checkout_sync_paths(doc: &mut OpenApiDoc) {
@@ -983,6 +1088,14 @@ fn environment_paths(doc: &mut OpenApiDoc) {
         "environments",
         "Delete an unused environment",
     );
+    revisioned(&mut doc.paths[item]["delete"]);
+    if let Some(params) = doc.paths[item]["delete"]["parameters"].as_array_mut() {
+        params.push(json!({
+            "in":"query","name":"expected_revision","required":false,
+            "description":"Use the displayed environment revision. If both conditions are supplied, both must match.",
+            "schema":{"type":"integer","format":"int64","minimum":1,"maximum":i64::MAX}
+        }));
+    }
     doc.add_get::<EnvironmentSecretBindingListResponse>(
         keys,
         "environment_bindings_list",
@@ -1024,11 +1137,120 @@ fn environment_paths(doc: &mut OpenApiDoc) {
         "Read deployment history",
         &[],
     );
-    for path in [list, item, keys, binding, task, deployments, events] {
-        if let Some(operations) = doc.paths[path].as_object_mut() {
-            for operation in operations.values_mut() {
-                operation["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
-            }
+    environment_action_paths(doc, item, deployments);
+}
+
+fn environment_action_paths(doc: &mut OpenApiDoc, item: &str, deployments: &str) {
+    use crate::environments::{
+        CancelDeploymentRequest, CreateCandidateRequest, EnvironmentCandidateListResponse,
+        EnvironmentCandidateView, EnvironmentDeploymentView, ProductionDeployRequest,
+        ProductionTargetView, PromoteCandidateRequest, RollbackDeploymentRequest,
+        TriggerDeploymentRequest,
+    };
+    let candidates = "/api/v1/projects/{project_id}/environment-candidates";
+    let promote = format!("{item}/candidates/{{candidate_id}}/promote");
+    let production = format!("{item}/production-deployments");
+    let rollback = format!("{item}/rollback");
+    let refresh = format!("{deployments}/{{deployment_id}}/refresh");
+    let cancel = format!("{deployments}/{{deployment_id}}/cancel");
+    doc.add_get::<EnvironmentCandidateListResponse>(
+        candidates,
+        "environment_candidates_list",
+        "environments",
+        "Read beta candidate history",
+        &[],
+    );
+    doc.add_post::<CreateCandidateRequest, EnvironmentCandidateView>(
+        candidates,
+        "environment_candidates_create",
+        "environments",
+        "Compose and freeze the selected reviewed tasks at the confirmed revisions",
+        "200",
+    );
+    doc.add_post::<PromoteCandidateRequest, EnvironmentDeploymentView>(
+        &promote,
+        "environment_candidates_promote",
+        "environments",
+        "Request a deployment of a frozen candidate to its beta environment",
+        "200",
+    );
+    doc.add_post::<TriggerDeploymentRequest, EnvironmentDeploymentView>(
+        deployments,
+        "environment_deployments_trigger",
+        "environments",
+        "Request a non-production deployment; beta requires a frozen candidate",
+        "200",
+    );
+    doc.add_get::<ProductionTargetView>(
+        &format!("{item}/production-target"),
+        "environment_production_target",
+        "environments",
+        "Read the current stable beta snapshot and production rollback options",
+        &[],
+    );
+    doc.add_post::<ProductionDeployRequest, EnvironmentDeploymentView>(
+        &production,
+        "environment_production_approve",
+        "environments",
+        "Approve an exact stable beta snapshot for production as a human manager or owner",
+        "200",
+    );
+    doc.paths[&production]["post"]["security"] = json!([{"sessionCookie":[]}]);
+    doc.add_post::<RollbackDeploymentRequest, EnvironmentDeploymentView>(
+        &rollback,
+        "environment_deployments_rollback",
+        "environments",
+        "Request rollback to a confirmed snapshot; production requires a human approval session",
+        "200",
+    );
+    doc.add_post::<CancelDeploymentRequest, EnvironmentDeploymentView>(
+        &cancel,
+        "environment_deployments_cancel",
+        "environments",
+        "Cancel a deployment; production requires a human approval session",
+        "200",
+    );
+    let response = doc.schemas.reference::<EnvironmentDeploymentView>();
+    doc.insert(
+        "post",
+        &refresh,
+        build_operation(
+            &refresh,
+            "environment_deployments_refresh",
+            "environments",
+            "Refresh provider status; production requires a human approval session",
+            None,
+            None,
+            "200",
+            Some(("application/json", response)),
+            &[],
+        ),
+    );
+    for path in [&promote, &cancel] {
+        doc.paths[path]["post"]["requestBody"]["required"] = json!(false);
+    }
+    environment_replay_headers(
+        doc,
+        candidates,
+        [&promote, deployments, &production, &rollback],
+    );
+}
+
+fn environment_replay_headers(doc: &mut OpenApiDoc, candidates: &str, deployments: [&str; 4]) {
+    use crate::common::{HEADER_IDEMPOTENCY_KEY, HEADER_IDEMPOTENT_REPLAY};
+    for path in std::iter::once(candidates).chain(deployments) {
+        let op = &mut doc.paths[path]["post"];
+        op["responses"]["200"]["headers"][HEADER_IDEMPOTENT_REPLAY] = json!({
+            "description":"Present when the original result was returned without repeating the action.",
+            "schema":{"type":"boolean","const":true}
+        });
+        if path != candidates
+            && let Some(params) = op["parameters"].as_array_mut()
+        {
+            params.push(json!({
+                "in":"header","name":HEADER_IDEMPOTENCY_KEY,"required":false,
+                "schema":{"type":"string","minLength":1,"maxLength":200}
+            }));
         }
     }
 }
@@ -1915,6 +2137,7 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "Get a registered worker",
         &[],
     );
+    signed_update_paths(doc);
     checkout_sync_paths(doc);
     environment_paths(doc);
     studio::paths(doc);

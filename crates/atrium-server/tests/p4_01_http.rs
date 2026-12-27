@@ -1063,6 +1063,75 @@ async fn artifact_http_auth_matrix_pat_agent_archived_csrf_headers_and_errors() 
 }
 
 #[tokio::test]
+async fn worker_artifact_busy_grant_rolls_back_before_inviting_a_retry() {
+    let Some(db) = migrated_test_db_or_skip("artifact_worker_busy").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "upload@example.test", "owner").await;
+    let project = seed_project(pool, "worker-upload", owner).await;
+    let worker = seed_worker(pool, "busy-upload").await;
+    let run = seed_run_and_lease(&app, project, worker).await;
+    let token =
+        create_agent_token(pool, owner, &[project], &["worker:execute"], Some(worker)).await;
+    let headers = bearer_headers(&token);
+    let png = png_bytes();
+    let parts = [
+        text_part("command_id", &run.command_id.to_string()),
+        text_part("lease_id", &run.lease_id.to_string()),
+        text_part("lease_token", &run.lease_token),
+        file_part("file", Some("render.png"), None, &png),
+    ];
+    let upload = || upload_worker_artifact(&app, &headers, &parts);
+    let counts = async || {
+        let rows: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM artifacts WHERE worker_command_id=$1),
+                    (SELECT count(*) FROM events WHERE type='artifact.created' AND run_id=$2),
+                    (SELECT count(*) FROM audit_events WHERE action='artifact.created')",
+        )
+        .bind(run.command_id)
+        .bind(run.run_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (
+            rows,
+            app.state
+                .artifact_store()
+                .scan_stored_blobs()
+                .unwrap()
+                .len(),
+        )
+    };
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT project_id FROM agent_token_projects WHERE project_id=$1 FOR UPDATE")
+        .bind(project)
+        .fetch_one(lock.as_mut())
+        .await
+        .unwrap();
+    let busy = tokio::time::timeout(std::time::Duration::from_secs(5), upload())
+        .await
+        .expect("a temporary grant conflict must not block worker delivery");
+    busy.assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(counts().await, ((0, 0, 0), 0));
+    assert_eq!(busy.body["error"]["retryable"], true);
+    assert!(
+        busy.body["error"]["details"]["retry_after_ms"]
+            .as_u64()
+            .is_some_and(|ms| (1..=1000).contains(&ms))
+    );
+    assert!(!busy.text.contains(&token) && !busy.text.contains(&run.lease_token));
+    lock.commit().await.unwrap();
+    let created = upload().await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    assert_eq!(created.body["sha256"], content_sha256(&png));
+    assert_eq!(counts().await, ((1, 1, 1), 1));
+    drop(app);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn artifact_worker_upload_is_lease_bound_scope_safe_and_redacted() {
     let Some(db) =
         migrated_test_db_or_skip("artifact_worker_upload_is_lease_bound_scope_safe_and_redacted")

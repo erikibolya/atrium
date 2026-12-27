@@ -357,6 +357,72 @@ fn environment_observation_documents_the_read_only_path_and_event() {
 }
 
 #[test]
+fn signed_worker_update_documents_claim_attempt_and_state_receipts() {
+    let api = parse(&export_openapi());
+    let worker = parse(&export_worker_schema());
+    for schemas in [&api["components"]["schemas"], &worker["$defs"]] {
+        let report = &schemas["WorkerUpdateStateReport"];
+        assert_eq!(report["properties"]["attempt"]["minimum"], 1);
+        assert_eq!(report["properties"]["attempt"]["default"], 1);
+        for field in [
+            "installed_version",
+            "restart_scheduled",
+            "drained",
+            "error_code",
+            "error_message",
+        ] {
+            assert!(report["properties"][field].is_object());
+        }
+        assert!(schemas["WorkerUpdateJobDispatch"]["properties"]["signed_manifest"].is_object());
+        assert!(schemas["UpdateJobView"]["properties"]["attempt"].is_object());
+        let count = atrium_contracts::updates::FIRST_PARTY_RENDERERS.len();
+        for kind in ["WorkerCapabilities", "UpdateManifest"] {
+            let adapters = &schemas[kind]["properties"]["renderers"];
+            assert_eq!(adapters["maxItems"], count, "{kind}");
+            assert_eq!(adapters["uniqueItems"], true, "{kind}");
+            if kind == "UpdateManifest" {
+                assert_eq!(adapters["minItems"], count);
+            }
+        }
+        for kind in ["RendererRegistration", "UpdateRendererArtifact"] {
+            let protocols = &schemas[kind]["properties"]["protocol_versions"];
+            assert_eq!(protocols["items"]["minimum"], 1, "{kind}");
+            assert_eq!(protocols["minItems"], 1, "{kind}");
+            assert_eq!(
+                protocols["maxItems"],
+                atrium_contracts::renderer::MAX_RENDERER_PROTOCOLS,
+                "{kind}"
+            );
+            assert_eq!(protocols["uniqueItems"], true, "{kind}");
+        }
+    }
+    let claim = &api["paths"]["/api/v1/worker/update-jobs/claim"]["post"];
+    let state = &api["paths"]["/api/v1/worker/update-jobs/{job_id}/state"]["post"];
+    assert!(claim["responses"]["204"].is_object());
+    for op in [claim, state] {
+        assert_eq!(op["security"], serde_json::json!([{"bearerAgentToken":[]}]));
+    }
+    let updates = &api["paths"]["/api/v1/ops/updates"];
+    assert!(
+        updates["post"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|header| header["name"] == "Idempotency-Key")
+    );
+    for op in [
+        &updates["get"],
+        &updates["post"],
+        &api["paths"]["/api/v1/ops/updates/{job_id}"]["get"],
+    ] {
+        assert_eq!(
+            op["security"],
+            serde_json::json!([{"sessionCookie":[]},{"bearerPat":[]}])
+        );
+    }
+}
+
+#[test]
 fn protected_checkout_documents_claim_capability_evidence_and_scoped_operations() {
     let api = parse(&export_openapi());
     let worker = parse(&export_worker_schema());
@@ -943,6 +1009,121 @@ fn hub_write_preconditions_and_wait_reasons_are_discoverable() {
             "string"
         );
     }
+}
+
+#[test]
+fn environment_changes_document_the_displayed_revision_and_deletion_receipt() {
+    let api = parse(&export_openapi());
+    let delivery = &api["components"]["schemas"]["EnvironmentView"]["properties"];
+    for field in ["pending_alpha", "unresolved_dispatch"] {
+        assert_eq!(delivery[field]["type"], "boolean", "missing {field}");
+        assert_eq!(delivery[field]["default"], false);
+    }
+    let path = &api["paths"]["/api/v1/projects/{project_id}/environments/{environment_id}"];
+    for method in ["patch", "delete"] {
+        assert!(
+            path[method]["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["in"] == "header" && p["name"] == "If-Match" && p["required"] == false),
+            "{method}: missing If-Match"
+        );
+    }
+    let delete = &path["delete"];
+    let revision = delete["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["in"] == "query" && p["name"] == "expected_revision")
+        .unwrap();
+    assert_eq!(revision["schema"]["minimum"], 1);
+    assert_eq!(revision["schema"]["maximum"], i64::MAX);
+    assert!(delete["responses"]["204"].is_object());
+    assert!(delete["responses"]["204"].get("content").is_none());
+}
+
+#[test]
+fn environment_actions_document_candidate_revisions_and_human_approval() {
+    let api = parse(&export_openapi());
+    let paths = &api["paths"];
+    let project = "/api/v1/projects/{project_id}";
+    let target = format!("{project}/environments/{{environment_id}}");
+    let candidates = format!("{project}/environment-candidates");
+    let promote = format!("{target}/candidates/{{candidate_id}}/promote");
+    let deployments = format!("{target}/deployments");
+    let cancel = format!("{deployments}/{{deployment_id}}/cancel");
+    let refresh = format!("{deployments}/{{deployment_id}}/refresh");
+    let rollback = format!("{target}/rollback");
+    let production = format!("{target}/production-deployments");
+    let schemas = &api["components"]["schemas"];
+    let fields = &schemas["CreateCandidateRequest"]["properties"];
+    for field in [
+        "task_ids",
+        "expected_task_revisions",
+        "environment_id",
+        "expected_revision",
+    ] {
+        assert!(fields[field].is_object(), "missing {field}");
+    }
+    for (route, request, optional, replay) in [
+        (&candidates, "CreateCandidateRequest", false, true),
+        (&promote, "PromoteCandidateRequest", true, true),
+        (&deployments, "TriggerDeploymentRequest", false, true),
+        (&cancel, "CancelDeploymentRequest", true, false),
+        (&rollback, "RollbackDeploymentRequest", false, true),
+        (&production, "ProductionDeployRequest", false, true),
+    ] {
+        let op = &paths[route]["post"];
+        assert_eq!(op["requestBody"]["required"], !optional, "{route}");
+        assert_eq!(
+            op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{request}")
+        );
+        assert_eq!(
+            op["responses"]["200"]["headers"]["X-Atrium-Idempotent-Replay"].is_object(),
+            replay
+        );
+        assert_eq!(
+            op["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "Idempotency-Key"),
+            replay && route != &candidates
+        );
+        let kind = if route == &candidates {
+            "EnvironmentCandidateView"
+        } else {
+            "EnvironmentDeploymentView"
+        };
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{kind}")
+        );
+    }
+    for (route, kind) in [
+        (candidates, "EnvironmentCandidateListResponse"),
+        (
+            format!("{target}/production-target"),
+            "ProductionTargetView",
+        ),
+    ] {
+        assert_eq!(
+            paths[route]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{kind}")
+        );
+    }
+    assert!(paths[&refresh]["post"].is_object());
+    assert!(paths[&refresh]["post"].get("requestBody").is_none());
+    assert_eq!(
+        paths[&production]["post"]["security"],
+        serde_json::json!([{"sessionCookie":[]}])
+    );
+    assert_eq!(
+        paths[&promote]["post"]["security"],
+        serde_json::json!([{"sessionCookie":[]},{"bearerPat":[]}])
+    );
 }
 
 #[test]

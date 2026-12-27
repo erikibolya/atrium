@@ -34,14 +34,15 @@ use crate::queue::{
     CompleteCommandRequest, MAX_PAYLOAD_BYTES, QueueActor, QueueService, RenewLeaseRequest,
     WorkerEventInput, WorkerStatus,
 };
+use crate::updates::stale::worker_field;
 use crate::worker_api::http::{
     MAX_WORKER_CONTROL_BODY_BYTES, MAX_WORKER_LARGE_BODY_BYTES, check_command_teams,
-    check_control_scope, ensure_bound_worker, forbidden_error, internal_error, json_ok_response,
-    json_response, lease_lost_error, protocol_unsupported_error, read_json_body,
+    check_control_scope, delivery_error, ensure_bound_worker, forbidden_error, internal_error,
+    json_ok_response, json_response, lease_lost_error, protocol_unsupported_error, read_json_body,
     require_agent_principal, require_bound_worker, require_protocol_header, validate_contract,
     validation_failed_error,
 };
-use crate::worker_api::payload::{WorkerEnvelope, build_is_stale, worker_event_payload};
+use crate::worker_api::payload::{WorkerEnvelope, worker_event_payload};
 use crate::worker_api::{DEFAULT_CLAIM_WAIT_MAX_MS, DEFAULT_HEARTBEAT_INTERVAL_MS, lease_ttl_ms};
 
 const WORKER_SELECT_COLUMNS: &str = concat!(
@@ -73,6 +74,32 @@ struct WorkerRow {
     stale_build: bool,
 }
 
+impl WorkerRow {
+    async fn record_build(
+        &mut self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        state: &AppState,
+        now: OffsetDateTime,
+    ) -> ApiResult<()> {
+        let report = atrium_contracts::updates::WorkerBuildReport {
+            version: self.version.clone(),
+            build_commit: self.build_commit.clone(),
+            renderers: crate::updates::stale::renderers_from_capabilities(&self.capabilities),
+        };
+        let evaluation = crate::updates::StaleBuildService::persist_locked(
+            tx,
+            self.id,
+            &self.name,
+            &report,
+            state.config().expected_platform(),
+            now,
+        )
+        .await?;
+        self.stale_build = evaluation.stale_build;
+        Ok(())
+    }
+}
+
 fn map_worker_row(row: &sqlx::postgres::PgRow) -> ApiResult<WorkerRow> {
     let status_raw: String = row
         .try_get("status")
@@ -86,9 +113,10 @@ fn map_worker_row(row: &sqlx::postgres::PgRow) -> ApiResult<WorkerRow> {
         worker_key: row
             .try_get("worker_key")
             .map_err(|_| ApiError::internal_error())?,
-        name: row
-            .try_get("name")
-            .map_err(|_| ApiError::internal_error())?,
+        name: worker_field(
+            row.try_get("name")
+                .map_err(|_| ApiError::internal_error())?,
+        ),
         version: row
             .try_get("version")
             .map_err(|_| ApiError::internal_error())?,
@@ -137,24 +165,6 @@ fn runtime_status(status: WorkerRuntimeStatus) -> WorkerStatus {
         WorkerRuntimeStatus::Draining => WorkerStatus::Draining,
         WorkerRuntimeStatus::Updating => WorkerStatus::Updating,
         WorkerRuntimeStatus::Degraded => WorkerStatus::Degraded,
-    }
-}
-
-fn desired_state_for(
-    status: WorkerStatus,
-    revoked: bool,
-    deploy_draining: bool,
-) -> WorkerDesiredState {
-    if revoked || deploy_draining {
-        return WorkerDesiredState::Drain;
-    }
-    match status {
-        WorkerStatus::Draining => WorkerDesiredState::Drain,
-        WorkerStatus::Updating => WorkerDesiredState::Update,
-        WorkerStatus::Idle
-        | WorkerStatus::Busy
-        | WorkerStatus::Degraded
-        | WorkerStatus::Offline => WorkerDesiredState::Run,
     }
 }
 
@@ -334,7 +344,6 @@ fn derive_capability_tags_for_refresh(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn write_worker_registration(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     worker_id: Uuid,
@@ -342,7 +351,6 @@ async fn write_worker_registration(
     capabilities: &Value,
     toolchains: &Value,
     capability_tags: &[String],
-    stale_build: bool,
     now: OffsetDateTime,
 ) -> ApiResult<WorkerRow> {
     let capacity_slots = i32::try_from(body.capacity.slots)
@@ -352,9 +360,9 @@ async fn write_worker_registration(
     let sql = format!(
         "UPDATE workers SET name = $2, version = $3, build_commit = $4, opencode_version = $5, \
          platform = $6, arch = $7, protocol_version = $8, capabilities = $9, toolchains = $10, \
-         capability_tags = $16, capacity_slots = $11, recommended_capacity_slots = COALESCE($12, recommended_capacity_slots, $11), \
+         capability_tags = $15, capacity_slots = $11, recommended_capacity_slots = COALESCE($12, recommended_capacity_slots, $11), \
          build_capacity_slots = COALESCE($13, build_capacity_slots), status = 'idle', \
-         last_heartbeat_at = $14, stale_build = $15, \
+         last_heartbeat_at = $14, \
          updated_at = $14 WHERE id = $1 RETURNING {WORKER_SELECT_COLUMNS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -372,7 +380,6 @@ async fn write_worker_registration(
         .bind(recommended_capacity_slots)
         .bind(build_capacity_slots)
         .bind(now)
-        .bind(stale_build)
         .bind(capability_tags)
         .fetch_one(tx.as_mut())
         .await
@@ -390,11 +397,19 @@ pub(crate) async fn register(
     let agent_token_id = require_agent_principal(&principal)?;
     require_protocol_header(request.headers())?;
     let digest = crate::auth::bearer_digest(request.headers())?;
-    let body: RegisterRequest = read_json_body(request, MAX_WORKER_CONTROL_BODY_BYTES).await?;
+    let mut body: RegisterRequest = read_json_body(request, MAX_WORKER_CONTROL_BODY_BYTES).await?;
     if body.protocol_version != WORKER_PROTOCOL_VERSION {
         return Err(protocol_unsupported_error());
     }
     validate_contract(&body)?;
+    // Both the initial insert and re-registration copy these fields outside
+    // the sanitized capabilities JSON into columns, build reports and events.
+    body.name = worker_field(&body.name);
+    body.version = worker_field(&body.version);
+    body.build_commit = worker_field(&body.build_commit);
+    body.os = worker_field(&body.os);
+    body.arch = worker_field(&body.arch);
+    body.capabilities.opencode.version = worker_field(&body.capabilities.opencode.version);
     let capabilities_value = serde_json::to_value(&body.capabilities)
         .map_err(|error| internal_error("worker capability encoding failed", &error))?;
     let capabilities = sanitize_json_value(&capabilities_value, MAX_PAYLOAD_BYTES)?;
@@ -402,9 +417,6 @@ pub(crate) async fn register(
         .map_err(|error| internal_error("worker toolchain encoding failed", &error))?;
     let toolchains = sanitize_json_value(&toolchains_value, MAX_PAYLOAD_BYTES)?;
     let capability_tags = derive_register_capability_tags(&body);
-    let expected_commit = state.config().expected_commit().map(str::to_owned);
-    let stale_build = build_is_stale(&body.build_commit, expected_commit.as_deref());
-
     let mut tx = state
         .pool()
         .begin()
@@ -428,7 +440,7 @@ pub(crate) async fn register(
             .ok_or_else(crate::auth::invalid_token_error)?;
     let now = state.auth().now();
 
-    let (worker, previous_status, previous_stale) = if let Some(bound_id) = token_bound_worker {
+    let (mut worker, previous_status) = if let Some(bound_id) = token_bound_worker {
         if let Some(requested) = body.worker_id
             && requested.as_uuid() != bound_id
         {
@@ -451,7 +463,6 @@ pub(crate) async fn register(
             ));
         }
         let previous_status = Some(worker.status);
-        let previous_stale = worker.stale_build;
         let updated = write_worker_registration(
             &mut tx,
             bound_id,
@@ -459,11 +470,10 @@ pub(crate) async fn register(
             &capabilities,
             &toolchains,
             &capability_tags,
-            stale_build,
             now,
         )
         .await?;
-        (updated, previous_status, previous_stale)
+        (updated, previous_status)
     } else {
         let worker_key = resolve_worker_key(&body, None, agent_token_id)?;
         if let Some(existing) = load_worker_by_key_for_update(&mut tx, &worker_key).await? {
@@ -508,7 +518,6 @@ pub(crate) async fn register(
                 ));
             }
             let previous_status = Some(existing.status);
-            let previous_stale = existing.stale_build;
             let updated = write_worker_registration(
                 &mut tx,
                 existing.id,
@@ -516,11 +525,10 @@ pub(crate) async fn register(
                 &capabilities,
                 &toolchains,
                 &capability_tags,
-                stale_build,
                 now,
             )
             .await?;
-            (updated, previous_status, previous_stale)
+            (updated, previous_status)
         } else {
             if let Some(requested) = body.worker_id {
                 let _ = requested;
@@ -540,8 +548,8 @@ pub(crate) async fn register(
                 "INSERT INTO workers (id, worker_key, name, version, build_commit, \
                  opencode_version, platform, arch, protocol_version, capabilities, toolchains, \
                  capability_tags, capacity_slots, recommended_capacity_slots, build_capacity_slots, \
-                 status, last_heartbeat_at, registered_at, updated_at, stale_build) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'idle', $16, $16, $16, $17) \
+                 status, last_heartbeat_at, registered_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'idle', $16, $16, $16) \
                  RETURNING {WORKER_SELECT_COLUMNS}"
             );
             let insert_result = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
@@ -561,7 +569,6 @@ pub(crate) async fn register(
                 .bind(recommended_capacity_slots)
                 .bind(build_capacity_slots)
                 .bind(now)
-                .bind(stale_build)
                 .fetch_one(tx.as_mut())
                 .await;
             let worker = match insert_result {
@@ -594,10 +601,11 @@ pub(crate) async fn register(
                     "Agent token is already bound to another worker.",
                 ));
             }
-            (worker, None, false)
+            (worker, None)
         }
     };
 
+    worker.record_build(&mut tx, &state, now).await?;
     let registered_payload = worker_event_payload(
         worker.id,
         &worker.name,
@@ -654,32 +662,14 @@ pub(crate) async fn register(
         )
         .await?;
     }
-    if worker.stale_build && !previous_stale {
-        let payload = worker_event_payload(
-            worker.id,
-            &worker.name,
-            &worker.version,
-            &worker.build_commit,
-            worker.status.as_str(),
-            Some(true),
-        );
-        append_worker_event(
-            &mut tx,
-            "worker.stale_build",
-            worker.id,
-            payload,
-            "worker.stale_build",
-            json!({
-                "build_commit": worker.build_commit,
-                "stale_build": true,
-            }),
-            now,
-        )
-        .await?;
-    }
-    let deploy_draining = crate::supervisor::deploy_draining_in_tx(&mut tx)
-        .await
-        .map_err(|error| internal_error("worker deploy drain lookup failed", &error))?;
+    let control = crate::updates::UpdateJobService::control_in_tx(
+        &mut tx,
+        worker.id,
+        worker.status,
+        false,
+        state.auth().now(),
+    )
+    .await?;
     let credential = crate::tokens::grant::Credential::new(
         worker.id,
         agent_token_id.as_uuid(),
@@ -700,7 +690,7 @@ pub(crate) async fn register(
         heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
         lease_ttl_ms: lease_ttl_ms(),
         claim_wait_max_ms: DEFAULT_CLAIM_WAIT_MAX_MS,
-        desired_state: desired_state_for(worker.status, false, deploy_draining),
+        desired_state: control.desired_state,
         stale_build: worker.stale_build,
         capacity_override: worker
             .capacity_override
@@ -739,8 +729,6 @@ pub(crate) async fn heartbeat(
     validate_contract(&body)?;
     ensure_bound_worker(bound_worker, body.worker_id)?;
     let worker_id = bound_worker.as_uuid();
-    let expected_commit = state.config().expected_commit().map(str::to_owned);
-    let stale_build = build_is_stale(&body.build_commit, expected_commit.as_deref());
     let new_status = runtime_status(body.status);
 
     let mut tx = state
@@ -798,7 +786,7 @@ pub(crate) async fn heartbeat(
             Some((
                 sanitized,
                 sanitize_json_value(&toolchains_value, MAX_PAYLOAD_BYTES)?,
-                capabilities.opencode.version.trim().to_owned(),
+                worker_field(&capabilities.opencode.version),
                 derive_capability_tags_for_refresh(
                     capabilities,
                     &worker.platform,
@@ -825,18 +813,17 @@ pub(crate) async fn heartbeat(
         .transpose()?;
     let disk = body.disk.map(Json);
     let update_sql = format!(
-        "UPDATE workers SET status = $2, version = COALESCE(NULLIF($3, ''), version), \
-         build_commit = COALESCE(NULLIF($4, ''), build_commit), \
+        "UPDATE workers SET status = $2, version = $3, build_commit = $4, \
          capabilities = (COALESCE($5, capabilities) - 'opencode_live' - 'disk') \
-           || CASE WHEN $14::jsonb IS NULL THEN '{{}}'::jsonb ELSE jsonb_build_object('opencode_live', $14::jsonb) END \
-           || CASE WHEN $15::jsonb IS NULL THEN '{{}}'::jsonb ELSE jsonb_build_object('disk', $15::jsonb) END, \
+           || CASE WHEN $13::jsonb IS NULL THEN '{{}}'::jsonb ELSE jsonb_build_object('opencode_live', $13::jsonb) END \
+           || CASE WHEN $14::jsonb IS NULL THEN '{{}}'::jsonb ELSE jsonb_build_object('disk', $14::jsonb) END, \
          toolchains = COALESCE($6, toolchains), \
          opencode_version = COALESCE($7, opencode_version), \
-         capability_tags = COALESCE($13, capability_tags), \
-         capacity_slots = $10, \
-         recommended_capacity_slots = COALESCE($11, recommended_capacity_slots, $10), \
-         build_capacity_slots = COALESCE($12, build_capacity_slots), \
-         last_heartbeat_at = $8, stale_build = $9, updated_at = $8 \
+         capability_tags = COALESCE($12, capability_tags), \
+         capacity_slots = $9, \
+         recommended_capacity_slots = COALESCE($10, recommended_capacity_slots, $9), \
+         build_capacity_slots = COALESCE($11, build_capacity_slots), \
+         last_heartbeat_at = $8, updated_at = $8 \
          WHERE id = $1 AND revoked_at IS NULL \
          RETURNING {WORKER_SELECT_COLUMNS}"
     );
@@ -855,13 +842,12 @@ pub(crate) async fn heartbeat(
     let row = sqlx::query(sqlx::AssertSqlSafe(update_sql))
         .bind(worker_id)
         .bind(new_status.as_str())
-        .bind(body.version.trim())
-        .bind(body.build_commit.trim())
+        .bind(worker_field(&body.version))
+        .bind(worker_field(&body.build_commit))
         .bind(capabilities_arg)
         .bind(toolchains_arg)
         .bind(opencode_arg)
         .bind(now)
-        .bind(stale_build)
         .bind(capacity_slots)
         .bind(recommended_capacity_slots)
         .bind(build_capacity_slots)
@@ -872,7 +858,8 @@ pub(crate) async fn heartbeat(
         .await
         .map_err(|error| internal_error("worker heartbeat update failed", &error))?
         .ok_or_else(|| forbidden_error("Worker registration is revoked."))?;
-    let updated = map_worker_row(&row)?;
+    let mut updated = map_worker_row(&row)?;
+    updated.record_build(&mut tx, &state, now).await?;
 
     if updated.status != worker.status {
         let payload = worker_event_payload(
@@ -898,30 +885,7 @@ pub(crate) async fn heartbeat(
                     .recommended_capacity_slots
                     .unwrap_or(updated.capacity_slots),
                 "build_capacity_slots": updated.build_capacity_slots,
-                "capabilities_digest": body.capabilities_digest,
-            }),
-            now,
-        )
-        .await?;
-    }
-    if updated.stale_build && !worker.stale_build {
-        let payload = worker_event_payload(
-            updated.id,
-            &updated.name,
-            &updated.version,
-            &updated.build_commit,
-            updated.status.as_str(),
-            Some(true),
-        );
-        append_worker_event(
-            &mut tx,
-            "worker.stale_build",
-            updated.id,
-            payload,
-            "worker.stale_build",
-            json!({
-                "build_commit": updated.build_commit,
-                "stale_build": true,
+                "capabilities_digest": worker_field(&body.capabilities_digest),
             }),
             now,
         )
@@ -976,9 +940,26 @@ pub(crate) async fn heartbeat(
             cancel_requested.push(lease.command_id);
         }
     }
-    let deploy_draining = crate::supervisor::deploy_draining_in_tx(&mut tx)
-        .await
-        .map_err(|error| internal_error("worker deploy drain lookup failed", &error))?;
+    let control = crate::updates::UpdateJobService::control_in_tx(
+        &mut tx,
+        worker_id,
+        updated.status,
+        false,
+        state.auth().now(),
+    )
+    .await?;
+    // Only echo command identifiers the caller actually supplied. A
+    // worker-wide update must not expose another token's project leases.
+    for lease in &body.active_leases {
+        if control
+            .cancel_requested
+            .binary_search(&lease.command_id.as_uuid())
+            .is_ok()
+            && !cancel_requested.contains(&lease.command_id)
+        {
+            cancel_requested.push(lease.command_id);
+        }
+    }
     check_control_scope(tx.as_mut(), &credential, "worker:heartbeat").await?;
     tx.commit()
         .await
@@ -987,7 +968,7 @@ pub(crate) async fn heartbeat(
 
     let response = HeartbeatResponse {
         server_time: timestamp_from_datetime(now)?,
-        desired_state: desired_state_for(updated.status, false, deploy_draining),
+        desired_state: control.desired_state,
         lease_ttl_ms: lease_ttl_ms(),
         heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
         claim_wait_max_ms: DEFAULT_CLAIM_WAIT_MAX_MS,
@@ -1233,7 +1214,7 @@ pub(crate) async fn lease_heartbeat(
             Delivery::Worker(&credential, Kind::parse(&command_kind)?),
         )
         .await
-        .map_err(worker_error_response)?;
+        .map_err(delivery_error)?;
     let response = LeaseExtendResponse {
         lease_id: LeaseId::from_uuid(renewal.lease_id),
         expires_at: timestamp_from_datetime(renewal.expires_at)?,
@@ -1317,7 +1298,8 @@ pub(crate) async fn command_events(
     };
     let ack = service
         .append_delivery(&request, Delivery::Worker(&credential, command_kind))
-        .await?;
+        .await
+        .map_err(delivery_error)?;
     let response = WorkerEventBatchResponse {
         accepted_up_to: ack.accepted_up_to,
     };
@@ -1427,7 +1409,8 @@ pub(crate) async fn command_result(
             state.worker_completion_hook(),
             Delivery::Worker(&credential, command_kind),
         )
-        .await?;
+        .await
+        .map_err(delivery_error)?;
     crate::supervisor::wake(crate::supervisor::WakeReason::CommandCompleted);
     let response = CommandResultResponse {
         command_id: CommandId::from_uuid(outcome.command_id),

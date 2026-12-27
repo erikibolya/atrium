@@ -560,6 +560,12 @@ pub struct EnvironmentView {
     /// confirmation; distinct from `last_deployment`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_deployment: Option<EnvironmentDeploymentView>,
+    /// A confirmed checkout is waiting in the automatic alpha queue.
+    #[serde(default)]
+    pub pending_alpha: bool,
+    /// A provider dispatch was claimed but no matching result has been stored.
+    #[serde(default)]
+    pub unresolved_dispatch: bool,
     /// Latest progress of an owner-configured, read-only push workflow observer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_observation: Option<PushObservationView>,
@@ -1301,6 +1307,9 @@ pub struct CreateCandidateRequest {
     pub name: String,
     /// Selected done task ids.
     pub task_ids: Vec<TaskId>,
+    /// One positive revision per selected task, in the same order as `task_ids`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_task_revisions: Option<Vec<u64>>,
     /// Whether the composed candidate's tests passed.
     #[serde(default)]
     pub tests_passed: bool,
@@ -1313,6 +1322,9 @@ pub struct CreateCandidateRequest {
     /// Optional beta environment scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_id: Option<EnvironmentId>,
+    /// Revision of the explicitly selected beta environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
 }
 
 impl Validate for CreateCandidateRequest {
@@ -1335,6 +1347,29 @@ impl Validate for CreateCandidateRequest {
                     "Task is selected more than once.",
                 ));
             }
+        }
+        if self
+            .expected_task_revisions
+            .as_ref()
+            .is_some_and(|revisions| {
+                revisions.len() != self.task_ids.len() || revisions.contains(&0)
+            })
+        {
+            issues.push(ValidationIssue::body(
+                "/expected_task_revisions",
+                "invalid_value",
+                "Provide one positive revision per selected task in task_ids order.",
+            ));
+        }
+        if self
+            .expected_revision
+            .is_some_and(|revision| revision == 0 || self.environment_id.is_none())
+        {
+            issues.push(ValidationIssue::body(
+                "/expected_revision",
+                "invalid_value",
+                "Select a beta environment and provide its positive revision.",
+            ));
         }
         if !self.tests_passed {
             issues.push(ValidationIssue::body(
@@ -1871,12 +1906,27 @@ mod tests {
         let good = CreateCandidateRequest {
             name: "Beta 1".to_owned(),
             task_ids: vec![TaskId::from_uuid(uuid7())],
+            expected_task_revisions: None,
             tests_passed: true,
             test_summary: "cargo test".to_owned(),
             conflicts: vec![],
             environment_id: None,
+            expected_revision: None,
         };
         assert!(good.validate().is_ok());
+
+        let mut selected = good.clone();
+        selected.expected_revision = Some(3);
+        assert!(selected.validate().is_err());
+        selected.environment_id = Some(EnvironmentId::from_uuid(uuid7()));
+        for revisions in [vec![], vec![0], vec![2, 1]] {
+            selected.expected_task_revisions = Some(revisions);
+            assert!(selected.validate().is_err());
+        }
+        selected.expected_task_revisions = Some(vec![2]);
+        assert!(selected.validate().is_ok());
+        selected.expected_revision = Some(0);
+        assert!(selected.validate().is_err());
 
         let mut duplicate = good.clone();
         duplicate.task_ids.push(good.task_ids[0]);

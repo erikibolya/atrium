@@ -23,6 +23,8 @@ use crate::validation::{
 
 /// Renderer adapter protocol major version.
 pub const RENDERER_PROTOCOL_VERSION: u32 = 1;
+/// Bound the per-protocol diagnostics for all adapters in a worker assessment.
+pub const MAX_RENDERER_PROTOCOLS: usize = 8;
 /// Normalized manifest schema version.
 pub const MANIFEST_VERSION: u32 = 1;
 /// Minimum accepted variant viewport dimension in CSS pixels.
@@ -934,13 +936,80 @@ impl RendererError {
 
 /// Adapter registration/capability descriptor advertised by a worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RendererRegistration {
     /// Adapter name.
     pub name: RendererAdapter,
-    /// Adapter semver.
+    /// Adapter semantic version, including any build metadata.
+    #[schemars(length(min = 1, max = 64))]
     pub adapter_version: String,
-    /// Supported protocol major versions.
+    /// Distinct positive protocol major versions.
+    #[schemars(with = "Vec<std::num::NonZeroU32>")]
+    #[schemars(length(min = 1, max = MAX_RENDERER_PROTOCOLS), extend("uniqueItems" = true))]
     pub protocol_versions: Vec<u32>,
+}
+
+/// Validate the same adapter list for registration, heartbeat and server policy.
+/// A worker without manual rendering support may advertise an empty list.
+#[must_use]
+pub fn renderer_registration_issues(
+    registrations: &[RendererRegistration],
+    prefix: &str,
+) -> Vec<ValidationIssue> {
+    let mut issues = Vec::new();
+    if registrations.len() > crate::updates::FIRST_PARTY_RENDERERS.len() {
+        issues.push(ValidationIssue::body(
+            prefix,
+            "too_many",
+            "Provide at most one registration per adapter.",
+        ));
+        return issues;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, registration) in registrations.iter().enumerate() {
+        let path = format!("{prefix}/{index}");
+        if !seen.insert(registration.name) {
+            issues.push(ValidationIssue::body(
+                format!("{path}/name"),
+                "duplicate",
+                "Renderer adapters must be unique.",
+            ));
+        }
+        validate_adapter_versions(
+            &mut issues,
+            &path,
+            &registration.adapter_version,
+            &registration.protocol_versions,
+        );
+    }
+    issues
+}
+
+pub(crate) fn validate_adapter_versions(
+    issues: &mut Vec<ValidationIssue>,
+    path: &str,
+    version: &str,
+    protocols: &[u32],
+) {
+    if crate::updates::SemVer::parse(version).is_none() {
+        issues.push(ValidationIssue::body(
+            format!("{path}/adapter_version"),
+            "invalid_format",
+            "Adapter version must be a semantic version of at most 64 characters.",
+        ));
+    }
+    if !(1..=MAX_RENDERER_PROTOCOLS).contains(&protocols.len())
+        || protocols
+            .iter()
+            .enumerate()
+            .any(|(i, v)| *v == 0 || protocols[..i].contains(v))
+    {
+        issues.push(ValidationIssue::body(
+            format!("{path}/protocol_versions"),
+            "invalid_value",
+            format!("Provide 1 to {MAX_RENDERER_PROTOCOLS} distinct positive protocol versions."),
+        ));
+    }
 }
 
 /// Validates that a renderer error classification matches its code.

@@ -2806,16 +2806,13 @@ pub async fn revoke_worker_in_tx(
         let token_id: Uuid = token_row.try_get("id")?;
         revoked_agent_token_ids.push(token_id);
     }
-    let active_leases: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM worker_commands \
-         WHERE worker_id = $1 AND status IN ('claimed', 'running') \
-           AND command_lease_deadline(lease_expires_at, lease_renewed_at, $3) > $2",
-    )
-    .bind(worker_id)
-    .bind(now)
-    .bind(DEFAULT_LEASE_TTL)
-    .fetch_one(tx.as_mut())
-    .await?;
+    let active_leases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM live_worker_leases($2,$3) WHERE worker_id=$1")
+            .bind(worker_id)
+            .bind(now)
+            .bind(DEFAULT_LEASE_TTL)
+            .fetch_one(tx.as_mut())
+            .await?;
     Ok(WorkerRevocationOutcome {
         worker_id,
         revoked_at,

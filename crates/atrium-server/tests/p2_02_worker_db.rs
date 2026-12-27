@@ -537,6 +537,61 @@ async fn claim_command(
 }
 
 #[tokio::test]
+async fn worker_build_fields_are_redacted_before_registration_and_heartbeat_are_saved() {
+    let Some(db) = migrated_test_db_or_skip("p202_worker_safe_identity").await else {
+        return;
+    };
+    let app = TestApp::new(&db, Some("abc1234def"));
+    let account = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "registration", account).await;
+    let token = seed_agent_token(&app.pool, account, &[project], ALL_WORKER_SCOPES, None).await;
+    let marker = "synthetic-p202-marker";
+    let mut body = register_body(
+        "safe-identity",
+        &format!("token={marker}"),
+        &format!("password={marker}"),
+        1,
+    );
+    body["version"] = json!(format!("Bearer {marker}"));
+    body["capabilities"]["opencode"]["version"] = json!(format!("password={marker}"));
+    let (worker, receipt) = register_worker(&app, &token.token, &body).await;
+    assert!(receipt.stale_build);
+    let persisted = async || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT w.stale_build AND b.stale_build AND NOT b.design_render_allowed
+            AND to_jsonb(w)::text NOT LIKE $2 AND to_jsonb(b)::text NOT LIKE $2
+            AND NOT EXISTS(SELECT FROM events WHERE worker_id=$1 AND payload::text LIKE $2)
+            AND NOT EXISTS(SELECT FROM audit_events WHERE target_id=$1 AND metadata::text LIKE $2)
+         FROM workers w JOIN worker_build_status b ON b.worker_id=w.id WHERE w.id=$1",
+        )
+        .bind(worker.as_uuid())
+        .bind(format!("%{marker}%"))
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
+    };
+    assert!(persisted().await);
+    let heartbeat = json!({"worker_id":worker,"status":"busy","load":{"used_slots":0,"capacity_slots":1},
+        "version":format!("password={marker}"),"build_commit":format!("Bearer {marker}"),
+        "capabilities_digest":"sha256:fixture","capabilities":body["capabilities"]});
+    let response = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/heartbeat",
+        auth_headers(&token.token, Some("1")),
+        Some(&heartbeat),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body["stale_build"], true);
+    assert!(persisted().await);
+    let (again, _) = register_worker(&app, &token.token, &body).await;
+    assert_eq!(worker, again);
+    assert!(persisted().await);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn register_is_idempotent_persists_fields_binds_token_and_checks_protocol() {
     let Some(db) = migrated_test_db_or_skip("p202_register_idempotent").await else {
         return;
@@ -797,7 +852,7 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
     let Some(db) = migrated_test_db_or_skip("p202_heartbeat").await else {
         return;
     };
-    let app = TestApp::new(&db, Some("newsha123"));
+    let app = TestApp::new(&db, Some("abc123def"));
     let account = seed_account(&app.pool, "hb@example.test", "owner").await;
     let project = seed_project(&app.pool, "hb-project", account).await;
     let token = seed_agent_token(&app.pool, account, &[project], ALL_WORKER_SCOPES, None).await;
@@ -837,7 +892,7 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
             build_capacity_slots: None,
         },
         version: "0.2.0".to_owned(),
-        build_commit: "newsha123".to_owned(),
+        build_commit: "abc123def".to_owned(),
         capabilities_digest: "sha256:fixture".to_owned(),
         capabilities: None,
     };
@@ -870,7 +925,7 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
     assert_eq!(row.get::<String, _>("status"), "busy");
     assert_eq!(row.get::<String, _>("live"), "true");
     assert_eq!(row.get::<String, _>("version"), "0.2.0");
-    assert_eq!(row.get::<String, _>("build_commit"), "newsha123");
+    assert_eq!(row.get::<String, _>("build_commit"), "abc123def");
     assert!(
         row.get::<Option<OffsetDateTime>, _>("last_heartbeat_at")
             .is_some()
@@ -974,7 +1029,7 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
             build_capacity_slots: None,
         },
         version: "0.2.0".to_owned(),
-        build_commit: "newsha123".to_owned(),
+        build_commit: "abc123def".to_owned(),
         capabilities_digest: "sha256:fixture".to_owned(),
         capabilities: None,
     };
@@ -1733,15 +1788,30 @@ async fn queue_for_worker(
     .await;
     if kind == CommandKind::MergeRun {
         let run_id = Uuid::now_v7();
+        // A terminal run or a Ready task rejects the merge before the
+        // completion hook reaches the final authorization check.
+        sqlx::query("UPDATE tasks SET status='review',attempts_used=1 WHERE id=$1")
+            .bind(task)
+            .execute(&app.pool)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO runs (id, task_id, attempt_number, worker_id, status, branch_name,
              base_branch, base_commit, head_commit)
-             VALUES ($1, $2, 1, $3, 'succeeded', $4, 'dev', 'base111', 'head222')",
+             VALUES ($1, $2, 1, $3, 'waiting_for_approval', $4, 'dev', 'base111', 'head222')",
         )
         .bind(run_id)
         .bind(task)
         .bind(worker.as_uuid())
         .bind(format!("atrium/task-{task}"))
+        .execute(&app.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE worker_commands SET status='completed',run_id=$2,finished_at=now() WHERE id=$1",
+        )
+        .bind(run_command)
+        .bind(run_id)
         .execute(&app.pool)
         .await
         .unwrap();

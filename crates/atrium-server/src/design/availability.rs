@@ -4,6 +4,7 @@ use atrium_contracts::design::{
     DesignGenerationJobState, DesignGenerationJobView, DesignRenderAvailability,
 };
 use atrium_contracts::renderer::RENDERER_PROTOCOL_VERSION;
+use atrium_contracts::updates::PlatformExpectation;
 use atrium_core::budget::{BudgetGateDecision, UnknownCostPolicy};
 use serde_json::json;
 use sqlx::types::Json;
@@ -17,20 +18,63 @@ use crate::budgets::{BudgetError, estimate_design_generation_in_tx, gate::comput
 use crate::error::ApiResult;
 use crate::queue::error::QueueError;
 
+// Use the last assessment only for the build it checked. After a server
+// policy change, wait for a heartbeat or an authorized refresh. A renderer
+// mismatch excludes manual renders only: static generation is independent.
+const CURRENT_BUILDS: &str = r"
+    SELECT w.id, w.status, w.revoked_at, w.last_heartbeat_at,
+           w.capabilities, w.capability_tags,
+           b.design_render_allowed AND NOT b.stale_renderer
+           AND b.expected_renderers = policy->'expected_renderers'
+           AND b.renderers = w.capabilities->'renderers'
+           AND (policy->'expected_renderers' = '[]'::jsonb OR (
+               b.renderer_status = 'current' AND b.renderers @> (policy->'expected_renderers')
+           )) AS can_render
+    FROM workers w
+    LEFT JOIN worker_build_status b ON b.worker_id=w.id
+    CROSS JOIN (SELECT $1::jsonb AS policy) platform
+    WHERE NOT w.stale_build AND NOT coalesce(b.stale_build, false)
+      AND (policy->>'expected_commit' IS NULL OR (
+          b.expected_commit = policy->>'expected_commit' AND b.reported_build_commit = w.build_commit
+          AND b.build_status = 'current'))
+      AND (policy->>'expected_version' IS NULL OR (
+          b.expected_version = policy->>'expected_version' AND b.reported_version = w.version
+          AND b.build_status = 'current'))";
+
+/// Read in a new statement after taking the worker lock: the heartbeat
+/// which held it may have committed a different assessment while we waited.
+pub(super) async fn build_permits_claim(
+    tx: &mut Transaction<'_, Postgres>,
+    expected: &PlatformExpectation,
+    worker: Uuid,
+    kind: &str,
+) -> Result<bool, QueueError> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT FROM ({CURRENT_BUILDS}) w WHERE id=$2 AND ($3 OR can_render))"
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(Json(expected))
+        .bind(worker)
+        .bind(kind == "design.generate")
+        .fetch_one(tx.as_mut())
+        .await?)
+}
+
 // Design commands are project-wide. A team-limited token must not influence
 // the decision to use a worker default, even on a legacy task-linked study.
 const ELIGIBLE_WORKERS: &str = r"
-    SELECT w.capabilities, w.capability_tags,
+    SELECT w.capabilities, w.capability_tags, w.can_render,
            NULLIF(w.capabilities->'command_kinds', '[]'::jsonb) AS kinds
-    FROM workers w
-    WHERE w.revoked_at IS NULL AND NOT w.stale_build AND w.status IN ('idle','busy','degraded')
-      AND w.last_heartbeat_at > $3
+    FROM current_builds w
+    WHERE w.revoked_at IS NULL AND w.status IN ('idle','busy','degraded')
+      AND NOT EXISTS (SELECT FROM active_worker_updates u WHERE u.worker_id=w.id)
+      AND w.last_heartbeat_at > $4
       AND EXISTS (
           SELECT 1 FROM agent_tokens t
           JOIN agent_token_projects tp ON tp.token_id = t.id
-          WHERE t.worker_id = w.id AND tp.project_id = $1 AND t.revoked_at IS NULL
+          WHERE t.worker_id = w.id AND tp.project_id = $2 AND t.revoked_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM agent_token_teams tt WHERE tt.token_id = t.id)
-            AND (t.expires_at IS NULL OR t.expires_at > $2)
+            AND (t.expires_at IS NULL OR t.expires_at > $3)
             AND ('worker:claim' = ANY(t.scopes) OR 'worker:*' = ANY(t.scopes))
       )";
 
@@ -42,15 +86,15 @@ fn heartbeat_threshold(state: &AppState, now: OffsetDateTime) -> OffsetDateTime 
 // The selected generation itself is allowed through the generation-only gate.
 const PROJECT_GATE: &str = r"(SELECT CASE
     WHEN p.status <> 'active' OR p.deleted_at IS NOT NULL THEN 'project_inactive'
-    WHEN ps.enabled AND NOT atrium_schedule_open(ps.timezone,ps.windows,ps.manual_override_until,$2)
+    WHEN ps.enabled AND NOT atrium_schedule_open(ps.timezone,ps.windows,ps.manual_override_until,$3)
         THEN 'outside_schedule'
-    WHEN pl.state <> 'active' OR pl.deadline_at <= $2 THEN 'loop_paused'
+    WHEN pl.state <> 'active' OR pl.deadline_at <= $3 THEN 'loop_paused'
     WHEN pl.only_task_id IS NOT NULL THEN 'task_only'
     WHEN pl.only_generation_job_id IS NOT NULL THEN 'generation_only'
     END FROM projects p
     LEFT JOIN project_loops pl ON pl.project_id=p.id
     LEFT JOIN project_schedules ps ON ps.project_id=p.id
-    WHERE p.id=$1)";
+    WHERE p.id=$2)";
 
 /// Report only the supported names in stable order, regardless of how many
 /// workers advertise the same adapter. A busy worker still supports its adapters.
@@ -61,18 +105,19 @@ pub(crate) async fn manual_render<'a>(
 ) -> ApiResult<DesignRenderAvailability> {
     let now = state.auth().now();
     let sql = format!(
-        r"WITH eligible AS ({ELIGIBLE_WORKERS})
+        r"WITH current_builds AS ({CURRENT_BUILDS}), eligible AS ({ELIGIBLE_WORKERS})
           SELECT jsonb_build_object('gate', {PROJECT_GATE}, 'adapters', ARRAY(
             SELECT a.name FROM unnest(ARRAY['static-html','playwright-web','blazor-static'])
               WITH ORDINALITY AS a(name, pos)
             WHERE EXISTS (
               SELECT 1 FROM eligible w
-               WHERE (w.kinds IS NULL OR w.kinds ? 'design.render')
+               WHERE w.can_render AND (w.kinds IS NULL OR w.kinds ? 'design.render')
                 AND w.capabilities->'renderers' @> jsonb_build_array(jsonb_build_object(
-                  'name',a.name,'protocol_versions',jsonb_build_array($4::bigint)))
+                  'name',a.name,'protocol_versions',jsonb_build_array($5::bigint)))
             ) ORDER BY a.pos))"
     );
     let Json(snapshot) = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(Json(state.config().expected_platform()))
         .bind(project_id)
         .bind(now)
         .bind(heartbeat_threshold(state, now))
@@ -87,15 +132,18 @@ pub(crate) async fn manual_render<'a>(
 /// workers may still supply a configured default, including in a mixed fleet.
 pub(super) async fn requires_explicit_model(
     tx: &mut Transaction<'_, Postgres>,
+    expected: &PlatformExpectation,
     project_id: Uuid,
     now: OffsetDateTime,
     threshold: OffsetDateTime,
 ) -> Result<bool, QueueError> {
     let sql = format!(
-        "SELECT coalesce(bool_and('explicit-model-required-v1' = ANY(capability_tags)),false)
+        "WITH current_builds AS ({CURRENT_BUILDS})
+         SELECT coalesce(bool_and('explicit-model-required-v1' = ANY(capability_tags)),false)
          FROM ({ELIGIBLE_WORKERS}) w WHERE kinds IS NULL OR kinds ? 'design.generate'"
     );
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(Json(expected))
         .bind(project_id)
         .bind(now)
         .bind(threshold)
@@ -195,7 +243,7 @@ pub(super) async fn annotate(
         .filter_map(|job| job.command_id.map(atrium_contracts::CommandId::as_uuid))
         .collect();
     let sql = format!(
-        r"WITH eligible AS ({ELIGIBLE_WORKERS})
+        r"WITH current_builds AS ({CURRENT_BUILDS}), eligible AS ({ELIGIBLE_WORKERS})
         SELECT CASE
             WHEN count(*) FILTER (WHERE kinds IS NULL OR kinds ? 'design.generate') = 0
                 THEN 'no_generation_worker'
@@ -203,16 +251,16 @@ pub(super) async fn annotate(
                  FILTER (WHERE kinds IS NULL OR kinds ? 'design.generate')
                 THEN 'opencode_offline'
             ELSE 'awaiting_claim' END,
-            coalesce(bool_or((kinds IS NULL OR kinds ? 'design.render')
+            coalesce(bool_or(can_render AND (kinds IS NULL OR kinds ? 'design.render')
                 AND capabilities->'renderers' @> jsonb_build_array(jsonb_build_object(
-                    'name','static-html','protocol_versions',jsonb_build_array($4::bigint)))), false),
+                    'name','static-html','protocol_versions',jsonb_build_array($5::bigint)))), false),
             {PROJECT_GATE},
-            (SELECT revision FROM project_loops WHERE project_id=$1
+            (SELECT revision FROM project_loops WHERE project_id=$2
                 AND state IN ('paused','stopped') AND NOT paused_by_schedule
                 AND only_task_id IS NULL),
-            (SELECT only_generation_job_id FROM project_loops WHERE project_id=$1 AND state='active'),
+            (SELECT only_generation_job_id FROM project_loops WHERE project_id=$2 AND state='active'),
             ARRAY(SELECT c.id FROM worker_commands c
-                  WHERE c.project_id=$1 AND c.id=ANY($5) AND c.status='queued'
+                  WHERE c.project_id=$2 AND c.id=ANY($6) AND c.status='queued'
                     AND c.payload->>'model' IS NOT NULL AND NOT EXISTS (
                        SELECT 1 FROM eligible w
                        WHERE (w.kinds IS NULL OR w.kinds ? 'design.generate')
@@ -221,6 +269,7 @@ pub(super) async fn annotate(
     );
     let (generation, renderer, gate, revision, selected, missing): Availability =
         sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(Json(state.config().expected_platform()))
             .bind(project_id)
             .bind(now)
             .bind(threshold)

@@ -118,6 +118,7 @@ struct FakeState {
     result_attempts: AtomicUsize,
     result_failures_remaining: AtomicUsize,
     result_retry_after_ms: AtomicUsize,
+    result_conflict: Mutex<Option<(&'static str, bool)>>,
     failure_sent: tokio::sync::Notify,
     cancel_on_failure: Mutex<Option<CancelToken>>,
     checkout_claim_calls: AtomicUsize,
@@ -134,6 +135,7 @@ impl FakeState {
             result_attempts: AtomicUsize::new(0),
             result_failures_remaining: AtomicUsize::new(1),
             result_retry_after_ms: AtomicUsize::new(10),
+            result_conflict: Mutex::new(None),
             failure_sent: tokio::sync::Notify::new(),
             cancel_on_failure: Mutex::new(None),
             checkout_claim_calls: AtomicUsize::new(0),
@@ -234,6 +236,15 @@ impl FakeState {
             {
                 if let Some(token) = self.cancel_on_failure.lock().unwrap().take() {
                     token.cancel();
+                }
+                if let Some((code, retryable)) = *self.result_conflict.lock().unwrap() {
+                    return FakeReply::json(
+                        409,
+                        &json!({"error": {
+                            "code":code, "message":"Checkout conflict.", "retryable":retryable,
+                            "request_id":REQUEST_ID,"details":{"retry_after_ms":10}
+                        }}),
+                    );
                 }
                 return FakeReply::json(
                     503,
@@ -810,6 +821,61 @@ async fn checkout_cannot_publish_after_its_lease_expires_waiting_for_the_reposit
         env.remote_head(&origin, "dev").as_deref(),
         Some(initial.as_str())
     );
+}
+
+#[tokio::test]
+async fn only_a_transient_checkout_conflict_retries_the_same_report_under_the_original_lease() {
+    let env = TestEnv::new();
+    let (origin, base, _) = env.init_repo_with_origin_for(PROJECT_ID_STR);
+    for (code, retryable, retry) in [
+        ("conflict", false, false),
+        ("lease_lost", true, false),
+        ("idempotency_conflict", true, false),
+        ("conflict", true, true),
+    ] {
+        let reviewed = env.commit_file(
+            &base,
+            "delivered.txt",
+            &format!("{code} {retryable}\n"),
+            code,
+        );
+        let server = FakeWorkerServer::start().await;
+        *server.state.result_conflict.lock().unwrap() = Some((code, retryable));
+        server.enqueue_job(dispatch(JOB_ID, &reviewed, &origin));
+        let outcome = bridge(&env, local_sync_policy())
+            .claim_and_execute(&client(&server), worker_id(), wire_after(0), None)
+            .await;
+        assert_eq!(server.claim_calls(), 1);
+        assert_eq!(
+            env.remote_head(&origin, "dev").as_deref(),
+            Some(reviewed.as_str())
+        );
+        let requests: Vec<_> = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.ends_with("/result"))
+            .collect();
+        if retry {
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(CheckoutSyncJobOutcome::Submitted {
+                        job_status: CheckoutSyncStatus::Succeeded,
+                        ..
+                    })
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(requests.len(), 2);
+            let identical = requests[0].body == requests[1].body;
+            assert!(identical, "the retry changed the checkout report");
+            assert_eq!(server.results().len(), 1);
+        } else {
+            assert!(outcome.is_err(), "{code}");
+            assert_eq!(requests.len(), 1);
+            assert!(server.results().is_empty());
+        }
+    }
 }
 
 #[tokio::test]

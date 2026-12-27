@@ -83,6 +83,8 @@ export interface EnvironmentView {
   updated_at: string;
   last_deployment?: EnvironmentDeploymentView | null;
   current_deployment?: EnvironmentDeploymentView | null;
+  pending_alpha?: boolean;
+  unresolved_dispatch?: boolean;
   push_observation?: PushObservationView | null;
 }
 
@@ -111,6 +113,8 @@ export interface EnvironmentCandidateView {
     tree_sha?: string | null;
     artifact_digest?: string | null;
     request_digest?: string | null;
+    base_commit?: string | null;
+    verified_ancestors?: string[];
   };
   created_by: string;
   created_at: string;
@@ -209,6 +213,9 @@ export interface TriggerDeploymentInput {
 export interface CreateCandidateInput {
   name: string;
   task_ids: string[];
+  /** Revisions follow the submitted task order, before server-side sorting. */
+  expected_task_revisions?: number[];
+  expected_revision?: number;
   tests_passed: boolean;
   test_summary: string;
   conflicts?: string[];

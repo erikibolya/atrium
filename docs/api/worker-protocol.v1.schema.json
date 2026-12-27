@@ -2498,7 +2498,7 @@
         },
         "stale_build": {
           "default": false,
-          "description": "True when the worker build/adapters are stale.",
+          "description": "True when the worker binary is stale. Ops reports adapter compatibility separately.",
           "type": "boolean"
         }
       },
@@ -3239,7 +3239,7 @@
         },
         "stale_build": {
           "default": false,
-          "description": "True when the worker build/adapters are stale.",
+          "description": "True when the worker binary is stale. Ops reports adapter compatibility separately.",
           "type": "boolean"
         },
         "worker_id": {
@@ -3593,10 +3593,13 @@
       ]
     },
     "RendererRegistration": {
+      "additionalProperties": false,
       "description": "Adapter registration/capability descriptor advertised by a worker.",
       "properties": {
         "adapter_version": {
-          "description": "Adapter semver.",
+          "description": "Adapter semantic version, including any build metadata.",
+          "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "name": {
@@ -3604,13 +3607,16 @@
           "description": "Adapter name."
         },
         "protocol_versions": {
-          "description": "Supported protocol major versions.",
+          "description": "Distinct positive protocol major versions.",
           "items": {
             "format": "uint32",
-            "minimum": 0,
+            "minimum": 1,
             "type": "integer"
           },
-          "type": "array"
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
         }
       },
       "required": [
@@ -4474,6 +4480,30 @@
       "pattern": "^sha256:[0-9a-f]{64}$",
       "type": "string"
     },
+    "SignedUpdateManifest": {
+      "additionalProperties": false,
+      "description": "Signature envelope for a signed update manifest.",
+      "properties": {
+        "manifest": {
+          "$ref": "#/$defs/UpdateManifest",
+          "description": "Signed manifest."
+        },
+        "signature": {
+          "description": "Signature over the canonical manifest bytes.",
+          "type": "string"
+        },
+        "signing_key_id": {
+          "description": "Identifier of the trusted signing key.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "manifest",
+        "signature",
+        "signing_key_id"
+      ],
+      "type": "object"
+    },
     "SyncFailureClass": {
       "description": "Checkout sync failure classification.",
       "oneOf": [
@@ -4611,6 +4641,387 @@
           "type": "string"
         }
       ]
+    },
+    "UpdateDependencyArtifact": {
+      "additionalProperties": false,
+      "description": "Dependency bundle entry in an update manifest.",
+      "properties": {
+        "artifact_url": {
+          "description": "HTTPS artifact URL (no embedded credentials).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Dependency bundle name (safe ASCII identifier).",
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "SHA-256 content hash."
+        },
+        "size_bytes": {
+          "description": "Exact byte size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "description": "Dependency version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_url",
+        "name",
+        "sha256",
+        "size_bytes",
+        "version"
+      ],
+      "type": "object"
+    },
+    "UpdateJobStatus": {
+      "description": "Update job lifecycle state.",
+      "oneOf": [
+        {
+          "const": "requested",
+          "description": "Admin scheduled the update; worker has not verified it yet.",
+          "type": "string"
+        },
+        {
+          "const": "verified",
+          "description": "Worker verified signature/hash/commit/manifest.",
+          "type": "string"
+        },
+        {
+          "const": "draining",
+          "description": "Worker is draining active leases before install.",
+          "type": "string"
+        },
+        {
+          "const": "installed",
+          "description": "New bundle was installed/swapped atomically.",
+          "type": "string"
+        },
+        {
+          "const": "restarted",
+          "description": "Worker requested restart into the new build.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Update failed before or during the flow; old build remains intact when pre-swap.",
+          "type": "string"
+        }
+      ]
+    },
+    "UpdateJobView": {
+      "description": "Wire view of an update job (safe fields; no lease credentials).",
+      "properties": {
+        "artifact_url": {
+          "description": "Worker artifact URL.",
+          "type": "string"
+        },
+        "attempt": {
+          "description": "Number of claim attempts.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Creation timestamp."
+        },
+        "drain_deadline_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Drain deadline once draining."
+        },
+        "drain_timeout_ms": {
+          "description": "Drain timeout.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "drained": {
+          "description": "Whether active leases were drained.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "expected_commit": {
+          "description": "Target expected commit.",
+          "type": "string"
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Terminal timestamp when restarted/failed."
+        },
+        "installed_version": {
+          "description": "Installed version after install.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job_id": {
+          "description": "Update job UUID string.",
+          "type": "string"
+        },
+        "last_error_code": {
+          "description": "Typed error code when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_error_message": {
+          "description": "Bounded error message when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "manifest": {
+          "$ref": "#/$defs/UpdateManifest",
+          "description": "Signing manifest."
+        },
+        "requested_by": {
+          "description": "Creating account when scheduled via API.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "restart_policy": {
+          "$ref": "#/$defs/WorkerRestartPolicy",
+          "description": "Restart policy."
+        },
+        "restart_scheduled": {
+          "description": "Whether restart was requested/scheduled.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "Worker artifact hash."
+        },
+        "signing_key_id": {
+          "description": "Signing key id.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/UpdateJobStatus",
+          "description": "Current state."
+        },
+        "target_version": {
+          "description": "Target version.",
+          "type": "string"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Last update timestamp."
+        },
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Target worker."
+        }
+      },
+      "required": [
+        "artifact_url",
+        "attempt",
+        "created_at",
+        "drain_timeout_ms",
+        "expected_commit",
+        "job_id",
+        "manifest",
+        "restart_policy",
+        "sha256",
+        "signing_key_id",
+        "status",
+        "target_version",
+        "updated_at",
+        "worker_id"
+      ],
+      "type": "object"
+    },
+    "UpdateManifest": {
+      "additionalProperties": false,
+      "description": "Signed update manifest: worker + first-party renderers + dependencies in sync.",
+      "properties": {
+        "dependencies": {
+          "description": "Dependency bundle artifacts (must be non-empty, unique names).",
+          "items": {
+            "$ref": "#/$defs/UpdateDependencyArtifact"
+          },
+          "type": "array"
+        },
+        "drain_timeout_ms": {
+          "description": "Bounded drain timeout before restart.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expected_commit": {
+          "description": "Target expected commit (full 40/64 lowercase hex).",
+          "type": "string"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the manifest expires (must be after `issued_at`)."
+        },
+        "issued_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the manifest was issued."
+        },
+        "manifest_version": {
+          "description": "Manifest schema version (must be 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "renderers": {
+          "description": "First-party renderer artifacts (must include all [`FIRST_PARTY_RENDERERS`] once each).",
+          "items": {
+            "$ref": "#/$defs/UpdateRendererArtifact"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "restart_policy": {
+          "$ref": "#/$defs/WorkerRestartPolicy",
+          "description": "Restart policy (drain then restart)."
+        },
+        "target_version": {
+          "description": "Target worker version (semver).",
+          "type": "string"
+        },
+        "update_id": {
+          "description": "Opaque update identifier (1..=128 printable characters).",
+          "type": "string"
+        },
+        "worker": {
+          "$ref": "#/$defs/UpdateWorkerArtifact",
+          "description": "Worker artifact entry."
+        }
+      },
+      "required": [
+        "dependencies",
+        "drain_timeout_ms",
+        "expected_commit",
+        "expires_at",
+        "issued_at",
+        "manifest_version",
+        "renderers",
+        "restart_policy",
+        "target_version",
+        "update_id",
+        "worker"
+      ],
+      "type": "object"
+    },
+    "UpdateRendererArtifact": {
+      "additionalProperties": false,
+      "description": "Renderer adapter bundle entry in an update manifest.",
+      "properties": {
+        "adapter_version": {
+          "description": "Adapter semantic version, including any build metadata.",
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
+        "artifact_url": {
+          "description": "HTTPS artifact URL (no embedded credentials).",
+          "type": "string"
+        },
+        "name": {
+          "$ref": "#/$defs/RendererAdapter",
+          "description": "First-party adapter name."
+        },
+        "protocol_versions": {
+          "description": "Distinct positive protocol major versions. A bundle must support version 1.",
+          "items": {
+            "format": "uint32",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "SHA-256 content hash."
+        },
+        "size_bytes": {
+          "description": "Exact byte size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "adapter_version",
+        "artifact_url",
+        "name",
+        "protocol_versions",
+        "sha256",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "UpdateWorkerArtifact": {
+      "additionalProperties": false,
+      "description": "Worker/platform update artifact entry for the worker itself.",
+      "properties": {
+        "artifact_url": {
+          "description": "HTTPS artifact URL (no embedded credentials).",
+          "type": "string"
+        },
+        "commit": {
+          "description": "Target build commit (full 40/64 lowercase hex).",
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "SHA-256 content hash."
+        },
+        "size_bytes": {
+          "description": "Exact byte size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "description": "Target worker version (semver).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_url",
+        "commit",
+        "sha256",
+        "size_bytes",
+        "version"
+      ],
+      "type": "object"
     },
     "ValidationIssue": {
       "description": "One deterministic validation issue placed in `details.issues`.",
@@ -4842,11 +5253,13 @@
         },
         "renderers": {
           "default": [],
-          "description": "Installed renderer adapters.",
+          "description": "Installed renderer adapters, one registration per adapter name.",
           "items": {
             "$ref": "#/$defs/RendererRegistration"
           },
-          "type": "array"
+          "maxItems": 3,
+          "type": "array",
+          "uniqueItems": true
         },
         "sandboxes": {
           "default": [],
@@ -5603,6 +6016,20 @@
         }
       ]
     },
+    "WorkerUpdateClaimRequest": {
+      "additionalProperties": false,
+      "description": "Worker claim request for a pending update job.",
+      "properties": {
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Bound worker id (must match the agent token binding)."
+        }
+      },
+      "required": [
+        "worker_id"
+      ],
+      "type": "object"
+    },
     "WorkerUpdateCommandPayload": {
       "additionalProperties": false,
       "description": "Payload for `kind = worker.update`.",
@@ -5649,6 +6076,54 @@
       ],
       "type": "object"
     },
+    "WorkerUpdateJobDispatch": {
+      "description": "Worker dispatch payload for an update job.",
+      "properties": {
+        "attempt": {
+          "description": "Delivery attempt.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "job_id": {
+          "description": "Update job UUID string.",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/WorkerUpdateCommandPayload",
+          "description": "Legacy `worker.update` command payload derived from the signed manifest."
+        },
+        "signed_manifest": {
+          "$ref": "#/$defs/SignedUpdateManifest",
+          "description": "Signed manifest with worker/renderer/dependency hashes."
+        },
+        "status": {
+          "$ref": "#/$defs/UpdateJobStatus",
+          "description": "Current job state."
+        }
+      },
+      "required": [
+        "attempt",
+        "job_id",
+        "payload",
+        "signed_manifest",
+        "status"
+      ],
+      "type": "object"
+    },
+    "WorkerUpdateJobResponse": {
+      "description": "Worker claim response.",
+      "properties": {
+        "job": {
+          "$ref": "#/$defs/WorkerUpdateJobDispatch",
+          "description": "Claimed/replayed update job."
+        }
+      },
+      "required": [
+        "job"
+      ],
+      "type": "object"
+    },
     "WorkerUpdateResult": {
       "additionalProperties": false,
       "description": "Result payload for `kind = worker.update`.",
@@ -5670,6 +6145,80 @@
         "drained",
         "installed_version",
         "restart_scheduled"
+      ],
+      "type": "object"
+    },
+    "WorkerUpdateStateReport": {
+      "additionalProperties": false,
+      "description": "Worker report of a typed update lifecycle transition.",
+      "properties": {
+        "attempt": {
+          "default": 1,
+          "description": "Attempt from the most recent claim. A v1 report without this field\ncan only acknowledge the first delivery.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "drained": {
+          "description": "Whether active leases were drained.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "error_code": {
+          "description": "Typed failure code when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error_message": {
+          "description": "Bounded failure message when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installed_version": {
+          "description": "Exact signed target version on installation, including build metadata.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "restart_scheduled": {
+          "description": "Required on every `installed` (false) and `restarted` (true) report, including retries.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/UpdateJobStatus",
+          "description": "Reported state (`verified|draining|installed|restarted|failed`)."
+        },
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Bound worker id."
+        }
+      },
+      "required": [
+        "status",
+        "worker_id"
+      ],
+      "type": "object"
+    },
+    "WorkerUpdateStateResponse": {
+      "description": "Response for worker update state report.",
+      "properties": {
+        "job": {
+          "$ref": "#/$defs/UpdateJobView",
+          "description": "Updated job view."
+        }
+      },
+      "required": [
+        "job"
       ],
       "type": "object"
     },
@@ -5753,7 +6302,7 @@
         },
         "stale_build": {
           "default": false,
-          "description": "True when build/adapters are stale.",
+          "description": "True when the worker binary is stale. Ops reports adapter compatibility separately.",
           "type": "boolean"
         },
         "status": {
@@ -5873,7 +6422,23 @@
       "$ref": "#/$defs/ClaimResponse"
     },
     {
-      "$ref": "#/$defs/WorkerCheckoutSyncClaimRequest"
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkerCheckoutSyncClaimRequest"
+        },
+        {
+          "$ref": "#/$defs/WorkerUpdateClaimRequest"
+        }
+      ]
+    },
+    {
+      "$ref": "#/$defs/WorkerUpdateJobResponse"
+    },
+    {
+      "$ref": "#/$defs/WorkerUpdateStateReport"
+    },
+    {
+      "$ref": "#/$defs/WorkerUpdateStateResponse"
     },
     {
       "$ref": "#/$defs/WorkerCheckoutSyncClaimResponse"

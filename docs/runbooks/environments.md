@@ -16,7 +16,7 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
 | `production` | Protected, approval-only lane. Never automatic. Requires an explicit human owner/manager confirmation with a reason, targeting the latest succeeded stable beta snapshot; rollback targets a previous succeeded production-provenance deployment. Production kind is immutable: no environment can be reclassified into or out of production (create a dedicated production environment instead). |
 | `environment_candidates` | Frozen immutable manifests with canonical SHA-256 digest, exact composed commit SHA, tree SHA, immutable artifact digest (`request_digest`, `composed_commit_sha`, `composition_tree_sha`, `artifact_digest`, `composition_provider`) and task/merge/base/head commit links. |
 | `environment_deployments` | Durable deployment records with exact commit/tag, idempotency key, immutable snapshot, redacted error, provider handle (non-secret, bound to the exact dispatch) and confirmed commit/tag. |
-| `environment_pending_alpha_deployments` | Distinct reviewed default-branch commits confirmed by checkout sync while an alpha deployment was active; monotonic `queue_seq` preserves exact arrival order; dispatched FIFO at most once after the active deployment becomes terminal. |
+| `environment_pending_alpha_deployments` | All eligible direct checkouts, including the first one on an idle alpha. Each environment processes its commits in `queue_seq` order after the sync transaction commits. |
 | `environment_push_observations` | [Read-only alternative for an existing push pipeline](#observe-a-push-to-alpha). Records delivery progress starting with a protected Git verification. Only a complete signed proof with a successful independent readiness check creates a deployment. |
 | `environment_dispatch_claims` | Durable provider dispatch intents keyed by `(environment_id, idempotency_key)` and committed autonomously before the provider request, so a later transaction/commit failure can never replay the external trigger. Contains non-secret identifiers only. |
 | `environment_production_approvals` | Append-only rows recording each distinct human production approver (unique per deployment/approver) so `required_approvals > 1` cannot be satisfied by repeating one account. |
@@ -26,7 +26,7 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
 ## Permissions
 
 - `viewer` / `tester`: read environments, deployments, candidates, production target and task
-  deployment summary (`environment:read` PAT scope for tokens).
+  deployment summary (`environment:read` or `project:read` for project-scoped PATs).
 - `member`: additionally trigger/cancel/refresh non-production deployments and create/promote beta
   candidates (`environment:deploy`).
 - `manager` / global `owner`/`admin`: manage environment configuration/provider references
@@ -42,13 +42,22 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
 
 ## Configuring an environment
 
+Use a whole number for sort order (−2147483648 to 2147483647) and a whole number
+from 1 to 10 for production approvals. During editing, the Hub keeps the revision
+you opened. If another editor saves first, reload and review the new settings before
+submitting. Check the returned provider configuration, including options hidden by
+the form. **Delete** requires an empty deployment history, no queued alpha delivery
+and no unresolved provider request. If one appears during confirmation, close the
+dialog and refresh. Check `pending_alpha` and `unresolved_dispatch` even when the
+timeline is empty. The API confirms deletion with HTTP 204.
+
 1. Open the project Hub → **Environments / Prostředí** → **Add environment / Přidat prostředí**.
 2. Choose kind (`alpha`, `beta`, `production`, `custom`), URL, target branch/tag and policy.
    Production is forced protected and approval-only; `main`/`master` branch targets are rejected.
    `approval` policy is implemented only for production; alpha/beta/custom accept `manual` (alpha
    also accepts `auto`) and reject `approval` (`422 validation_failed` on create, `409 conflict` on
    update). Existing environment kinds cannot cross the production boundary: creation as
-   `production` is required, production cannot be downgraded, and migration 0043 additionally
+   `production` is required, production cannot be downgraded, and migration 0063 additionally
    enforces this with a database trigger so even a direct persistence write cannot reclassify
    into or out of production.
 3. Choose an operational provider: `gitea_actions` (base URL, repository, workflow, ref, optional
@@ -140,7 +149,7 @@ Set the repository to keep the integration branch through verification. Use
 a merge commit or fast-forward that preserves the reviewed SHA. Squash and
 rebase cannot provide the required ancestry.
 
-1. Upgrade the server first (migrations 0090 and 0091), then the designated
+1. Upgrade the server first (including migrations 0090, 0091 and 0100), then the designated
    worker. Drain previous leases first. Check the same project, `dev` default
    and exact fetch and push `origin` on the worker. Use Git 2.38+ for changes
    with a moving base. The worker needs Git read and write to the integration
@@ -187,16 +196,63 @@ rebase cannot provide the required ancestry.
    CI visible. Never force a ref, regenerate a PR blindly or change DB status
    to recover. A preview-only selection holds new checkout work and PR polling.
    Archiving also pauses those operations. Neither can cancel an already
-    submitted operation at the forge.
+   submitted operation at the forge.
+
+Migration 0100 preserves the original rows. New audit events include fingerprints of
+the repository, request, progress and result. A pre-0090 completed direct checkout can still be
+read using its original evidence. An old queued job with no recorded repository
+requires operator review. Atrium cannot infer the original destination from today's
+project settings.
+
+An edit in progress can briefly defer a claim, a PR check or a push observation.
+Wait for the edit to finish and let the next sweep check the same job. A worker
+can retry an explicitly retryable `409 conflict` on a checkout result using the
+original lease. This resends the report without repeating the push. For a `409`
+on a service report, refresh the plan and repeat the measurement if its build or
+revision changed. An altered PR, merge or worker result needs investigation. Preserve
+the original job, its audit events and the forge history.
+
+When an alpha destination, active deployment, credential binding or first queue
+entry is locked, reconciliation leaves that work for the next sweep. Other
+destinations remain eligible. The waiting item retains its place. A lock alone
+does not count as a provider request, retry or failure.
+
+An agent token needs `worker:execute` and access to the whole project. Token
+rotation, a new team restriction or loss of the project grant during delivery
+can leave a job out of the worker's view. Inspect it using an authorized Ops
+session. The server limits a new lease to the token lifetime. If the reporting
+token or lease expires while the forge is responding, inspect the remote state:
+the last request can have reached Gitea even when the local audit rolled back.
+
+For a worker with no new checkouts, inspect its last heartbeat, desired state
+and pending update in Ops. `Active leases` includes Git operations even with
+zero command slots in use. Scheduling an update stops new work on that worker.
+The signed job stays pending until existing commands and Git operations finish
+or their leases expire. Check the update grant and the failure report if the
+worker remains unavailable. Verify the running build separately after restart.
 
 If a worker goes offline after a push, first check both the integration ref
 and the matching PR. A lost result leaves the remote state unknown. At the
 lease deadline (default 120 seconds), the server sweep can reschedule the
 job with a 30-second backoff. The next worker verifies the existing ref
-before any further write. The default cap is three checkout claims. Task
-attempts are separate. A pending delivery also prevents deleting the task
+before any further write. An infrastructure failure on the third checkout
+attempt ends automatic retries by default. A merged PR still needs a verification
+lease. Task attempts are separate. A pending delivery also prevents deleting the task
 or its project. Wait for leases to end before changing the destination,
 policy or archive status.
+
+If recovery reports `sync_target_changed`, compare the original request,
+worker claim, retry time and reported result with the audit. An invalidated
+lease cannot be reused. Preserve the local and remote refs for an operator
+decision even when the previous worker eventually reports success.
+
+**Maintenance:** use the [deploy drain](backup-restore.md#4-deploy-drain-restart-and-backup-window-sequence)
+for a server-wide change. Use a project drain to hold only that project's new
+Git work, PR checks, automatic alpha deliveries, status checks and push observations.
+An authorized worker or observer may finish an existing lease. Completed checkouts
+retain their place in the pending queue. After resuming, verify the next commit
+against the recorded order. A drain does not cancel requests already sent to a
+forge, stop an external rollout or disable manual administrative actions.
 
 **Stopping publication:** stop admitting work, wait for current leases, revoke
 the integration credential and worker write access, and explicitly disarm any
@@ -370,8 +426,11 @@ without `observe_push`.
    checkout-sync job.
 2. Once the worker reports the exact reviewed merge commit pushed (`remote_head == merge_commit`)
    to the job's target branch ref, checkout sync marks the job succeeded and, in the same
-   transaction, evaluates every active, unprotected `alpha` environment with policy `auto`.
-   Protection also suspends dispatch of previously queued deployments:
+   transaction, queues eligible work for each active, unprotected `alpha` environment
+   with policy `auto`. The server starts delivery after that transaction commits.
+   The same rule applies when an operator reactivates an environment or when the
+   previous deployment finishes. A server restart between commit and delivery
+   leaves the work available to the reconciliation sweep.
    - only exact commit source, reviewed merge, confirmed sync of the branch equal to both the
      project's current non-protected default branch and the environment's configured
      `target_branch` (or no explicit target branch), and exact `remote_ref ==
@@ -381,23 +440,23 @@ without `observe_push`.
      `refs/heads/<branch>`); a provider config pinned to another ref never dispatches an alpha
      deployment for the synced branch (pending rows are discarded with audit reason
      `provider_ref_mismatch`), so the CI workflow always builds the commit actually synchronized;
-   - the sync job's exact `task_id`/`run_id` must still carry persisted merge evidence: task
-     `done`, run `succeeded`, `verify_exit_code = 0`, `merge_commit` equal to the synced head and
-     latest review decision `approve`. Missing review evidence or a rejected review triggers no
-     immediate deployment and no pending row (fail closed);
-   - if the environment already has that commit as its live deployment it is a duplicate no-op;
-   - while another deployment is active on the environment, the distinct reviewed commit is
-     retained in `environment_pending_alpha_deployments` (unique per environment/commit,
-     ordered by monotonic `queue_seq`) instead of being dropped; the row and snapshot record the
-     synchronized branch and exact `run_id`, and draining re-validates both that branch against
-     the current project default branch and the environment's target branch and the review
-     evidence for that exact task/run (a pending row for another branch or without valid review
-     evidence, for example after a later rejection or deleted review, is discarded with audit
-     action `environment.alpha_auto_deploy_discarded` and reason `branch_mismatch` or
-     `review_evidence_missing`, with no provider dispatch); when the active deployment reaches a
-     terminal status (`succeeded`, `failed`, `cancelled`) matching pending commits are dispatched
-     FIFO at most once; re-enabling or reconfiguring an alpha auto environment also drains
-     retained commits immediately instead of waiting for another checkout sync;
+   - the task must be Done or awaiting goal acceptance on this exact build. Its run
+     must have succeeded with `verify_exit_code = 0`, the matching `merge_commit` and
+     a latest review decision of `approve`. The server records the checkout job and
+     review decision IDs plus the original snapshot and destination fingerprints.
+     The audit action is `environment.alpha_auto_deploy_queued` for an idle destination
+     or `environment.alpha_auto_deploy_deferred` when earlier work is waiting;
+    - archiving the project, selecting an isolated preview, disabling the environment or enabling protection suspends
+     pending delivery. A busy proof holds its position: a later checkout cannot pass it.
+     Before dispatch the server rechecks the current repository, direct mode, destination,
+     checkout result and completion audit, exact task, verified run and review. A stale
+     item is discarded with `environment.alpha_auto_deploy_discarded`. Inspect `reason`:
+     `branch_mismatch`, `provider_ref_mismatch`, `checkout_evidence_mismatch` or
+     `review_evidence_missing`. Later eligible items can then proceed;
+   - provider success requires the original checkout and review evidence. If it has
+     changed, the deployment fails with `deployment_evidence_mismatch` and the current
+     pointer stays unchanged. Losing the evidence later removes the live indication
+     and blocks acceptance and rollback to that build. The timeline retains the history;
    - each unique `(environment, commit)` has a deterministic idempotency key, so retries/replays
      never dispatch twice; overlapping concurrent checkout-sync completions serialize on the
      environment row and still create/dispatch exactly one alpha deployment. Before any provider
@@ -405,11 +464,12 @@ without `observe_push`.
      connection; if the surrounding transaction later rolls back or fails to commit, a replay
      observes the claim and records `provider_dispatch_outcome_unknown` (`failed`) without
      triggering the provider again (a fresh explicit idempotency key is required to retry).
-     Each environment's automatic deployment work runs in its own savepoint: if one alpha
+     Each environment's queue entry is isolated by a savepoint. Each destination
+     processes its queue in a separate transaction: if one alpha
      environment fails (for example a durable `environment_dispatch_claims` idempotency conflict
      on its deterministic `(environment, commit)` key after earlier environments already
      dispatched), earlier environments' persisted deployments, provider handles and audit rows
-     stay committed with the succeeded checkout sync. The failing environment remains visible as
+     stay committed. The failing environment remains visible as
      a durable failed deployment (`provider_dispatch_idempotency_conflict`, provider status
      `idempotency_conflict`) with timeline/status event and an
      `environment.alpha_auto_deploy_failed` audit row, and replaying the same checkout sync or
@@ -555,9 +615,13 @@ without `observe_push`.
 ## Beta candidate promotion
 
 1. In the **Beta candidate picker** select one or more `done` tasks that have exact merge commits.
+   The picker loads all Done pages and checks the project, count, task IDs and revisions. If a
+   page is missing, duplicated or stale, refresh the list before choosing a build.
 2. Confirm tests passed and enter a test evidence summary; resolve any conflicts. These client
    hints are kept for compatibility only — the server still requires the provider/CI composition
-   report over the actual selected tree before freezing.
+   report over the actual selected tree before freezing. A change to a selected task, the target
+   beta or your permissions clears the confirmation. Review the selection and confirm again.
+   The name and test notes stay in the form while you work in the same project.
 3. **Freeze candidate** validates selected task evidence/prerequisites and then invokes the beta
    environment's provider/CI composition step for the exact selected task base/head source commits
    on the earliest selected task base commit. The provider/CI must merge/build/test that actual
@@ -586,12 +650,23 @@ without `observe_push`.
    base of a selected task (transitively) must also be selected, while independent later tasks
    whose base builds on no unselected predecessor may be selected alone. Unknown/legacy bases or
    missing base/head composition evidence fail closed.
+   - The desktop sends `expected_task_revisions` in the same order as `task_ids` and
+     `expected_revision` for the chosen beta. For clients without revisions the server records
+     the initial state. The provider runs between two short transactions. Changes to the
+     selection, source, destination, credentials or grants during the build prevent the freeze.
+   - Each new freeze records the original revisions and fingerprints of the manifest and
+     destination. Historical manifests keep their original receipts. A changed workflow,
+     missing task link or superseded approval can leave a candidate visible only in history.
+     To build against a changed workflow, review the new target and use a new candidate name.
+   - If a response is incomplete or its outcome is uncertain, use **Refresh status**.
+     Wait for the environment, candidate and Done lists to reload. Check the resulting
+     deployment and avoid submitting a second build while the first outcome is unknown.
 4. **Promote to beta** re-validates the frozen candidate against current persisted evidence,
    selection prerequisites and persisted composition columns/manifest identity before creating a
    beta deployment from the **composed commit SHA** (a review rejection or tampered composition
    identity recorded after freezing blocks promotion); rejected selections persist no deployment
    and make zero provider requests. Candidate provider requests also fail closed unless the
-   server-verified/contiguous candidate facts match the exact composed commit, tree SHA, artifact
+   verified candidate and its prerequisites match the exact composed commit, tree SHA, artifact
    digest and source commits. The beta environment must be active and have no other active
    deployment. Repeating a promotion request (same candidate and version tag) while its deployment
    is active or after success/current-revision changes returns that durable deployment with
@@ -624,7 +699,16 @@ without `observe_push`.
    dispatching the provider; repeating the same account is rejected (`409 conflict`), and another
    distinct human manager/owner approval is required. The provider is dispatched only when the
    threshold is reached. Each approval is audited as `environment.production_approval_recorded`;
-   dispatch authorization is also audited as `environment.production_approved`.
+   dispatch authorization is also audited as `environment.production_approved`. If a previous
+   approver loses access before dispatch, cancel the pending request and collect new approvals.
+   Under the same transaction the server checks the voters, the sequence of approval events
+   and their audits. The original request receipt protects the target throughout the vote.
+   The Hub shows progress for the open request and disables another vote from an account
+   that already voted. If the vote, threshold or source changes while a confirmation is
+   open, check the latest target and vote count before continuing. An active deployment
+   prevents competing deployments and rollback. A rejected request leaves the reason in
+   the dialog. After a lost or uncertain response, use **Refresh** and inspect the saved
+   timeline before retrying. Changing tabs does not resolve an uncertain response.
 4. The server rejects direct production triggers (`POST .../deployments`), stale/non-latest beta
    snapshots (`409 conflict`), missing confirmation/reason (`422`), non-managers (`403`), and any
    concurrent production deployment for another target. Production eligibility requires the beta
@@ -634,6 +718,9 @@ without `observe_push`.
    snapshots preserve the target deployment's original `environment_kind` provenance, so rolling
    back on a reclassified environment cannot launder a custom/alpha deployment into a stable beta
    snapshot (legacy rows without recorded provenance stay ineligible, fail-closed).
+   A missing confirmation, inactive source or changed proof on the newest beta removes the
+   production target. Check the latest beta evidence before continuing. Production never
+   selects an older build automatically to compensate for a damaged snapshot.
    - The first approval freezes the exact beta target (`beta_deployment_id`, beta environment,
      commit sha, version/tag) in the deployment snapshot; the confirmation dialog displays and
      submits that frozen snapshot and freezes the destination environment revision
@@ -723,18 +810,24 @@ without `observe_push`.
 
 ## Schema migrations
 
-AT-S16 environment migrations are additive and numbered after the existing dev migrations:
-`0032`–`0036` (including the dev-synced `0056_project_loop_configuration_pause.sql`) are
-migrations already released on `dev` and must keep their versions/checksums; environment
+AT-S16 environment migrations are additive. Published migrations through
+`0056_project_loop_configuration_pause.sql` keep their versions and checksums; environment
 management adds `0057_environments.sql` through
 `0066_environment_production_approval_replay.sql` (adds nullable
 `environment_production_approvals.idempotency_key` with a per-environment/approver unique replay
 index). Running the embedded SQLx
-migrator upgrades a `dev` database at `0036` in place without rewriting applied dev checksums;
+migrator upgrades a `dev` database at `0056` in place without rewriting applied dev checksums;
 `crates/atrium-server/tests/at_s16_environments_migration.rs` covers both fresh installation and
 upgrade from `dev` against real PostgreSQL, and re-running on an up-to-date database is a no-op.
 
 ## Provider result verification
+
+`deployment_evidence_mismatch` means that the provider reported success but the server could
+no longer verify the recorded selection, approval, source deployment or rollback target.
+The environment keeps its previous pointer. Compare the deployment timeline, review and
+provider history before intervening: the external side effect may already have occurred.
+Preserve the audit and dispatch claim. Resolve a discrepancy with a newly approved deployment
+or rollback. A temporarily busy evidence row can instead be retried after the writer finishes.
 
 Terminal provider/CI conclusions are never left `building`: `cancelled`/`canceled` becomes
 `cancelled`; `failure`, `timed_out`, `startup_failure`, `skipped`, `neutral`, `action_required`

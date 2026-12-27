@@ -187,7 +187,7 @@ async fn seed_queued_command(pool: &PgPool, project: Uuid, task: Uuid, key: &str
 
 async fn fixture(db: &TestDatabase) -> Fixture {
     let now = dt(NOW);
-    let app = TestApp::new(db, now, Some("expected-http-commit"));
+    let app = TestApp::new(db, now, Some("abcde0308"));
     let pool = db.pool();
     let owner = seed_account(pool, "owner@p308.test", "owner").await;
     let admin = seed_account(pool, "admin@p308.test", "admin").await;
@@ -330,7 +330,7 @@ async fn fixture(db: &TestDatabase) -> Fixture {
         "idle",
         2,
         "2026-12-15T12:34:30.000Z",
-        "expected-http-commit",
+        "abcde0308",
         false,
     )
     .await;
@@ -958,7 +958,7 @@ async fn ops_metrics_http_auth_matrix_values_validation_and_redaction() {
     )
     .await;
     assert_eq!(workers.status, StatusCode::OK, "{}", workers.text);
-    assert_eq!(workers.body["expected_commit"], "expected-http-commit");
+    assert_eq!(workers.body["expected_commit"], "abcde0308");
     assert_eq!(workers.body["workers"].as_array().map(Vec::len), Some(2));
     assert_eq!(workers.body["summary"]["registered"], 2);
     assert_eq!(workers.body["summary"]["online"], 1);

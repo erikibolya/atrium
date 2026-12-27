@@ -122,14 +122,24 @@ pub(super) async fn lock_design_worker(
     kind: &str,
     state: &AppState,
 ) -> Result<Option<WorkerSlot>, QueueError> {
-    Ok(WorkerSlot::lock(
+    let Some(slot) = WorkerSlot::lock(
         tx,
         worker_id,
         state.auth().now(),
         &crate::queue::QueueConfig::for_server(state),
     )
     .await?
-    .filter(|slot| !slot.stale_build && slot.supports(kind)))
+    .filter(|slot| !slot.stale_build && slot.supports(kind)) else {
+        return Ok(None);
+    };
+    Ok(super::availability::build_permits_claim(
+        tx,
+        state.config().expected_platform(),
+        worker_id,
+        kind,
+    )
+    .await?
+    .then_some(slot))
 }
 
 /// Claims the next queued `design.render` command when it outranks regular queue work.

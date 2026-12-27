@@ -42,6 +42,7 @@ import { checkPermanentDeletion, checkTaskDeletion } from "./deletion";
 import { blocksResubmission, isNetworkError, isRevokedError, localizedError, requireResponseMatch } from "./errors";
 import { useHubI18n } from "./i18n";
 import { PushProgress } from "./PushProgress";
+import { safeExternalLink } from "./deployments";
 import type { HubPermissions } from "./permissions";
 import { AcceptancePanel, acceptanceReason } from "./AcceptancePanel";
 import { attentionLabel } from "./attention";
@@ -233,7 +234,7 @@ export function TaskDetail({
   });
   const taskArtifacts = artifactsQuery.isSuccess ? artifactsQuery.data.items : [];
   const projectTasks = projectTasksQuery.isSuccess ? projectTasksQuery.data : [];
-  const deploymentsQuery = useTaskDeployments(api, projectId, taskId);
+  const deploymentsQuery = useTaskDeployments(api, projectId, taskId, permissions.canReadEnvironments);
   const task = taskQuery.data?.id === taskId && taskQuery.data.project_id === projectId ? taskQuery.data : null;
   const feedback: TaskFeedbackView | null = feedbackQuery.data?.task_id === taskId &&
     feedbackQuery.data.project_id === projectId ? feedbackQuery.data : null;
@@ -1098,7 +1099,7 @@ export function TaskDetail({
             canWrite={canEditRetry}
             onUseGuidance={canEditRetry ? (text) => openRetry(text.slice(0, 1000)) : undefined}
           />
-          <PanelSection title={t("environments.task.title")}>
+          {permissions.canReadEnvironments && <PanelSection title={t("environments.task.title")}>
             <div data-task-deployments="true" data-task-deployed={deploymentSummary?.deployed ?? false}>
               {deploymentsQuery.isPending ? (
                 <p className="text-xs text-secondary">{t("common.loading")}</p>
@@ -1163,9 +1164,9 @@ export function TaskDetail({
                           {deployment.version_tag ? (
                             <span className="text-secondary">{deployment.version_tag}</span>
                           ) : null}
-                          {deployment.environment_url ? (
+                          {safeExternalLink(deployment.environment_url) ? (
                             <a
-                              href={deployment.environment_url}
+                              href={safeExternalLink(deployment.environment_url) ?? undefined}
                               target="_blank"
                               rel="noreferrer"
                               className="ml-auto text-brand underline underline-offset-2"
@@ -1182,7 +1183,7 @@ export function TaskDetail({
                 <p className="text-xs text-muted">{t("environments.task.empty")}</p>
               )}
             </div>
-          </PanelSection>
+          </PanelSection>}
 
           <TaskComments
             api={api}

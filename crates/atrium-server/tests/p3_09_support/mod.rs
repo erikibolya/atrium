@@ -16,7 +16,7 @@ use atrium_contracts::updates::{
 use atrium_contracts::worker::{WorkerRestartPolicy, WorkerUpdateCommandPayload};
 use atrium_server::AppState;
 use atrium_server::artifacts::{ArtifactConfig, ArtifactStore};
-use atrium_server::auth::{AuthConfig, PasswordHasher, SystemClock};
+use atrium_server::auth::{AuthConfig, Clock, PasswordHasher, SystemClock};
 use atrium_server::build_router;
 use atrium_server::config::{DATABASE_URL_ENV, EXPECTED_COMMIT_ENV, ServerConfig};
 use atrium_server::tokens::{NewAgentToken, NewPat, TokenKind, TokenRepository, generate_token};
@@ -50,6 +50,23 @@ impl TestApp {
     }
 
     pub fn with_expected_commit(db: &TestDatabase, expected_commit: Option<&str>) -> Self {
+        Self::with_clock(db, expected_commit, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(
+        db: &TestDatabase,
+        expected_commit: Option<&str>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::with_platform(db, expected_commit, clock, |_| None)
+    }
+
+    pub fn with_platform(
+        db: &TestDatabase,
+        expected_commit: Option<&str>,
+        clock: Arc<dyn Clock>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
         let pool = db.pool().clone();
         let expected = expected_commit.map(str::to_owned);
         let config = ServerConfig::from_lookup(|name| {
@@ -58,18 +75,17 @@ impl TestApp {
             } else if name == EXPECTED_COMMIT_ENV {
                 expected.clone()
             } else {
-                None
+                lookup(name)
             }
         })
         .expect("valid server config");
         let auth_config =
             AuthConfig::from_server_config(&config).with_password_hasher(PasswordHasher::testing());
         let artifact_root = std::env::temp_dir().join(format!("atrium-p309-{}", Uuid::now_v7()));
-        let state = AppState::with_auth(pool.clone(), config, auth_config, Arc::new(SystemClock))
-            .with_artifact_store(ArtifactStore::new(ArtifactConfig::new(
-                artifact_root.clone(),
-                1024 * 1024,
-            )));
+        let state =
+            AppState::with_auth(pool.clone(), config, auth_config, clock).with_artifact_store(
+                ArtifactStore::new(ArtifactConfig::new(artifact_root.clone(), 1024 * 1024)),
+            );
         let router = build_router(state.clone());
         Self {
             router,

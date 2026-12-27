@@ -10,36 +10,40 @@ use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::ValidationIssue;
 use axum::Router;
 use axum::extract::{Request, State};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::AppState;
+use crate::api::access::MutationCredential;
 use crate::api::http::{
-    body_validation_failed, json_ok, read_json_body_or_default, timestamp_from_datetime,
+    body_validation_failed, database_error, json_ok, parse_if_match, read_json_body_or_default,
+    timestamp_from_datetime,
 };
 use crate::auth::{Principal, RequestContext};
 use crate::error::{ApiError, ApiResult};
 use crate::ops_actions::http::{authorize_ops_or_audit, json_action_response};
 use crate::supervisor::model::DeployDrainStatus;
-use crate::supervisor::service::SupervisorService;
+use crate::supervisor::service::{DrainAction, SupervisorService, wait_for_drain};
+use crate::supervisor::{WakeReason, wake_supervisor};
 
 /// Deploy-wide drain status JSON view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployDrainView {
     /// True while deploy-wide drain is active (new claims/enqueues stopped).
     pub active: bool,
-    /// True when active leases reached zero during the active drain.
+    /// True once leases and in-flight automatic delivery transactions have drained.
     pub drained: bool,
-    /// True when the bounded timeout elapsed before active leases drained.
+    /// True when the deadline elapsed before completion was confirmed.
     pub timed_out: bool,
     /// Deploy drain revision (increments on start/resume transitions).
     pub revision: u64,
     /// Drain start time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
-    /// Time active leases reached zero.
+    /// Time the drain completed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drained_at: Option<Timestamp>,
     /// Time the bounded timeout elapsed.
@@ -108,6 +112,61 @@ fn service_for(state: &AppState) -> SupervisorService {
         .with_artifact_store(state.artifact_store())
 }
 
+struct DrainRequest<'a> {
+    state: &'a AppState,
+    service: SupervisorService,
+    credential: MutationCredential<'a>,
+    expected: Option<u64>,
+    account: Uuid,
+}
+
+impl<'a> DrainRequest<'a> {
+    async fn authorize(
+        state: &'a AppState,
+        principal: &'a Principal,
+        context: &RequestContext,
+        headers: &HeaderMap,
+        action: &'static str,
+    ) -> ApiResult<Self> {
+        let actor = authorize_ops_or_audit(state, principal, context, action, true).await?;
+        Ok(Self {
+            state,
+            service: service_for(state),
+            credential: MutationCredential::new(principal, headers)?,
+            expected: parse_if_match(headers)?,
+            account: actor.account_id,
+        })
+    }
+
+    async fn apply(&self, action: DrainAction<'_>) -> ApiResult<DeployDrainStatus> {
+        let mut tx = self
+            .state
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| database_error(&e))?;
+        let change = !matches!(action, DrainAction::Evaluate);
+        let status = self
+            .service
+            .drain_action_in_tx(
+                &mut tx,
+                || self.state.auth().now(),
+                change.then_some(self.account),
+                action,
+                self.expected,
+            )
+            .await?;
+        self.credential
+            .check_global(self.state, tx.as_mut())
+            .await?;
+        tx.commit().await.map_err(|e| database_error(&e))?;
+        if change {
+            wake_supervisor(WakeReason::DeployDrain);
+        }
+        Ok(status)
+    }
+}
+
 /// Returns the deploy drain router merged by the Ops actions router.
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -139,8 +198,14 @@ async fn start_drain(
     context: RequestContext,
     request: Request,
 ) -> ApiResult<Response> {
-    let actor =
-        authorize_ops_or_audit(&state, &principal, &context, "ops.drain.start", true).await?;
+    let operator = DrainRequest::authorize(
+        &state,
+        &principal,
+        &context,
+        request.headers(),
+        "ops.drain.start",
+    )
+    .await?;
     let body: StartDrainRequest = read_json_body_or_default(request).await?;
     if let Some(reason) = body.reason.as_deref()
         && reason.chars().count() > 500
@@ -158,16 +223,12 @@ async fn start_drain(
             "Must be positive.",
         )]));
     }
-    let now = state.auth().now();
-    let status = service_for(&state)
-        .start_deploy_drain(
-            now,
-            body.timeout_ms,
-            body.reason.as_deref(),
-            Some(actor.account_id),
-        )
-        .await
-        .map_err(ApiError::from)?;
+    let status = operator
+        .apply(DrainAction::Start {
+            timeout_ms: body.timeout_ms,
+            reason: body.reason.as_deref(),
+        })
+        .await?;
     json_action_response(&drain_view(&status)?)
 }
 
@@ -177,8 +238,14 @@ async fn wait_drain(
     context: RequestContext,
     request: Request,
 ) -> ApiResult<Response> {
-    let _actor =
-        authorize_ops_or_audit(&state, &principal, &context, "ops.drain.wait", true).await?;
+    let operator = DrainRequest::authorize(
+        &state,
+        &principal,
+        &context,
+        request.headers(),
+        "ops.drain.wait",
+    )
+    .await?;
     let body: DrainWaitRequest = read_json_body_or_default(request).await?;
     let timeout_ms = body.timeout_ms.unwrap_or(5_000);
     if timeout_ms == 0 || timeout_ms > 300_000 {
@@ -188,15 +255,12 @@ async fn wait_drain(
             "Must be between 1 and 300000 milliseconds.",
         )]));
     }
-    let now = state.auth().now();
-    let status = service_for(&state)
-        .wait_for_deploy_drain(
-            now,
-            std::time::Duration::from_millis(u64::from(timeout_ms)),
-            std::time::Duration::from_millis(25),
-        )
-        .await
-        .map_err(ApiError::from)?;
+    let status = wait_for_drain(
+        std::time::Duration::from_millis(u64::from(timeout_ms)),
+        std::time::Duration::from_millis(25),
+        || operator.apply(DrainAction::Evaluate),
+    )
+    .await?;
     json_action_response(&drain_view(&status)?)
 }
 
@@ -206,18 +270,15 @@ async fn resume_drain(
     context: RequestContext,
     request: Request,
 ) -> ApiResult<Response> {
-    let actor =
-        authorize_ops_or_audit(&state, &principal, &context, "ops.drain.resume", true).await?;
+    let operator = DrainRequest::authorize(
+        &state,
+        &principal,
+        &context,
+        request.headers(),
+        "ops.drain.resume",
+    )
+    .await?;
     let _body: serde_json::Value = read_json_body_or_default(request).await?;
-    let now = state.auth().now();
-    let status = service_for(&state)
-        .resume_deploy_drain(now, Some(actor.account_id))
-        .await
-        .map_err(ApiError::from)?;
+    let status = operator.apply(DrainAction::Resume).await?;
     json_action_response(&drain_view(&status)?)
-}
-
-#[allow(dead_code)]
-fn _timestamp_now(now: OffsetDateTime) -> ApiResult<Timestamp> {
-    timestamp_from_datetime(now)
 }

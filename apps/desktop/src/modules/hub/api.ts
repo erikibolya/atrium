@@ -3,6 +3,11 @@ import { mergeProjects } from "../../lib/events/projects";
 import { checkProjectDeletion, checkTaskDeletion } from "./deletion";
 import { requireResponseMatch } from "./errors";
 import { checkDirectory } from "./roster";
+import { checkCandidates, checkEnvironments, checkEnvironmentWrite, checkFreeze, checkPromotion } from "./candidates";
+import {
+  checkCancel, checkDeployments, checkEvents, checkProduction, checkProductionTarget,
+  checkReceipt, checkRollback, checkTaskDeployments, checkTrigger,
+} from "./deployments";
 import type {
   CreateCandidateInput,
   CreateEnvironmentInput,
@@ -1481,7 +1486,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "GET",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments`,
       });
-      return data.items ?? [];
+      return checkEnvironments(projectId, data?.items);
     },
 
     async createEnvironment(projectId, input: CreateEnvironmentInput): Promise<EnvironmentView> {
@@ -1490,7 +1495,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments`,
         body: input,
       });
-      return data;
+      return checkEnvironmentWrite(projectId, input, data);
     },
 
     async updateEnvironment(
@@ -1503,17 +1508,18 @@ export function createHubApi(transport: HubTransport): HubApi {
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}`,
         body: input,
       });
-      return data;
+      return checkEnvironmentWrite(projectId, input, data, environmentId);
     },
 
     async deleteEnvironment(projectId, environmentId, expectedRevision): Promise<void> {
-      await send<unknown>(transport, {
+      const { response } = await send<unknown>(transport, {
         method: "DELETE",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}`,
         ...(expectedRevision === undefined
           ? {}
           : { query: { expected_revision: expectedRevision } }),
       });
+      requireResponseMatch(response.status === 204);
     },
 
     async listEnvironmentDeployments(
@@ -1524,7 +1530,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "GET",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/deployments`,
       });
-      return data.items ?? [];
+      return checkDeployments(projectId, environmentId, data?.items);
     },
 
     async listEnvironmentEvents(
@@ -1535,7 +1541,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "GET",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/events`,
       });
-      return data.items ?? [];
+      return checkEvents(environmentId, data?.items);
     },
 
     async triggerEnvironmentDeployment(
@@ -1548,7 +1554,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/deployments`,
         body: input,
       });
-      return data;
+      return checkTrigger(projectId, environmentId, input, data);
     },
 
     async refreshEnvironmentDeployment(
@@ -1560,7 +1566,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "POST",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/deployments/${encodeURIComponent(deploymentId)}/refresh`,
       });
-      return data;
+      return checkReceipt(projectId, environmentId, data, deploymentId);
     },
 
     async cancelEnvironmentDeployment(
@@ -1574,7 +1580,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/deployments/${encodeURIComponent(deploymentId)}/cancel`,
         body: reason === undefined ? {} : { reason },
       });
-      return data;
+      return checkCancel(projectId, environmentId, deploymentId, data);
     },
 
     async rollbackEnvironmentDeployment(
@@ -1587,7 +1593,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/rollback`,
         body: input,
       });
-      return data;
+      return checkRollback(projectId, environmentId, input.target_deployment_id, data);
     },
 
     async listEnvironmentCandidates(projectId): Promise<EnvironmentCandidateView[]> {
@@ -1595,7 +1601,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "GET",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environment-candidates`,
       });
-      return data.items ?? [];
+      return checkCandidates(projectId, data?.items);
     },
 
     async createEnvironmentCandidate(
@@ -1607,7 +1613,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environment-candidates`,
         body: input,
       });
-      return data;
+      return checkFreeze(projectId, input, data);
     },
 
     async promoteEnvironmentCandidate(
@@ -1621,7 +1627,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/candidates/${encodeURIComponent(candidateId)}/promote`,
         body: input,
       });
-      return data;
+      return checkPromotion(projectId, environmentId, candidateId, data);
     },
 
     async getProductionTarget(
@@ -1632,7 +1638,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "GET",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/production-target`,
       });
-      return data;
+      return checkProductionTarget(projectId, environmentId, data);
     },
 
     async deployProduction(
@@ -1645,7 +1651,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/production-deployments`,
         body: input,
       });
-      return data;
+      return checkProduction(projectId, environmentId, input.beta_deployment_id, data);
     },
 
     async getTaskDeployments(taskId): Promise<TaskDeploymentSummaryView> {
@@ -1653,7 +1659,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "GET",
         path: `/api/v1/tasks/${encodeURIComponent(taskId)}/deployments`,
       });
-      return data;
+      return checkTaskDeployments(taskId, data);
     },
 
     async getPreferences(): Promise<PreferencesSnapshot> {

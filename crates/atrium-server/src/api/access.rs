@@ -20,7 +20,7 @@ use crate::queue::{QueueActor, QueueError, QueueService, RunRecord, TaskRecord};
 use crate::tokens::principal_has_any_scope;
 
 mod credential;
-pub(crate) use credential::MutationCredential;
+pub(crate) use credential::{LockedCredential, MutationCredential};
 
 /// Authenticated account-backed actor with its global role.
 pub(crate) struct Actor<'a> {

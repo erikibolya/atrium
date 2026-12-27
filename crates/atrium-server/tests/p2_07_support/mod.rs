@@ -67,9 +67,21 @@ impl TestApp {
         sse_config: SseConfig,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        Self::with_settings(db, artifact_max_bytes, sse_config, clock, |_| None)
+    }
+
+    pub fn with_settings(
+        db: &TestDatabase,
+        artifact_max_bytes: u64,
+        sse_config: SseConfig,
+        clock: Arc<dyn Clock>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
         let pool = db.pool().clone();
         let config = ServerConfig::from_lookup(|name| {
-            (name == DATABASE_URL_ENV).then(|| db.url().to_owned())
+            (name == DATABASE_URL_ENV)
+                .then(|| db.url().to_owned())
+                .or_else(|| lookup(name))
         })
         .expect("valid server config");
         let auth_config =

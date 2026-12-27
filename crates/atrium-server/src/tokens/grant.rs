@@ -32,6 +32,24 @@ pub(crate) enum Check {
     Delivery,
 }
 
+/// Checkout publishes a project branch. The token and these project grants
+/// stay locked until the claim or worker result commits. Time can still pass.
+pub(crate) struct CheckoutGrant {
+    pub(crate) projects: Vec<Uuid>,
+    pub(crate) clock: Arc<dyn Clock>,
+    expires_at: Option<OffsetDateTime>,
+}
+
+impl CheckoutGrant {
+    pub(crate) fn deadline(&self, lease_end: OffsetDateTime) -> OffsetDateTime {
+        self.expires_at.map_or(lease_end, |end| end.min(lease_end))
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.expires_at.is_some_and(|end| end <= self.clock.now())
+    }
+}
+
 impl Credential {
     pub(crate) fn new(
         worker: Uuid,
@@ -123,6 +141,55 @@ impl Credential {
         conn: &mut PgConnection,
     ) -> Result<Option<Vec<Scope>>, QueueError> {
         Ok(self.grant(conn, None).await?.map(|grant| grant.scopes))
+    }
+
+    /// Limit both recovery and dispatch to the intersection of the original
+    /// and still-authorized projects. A busy grant can be skipped when looking
+    /// for work, but delivery must distinguish contention from revocation.
+    pub(crate) async fn lock_checkout(
+        &self,
+        conn: &mut PgConnection,
+        worker: Uuid,
+        projects: &[Uuid],
+        check: Check,
+    ) -> Result<Option<CheckoutGrant>, QueueError> {
+        if self.worker != worker || !self.project_wide() || projects.is_empty() {
+            return Ok(None);
+        }
+        let lock = match check {
+            Check::Claim => "SKIP LOCKED",
+            Check::Delivery => "NOWAIT",
+            Check::Observe => return Ok(None),
+        };
+        let Some(grant) = self.grant(conn, Some(check)).await? else {
+            return Ok(None);
+        };
+        if !scopes_satisfy(&grant.scopes, "worker:execute") {
+            return Ok(None);
+        }
+        // The parent token is locked FOR UPDATE before this new statement:
+        // no team restriction can appear between this read and commit.
+        let sql = format!(
+            "SELECT p.project_id FROM agent_token_projects p
+             JOIN workers w ON w.id=$3 AND w.revoked_at IS NULL
+             WHERE p.token_id=$1 AND p.project_id=ANY($2)
+               AND NOT EXISTS (SELECT FROM agent_token_teams WHERE token_id=$1)
+             ORDER BY p.project_id FOR SHARE OF p,w {lock}"
+        );
+        let projects = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(self.token)
+            .bind(projects)
+            .bind(worker)
+            .fetch_all(conn)
+            .await?;
+        if projects.is_empty() || grant.expires_at.is_some_and(|end| end <= self.now()) {
+            return Ok(None);
+        }
+        Ok(Some(CheckoutGrant {
+            projects,
+            clock: self.clock.clone(),
+            expires_at: grant.expires_at,
+        }))
     }
 
     /// Registration and revocation also need the worker row. Avoid waiting in

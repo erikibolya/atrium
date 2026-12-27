@@ -253,6 +253,7 @@ deterministically by `(location, path, code)`:
 | Knowledge | `knowledge:read`, `knowledge:propose` |
 | Design | `design:read`, `design:write`, `design:decide` |
 | Capture/visual | `capture:read`, `capture:write` |
+| Project environments | `environment:read`, `environment:deploy`, `environment:manage`; `environment:approve` never grants production operations to a token |
 | Operations | `ops:read`, `ops:admin`, `token:manage`, `audit:read` |
 | Worker | `worker:register`, `worker:claim`, `worker:execute`, `worker:event`, `worker:update` |
 
@@ -287,6 +288,134 @@ authorize action/role.
 - **429 `rate_limited`** with `Retry-After` on login, token use, uploads, MCP and other sensitive
   endpoints; limits are keyed by account/token/IP and are audited on repeated trips.
 - Unknown routes under `/api` return the same error envelope (404), never HTML.
+
+### 3.4 Environment actions and candidate revisions
+
+Environment routes are project-wide. A PAT needs a matching project grant, no team
+restriction and the route scope. Reads also accept `project:read`. A production approval,
+refresh, cancellation or rollback requires a manager, global admin or owner using an
+interactive session with CSRF. Configuring push observation requires the owner's session.
+The server checks the original credential, account, grants and project policy again before
+committing a change or recording an external dispatch.
+
+`PATCH` and `DELETE /api/v1/projects/{project_id}/environments/{environment_id}` accept
+`expected_revision` (body for PATCH, query for DELETE) and a single `If-Match` header.
+If both are present, both must match the locked row. A stale revision yields
+`409 revision_conflict`; repeated headers or a list of tags are malformed. Use a positive
+integer up to `9223372036854775807`. PATCH returns the saved environment and its revision
+from the write transaction. DELETE returns `204 No Content` only when there is no deployment
+history, pending alpha work or unresolved dispatch claim. A conflict leaves the destination
+and its evidence intact.
+
+The verified `current_deployment` and `current_deployment_id` are present together.
+`last_deployment` is history and may be newer than the live deployment. A successful
+checkout response reports the synchronization outcome. It gives no assurance that
+automatic alpha deployment has started or that the provider has confirmed the build.
+
+- `pending_alpha` means an automatic checkout is waiting for delivery. This includes the
+  first item between checkout commit and dispatch. A manual trigger or rollback cannot
+  overtake the queue on an active, unprotected automatic alpha.
+- `unresolved_dispatch` means the server recorded a provider request but cannot match it
+  to a saved outcome. Check provider history before attempting recovery.
+- Older responses can omit both flags. Clients default them to `false` and the server
+  enforces both conditions again on deletion.
+
+The worker's checkout result retains the original SHA spelling and optional ref for replay.
+The effective job uses a lowercase SHA and the full branch ref. Replay, PR polling and
+delivery require the original request and applicable audit transitions. For an observed
+push, `deployment_commit` identifies the verified remote build; the acceptance plan retains
+its local `build_commit` and required revisions. A busy proof returns `409 conflict` on
+the report route, with no report or acceptance written.
+
+On `POST /api/v1/worker/checkout-sync/{job_id}/result`, a temporary database lock yields
+`409 conflict`, `error.retryable: true` and a positive `error.details.retry_after_ms`.
+The worker can resubmit that same report while the original lease remains valid. It
+must stop on cancellation, expiry, `lease_lost`, an idempotency conflict or a permanent
+conflict. A retry of the report does not authorize another Git operation.
+
+The claim and result routes require a registered worker with a project-wide
+`worker:execute` grant. The authenticated token must still be valid under its
+original digest. A claim returns `204` when no eligible project remains. If
+access disappears while the request waits for the job, a result or replay
+returns `404` without job details. Expiry of a running lease returns `409
+lease_lost` while the reporting token is still valid. A matching terminal
+receipt can be read after lease expiry with current authorization.
+
+`lease_expires_at` cannot exceed the issuing token's expiry. The server checks
+the reporting token and the running lease before further Gitea requests and
+after writing the result and audit. Expiry aborts the local transition.
+Check the remote ref and PR before retrying an interrupted operation.
+
+Workers reporting `draining`, `updating` or `offline` receive no new checkout.
+The last heartbeat must exist and remain within the configured interval through
+claim publication. A worker can finish its current lease after a heartbeat gap
+or during a drain with valid credentials. Revocation blocks delivery immediately.
+Its response counts an outstanding Git lease until the lease ends.
+
+In Ops, worker `active_leases` includes unexpired commands and Git checkouts.
+Worker `used_slots` and queue `health.active_leases` count only commands.
+The deployment drain also counts active push observations.
+
+A signed update in `requested`, `verified`, `draining` or `installed` makes
+registration and heartbeat return `desired_state: update`. The worker receives
+no new commands or checkouts. `POST /api/v1/worker/update-jobs/claim` returns
+`204` without incrementing the delivery attempt while a command or checkout
+lease is live. A state report for a job never delivered to the worker returns
+`409 conflict`. Installation requires `drained: true` and no live leases.
+Both dispatch and state reports require the original request token to retain
+`worker:update` through commit. `failed` and `restarted` end the restriction.
+
+`POST /api/v1/ops/drain/start` stops new checkout leases, PR reconciliation,
+automatic alpha dispatch, provider status checks and push observation claims.
+The project loop's `draining` state applies the same restrictions to that project.
+Authorized work already in progress may finish. Pending delivery keeps its order.
+`GET /api/v1/ops/drain` and `POST /api/v1/ops/drain/wait` report live command,
+checkout and push observation leases in `active_leases` and distinct projects
+in `active_projects`. An automatic provider transaction can still be writing
+when both counts are zero. Require `active: true`, `drained: true` and
+`timed_out: false` before proceeding with maintenance.
+Ops sends `If-Match: W/"<revision>"` with the revision shown when the operator
+opened the confirmation. On `409 revision_conflict` reload the window and
+require a new decision. A delayed response belongs to its original window.
+
+The server records `checkout.sync_claimed` in the audit with the worker, attempt,
+limit and fingerprints of the request, progress and result. The audit contains no
+lease credential. A checkout retry needs a matching `checkout.sync_retry_scheduled`
+transition. A protected merge instead advances to a separate verification phase.
+If the server closes a lease during recovery, a late result returns
+`409 lease_lost`. A changed lease history requires operator review and cannot
+grant another attempt.
+
+`POST /api/v1/projects/{project_id}/environment-candidates` accepts two optional preconditions:
+
+| Field | Meaning |
+|---|---|
+| `expected_task_revisions` | One positive revision per `task_ids` entry, in the same order as the request. |
+| `expected_revision` | Positive revision of the explicitly selected beta `environment_id`. |
+
+Malformed preconditions return `422 validation_failed`. A stale selection returns
+`409 revision_conflict`. The server records its own initial revisions for older clients.
+It releases the database connection during composition and checks the selection, destination,
+source commits, review evidence, provider grants and caller again before freezing. A busy
+input or a change to the proof returns a conflict. The caller must reload the affected data.
+
+Revisions describe what the user saw. The composition request digest still identifies the
+project, environment, name, baseline and ordered task sources. The stored manifest includes
+`verification.environment_revision` and `verification.tasks[].task_revision` for new freezes.
+Replaying the same composition preserves the original evidence. A historical candidate
+without sufficient evidence can appear in the list with `manifest.verified: false`.
+
+Promotion, production approval and rollback accept `expected_revision` for the destination.
+Successful idempotent retries return `x-atrium-idempotent-replay: true` and the original
+deployment after checking its evidence and current caller. A mismatched explicit key returns
+`409 idempotency_conflict`. See the [environment runbook](runbooks/environments.md)
+for terminal retries, independent approval records and provider confirmation.
+
+On a production request, `approval_count` counts distinct recorded human votes against
+the frozen `required_approvals` (1–10). An open vote is `queued` with `approval_pending`
+and fewer votes than required. A terminal cancellation ends voting. A client must
+reload after an uncertain response and verify the current request, its timeline and
+the selected target before authorizing another action.
 
 ## 4. Realtime event envelope (SSE / WebSocket)
 
@@ -630,9 +759,64 @@ Idempotency and lease-loss rules:
   not merge, push, or publish artifacts under a lost lease. Server reconciliation records an
   infrastructure failure and requeues on the infrastructure budget without consuming a task
   attempt.
-- `worker.update` requires a signed manifest/hash verification; the worker drains active leases,
-  then restarts and re-registers with the new build commit. Mismatched binary/adapter versions are
-  reported as stale build in heartbeat and do not execute `design.render`/`design.generate` until in sync.
+- A busy delivery may return `409 conflict`, `error.retryable: true` and a positive
+  `error.details.retry_after_ms` after a database lock conflict rolls back. Retry only
+  the original event, result, renewal, checkout result or artifact upload while its
+  lease is valid. An ambiguous upload outcome requires recovery. See
+  [worker delivery](tasks/lease-delivery.md#temporary-delivery-conflicts).
+
+### 6.4 Signed worker updates and build compatibility
+
+`POST /api/v1/ops/updates` schedules an ordered set of workers. A global owner or
+admin must hold a valid session with CSRF or a writable PAT with `ops:admin`.
+This scope grants instance-wide worker administration. The project allowlist
+limits access to project data, including checkout history. Project permissions
+alone never authorize updates. Team-restricted PATs cannot use these Ops routes.
+At commit the original credential, grants and manifest validity window must still
+hold. The full commit, configured version, adapter versions and required protocols
+are checked on replay too. Reuse an `Idempotency-Key` only with the same signed
+request. `GET /api/v1/ops/updates` and `GET /api/v1/ops/updates/{job_id}` expose the
+job history. Read access requires the same global role; PATs need `ops:read` or
+`ops:admin`.
+
+The signed worker and manifest must agree on the entire lowercase 40- or
+64-digit commit and exact SemVer string, including build metadata. Whitespace
+padding is invalid. Each adapter occurs once and has a SemVer version and
+1–8 distinct positive protocol numbers. A bundle includes all three adapters
+and each supports protocol 1. Registration, heartbeat and the server's renderer
+policy use the same adapter checks. Workers can omit manual rendering support.
+
+The worker's bound agent token needs `worker:update`:
+
+1. `POST /api/v1/worker/update-jobs/claim` returns 204 while live command or
+   checkout leases remain. A delivered job contains the signed manifest, current
+   state and `attempt`. Redelivery increments that number.
+2. `POST /api/v1/worker/update-jobs/{job_id}/state` echoes the attempt. Omitting it
+   denotes the first delivery. Reports follow `requested → verified → draining →
+   installed → restarted` or end at `failed`. A replay must describe identical
+   normalized evidence. Conflicting evidence or an old attempt returns 409.
+3. Wait for `verified` and `draining` acknowledgements before installing. The
+   worker verifies every signed component before activating it. Report `installed`
+   with the exact signed `installed_version`, `drained: true`, and
+   `restart_scheduled: false`. Require a matching acknowledgement before requesting
+   restart. A failed handoff retains the installation record. Report `restarted`
+   with `restart_scheduled: true` after the handoff. Both transitions require the
+   explicit flag on every delivery, including a retry after a lost response. The
+   next registration identifies the running binary.
+
+The server records build and renderer compatibility at registration, heartbeat
+and `POST /api/v1/ops/updates/stale-builds/refresh`. The refresh is atomic under the
+original Ops write grant. `GET /api/v1/ops/updates/stale-builds` previews current
+reports without changing them. The worker detail carries the last persisted
+assessment. The server redacts worker-supplied diagnostic fields before storing
+new reports and when reading historical reports and reasons. A change to a
+stale assessment produces one `worker.stale_build` event and one audit record.
+`stale_build` blocks both Design command kinds. An adapter-only mismatch sets
+`stale_renderer`, hides manual adapters and stops `design.render`. Manual
+rendering requires a validated registration assessed under the current policy,
+even when that policy lists no required adapters. After an upgrade, wait for
+registration, heartbeat or an authorized refresh. `design.generate` has its own
+static output verification.
 
 ## 7. Renderer adapter protocol v1 (sketch)
 

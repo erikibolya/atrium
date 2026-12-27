@@ -139,7 +139,8 @@ export function derivePermissions(
       (session.principal.kind === "session" || principalHasScope(session, "knowledge:propose")),
     canApproveKnowledge: mutatingAllowed && isManager && humanSession,
     canReadEnvironments:
-      session.principal.kind === "session" || principalHasScope(session, "environment:read"),
+      humanSession || (!!project?.id && session.principal.project_ids.includes(project.id) &&
+        (principalHasScope(session, "environment:read") || principalHasScope(session, "project:read"))),
     canManageEnvironments:
       mutatingAllowed &&
       isManager &&

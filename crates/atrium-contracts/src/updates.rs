@@ -25,7 +25,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{LeaseId, ProjectId, RunId, Sha256Hash, TaskId, WorkerId};
-use crate::renderer::{RENDERER_PROTOCOL_VERSION, RendererAdapter, RendererRegistration};
+use crate::renderer::{
+    MAX_RENDERER_PROTOCOLS, RENDERER_PROTOCOL_VERSION, RendererAdapter, RendererRegistration,
+    validate_adapter_versions,
+};
 use crate::time::Timestamp;
 use crate::validation::{Validate, ValidationIssue, push_bounds, push_required_text};
 use crate::worker::{WorkerDesiredState, WorkerRestartPolicy, WorkerUpdateCommandPayload};
@@ -128,7 +131,7 @@ pub struct PlatformExpectation {
     /// Expected worker/platform version (semver). `None` when not configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<String>,
-    /// Expected worker/platform build commit (full 40/64 hex). `None` when not configured.
+    /// Expected worker commit. Diagnostics accept a hex prefix; updates require the full 40/64 digits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_commit: Option<String>,
     /// Expected first-party renderer adapter versions/protocol versions. Empty when not configured.
@@ -199,9 +202,7 @@ pub fn commit_is_unknown(value: &str) -> bool {
 /// Returns true when `value` is a full lowercase/uppercase 40- or 64-character hex commit id.
 #[must_use]
 pub fn is_full_commit_oid(value: &str) -> bool {
-    let trimmed = value.trim();
-    (trimmed.len() == 40 || trimmed.len() == 64)
-        && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Result of comparing reported and expected values.
@@ -294,16 +295,31 @@ pub struct SemVer {
 }
 
 impl SemVer {
+    fn valid_identifiers(raw: &str, prerelease: bool) -> bool {
+        raw.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !(prerelease
+                    && part.len() > 1
+                    && part.starts_with('0')
+                    && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+    }
+
     /// Parses a strict semantic version (numeric major.minor.patch with optional suffix).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() > 64 {
+        if raw.is_empty() || raw.len() > 64 {
             return None;
         }
-        let (without_build, _build) = trimmed
+        let (without_build, build) = raw
             .split_once('+')
-            .map_or((trimmed, None), |(left, right)| (left, Some(right)));
+            .map_or((raw, None), |(left, right)| (left, Some(right)));
+        if build.is_some_and(|ids| !Self::valid_identifiers(ids, false)) {
+            return None;
+        }
         let (core, prerelease) = without_build
             .split_once('-')
             .map_or((without_build, None), |(left, right)| (left, Some(right)));
@@ -321,13 +337,7 @@ impl SemVer {
         }) {
             return None;
         }
-        if let Some(pre) = prerelease
-            && (pre.is_empty()
-                || pre.len() > 32
-                || !pre
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-'))
-        {
+        if prerelease.is_some_and(|pre| pre.len() > 32 || !Self::valid_identifiers(pre, true)) {
             return None;
         }
         Some(Self {
@@ -339,16 +349,18 @@ impl SemVer {
     }
 }
 
-/// Compares reported version against expected version, treating unknown/invalid as unknown.
+/// Compare build identities including optional metadata; this is an equality
+/// check, independent of semantic version precedence.
 #[must_use]
 pub fn compare_version(actual: &str, expected: &str) -> ValueComparison {
     let actual = actual.trim();
     if actual.is_empty() || actual.eq_ignore_ascii_case("unknown") {
         return ValueComparison::Unknown;
     }
-    let (Some(actual), Some(expected)) = (SemVer::parse(actual), SemVer::parse(expected)) else {
+    let expected = expected.trim();
+    if SemVer::parse(actual).is_none() || SemVer::parse(expected).is_none() {
         return ValueComparison::Unknown;
-    };
+    }
     if actual == expected {
         ValueComparison::Match
     } else {
@@ -459,7 +471,7 @@ pub fn evaluate_stale_build(
                 });
                 continue;
             };
-            if actual.adapter_version.trim() != expected_adapter.adapter_version.trim() {
+            if actual.adapter_version != expected_adapter.adapter_version {
                 renderer_status = Freshness::Stale;
                 renderer_stale = true;
                 reasons.push(StaleReason {
@@ -536,9 +548,12 @@ pub struct UpdateWorkerArtifact {
 pub struct UpdateRendererArtifact {
     /// First-party adapter name.
     pub name: RendererAdapter,
-    /// Adapter version.
+    /// Adapter semantic version, including any build metadata.
+    #[schemars(length(min = 1, max = 64))]
     pub adapter_version: String,
-    /// Supported renderer protocol versions.
+    /// Distinct positive protocol major versions. A bundle must support version 1.
+    #[schemars(with = "Vec<std::num::NonZeroU32>")]
+    #[schemars(length(min = 1, max = MAX_RENDERER_PROTOCOLS), extend("uniqueItems" = true))]
     pub protocol_versions: Vec<u32>,
     /// HTTPS artifact URL (no embedded credentials).
     pub artifact_url: String,
@@ -583,6 +598,7 @@ pub struct UpdateManifest {
     /// Worker artifact entry.
     pub worker: UpdateWorkerArtifact,
     /// First-party renderer artifacts (must include all [`FIRST_PARTY_RENDERERS`] once each).
+    #[schemars(length(equal = 3), extend("uniqueItems" = true))]
     pub renderers: Vec<UpdateRendererArtifact>,
     /// Dependency bundle artifacts (must be non-empty, unique names).
     pub dependencies: Vec<UpdateDependencyArtifact>,
@@ -628,7 +644,7 @@ impl Validate for UpdateManifest {
             ));
         }
         validate_worker_artifact(&mut issues, "/worker", &self.worker);
-        if self.worker.version.trim() != self.target_version.trim() {
+        if self.worker.version != self.target_version {
             issues.push(ValidationIssue::body(
                 "/worker/version",
                 "invalid_value",
@@ -652,20 +668,12 @@ impl Validate for UpdateManifest {
                     "Renderer adapters must be unique.",
                 ));
             }
-            if renderer.adapter_version.trim().is_empty() || renderer.adapter_version.len() > 64 {
-                issues.push(ValidationIssue::body(
-                    format!("{path}/adapter_version"),
-                    "invalid_format",
-                    "Adapter version must be 1..=64 characters.",
-                ));
-            }
-            if renderer.protocol_versions.is_empty() || renderer.protocol_versions.contains(&0) {
-                issues.push(ValidationIssue::body(
-                    format!("{path}/protocol_versions"),
-                    "invalid_value",
-                    "Protocol versions must be non-empty positive integers.",
-                ));
-            }
+            validate_adapter_versions(
+                &mut issues,
+                &path,
+                &renderer.adapter_version,
+                &renderer.protocol_versions,
+            );
             if !renderer
                 .protocol_versions
                 .contains(&RENDERER_PROTOCOL_VERSION)
@@ -750,6 +758,54 @@ impl Validate for UpdateManifest {
 }
 
 impl UpdateManifest {
+    /// Compare a validated release to the configured target. Prefix matching
+    /// is for identifying running workers only; updates require the full pin.
+    #[must_use]
+    pub fn target_issue(&self, expected: &PlatformExpectation) -> Option<ValidationIssue> {
+        let Some(pin) = expected.expected_commit.as_deref() else {
+            return Some(ValidationIssue::body(
+                "/expected_commit",
+                "required",
+                "Server ATRIUM_EXPECTED_COMMIT is not configured.",
+            ));
+        };
+        if !is_full_commit_oid(pin) || self.expected_commit != pin {
+            return Some(ValidationIssue::body(
+                "/signed_manifest/manifest/expected_commit",
+                "invalid_value",
+                "Update manifest expected_commit must match the full server commit.",
+            ));
+        }
+        if expected
+            .expected_version
+            .as_ref()
+            .is_some_and(|version| version != &self.target_version)
+        {
+            return Some(ValidationIssue::body(
+                "/signed_manifest/manifest/target_version",
+                "invalid_value",
+                "Update target_version must match the configured expected version.",
+            ));
+        }
+        let compatible = expected.expected_renderers.iter().all(|required| {
+            self.renderers.iter().any(|adapter| {
+                adapter.name == required.name
+                    && adapter.adapter_version == required.adapter_version
+                    && required
+                        .protocol_versions
+                        .iter()
+                        .all(|v| adapter.protocol_versions.contains(v))
+            })
+        });
+        (!compatible).then(|| {
+            ValidationIssue::body(
+                "/signed_manifest/manifest/renderers",
+                "invalid_value",
+                "Update renderers must provide the configured adapter versions and protocols.",
+            )
+        })
+    }
+
     /// Returns the expected component hash map keyed by `worker`, `renderer:<adapter>` and
     /// `dependency:<name>`.
     #[must_use]
@@ -1078,14 +1134,14 @@ pub fn verify_signed_update(
     if now_ms >= signed.manifest.expires_at.unix_millis() {
         return Err(UpdateVerificationFailure::ExpiredManifest);
     }
-    if !semver_identity(request.expected_version, &signed.manifest.target_version)
+    if request.expected_version != signed.manifest.target_version
         || signed.manifest.worker.version != signed.manifest.target_version
     {
         return Err(UpdateVerificationFailure::TargetVersionMismatch);
     }
-    let expected_commit = request.expected_commit.trim().to_ascii_lowercase();
-    if !is_full_commit_oid(&expected_commit)
-        || expected_commit != signed.manifest.expected_commit
+    if !request
+        .expected_commit
+        .eq_ignore_ascii_case(&signed.manifest.expected_commit)
         || signed.manifest.worker.commit != signed.manifest.expected_commit
     {
         return Err(UpdateVerificationFailure::ExpectedCommitMismatch);
@@ -1115,7 +1171,6 @@ pub fn verify_update_payload_matches_manifest(
     if payload.target_version != manifest.target_version
         || !payload
             .expected_commit
-            .trim()
             .eq_ignore_ascii_case(&manifest.expected_commit)
         || payload.artifact_url != manifest.worker.artifact_url
         || payload.sha256 != manifest.worker.sha256
@@ -1148,13 +1203,6 @@ pub fn verify_staged_bundle_hashes(
         }
     }
     Ok(())
-}
-
-fn semver_identity(left: &str, right: &str) -> bool {
-    match (SemVer::parse(left), SemVer::parse(right)) {
-        (Some(left), Some(right)) => left == right,
-        _ => left.trim() == right.trim(),
-    }
 }
 
 fn validate_worker_artifact(
@@ -2774,15 +2822,23 @@ pub struct WorkerUpdateJobResponse {
 pub struct WorkerUpdateStateReport {
     /// Bound worker id.
     pub worker_id: WorkerId,
+    /// Attempt from the most recent claim. A v1 report without this field
+    /// can only acknowledge the first delivery.
+    #[serde(
+        default = "first_update_attempt",
+        skip_serializing_if = "is_first_update_attempt"
+    )]
+    #[schemars(extend("minimum" = 1, "default" = 1))]
+    pub attempt: u32,
     /// Reported state (`verified|draining|installed|restarted|failed`).
     pub status: UpdateJobStatus,
-    /// Installed version when installed.
+    /// Exact signed target version on installation, including build metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_version: Option<String>,
     /// Whether active leases were drained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drained: Option<bool>,
-    /// Whether restart was scheduled/requested.
+    /// Required on every `installed` (false) and `restarted` (true) report, including retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_scheduled: Option<bool>,
     /// Typed failure code when failed.
@@ -2793,9 +2849,28 @@ pub struct WorkerUpdateStateReport {
     pub error_message: Option<String>,
 }
 
+const fn first_update_attempt() -> u32 {
+    1
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes a reference to skip_serializing_if predicates"
+)]
+const fn is_first_update_attempt(attempt: &u32) -> bool {
+    *attempt == first_update_attempt()
+}
+
 impl Validate for WorkerUpdateStateReport {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
+        if self.attempt == 0 {
+            issues.push(ValidationIssue::body(
+                "/attempt",
+                "out_of_range",
+                "Update delivery attempts start at one.",
+            ));
+        }
         if self.status == UpdateJobStatus::Requested {
             issues.push(ValidationIssue::body(
                 "/status",
@@ -3460,6 +3535,30 @@ mod tests {
     }
 
     #[test]
+    fn invalid_version_metadata_cannot_pass_the_expected_version_check() {
+        for invalid in [
+            "0.2.0+",
+            "0.2.0++two",
+            "0.2.0+build..1",
+            "0.2.0+secret=value",
+            "0.2.0+non ascii",
+            "0.2.0-rc..2",
+            "0.2.0-01",
+            "0.2.0-rc.02",
+        ] {
+            assert!(SemVer::parse(invalid).is_none(), "{invalid}");
+            assert_eq!(compare_version(invalid, "0.2.0"), ValueComparison::Unknown);
+        }
+        for valid in ["0.2.0+2026.01", "0.2.0-rc.1+build-1", "0.2.0-0.alpha.2"] {
+            assert!(SemVer::parse(valid).is_some(), "{valid}");
+        }
+        assert_eq!(
+            compare_version("0.2.0+a", "0.2.0+b"),
+            ValueComparison::Mismatch
+        );
+    }
+
+    #[test]
     fn version_and_commit_comparison_unknown_is_honest() {
         assert_eq!(compare_version("0.2.0", "0.2.0"), ValueComparison::Match);
         assert_eq!(compare_version("0.2.0", "0.2.1"), ValueComparison::Mismatch);
@@ -3554,6 +3653,40 @@ mod tests {
         assert_eq!(unconfigured.renderer_status, Freshness::Unknown);
         assert!(!unconfigured.stale_build);
         assert!(unconfigured.design_render_allowed);
+    }
+
+    #[test]
+    fn update_bundles_cannot_install_an_invalid_renderer_registration() {
+        for (version, protocols) in [
+            ("unknown", vec![1]),
+            ("0.1.0", vec![1, 1]),
+            ("0.1.0", (1..=200).collect()),
+        ] {
+            let mut manifest = fixture_manifest();
+            manifest.renderers[0].adapter_version = version.to_owned();
+            manifest.renderers[0].protocol_versions = protocols;
+            assert!(
+                manifest
+                    .validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|issue| issue.path.starts_with("/renderers/0/"))
+            );
+        }
+    }
+
+    #[test]
+    fn signed_manifest_rejects_noncanonical_build_identities() {
+        for padded in [" 0.2.0", "0.2.0 ", "0.2.0\n"] {
+            let mut manifest = fixture_manifest();
+            manifest.target_version = padded.to_owned();
+            manifest.worker.version = padded.to_owned();
+            assert!(manifest.validate().is_err());
+        }
+        let mut manifest = fixture_manifest();
+        manifest.expected_commit.push(' ');
+        manifest.worker.commit.clone_from(&manifest.expected_commit);
+        assert!(manifest.validate().is_err());
     }
 
     #[test]
@@ -3666,14 +3799,16 @@ mod tests {
             UpdateVerificationFailure::ExpectedCommitMismatch
         );
         // Wrong version.
-        let bad_version_req = UpdateVerificationRequest {
-            expected_version: "0.3.0",
-            ..request.clone()
-        };
-        assert_eq!(
-            verify_signed_update(&bad_version_req, &keys, &verifier).expect_err("version"),
-            UpdateVerificationFailure::TargetVersionMismatch
-        );
+        for expected_version in ["0.3.0", "0.2.0+another", "0.2.0 "] {
+            let bad_version_req = UpdateVerificationRequest {
+                expected_version,
+                ..request.clone()
+            };
+            assert_eq!(
+                verify_signed_update(&bad_version_req, &keys, &verifier).expect_err("version"),
+                UpdateVerificationFailure::TargetVersionMismatch
+            );
+        }
         // Expired manifest.
         let expired_req = UpdateVerificationRequest {
             now: ts(1_800_000_600_000),
@@ -3878,6 +4013,23 @@ mod tests {
                 "{git_url} must not map to {base_url} {repo}"
             );
         }
+    }
+
+    #[test]
+    fn update_state_reports_preserve_v1_and_bind_redeliveries() {
+        let legacy = serde_json::json!({"worker_id":"0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e0d","status":"verified"});
+        let mut report: WorkerUpdateStateReport = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(report.attempt, 1);
+        assert_eq!(serde_json::to_value(&report).unwrap(), legacy);
+        report.attempt = 2;
+        let next = serde_json::to_value(&report).unwrap();
+        assert_eq!(next["attempt"], 2);
+        assert_eq!(
+            serde_json::from_value::<WorkerUpdateStateReport>(next).unwrap(),
+            report
+        );
+        report.attempt = 0;
+        assert_eq!(report.validation_issues()[0].path, "/attempt");
     }
 
     #[test]

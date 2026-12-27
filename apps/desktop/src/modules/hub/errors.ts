@@ -45,6 +45,7 @@ export function localizedError(i18n: HubI18n, error: unknown): string {
   if (error instanceof HubApiError) {
     const { t } = i18n;
     if (error.code === "invalid_server_response") return t("common.error.unverified");
+    if (error.code === "deployment_incomplete") return t("environments.deploy.incomplete");
     if (error.code === "network_error" || error.status === 0) return t("common.error.network");
     if (
       error.status === 401 ||

@@ -49,7 +49,7 @@ pub async fn load_active_secret_bindings_in_tx(
          WHERE b.project_id = $1 AND a.status = 'active' \
            AND a.global_role IN ('owner', 'admin') \
            AND (b.provider <> 'push_evidence' OR a.global_role='owner') \
-         ORDER BY b.provider, b.secret_ref, b.destination FOR SHARE OF b, a",
+         ORDER BY b.provider, b.secret_ref, b.destination FOR SHARE OF b, a NOWAIT",
     )
     .bind(project_id)
     .fetch_all(tx.as_mut())
@@ -124,6 +124,7 @@ impl GiteaPullRequest {
 pub struct GiteaPullRequestClient {
     transport: Option<Arc<dyn ProviderHttpTransport>>,
     secrets: Option<Arc<dyn ProviderSecretResolver>>,
+    lease: Option<(Arc<dyn crate::auth::Clock>, time::OffsetDateTime)>,
 }
 
 impl std::fmt::Debug for GiteaPullRequestClient {
@@ -132,6 +133,7 @@ impl std::fmt::Debug for GiteaPullRequestClient {
             .debug_struct("GiteaPullRequestClient")
             .field("transport_configured", &self.transport.is_some())
             .field("secrets_configured", &self.secrets.is_some())
+            .field("lease_limited", &self.lease.is_some())
             .finish()
     }
 }
@@ -141,6 +143,7 @@ impl Default for GiteaPullRequestClient {
         Self {
             transport: ReqwestHttpTransport::optional(),
             secrets: Some(Arc::new(EnvSecretResolver)),
+            lease: None,
         }
     }
 }
@@ -153,7 +156,21 @@ impl GiteaPullRequestClient {
         transport: Option<Arc<dyn ProviderHttpTransport>>,
         secrets: Option<Arc<dyn ProviderSecretResolver>>,
     ) -> Self {
-        Self { transport, secrets }
+        Self {
+            transport,
+            secrets,
+            lease: None,
+        }
+    }
+
+    /// Applied only to the client clone used by one worker result. A later
+    /// discovery page, create or merge must still fit the original window.
+    pub(super) fn limit_to_lease(
+        &mut self,
+        clock: Arc<dyn crate::auth::Clock>,
+        deadline: time::OffsetDateTime,
+    ) {
+        self.lease = Some((clock, deadline));
     }
 
     /// Isolated test client bound to an explicit transport/resolver.
@@ -258,7 +275,17 @@ impl GiteaPullRequestClient {
             headers,
             body,
         };
-        let response = transport.send(&request).await?;
+        let response = if let Some((clock, deadline)) = &self.lease {
+            let left = *deadline - clock.now();
+            if !left.is_positive() {
+                return Err(ProviderError::Unavailable);
+            }
+            tokio::time::timeout(left.unsigned_abs(), transport.send(&request))
+                .await
+                .map_err(|_| ProviderError::Unavailable)??
+        } else {
+            transport.send(&request).await?
+        };
         if !(200..300).contains(&response.status) {
             return Err(ProviderError::Rejected(format!(
                 "http_status_{}",

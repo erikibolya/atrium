@@ -2340,6 +2340,115 @@ async fn mixed_worker_can_render_when_the_first_generation_requires_another_mode
 }
 
 #[tokio::test]
+async fn a_renderer_upgrade_blocks_manual_preview_but_keeps_static_generation_available() {
+    let Some(db) = migrated_test_db_or_skip("generation_renderer_upgrade").await else {
+        return;
+    };
+    let original = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member, ..) =
+        p406::seed_design_project(&original).await;
+    let token = create_agent_token(
+        &original.pool,
+        manager,
+        project,
+        &["worker:register", "worker:claim"],
+    )
+    .await;
+    let kinds = ["design.generate", "design.render"];
+    let worker = register_worker_with_kinds(&original, &token, "mixed-upgrade", &kinds).await;
+    let first = create_study(&original, &member, project, "Render", Some("Manual")).await;
+    let render = request_render(
+        &original,
+        member.mutation_headers(),
+        project,
+        serde_json::from_value(first.body["id"].clone()).unwrap(),
+        &p406::render_request(vec![sample_variant("desktop", "Desktop", 1440, 900)], "dev"),
+        None,
+    )
+    .await;
+    assert_eq!(render.status, StatusCode::OK, "{}", render.text);
+    let second = create_study(
+        &original,
+        &member,
+        project,
+        "Generate",
+        Some("Use static output"),
+    )
+    .await;
+    let study = serde_json::from_value(second.body["id"].clone()).unwrap();
+    tick(&original).await;
+    let availability = async |app: &TestApp| {
+        let list = send_json(
+            app,
+            Method::GET,
+            &study_child_url(project, study, "/generations"),
+            member.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(list.status, StatusCode::OK, "{}", list.text);
+        list.body["items"][0]["metadata"]["availability"].clone()
+    };
+    assert_eq!(availability(&original).await["static_html_renderer"], true);
+    // Both apps use the same database. The new server must gate a still-live
+    // worker even before its first heartbeat under the changed policy.
+    let with_policy = |key: &str, value: &str| {
+        TestApp::with_settings(
+            &db,
+            1024 * 1024,
+            p207::short_sse_config(),
+            Arc::new(atrium_server::auth::SystemClock),
+            |name| (name == key).then(|| value.to_owned()),
+        )
+    };
+    for (key, value) in [
+        (atrium_server::updates::EXPECTED_COMMIT_ENV, "abc1235"),
+        (atrium_server::updates::EXPECTED_VERSION_ENV, "0.1.1"),
+    ] {
+        let app = with_policy(key, value);
+        let status = availability(&app).await;
+        assert_eq!(status["generation"], "no_generation_worker", "{key}");
+        assert_eq!(status["static_html_renderer"], false, "{key}");
+        assert_eq!(
+            claim_worker_with_kinds(&app, &token, worker, &kinds)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    let app = with_policy(
+        atrium_server::updates::EXPECTED_RENDERERS_ENV,
+        r#"[{"name":"static-html","adapter_version":"0.2.0","protocol_versions":[1]}]"#,
+    );
+    let expected = json!({"generation":"awaiting_claim","static_html_renderer":false});
+    assert_eq!(availability(&app).await, expected);
+    assert_eq!(
+        claim_worker_with_kinds(&app, &token, worker, &["design.render"])
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        register_worker_with_kinds(&app, &token, "mixed-upgrade", &kinds).await,
+        worker
+    );
+    assert_eq!(availability(&app).await, expected);
+    let (status, body, text) = claim_worker_with_kinds(&app, &token, worker, &kinds).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(body["command"]["kind"], "design.generate");
+    assert_eq!(body["command"]["attempt"], 1);
+    assert_eq!(body["command"]["payload"]["study_id"], second.body["id"]);
+    let untouched: (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status,worker_id FROM worker_commands WHERE id=$1")
+            .bind(serde_json::from_value::<Uuid>(render.body["job"]["command_id"].clone()).unwrap())
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(untouched, ("queued".into(), None));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn stale_generation_workers_are_excluded_from_diagnostics_and_claims() {
     let Some(db) = migrated_test_db_or_skip("generation_worker_stale").await else {
         return;

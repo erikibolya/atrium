@@ -33,10 +33,9 @@
 //!   [`sync_jobs::record_checkout_sync_after_merge_completion`] in the same transaction; install
 //!   with `AppState::with_worker_completion_hook` or copy the single helper call into
 //!   `runs/completion.rs` during serialised wiring.
-//! - **P3-01/P2-02 heartbeat `desired_state`:** [`update_jobs::UpdateJobService::heartbeat_state`]
-//!   returns the desired state and cancel list for a worker using the typed drain/update state and
-//!   explicit clock; `worker_api` heartbeat/register handlers should call it during orchestrator
-//!   wiring (`worker_api` is owned by P2-02 and not edited here).
+//! - **P3-01/P2-02 heartbeat `desired_state`:** `worker_api` registration, heartbeat and Ops
+//!   detail share the same update/drain decision. Scheduling stops new command and Git leases.
+//!   Dispatch of the signed update waits for the worker's existing leases to end.
 //! - **P3-08 Ops metrics:** [`stale::StaleBuildService::snapshot`] /
 //!   [`stale::StaleBuildService::persisted_status`] expose typed stale-build/stale-renderer views
 //!   and the persisted `worker_build_status` read model.

@@ -55,7 +55,7 @@ struct Fixture {
 }
 
 async fn fixture(db: &support::db::TestDatabase) -> Fixture {
-    let app = TestApp::new(db, dt(NOW), Some("expected-p702"));
+    let app = TestApp::new(db, dt(NOW), Some("abcde0702"));
     let pool = db.pool();
     let owner = seed_account(pool, "owner@p702.test", "owner").await;
     let admin = seed_account(pool, "admin@p702.test", "admin").await;

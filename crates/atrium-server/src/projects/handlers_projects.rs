@@ -115,7 +115,7 @@ async fn validate_checkout_sync_settings(
         }
         let bindings = crate::updates::gitea_pr::load_active_secret_bindings_in_tx(tx, project_id)
             .await
-            .map_err(|error| database_error(&error))?;
+            .map_err(|error| crate::api::http::lock_error(&error))?;
         if !crate::updates::gitea_pr::config_has_owner_authorized_binding(
             project_id, gitea, &bindings,
         ) {

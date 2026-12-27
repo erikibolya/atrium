@@ -536,6 +536,7 @@ async fn stale_build_endpoints_and_worker_update_state_flow() {
     let state_body = |status: &str| {
         serde_json::to_value(WorkerUpdateStateReport {
             worker_id: p3_09_support::worker_id(worker),
+            attempt: 1,
             status: UpdateJobStatus::parse(status).expect("status"),
             installed_version: None,
             drained: None,
@@ -629,6 +630,436 @@ async fn stale_build_endpoints_and_worker_update_state_flow() {
         .await
     );
     let _ = member;
+}
+
+#[tokio::test]
+async fn worker_update_redelivery_fences_the_previous_claim_and_its_replays() {
+    let Some(db) = migrated_test_db_or_skip("p309_update_redelivery").await else {
+        return;
+    };
+    let app = TestApp::new(&db);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "scheduler@example.test", "owner").await;
+    let worker = seed_worker(pool, "reporting-worker").await;
+    let project = seed_project(pool, "update-redelivery", owner, None, "dev").await;
+    let token = create_worker_agent_token(
+        pool,
+        worker,
+        owner,
+        &[project],
+        &["worker:register", "worker:update"],
+    )
+    .await;
+    let post = async |url: &str, mut body: Value| {
+        body["worker_id"] = json!(worker);
+        send_json(&app, Method::POST, url, bearer_headers(&token), Some(&body)).await
+    };
+    let jobs = atrium_server::updates::UpdateJobService::new(pool.clone())
+        .schedule(
+            &[worker],
+            &fixture_signed_update("upd-redelivery"),
+            QueueActor::User(owner),
+            Some(owner),
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+    let id = &jobs[0].0.job_id;
+    let state = format!("/api/v1/worker/update-jobs/{id}/state");
+    let claim = async || post("/api/v1/worker/update-jobs/claim", json!({})).await;
+    assert_eq!(claim().await.body["job"]["attempt"], 1);
+    let verified = json!({"status":"verified"});
+    assert_eq!(post(&state, verified.clone()).await.status, StatusCode::OK);
+    assert_eq!(claim().await.body["job"]["attempt"], 2);
+    for stale in [
+        verified,
+        json!({"status":"draining"}),
+        json!({"status":"failed","attempt":1}),
+        json!({"status":"failed","attempt":3}),
+    ] {
+        let denied = post(&state, stale).await;
+        denied.assert_error(StatusCode::CONFLICT, "conflict");
+        assert_eq!(denied.header("x-atrium-idempotent-replay"), None);
+    }
+    let replay = post(&state, json!({"status":"verified","attempt":2})).await;
+    assert_eq!(replay.header("x-atrium-idempotent-replay"), Some("true"));
+    let report = json!({"status":"failed","attempt":2,"error_message":"Authorization: Bearer simulated-test-value"});
+    let failed = post(&state, report.clone()).await;
+    assert_eq!(failed.status, StatusCode::OK);
+    assert!(!failed.text.contains("simulated-test-value"));
+    let repeated = post(&state, report).await;
+    assert_eq!(repeated.header("x-atrium-idempotent-replay"), Some("true"));
+    assert_eq!(repeated.body, failed.body);
+    let persisted: (i32, String, String, i64, i64) = sqlx::query_as(
+        "SELECT attempt,status,last_error_message,
+                (SELECT count(*) FROM events WHERE type LIKE 'worker.update_%'),
+                (SELECT count(*) FROM audit_events WHERE action LIKE 'worker.update_%')
+         FROM worker_update_jobs WHERE id=$1",
+    )
+    .bind(Uuid::parse_str(id).unwrap())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        persisted,
+        (
+            2,
+            "failed".to_owned(),
+            failed.body["job"]["last_error_message"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            3,
+            3
+        )
+    );
+}
+
+#[tokio::test]
+async fn worker_update_replay_must_agree_with_the_committed_state_and_evidence() {
+    let Some(db) = migrated_test_db_or_skip("p309_update_true_replay").await else {
+        return;
+    };
+    let app = TestApp::new(&db);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "reporter@example.test", "owner").await;
+    let worker = seed_worker(pool, "reporting-worker").await;
+    let project = seed_project(pool, "update-report", owner, None, "dev").await;
+    let token = create_worker_agent_token(
+        pool,
+        worker,
+        owner,
+        &[project],
+        &["worker:register", "worker:update"],
+    )
+    .await;
+    let post = async |url: &str, mut body: Value| {
+        body["worker_id"] = json!(worker);
+        send_json(&app, Method::POST, url, bearer_headers(&token), Some(&body)).await
+    };
+    let schedule = async |name: &str| {
+        let job = atrium_server::updates::UpdateJobService::new(pool.clone())
+            .schedule(
+                &[worker],
+                &fixture_signed_update(name),
+                QueueActor::User(owner),
+                Some(owner),
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+        let id = &job[0].0.job_id;
+        let claim = post("/api/v1/worker/update-jobs/claim", json!({})).await;
+        assert_eq!(claim.body["job"]["job_id"], *id, "{}", claim.text);
+        format!("/api/v1/worker/update-jobs/{id}/state")
+    };
+    let success = schedule("upd-done").await;
+    let installed = json!({"status":"installed","installed_version":TARGET_VERSION,"drained":true,"restart_scheduled":false});
+    let restarted = json!({"status":"restarted","installed_version":TARGET_VERSION,"drained":true,"restart_scheduled":true});
+    let failure =
+        json!({"status":"failed","error_code":"drain_timeout","error_message":"Still working."});
+    let mut unexpected = Vec::new();
+    let mut url = success;
+    for (valid, edits) in [
+        (
+            json!({"status":"verified"}),
+            json!({"installed_version":"1.0.0","error_code":"bad"}),
+        ),
+        (json!({"status":"draining"}), json!({"drained":true})),
+        (
+            installed,
+            json!({"installed_version":"0.0.1","drained":false,"restart_scheduled":true,"error_message":"failed"}),
+        ),
+        (
+            restarted,
+            json!({"installed_version":"0.1.0","drained":false,"restart_scheduled":false}),
+        ),
+        (
+            failure,
+            json!({"error_code":"other","error_message":"Different outcome.","installed_version":TARGET_VERSION}),
+        ),
+    ] {
+        if valid["status"] == "failed" {
+            url = schedule("upd-failed").await;
+        }
+        if matches!(valid["status"].as_str(), Some("installed" | "restarted")) {
+            let mut padded = valid.clone();
+            padded["installed_version"] = json!(format!(" {TARGET_VERSION}"));
+            let rejected = post(&url, padded).await;
+            assert_eq!(
+                rejected.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{}",
+                rejected.text
+            );
+            // An install cannot announce a restart before the server has
+            // acknowledged it. A handoff needs its own explicit receipt.
+            for flag in [Value::Null, json!(valid["status"] == "installed")] {
+                let mut other = valid.clone();
+                if flag.is_null() {
+                    other.as_object_mut().unwrap().remove("restart_scheduled");
+                } else {
+                    other["restart_scheduled"] = flag;
+                }
+                post(&url, other)
+                    .await
+                    .assert_error(StatusCode::CONFLICT, "conflict");
+            }
+        }
+        let stored = post(&url, valid.clone()).await;
+        assert_eq!(stored.status, StatusCode::OK, "{}", stored.text);
+        assert_eq!(stored.header("x-atrium-idempotent-replay"), None);
+        for (key, value) in edits.as_object().unwrap() {
+            let mut other = valid.clone();
+            other[key] = value.clone();
+            let rejected = post(&url, other).await;
+            if rejected.status != StatusCode::CONFLICT
+                || rejected.body["error"]["code"] != "conflict"
+                || rejected.header("x-atrium-idempotent-replay").is_some()
+            {
+                unexpected.push((valid["status"].clone(), key.clone(), rejected.status));
+            }
+        }
+        if matches!(valid["status"].as_str(), Some("installed" | "restarted")) {
+            let mut padded = valid.clone();
+            padded["installed_version"] = json!(format!("{TARGET_VERSION} "));
+            post(&url, padded)
+                .await
+                .assert_error(StatusCode::CONFLICT, "conflict");
+            let mut incomplete = valid.clone();
+            incomplete
+                .as_object_mut()
+                .unwrap()
+                .remove("restart_scheduled");
+            post(&url, incomplete)
+                .await
+                .assert_error(StatusCode::CONFLICT, "conflict");
+        }
+        let replay = post(&url, valid).await;
+        assert_eq!(replay.header("x-atrium-idempotent-replay"), Some("true"));
+        assert_eq!(replay.body, stored.body);
+    }
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM events WHERE type LIKE 'worker.update_%'),
+                (SELECT count(*) FROM audit_events WHERE action LIKE 'worker.update_%'),
+                (SELECT count(*) FROM worker_update_jobs WHERE status IN ('failed','restarted'))",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (7, 7, 2));
+    assert!(
+        unexpected.is_empty(),
+        "contradictory update receipts: {unexpected:?}"
+    );
+}
+
+#[tokio::test]
+async fn worker_update_requires_a_delivered_job_and_the_original_grant_through_commit() {
+    let Some(db) = migrated_test_db_or_skip("p309_update_grant").await else {
+        return;
+    };
+    let app = TestApp::new(&db);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "p309-grant@example.test", "owner").await;
+    let worker = seed_worker(pool, "p309-grant-worker").await;
+    let project = seed_project(pool, "p309-grant", owner, None, "dev").await;
+    let token = create_worker_agent_token(
+        pool,
+        worker,
+        owner,
+        &[project],
+        &["worker:register", "worker:update"],
+    )
+    .await;
+    let headers = with_header(bearer_headers(&token), "x-atrium-protocol", "1");
+    let scheduled = atrium_server::updates::UpdateJobService::new(pool.clone())
+        .schedule(
+            &[worker],
+            &fixture_signed_update("upd-grant-1"),
+            QueueActor::User(owner),
+            Some(owner),
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+    let id = Uuid::parse_str(&scheduled[0].0.job_id).unwrap();
+    let claim = async || {
+        send_json(
+            &app,
+            Method::POST,
+            "/api/v1/worker/update-jobs/claim",
+            headers.clone(),
+            Some(&json!({"worker_id":worker})),
+        )
+        .await
+    };
+    let verify = async || {
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/worker/update-jobs/{id}/state"),
+            headers.clone(),
+            Some(&json!({"worker_id":worker,"status":"verified"})),
+        )
+        .await
+    };
+    assert_eq!(verify().await.status, StatusCode::CONFLICT);
+    let scopes = async |update: bool| {
+        sqlx::query("UPDATE agent_tokens SET scopes=CASE WHEN $2 THEN ARRAY['worker:register','worker:update']
+                     ELSE ARRAY['worker:register'] END WHERE worker_id=$1")
+            .bind(worker).bind(update).execute(pool).await.unwrap();
+    };
+    let denied =
+        support::db::during_write(pool, "worker_update_jobs", claim(), scopes(false)).await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert!(!denied.text.contains(p3_09_support::FIXTURE_KEY_ID));
+    scopes(true).await;
+    let issued = claim().await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.text);
+    assert_eq!(issued.body["job"]["attempt"], 1);
+    for contradictory in [
+        json!({"worker_id":worker,"status":"verified","error_message":"Update failed."}),
+        json!({"worker_id":worker,"status":"verified","drained":true}),
+        json!({"worker_id":worker,"status":"failed","installed_version":TARGET_VERSION}),
+    ] {
+        let rejected = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/worker/update-jobs/{id}/state"),
+            headers.clone(),
+            Some(&contradictory),
+        )
+        .await;
+        rejected.assert_error(StatusCode::CONFLICT, "conflict");
+    }
+    assert!(!audit_exists(pool, "worker.update_failed", id).await);
+    let denied = support::db::during_write(pool, "audit_events", verify(), scopes(false)).await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert!(!audit_exists(pool, "worker.update_verified", id).await);
+    let status: String = sqlx::query_scalar("SELECT status FROM worker_update_jobs WHERE id=$1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "requested");
+    scopes(true).await;
+    assert_eq!(verify().await.status, StatusCode::OK);
+    assert!(audit_exists(pool, "worker.update_verified", id).await);
+}
+
+#[tokio::test]
+async fn signed_update_waits_for_live_git_and_stops_new_checkouts_until_terminal() {
+    let Some(db) = migrated_test_db_or_skip("p309_update_git").await else {
+        return;
+    };
+    let app = TestApp::new(&db);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "p309-git-update@example.test", "owner").await;
+    let session = login(&app, "p309-git-update@example.test").await;
+    let project = seed_project(
+        pool,
+        "p309-update-git",
+        owner,
+        Some("https://git.example.invalid/org/repo.git"),
+        "dev",
+    )
+    .await;
+    let worker = seed_worker(pool, "p309-updating-worker").await;
+    let token = create_worker_agent_token(
+        pool,
+        worker,
+        owner,
+        &[project],
+        &["worker:register", "worker:execute", "worker:update"],
+    )
+    .await;
+    let post = async |path: &str, body: Value| {
+        send_json(
+            &app,
+            Method::POST,
+            path,
+            with_header(bearer_headers(&token), "x-atrium-protocol", "1"),
+            Some(&body),
+        )
+        .await
+    };
+    let queue = async |commit: &str| {
+        let (task, run) = seed_done_run(pool, project, commit).await;
+        CheckoutSyncService::new(pool.clone())
+            .enqueue(&EnqueueCheckoutSyncRequest {
+                project_id: project,
+                task_id: Some(task),
+                run_id: run,
+                merge_commit: commit.to_owned(),
+                actor: QueueActor::User(owner),
+                now: OffsetDateTime::now_utc(),
+            })
+            .await
+            .unwrap()
+            .job
+            .job_id
+    };
+    let first = queue(&"a".repeat(40)).await;
+    let claim = async |kind: &str| {
+        post(
+            &format!("/api/v1/worker/{kind}/claim"),
+            json!({"worker_id":worker}),
+        )
+        .await
+    };
+    let git = claim("checkout-sync").await;
+    assert_eq!(git.status, StatusCode::OK, "{}", git.text);
+    assert_eq!(git.body["job"]["job_id"], first);
+    let second = queue(&"b".repeat(40)).await;
+    let scheduled = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ops/updates",
+        session.mutation_headers(),
+        Some(&fixture_schedule_body(&[worker], "upd-git-1")),
+    )
+    .await;
+    assert_eq!(scheduled.status, StatusCode::OK, "{}", scheduled.text);
+    let id = scheduled.body["jobs"][0]["job_id"].as_str().unwrap();
+    let update = claim("update-jobs").await;
+    let next = claim("checkout-sync").await;
+    assert_eq!(
+        (update.status, next.status),
+        (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT)
+    );
+    let result=post(&format!("/api/v1/worker/checkout-sync/{first}/result"),json!({
+        "worker_id":worker,"lease_id":git.body["job"]["lease_id"],"lease_token":git.body["job"]["lease_token"],
+        "status":"succeeded","remote_head":"a".repeat(40)
+    })).await;
+    assert_eq!(result.body["status"], "succeeded", "{}", result.text);
+    let started = claim("update-jobs").await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    assert_eq!(started.body["job"]["job_id"], id);
+    assert_eq!(started.body["job"]["attempt"], 1);
+    let state = format!("/api/v1/worker/update-jobs/{id}/state");
+    for status in ["verified", "draining", "installed", "restarted"] {
+        assert_eq!(claim("checkout-sync").await.status, StatusCode::NO_CONTENT);
+        let mut body = json!({"worker_id":worker,"status":status});
+        if matches!(status, "installed" | "restarted") {
+            body["installed_version"] = json!(TARGET_VERSION);
+            body["drained"] = json!(true);
+            body["restart_scheduled"] = json!(status == "restarted");
+        }
+        let reported = post(&state, body).await;
+        assert_eq!(reported.status, StatusCode::OK, "{}", reported.text);
+    }
+    let resumed = claim("checkout-sync").await;
+    assert_eq!(resumed.body["job"]["job_id"], second);
+    assert_eq!(resumed.body["job"]["attempt"], 1);
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER(WHERE action='checkout.sync_claimed'),
+                count(*) FILTER(WHERE action='worker.update_restarted') FROM audit_events",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (2, 1));
 }
 
 #[tokio::test]

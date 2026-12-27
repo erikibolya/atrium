@@ -96,8 +96,11 @@ impl WorkerSlot {
         {
             return Ok(None);
         }
-        let active: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM worker_commands
+        // Scheduling an update takes the same worker lock. A separate read
+        // sees a job committed while this claim waited for the worker.
+        let available: bool = sqlx::query_scalar(
+            "SELECT count(*) < $5 AND NOT EXISTS(SELECT FROM active_worker_updates WHERE worker_id=$1)
+              FROM worker_commands
               WHERE worker_id=$1 AND status IN ('claimed','running')
                 AND command_lease_deadline(lease_expires_at,lease_renewed_at,
                     CASE WHEN kind='capture.chat' THEN $4::interval ELSE $3::interval END)>$2",
@@ -106,9 +109,10 @@ impl WorkerSlot {
         .bind(now)
         .bind(config.lease_ttl)
         .bind(super::DEFAULT_LEASE_TTL)
+        .bind(i64::from(capacity))
         .fetch_one(tx.as_mut())
         .await?;
-        if active >= i64::from(capacity) {
+        if !available {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -200,7 +204,9 @@ impl ClaimTarget {
 /// Close the gap between the initial drain check and publishing a new
 /// lease. A deploy must see the lease or the claim must yield to the deploy.
 /// The supervisor locks the singleton before projects; never wait for it.
-async fn deploy_permits_dispatch(tx: &mut Transaction<'_, Postgres>) -> Result<bool, QueueError> {
+pub(crate) async fn deploy_permits_dispatch(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query_scalar(
         "SELECT NOT deploy_draining FROM supervisor_state WHERE id=1 FOR SHARE SKIP LOCKED",
     )

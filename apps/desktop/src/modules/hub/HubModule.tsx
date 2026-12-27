@@ -297,6 +297,9 @@ function HubShell({
     () => derivePermissions(session, selectedProject),
     [session, selectedProject],
   );
+  React.useEffect(() => {
+    if (selectedProject && view === "environments" && !permissions.canReadEnvironments) setView("board");
+  }, [permissions.canReadEnvironments, selectedProject, view]);
 
   const handleRetry = () => {
     onRetrySession?.();
@@ -490,7 +493,8 @@ function HubShell({
                   </TabsTrigger>
                 ))}
                 <div role="group" aria-label={t("hub.nav.advanced")} className="ml-1 flex gap-1 border-l border-subtle pl-1.5">
-                  {([["autonomy", Timer], ["audits", ClipboardList], ["environments", Server], ["metrics", BarChart3], ["theme", Palette]] as const).map(([id, Icon]) => (
+                  {([["autonomy", Timer], ["audits", ClipboardList], ["environments", Server], ["metrics", BarChart3], ["theme", Palette]] as const)
+                    .filter(([id]) => id !== "environments" || permissions.canReadEnvironments).map(([id, Icon]) => (
                     <TabsTrigger
                       key={id}
                       value={id}
@@ -755,11 +759,13 @@ function HubShell({
                   />
                 </TabsContent>
                 <TabsContent value="environments" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
-                  <EnvironmentsPanel
+                  {permissions.canReadEnvironments && <EnvironmentsPanel
+                    key={selectedProject.id}
                     api={api}
                     projectId={selectedProject.id}
+                    currentAccountId={session.account.id}
                     permissions={permissions}
-                  />
+                  />}
                 </TabsContent>
                 <TabsContent value="metrics" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
                   <MetricsPanel

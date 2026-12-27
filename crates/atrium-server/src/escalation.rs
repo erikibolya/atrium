@@ -188,6 +188,7 @@ pub(crate) const TASK_WORKER_TAGS: &str = concat!(
 /// exclusive heartbeat cutoff. One live token must cover both project and team.
 pub(crate) const ELIGIBLE_WORKER: &str = "
     w.revoked_at IS NULL AND w.status IN ('idle', 'busy', 'degraded')
+    AND NOT EXISTS (SELECT FROM active_worker_updates u WHERE u.worker_id=w.id)
     AND w.last_heartbeat_at > $4
     AND w.capabilities->'command_kinds' @> '[\"run_task\"]'::jsonb
     AND EXISTS (

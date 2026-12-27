@@ -36,6 +36,8 @@ pub struct SupervisorConfig {
     pub base_project_capacity: Option<u32>,
     /// Worker heartbeat staleness threshold used by capacity snapshots.
     pub worker_offline_after: Duration,
+    /// Validated build policy used to identify live Designer workers.
+    pub expected_platform: atrium_contracts::updates::PlatformExpectation,
     /// Server default for new Designer plans recovered without an HTTP request.
     pub agent_timeout_ms: u64,
     /// Number of consecutive task-attributable terminal run failures that stops a project loop.
@@ -54,6 +56,7 @@ impl Default for SupervisorConfig {
             deploy_drain_timeout: Duration::from_millis(u64::from(DEFAULT_DEPLOY_DRAIN_TIMEOUT_MS)),
             base_project_capacity: None,
             worker_offline_after: Duration::from_millis(DEFAULT_WORKER_OFFLINE_AFTER_MS),
+            expected_platform: atrium_contracts::updates::PlatformExpectation::default(),
             agent_timeout_ms: atrium_contracts::worker::DEFAULT_AGENT_TIMEOUT_MS,
             max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
             ready_wait_threshold: Duration::from_millis(DEFAULT_READY_WAIT_THRESHOLD_MS),
@@ -80,6 +83,7 @@ impl SupervisorConfig {
             )),
             base_project_capacity: config.supervisor_base_project_slots(),
             worker_offline_after: Duration::from_millis(config.worker_offline_after_ms()),
+            expected_platform: config.expected_platform().clone(),
             agent_timeout_ms: config.agent_timeout_ms(),
             max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
             ready_wait_threshold: Duration::from_millis(config.supervisor_ready_wait_ms()),

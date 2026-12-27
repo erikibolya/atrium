@@ -130,6 +130,14 @@ async fn handle_connection(
                 r#"{"error":{"code":"unexpected","message":"no response"}}"#.to_owned(),
             )
         });
+    if status == 0 {
+        return RecordedRequest {
+            method,
+            path,
+            headers,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        };
+    }
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -156,11 +164,19 @@ async fn handle_connection(
     }
 }
 
-fn job_view_json(dispatch: &WorkerUpdateJobDispatch, worker_id: WorkerId) -> String {
+fn job_view_json(
+    dispatch: &WorkerUpdateJobDispatch,
+    worker_id: WorkerId,
+    status: UpdateJobStatus,
+) -> String {
+    let installed = matches!(
+        status,
+        UpdateJobStatus::Installed | UpdateJobStatus::Restarted
+    );
     let view = UpdateJobView {
         job_id: dispatch.job_id.clone(),
         worker_id,
-        status: UpdateJobStatus::Verified,
+        status,
         target_version: dispatch.payload.target_version.clone(),
         expected_commit: dispatch.payload.expected_commit.clone(),
         artifact_url: dispatch.payload.artifact_url.clone(),
@@ -168,18 +184,19 @@ fn job_view_json(dispatch: &WorkerUpdateJobDispatch, worker_id: WorkerId) -> Str
         signing_key_id: dispatch.signed_manifest.signing_key_id.clone(),
         restart_policy: dispatch.payload.restart_policy,
         drain_timeout_ms: dispatch.payload.drain_timeout_ms,
-        attempt: 1,
+        attempt: dispatch.attempt,
         manifest: dispatch.signed_manifest.manifest.clone(),
         requested_by: None,
-        installed_version: None,
-        drained: None,
-        restart_scheduled: None,
-        last_error_code: None,
-        last_error_message: None,
-        drain_deadline_at: None,
+        installed_version: installed.then(|| dispatch.payload.target_version.clone()),
+        drained: installed.then_some(true),
+        restart_scheduled: installed.then_some(status == UpdateJobStatus::Restarted),
+        last_error_code: (status == UpdateJobStatus::Failed).then(|| "verifier_unavailable".into()),
+        last_error_message: (status == UpdateJobStatus::Failed)
+            .then(|| "No update signature verifier is configured.".into()),
+        drain_deadline_at: (status == UpdateJobStatus::Draining).then(|| wire_ts(1_800_000_160)),
         created_at: wire_ts(1_800_000_000),
         updated_at: wire_ts(1_800_000_100),
-        finished_at: None,
+        finished_at: status.is_terminal().then(|| wire_ts(1_800_000_100)),
     };
     serde_json::to_string(&WorkerUpdateStateResponse { job: view }).expect("job view json")
 }
@@ -210,17 +227,17 @@ async fn update_bridge_claims_signed_job_reports_lifecycle_and_routes_dispatch()
         BTreeMap::new(),
     );
     let dispatch = bundle.dispatch.clone();
-    let state_view = job_view_json(&dispatch, worker_id);
+    let state_view = |status| job_view_json(&dispatch, worker_id, status);
     let claim_body = serde_json::to_string(&atrium_contracts::updates::WorkerUpdateJobResponse {
         job: dispatch.clone(),
     })
     .expect("claim json");
     let server = start_fake_worker_server(vec![
         (200, claim_body),
-        (200, state_view.clone()),
-        (200, state_view.clone()),
-        (200, state_view.clone()),
-        (200, state_view),
+        (200, state_view(UpdateJobStatus::Verified)),
+        (200, state_view(UpdateJobStatus::Draining)),
+        (200, state_view(UpdateJobStatus::Installed)),
+        (200, state_view(UpdateJobStatus::Restarted)),
     ])
     .await;
     let client = WorkerClient::from_url_and_token(
@@ -283,6 +300,13 @@ async fn update_bridge_claims_signed_job_reports_lifecycle_and_routes_dispatch()
         let report: WorkerUpdateStateReport =
             serde_json::from_str(&request.body).expect("state report");
         assert_eq!(report.worker_id, worker_id);
+        if report.status == UpdateJobStatus::Installed {
+            assert_eq!(
+                report.restart_scheduled,
+                Some(false),
+                "restart must wait for the installation receipt"
+            );
+        }
         statuses.push(report.status);
     }
     assert_eq!(
@@ -297,6 +321,399 @@ async fn update_bridge_claims_signed_job_reports_lifecycle_and_routes_dispatch()
 }
 
 #[tokio::test]
+async fn update_bridge_waits_for_each_committed_authorization_before_install_and_restart() {
+    let worker_id = WorkerId::parse(WORKER_ID_STR).unwrap();
+    let bundle = fixture_bundle(
+        TARGET_VERSION,
+        EXPECTED_COMMIT,
+        wire_ts(1_800_000_000),
+        wire_ts(1_800_000_600),
+        BTreeMap::new(),
+    );
+    let dispatch = &bundle.dispatch;
+    let claim = serde_json::json!({"job":dispatch}).to_string();
+    let ok = |status| (200, job_view_json(dispatch, worker_id, status));
+    let denied = || {
+        (
+            403,
+            r#"{"error":{"code":"forbidden","message":"Grant withdrawn."}}"#.to_owned(),
+        )
+    };
+    let mut stale = dispatch.clone();
+    stale.attempt += 1;
+    let mut different = dispatch.clone();
+    different.job_id = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e98".to_owned();
+    let mut changed = dispatch.clone();
+    changed.signed_manifest.manifest.worker.size_bytes += 1;
+    let verified = ok(UpdateJobStatus::Verified);
+    let draining = ok(UpdateJobStatus::Draining);
+    let mut failures = Vec::new();
+    for (case, responses, may_install) in [
+        ("initial denial", vec![denied()], false),
+        ("drain denied", vec![verified.clone(), denied()], false),
+        (
+            "wrong attempt",
+            vec![(
+                200,
+                job_view_json(&stale, worker_id, UpdateJobStatus::Verified),
+            )],
+            false,
+        ),
+        (
+            "wrong status",
+            vec![verified.clone(), verified.clone()],
+            false,
+        ),
+        (
+            "wrong job",
+            vec![
+                verified.clone(),
+                (
+                    200,
+                    job_view_json(&different, worker_id, UpdateJobStatus::Draining),
+                ),
+            ],
+            false,
+        ),
+        (
+            "changed manifest",
+            vec![
+                verified.clone(),
+                (
+                    200,
+                    job_view_json(&changed, worker_id, UpdateJobStatus::Draining),
+                ),
+            ],
+            false,
+        ),
+        (
+            "installation not acknowledged",
+            vec![verified.clone(), draining.clone(), denied()],
+            true,
+        ),
+        (
+            "wrong installed version",
+            vec![
+                verified.clone(),
+                draining.clone(),
+                (
+                    200,
+                    job_view_json(dispatch, worker_id, UpdateJobStatus::Installed).replace(
+                        &format!("\"installed_version\":\"{TARGET_VERSION}\""),
+                        "\"installed_version\":\"8.0.0\"",
+                    ),
+                ),
+            ],
+            true,
+        ),
+    ] {
+        let env = TestEnv::new();
+        let config = update_config(&env, &fixture_trusted_keys());
+        let (old, _) = p3_09_support::seed_old_release(&config.update_root);
+        let expected_requests = responses.len() + 1;
+        let server = start_fake_worker_server(
+            std::iter::once((200, claim.clone()))
+                .chain(responses)
+                .collect(),
+        )
+        .await;
+        let client = WorkerClient::from_url_and_token(
+            &server.base_url,
+            atrium_worker::config::SecretToken::new(WORKER_TOKEN),
+        )
+        .unwrap();
+        let fetcher = Arc::new(FixtureFetcher::new(&bundle.artifacts));
+        let restart = Arc::new(RecordingRestartRequester::exit_for_restart());
+        let bridge = WorkerUpdateBridge::with_verifier(
+            config,
+            UpdateVerifierConfig::with_verifier(
+                fixture_trusted_keys(),
+                Arc::new(FixtureUpdateVerifier),
+            ),
+            fetcher.clone(),
+            Arc::new(RecordingDrainGate::drained(0)),
+            restart.clone(),
+        );
+        let outcome = bridge
+            .claim_and_execute(&client, worker_id, wire_ts(1_800_000_100))
+            .await;
+        let switched = bridge.executor().current_pointer().unwrap().release_id != old;
+        let restarted = !restart.plans.lock().unwrap().is_empty();
+        let routed = bridge
+            .dispatcher()
+            .dispatch_for(&dispatch.payload)
+            .is_some();
+        let requests = server.requests.lock().unwrap().len();
+        if outcome.is_ok()
+            || restarted
+            || routed
+            || requests != expected_requests
+            || switched != may_install
+            || fetcher.calls() != if may_install { 5 } else { 0 }
+        {
+            failures.push((case, switched, restarted, routed, requests, fetcher.calls()));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "case, swapped, restarted, routed, requests, fetches: {failures:?}"
+    );
+}
+
+#[tokio::test]
+async fn update_bridge_recovers_lost_receipts_without_a_second_swap_or_restart() {
+    let worker_id = WorkerId::parse(WORKER_ID_STR).unwrap();
+    let bundle = fixture_bundle(
+        TARGET_VERSION,
+        EXPECTED_COMMIT,
+        wire_ts(1_800_000_000),
+        wire_ts(1_800_000_600),
+        BTreeMap::new(),
+    );
+    let dispatch = &bundle.dispatch;
+    let claim =
+        |value: &WorkerUpdateJobDispatch| (200, serde_json::json!({"job":value}).to_string());
+    let statuses = [
+        UpdateJobStatus::Verified,
+        UpdateJobStatus::Draining,
+        UpdateJobStatus::Installed,
+        UpdateJobStatus::Restarted,
+    ];
+    for (lost, status) in statuses.into_iter().enumerate() {
+        let env = TestEnv::new();
+        let config = update_config(&env, &fixture_trusted_keys());
+        let (old, _) = p3_09_support::seed_old_release(&config.update_root);
+        let fetcher = Arc::new(FixtureFetcher::new(&bundle.artifacts));
+        let restart = Arc::new(RecordingRestartRequester::exit_for_restart());
+        let bridge = WorkerUpdateBridge::with_verifier(
+            config,
+            UpdateVerifierConfig::with_verifier(
+                fixture_trusted_keys(),
+                Arc::new(FixtureUpdateVerifier),
+            ),
+            fetcher.clone(),
+            Arc::new(RecordingDrainGate::drained(0)),
+            restart.clone(),
+        );
+        let mut responses = vec![claim(dispatch)];
+        for &earlier in &statuses[..lost] {
+            responses.push((200, job_view_json(dispatch, worker_id, earlier)));
+        }
+        responses.push((0, String::new())); // read the whole POST, drop its response
+        let mut resume = dispatch.clone();
+        if !status.is_terminal() {
+            resume.status = status;
+            resume.attempt += 1;
+            responses.push(claim(&resume));
+        }
+        for &next in &statuses[lost..] {
+            responses.push((200, job_view_json(&resume, worker_id, next)));
+        }
+        let server = start_fake_worker_server(responses).await;
+        let client = WorkerClient::from_url_and_token(
+            &server.base_url,
+            atrium_worker::config::SecretToken::new(WORKER_TOKEN),
+        )
+        .unwrap();
+        let err = bridge
+            .claim_and_execute(&client, worker_id, wire_ts(1_800_000_100))
+            .await
+            .unwrap_err();
+        assert!(err.is_retryable() || err == atrium_worker::client::ClientError::Decode);
+        assert_eq!(
+            restart.plans.lock().unwrap().len(),
+            usize::from(status.is_terminal()),
+            "{status:?}"
+        );
+        assert_eq!(
+            bridge.executor().current_pointer().unwrap().release_id == old,
+            lost < 2,
+            "{status:?}"
+        );
+        assert!(
+            bridge
+                .dispatcher()
+                .dispatch_for(&dispatch.payload)
+                .is_none()
+        );
+        let outcome = bridge
+            .claim_and_execute(&client, worker_id, wire_ts(1_800_000_110))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            UpdateJobOutcome::Executed {
+                job_id: dispatch.job_id.clone(),
+                succeeded: true,
+                restart_exit_code: Some(75)
+            }
+        );
+        assert_eq!(fetcher.calls(), 5);
+        assert_eq!(restart.plans.lock().unwrap().len(), 1);
+        let requests = server.requests.lock().unwrap();
+        let expected = if status.is_terminal() { 6 } else { 7 };
+        assert_eq!(requests.len(), expected, "{status:?}");
+        if status.is_terminal() {
+            assert_eq!(requests[4].body, requests[5].body);
+        } else {
+            for request in &requests[lost + 3..] {
+                let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+                assert_eq!(body["attempt"], 2, "{status:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn update_bridge_does_not_replace_an_installed_release_that_was_rolled_back_locally() {
+    let worker_id = WorkerId::parse(WORKER_ID_STR).unwrap();
+    let env = TestEnv::new();
+    let config = update_config(&env, &fixture_trusted_keys());
+    let (old, _) = p3_09_support::seed_old_release(&config.update_root);
+    let mut bundle = fixture_bundle(
+        TARGET_VERSION,
+        EXPECTED_COMMIT,
+        wire_ts(1_800_000_000),
+        wire_ts(1_800_000_600),
+        BTreeMap::new(),
+    );
+    let dispatch = &mut bundle.dispatch;
+    dispatch.attempt = 2;
+    dispatch.status = UpdateJobStatus::Installed;
+    let mut failure: serde_json::Value =
+        serde_json::from_str(&job_view_json(dispatch, worker_id, UpdateJobStatus::Failed)).unwrap();
+    failure["job"]["last_error_code"] = serde_json::json!("install_conflict");
+    failure["job"]["last_error_message"] =
+        serde_json::json!("The local release no longer matches the verified update.");
+    failure["job"]["installed_version"] = serde_json::json!(TARGET_VERSION);
+    failure["job"]["drained"] = serde_json::json!(true);
+    failure["job"]["restart_scheduled"] = serde_json::json!(false);
+    let server = start_fake_worker_server(vec![
+        (200, serde_json::json!({"job":dispatch}).to_string()),
+        (200, failure.to_string()),
+    ])
+    .await;
+    let client = WorkerClient::from_url_and_token(
+        &server.base_url,
+        atrium_worker::config::SecretToken::new(WORKER_TOKEN),
+    )
+    .unwrap();
+    let fetcher = Arc::new(FixtureFetcher::new(&bundle.artifacts));
+    let restart = Arc::new(RecordingRestartRequester::exit_for_restart());
+    let bridge = WorkerUpdateBridge::with_verifier(
+        config,
+        UpdateVerifierConfig::with_verifier(
+            fixture_trusted_keys(),
+            Arc::new(FixtureUpdateVerifier),
+        ),
+        fetcher.clone(),
+        Arc::new(RecordingDrainGate::drained(0)),
+        restart.clone(),
+    );
+    let result = bridge
+        .claim_and_execute(&client, worker_id, wire_ts(1_800_000_100))
+        .await;
+    assert_eq!(bridge.executor().current_pointer().unwrap().release_id, old);
+    assert_eq!(fetcher.calls(), 0);
+    assert!(restart.plans.lock().unwrap().is_empty());
+    assert!(
+        bridge
+            .dispatcher()
+            .dispatch_for(&dispatch.payload)
+            .is_none()
+    );
+    assert!(matches!(
+        result,
+        Ok(UpdateJobOutcome::Executed {
+            succeeded: false,
+            restart_exit_code: None,
+            ..
+        })
+    ));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let report: WorkerUpdateStateReport = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(report.status, UpdateJobStatus::Failed);
+    assert_eq!(report.error_code.as_deref(), Some("install_conflict"));
+}
+
+#[tokio::test]
+async fn update_bridge_replays_the_same_failure_until_the_server_confirms_its_evidence() {
+    let worker_id = WorkerId::parse(WORKER_ID_STR).unwrap();
+    let bundle = fixture_bundle(
+        TARGET_VERSION,
+        EXPECTED_COMMIT,
+        wire_ts(1_800_000_000),
+        wire_ts(1_800_000_600),
+        BTreeMap::new(),
+    );
+    let dispatch = &bundle.dispatch;
+    let mut replies = vec![(200, serde_json::json!({"job":dispatch}).to_string())];
+    let correct = job_view_json(dispatch, worker_id, UpdateJobStatus::Failed);
+    for (field, wrong) in [
+        ("installed_version", serde_json::json!(TARGET_VERSION)),
+        ("drained", serde_json::json!(true)),
+        ("restart_scheduled", serde_json::json!(true)),
+        (
+            "last_error_message",
+            serde_json::json!("Different failure."),
+        ),
+        ("last_error_message", serde_json::Value::Null),
+    ] {
+        let mut response: serde_json::Value = serde_json::from_str(&correct).unwrap();
+        response["job"][field] = wrong;
+        replies.push((200, response.to_string()));
+    }
+    replies.push((200, correct));
+    let server = start_fake_worker_server(replies).await;
+    let client = WorkerClient::from_url_and_token(
+        &server.base_url,
+        atrium_worker::config::SecretToken::new(WORKER_TOKEN),
+    )
+    .unwrap();
+    let env = TestEnv::new();
+    let restart = Arc::new(RecordingRestartRequester::exit_for_restart());
+    let bridge = WorkerUpdateBridge::new(
+        update_config(&env, &fixture_trusted_keys()),
+        Arc::new(UnavailableArtifactFetcher),
+        Arc::new(RecordingDrainGate::drained(0)),
+        restart.clone(),
+    );
+    for _ in 0..5 {
+        let result = bridge
+            .claim_and_execute(&client, worker_id, wire_ts(1_800_000_100))
+            .await;
+        assert_eq!(result, Err(atrium_worker::client::ClientError::Decode));
+        assert!(
+            bridge
+                .dispatcher()
+                .dispatch_for(&dispatch.payload)
+                .is_none()
+        );
+    }
+    let result = bridge
+        .claim_and_execute(&client, worker_id, wire_ts(1_800_000_100))
+        .await;
+    assert!(matches!(
+        result,
+        Ok(UpdateJobOutcome::Executed {
+            succeeded: false,
+            restart_exit_code: None,
+            ..
+        })
+    ));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|r| r.body == requests[1].body && r.path == requests[1].path)
+    );
+    assert!(bridge.executor().current_pointer().is_none());
+    assert!(restart.plans.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn update_bridge_production_verifier_fails_closed_and_reports_failed() {
     let env = TestEnv::new();
     let worker_id = WorkerId::parse(WORKER_ID_STR).expect("worker id");
@@ -308,7 +725,7 @@ async fn update_bridge_production_verifier_fails_closed_and_reports_failed() {
         BTreeMap::new(),
     );
     let dispatch = bundle.dispatch.clone();
-    let state_view = job_view_json(&dispatch, worker_id);
+    let state_view = job_view_json(&dispatch, worker_id, UpdateJobStatus::Failed);
     let claim_body = serde_json::to_string(&atrium_contracts::updates::WorkerUpdateJobResponse {
         job: dispatch.clone(),
     })
@@ -344,6 +761,12 @@ async fn update_bridge_production_verifier_fails_closed_and_reports_failed() {
         serde_json::from_str(&requests[1].body).expect("state report");
     assert_eq!(report.status, UpdateJobStatus::Failed);
     assert_eq!(report.error_code.as_deref(), Some("verifier_unavailable"));
+    assert!(
+        bridge
+            .dispatcher()
+            .dispatch_for(&dispatch.payload)
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -361,6 +784,7 @@ async fn update_client_handles_no_job_and_rejects_invalid_job_id() {
     );
     let report = WorkerUpdateStateReport {
         worker_id,
+        attempt: 1,
         status: UpdateJobStatus::Failed,
         installed_version: None,
         drained: None,

@@ -24,15 +24,17 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::api::http::timestamp_from_datetime;
-use crate::queue::QueueActor;
 use crate::queue::tx::{NewEvent, append_event_in_tx, record_audit_in_tx};
-
+use crate::queue::{QueueActor, WorkerStatus};
+use crate::tokens::grant::Credential;
 use crate::updates::error::UpdateError;
+
+mod receipt;
 
 const UPDATE_JOB_COLUMNS: &str = concat!(
     "id, worker_id, status, target_version, expected_commit, artifact_url, sha256, signature, ",
@@ -92,6 +94,14 @@ struct UpdateJobRow {
 type UpdateManifestRow = atrium_contracts::updates::UpdateManifest;
 
 impl UpdateJobRow {
+    fn matches_request(&self, worker: Uuid, signed: &SignedUpdateManifest, hash: &str) -> bool {
+        self.worker_id == worker
+            && self.manifest_hash == hash
+            && self.manifest == signed.manifest
+            && self.signature == signed.signature
+            && self.signing_key_id == signed.signing_key_id
+    }
+
     fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, UpdateError> {
         let status_raw: String = row.try_get("status")?;
         let status =
@@ -209,6 +219,45 @@ pub struct UpdateJobService {
     pool: PgPool,
 }
 
+// Both command and Git claims lock the worker before checking the update
+// queue. Scheduling also holds that lock. Never allow a swap while either
+// kind of work still has a valid lease, even after a worker reconnects.
+async fn worker_has_leases(
+    conn: &mut PgConnection,
+    worker: Uuid,
+    now: OffsetDateTime,
+) -> Result<bool, UpdateError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM live_worker_leases($2,$3) WHERE worker_id=$1)",
+    )
+    .bind(worker)
+    .bind(now)
+    .bind(crate::queue::DEFAULT_LEASE_TTL)
+    .fetch_one(conn)
+    .await?)
+}
+
+// The worker row is held against revocation. Check the original token
+// after database waits and keep its grant locked through commit.
+async fn check_update_grant(
+    conn: &mut PgConnection,
+    worker: Uuid,
+    credential: Option<&Credential>,
+) -> Result<(), UpdateError> {
+    if let Some(credential) = credential
+        && (credential.worker != worker
+            || !credential
+                .control_scopes(conn)
+                .await?
+                .is_some_and(|scopes| crate::tokens::scopes_satisfy(&scopes, "worker:update")))
+    {
+        return Err(UpdateError::InsufficientScope(
+            "Worker update scope is required.",
+        ));
+    }
+    Ok(())
+}
+
 impl UpdateJobService {
     /// Creates a service around the shared pool.
     #[must_use]
@@ -289,27 +338,30 @@ impl UpdateJobService {
         let restart_policy = match signed.manifest.restart_policy {
             WorkerRestartPolicy::DrainThenRestart => "drain_then_restart",
         };
-        let mut seen = std::collections::BTreeSet::new();
+        // Overlapping batches can arrive in opposite orders. Acquire the
+        // worker locks in one order but return jobs in the caller's order.
+        let unique: std::collections::BTreeSet<_> = worker_ids.iter().collect();
+        if unique.len() != worker_ids.len() {
+            return Err(UpdateError::Validation(vec![ValidationIssue::body(
+                "/worker_ids",
+                "duplicate",
+                "Worker ids must be unique.",
+            )]));
+        }
+        let workers: Vec<bool> = sqlx::query_scalar(
+            "SELECT revoked_at IS NOT NULL FROM workers WHERE id=ANY($1) ORDER BY id FOR UPDATE",
+        )
+        .bind(worker_ids)
+        .fetch_all(tx.as_mut())
+        .await?;
+        if workers.len() != worker_ids.len() {
+            return Err(UpdateError::NotFound);
+        }
+        if workers.contains(&true) {
+            return Err(UpdateError::Conflict("Worker registration is revoked."));
+        }
         let mut results = Vec::with_capacity(worker_ids.len());
         for worker_id in worker_ids {
-            if !seen.insert(*worker_id) {
-                return Err(UpdateError::Validation(vec![ValidationIssue::body(
-                    "/worker_ids",
-                    "duplicate",
-                    "Worker ids must be unique.",
-                )]));
-            }
-            let worker = sqlx::query("SELECT revoked_at FROM workers WHERE id = $1 FOR UPDATE")
-                .bind(worker_id)
-                .fetch_optional(tx.as_mut())
-                .await?;
-            let Some(worker) = worker else {
-                return Err(UpdateError::NotFound);
-            };
-            let revoked_at: Option<OffsetDateTime> = worker.try_get("revoked_at")?;
-            if revoked_at.is_some() {
-                return Err(UpdateError::Conflict("Worker registration is revoked."));
-            }
             // One active update per worker.
             let active_sql = format!(
                 "SELECT {UPDATE_JOB_COLUMNS} FROM worker_update_jobs \
@@ -322,7 +374,7 @@ impl UpdateJobService {
                 .await?;
             if let Some(row) = active {
                 let existing = UpdateJobRow::from_row(&row)?;
-                if existing.manifest_hash == manifest_hash {
+                if existing.matches_request(*worker_id, signed, &manifest_hash) {
                     results.push((existing.to_view()?, true));
                     continue;
                 }
@@ -348,6 +400,9 @@ impl UpdateJobService {
             };
             if let Some(row) = existing_by_key {
                 let existing = UpdateJobRow::from_row(&row)?;
+                if !existing.matches_request(*worker_id, signed, &manifest_hash) {
+                    return Err(UpdateError::Conflict("The original signed update differs."));
+                }
                 results.push((existing.to_view()?, true));
                 continue;
             }
@@ -441,9 +496,24 @@ impl UpdateJobService {
     /// # Errors
     ///
     /// Returns [`UpdateError`] for validation/conflict/replay conflicts or database failures.
-    #[allow(clippy::too_many_arguments)]
     pub async fn schedule_with_idempotency(
         &self,
+        request: &ScheduleUpdateRequest,
+        actor: QueueActor,
+        actor_id: Uuid,
+        idempotency_key: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<ScheduleUpdateOutcome, UpdateError> {
+        let mut tx = self.pool.begin().await?;
+        let outcome =
+            Self::schedule_request_in_tx(&mut tx, request, actor, actor_id, idempotency_key, now)
+                .await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    pub(super) async fn schedule_request_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
         request: &ScheduleUpdateRequest,
         actor: QueueActor,
         actor_id: Uuid,
@@ -462,8 +532,13 @@ impl UpdateJobService {
             .iter()
             .map(|worker_id| worker_id.as_uuid())
             .collect();
-        let mut tx = self.pool.begin().await?;
         if let Some(key) = idempotency_key {
+            // A SELECT FOR UPDATE cannot protect a key that has no row yet.
+            // A concurrent retry must see the first committed response.
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("{SCHEDULE_IDEMPOTENCY_SCOPE}:{actor_id}:{key}"))
+                .execute(tx.as_mut())
+                .await?;
             let existing = sqlx::query(
                 "SELECT request_hash, response_json FROM update_request_idempotency \
                  WHERE scope = $1 AND actor_id = $2 AND idempotency_key = $3 FOR UPDATE",
@@ -481,7 +556,6 @@ impl UpdateJobService {
                 let response_json: Json<Value> = row.try_get("response_json")?;
                 let response: ScheduleUpdateResponse = serde_json::from_value(response_json.0)
                     .map_err(|_| UpdateError::Internal("schedule_idempotency_decode"))?;
-                tx.commit().await?;
                 return Ok(ScheduleUpdateOutcome {
                     response,
                     replayed: true,
@@ -489,7 +563,7 @@ impl UpdateJobService {
             }
         }
         let scheduled = Self::schedule_in_tx(
-            &mut tx,
+            tx,
             &worker_ids,
             &request.signed_manifest,
             actor,
@@ -518,7 +592,6 @@ impl UpdateJobService {
             .execute(tx.as_mut())
             .await?;
         }
-        tx.commit().await?;
         Ok(ScheduleUpdateOutcome {
             response,
             replayed: false,
@@ -535,7 +608,27 @@ impl UpdateJobService {
         worker_id: Uuid,
         now: OffsetDateTime,
     ) -> Result<Option<WorkerUpdateJobDispatch>, UpdateError> {
+        self.claim_scoped(worker_id, now, None).await
+    }
+
+    pub(super) async fn claim_scoped(
+        &self,
+        worker_id: Uuid,
+        now: OffsetDateTime,
+        credential: Option<&Credential>,
+    ) -> Result<Option<WorkerUpdateJobDispatch>, UpdateError> {
         let mut tx = self.pool.begin().await?;
+        let available: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM workers WHERE id=$1 AND revoked_at IS NULL
+             AND EXISTS (SELECT FROM active_worker_updates WHERE worker_id=$1)
+             FOR SHARE SKIP LOCKED)",
+        )
+        .bind(worker_id)
+        .fetch_one(tx.as_mut())
+        .await?;
+        if !available || worker_has_leases(tx.as_mut(), worker_id, now).await? {
+            return Ok(None);
+        }
         let select_sql = format!(
             "SELECT {UPDATE_JOB_COLUMNS} FROM worker_update_jobs \
              WHERE worker_id = $1 \
@@ -563,6 +656,7 @@ impl UpdateJobService {
             .await?;
         let updated = UpdateJobRow::from_row(&updated_row)?;
         let dispatch = updated.to_dispatch()?;
+        check_update_grant(tx.as_mut(), worker_id, credential).await?;
         tx.commit().await?;
         Ok(Some(dispatch))
     }
@@ -572,13 +666,25 @@ impl UpdateJobService {
     /// # Errors
     ///
     /// Returns [`UpdateError`] for validation, unknown job, invalid transition or database errors.
-    #[allow(clippy::too_many_lines)]
     pub async fn report_state(
         &self,
         job_id: Uuid,
         worker_id: Uuid,
         report: &WorkerUpdateStateReport,
         now: OffsetDateTime,
+    ) -> Result<(UpdateJobView, bool), UpdateError> {
+        self.report_scoped(job_id, worker_id, report, now, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) async fn report_scoped(
+        &self,
+        job_id: Uuid,
+        worker_id: Uuid,
+        report: &WorkerUpdateStateReport,
+        now: OffsetDateTime,
+        credential: Option<&Credential>,
     ) -> Result<(UpdateJobView, bool), UpdateError> {
         report.validate().map_err(UpdateError::Validation)?;
         if report.worker_id.as_uuid() != worker_id {
@@ -587,6 +693,15 @@ impl UpdateJobService {
             ));
         }
         let mut tx = self.pool.begin().await?;
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM workers WHERE id=$1 AND revoked_at IS NULL FOR SHARE)",
+        )
+        .bind(worker_id)
+        .fetch_one(tx.as_mut())
+        .await?;
+        if !active {
+            return Err(UpdateError::NotFound);
+        }
         let select_sql =
             format!("SELECT {UPDATE_JOB_COLUMNS} FROM worker_update_jobs WHERE id = $1 FOR UPDATE");
         let row = sqlx::query(sqlx::AssertSqlSafe(select_sql))
@@ -600,22 +715,28 @@ impl UpdateJobService {
         if job.worker_id != worker_id {
             return Err(UpdateError::NotFound);
         }
-        let target = report.status;
-        if job.status.transition(target).is_err() {
-            return Err(UpdateError::Conflict(
-                "Invalid update job state transition.",
-            ));
+        if job.attempt == 0
+            || row
+                .try_get::<Option<OffsetDateTime>, _>("claimed_at")?
+                .is_none()
+        {
+            return Err(UpdateError::Conflict("Worker has not claimed this update."));
         }
+        let evidence = job.check_report(report)?;
+        let target = evidence.status;
         if target == job.status {
             let view = job.to_view()?;
+            check_update_grant(tx.as_mut(), worker_id, credential).await?;
             tx.commit().await?;
             return Ok((view, true));
         }
-        let mut installed_version = job.installed_version.clone();
-        let mut drained = job.drained;
-        let mut restart_scheduled = job.restart_scheduled;
-        let mut last_error_code = job.last_error_code.clone();
-        let mut last_error_message = job.last_error_message.clone();
+        if matches!(
+            target,
+            UpdateJobStatus::Installed | UpdateJobStatus::Restarted
+        ) && worker_has_leases(tx.as_mut(), worker_id, now).await?
+        {
+            return Err(UpdateError::Conflict("Worker has not drained."));
+        }
         let mut draining_started_at = job.draining_started_at;
         let mut drain_deadline_at = job.drain_deadline_at;
         let mut installed_at = job.installed_at;
@@ -632,67 +753,13 @@ impl UpdateJobService {
                 );
             }
             UpdateJobStatus::Installed => {
-                let Some(version) = report
-                    .installed_version
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|version| !version.is_empty())
-                else {
-                    return Err(UpdateError::Validation(vec![ValidationIssue::body(
-                        "/installed_version",
-                        "required",
-                        "Installed state requires installed_version.",
-                    )]));
-                };
-                if version != job.target_version {
-                    return Err(UpdateError::Validation(vec![ValidationIssue::body(
-                        "/installed_version",
-                        "invalid_value",
-                        "Installed version must equal the signed target version.",
-                    )]));
-                }
-                installed_version = Some(version.to_owned());
-                drained = Some(report.drained.unwrap_or(false));
-                restart_scheduled = report.restart_scheduled;
                 installed_at = Some(now);
             }
             UpdateJobStatus::Restarted => {
-                if let Some(version) = report.installed_version.as_deref() {
-                    if version != job.target_version {
-                        return Err(UpdateError::Validation(vec![ValidationIssue::body(
-                            "/installed_version",
-                            "invalid_value",
-                            "Installed version must equal the signed target version.",
-                        )]));
-                    }
-                    installed_version = Some(version.to_owned());
-                }
-                drained = report.drained.or(drained);
-                restart_scheduled = report
-                    .restart_scheduled
-                    .or(restart_scheduled)
-                    .or(Some(true));
                 restarted_at = Some(now);
                 finished_at = Some(now);
             }
             UpdateJobStatus::Failed => {
-                let code = report
-                    .error_code
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|code| !code.is_empty())
-                    .unwrap_or("update_failed")
-                    .to_owned();
-                let message = report.error_message.as_deref().map_or_else(
-                    || "Update failed.".to_owned(),
-                    |message| {
-                        atrium_core::redaction::RedactionConfig::default()
-                            .with_max_chars(1000)
-                            .redact_text(message)
-                    },
-                );
-                last_error_code = Some(code);
-                last_error_message = Some(message);
                 finished_at = Some(now);
             }
             UpdateJobStatus::Requested => {
@@ -714,11 +781,11 @@ impl UpdateJobService {
         let updated_row = sqlx::query(sqlx::AssertSqlSafe(update_sql))
             .bind(job.id)
             .bind(target.as_str())
-            .bind(installed_version.as_deref())
-            .bind(drained)
-            .bind(restart_scheduled)
-            .bind(last_error_code.as_deref())
-            .bind(last_error_message.as_deref())
+            .bind(evidence.installed_version.as_deref())
+            .bind(evidence.drained)
+            .bind(evidence.restart_scheduled)
+            .bind(evidence.error_code.as_deref())
+            .bind(evidence.error_message.as_deref())
             .bind(draining_started_at)
             .bind(drain_deadline_at)
             .bind(installed_at)
@@ -777,6 +844,7 @@ impl UpdateJobService {
         )
         .await?;
         let view = updated.to_view()?;
+        check_update_grant(tx.as_mut(), worker_id, credential).await?;
         tx.commit().await?;
         Ok((view, false))
     }
@@ -832,14 +900,53 @@ impl UpdateJobService {
         external: Option<WorkerDesiredState>,
         now: OffsetDateTime,
     ) -> Result<HeartbeatStateDecision, UpdateError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::heartbeat_state_in_tx(&mut conn, worker_id, external, now).await
+    }
+
+    // Registration, heartbeat and the Ops detail use the same snapshot as
+    // their worker row. Keep revoked registrations in drain permanently.
+    pub(crate) async fn control_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        worker_id: Uuid,
+        status: WorkerStatus,
+        revoked: bool,
+        now: OffsetDateTime,
+    ) -> Result<HeartbeatStateDecision, UpdateError> {
+        if revoked {
+            return Ok(HeartbeatStateDecision {
+                desired_state: WorkerDesiredState::Drain,
+                active_update_job_id: None,
+                drain_deadline_at: None,
+                cancel_requested: Vec::new(),
+            });
+        }
+        let external = if crate::supervisor::deploy_draining_in_tx(tx).await? {
+            WorkerDesiredState::Drain
+        } else {
+            match status {
+                WorkerStatus::Draining => WorkerDesiredState::Drain,
+                WorkerStatus::Updating => WorkerDesiredState::Update,
+                WorkerStatus::Idle
+                | WorkerStatus::Busy
+                | WorkerStatus::Degraded
+                | WorkerStatus::Offline => WorkerDesiredState::Run,
+            }
+        };
+        Self::heartbeat_state_in_tx(tx.as_mut(), worker_id, Some(external), now).await
+    }
+
+    async fn heartbeat_state_in_tx(
+        conn: &mut PgConnection,
+        worker_id: Uuid,
+        external: Option<WorkerDesiredState>,
+        now: OffsetDateTime,
+    ) -> Result<HeartbeatStateDecision, UpdateError> {
         let row = sqlx::query(
-            "SELECT id, status, drain_deadline_at FROM worker_update_jobs \
-             WHERE worker_id = $1 \
-               AND status IN ('requested', 'verified', 'draining', 'installed') \
-             ORDER BY created_at DESC LIMIT 1",
+            "SELECT id, status, drain_deadline_at FROM active_worker_updates WHERE worker_id=$1",
         )
         .bind(worker_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await?;
         let active = match row {
             Some(row) => {
@@ -869,7 +976,7 @@ impl UpdateJobService {
                  AND status IN ('claimed', 'running') ORDER BY id",
             )
             .bind(worker_id)
-            .fetch_all(&self.pool)
+            .fetch_all(conn)
             .await?;
         }
         Ok(HeartbeatStateDecision {
@@ -889,14 +996,11 @@ impl UpdateJobService {
         &self,
         worker_id: Uuid,
     ) -> Result<Option<UpdateJobStatus>, UpdateError> {
-        let status: Option<String> = sqlx::query_scalar(
-            "SELECT status FROM worker_update_jobs WHERE worker_id = $1 \
-             AND status IN ('requested', 'verified', 'draining', 'installed') \
-             ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(worker_id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM active_worker_updates WHERE worker_id=$1")
+                .bind(worker_id)
+                .fetch_optional(&self.pool)
+                .await?;
         match status {
             Some(raw) => Ok(Some(
                 UpdateJobStatus::parse(&raw).ok_or(UpdateError::Internal("update_status"))?,

@@ -10,7 +10,7 @@ use support::db::{empty_test_db_or_skip, migrated_test_db_or_skip};
 
 const DEV_MIGRATION_COUNT: usize = 55;
 const ENVIRONMENT_MIGRATION_VERSIONS: std::ops::RangeInclusive<i64> = 57..=66;
-const TOTAL_MIGRATION_COUNT: usize = 98;
+const TOTAL_MIGRATION_COUNT: usize = 99;
 
 async fn applied_migrations(pool: &PgPool) -> Vec<(i64, Vec<u8>, bool)> {
     sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version ASC")
@@ -164,6 +164,18 @@ async fn assert_environment_schema(pool: &PgPool) {
     .await
     .expect("production approval replay key index");
     assert_eq!(approval_replay_index, 1);
+    let checkout_receipts: bool = sqlx::query_scalar(
+        "SELECT to_regprocedure('checkout_receipts_match(checkout_sync_jobs)') IS NOT NULL
+            AND to_regprocedure('live_worker_leases(timestamptz,interval)') IS NOT NULL
+            AND to_regclass('active_worker_updates') IS NOT NULL
+            AND to_regclass('audit_checkout_receipts_idx') IS NOT NULL
+            AND to_regclass('audit_checkout_origins_idx') IS NOT NULL
+            AND pg_get_viewdef('verified_push_checkouts'::regclass) LIKE '%checkout_receipts_match%'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("checkout receipts");
+    assert!(checkout_receipts);
 }
 
 #[tokio::test]

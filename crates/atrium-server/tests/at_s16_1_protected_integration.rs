@@ -9,6 +9,8 @@
     clippy::needless_pass_by_value
 )]
 
+#[path = "at_s16_1_protected_integration/credentials.rs"]
+mod credentials;
 #[path = "p7_03_support/mod.rs"]
 mod p7_03_support;
 #[path = "at_s16_1_protected_integration/push.rs"]
@@ -37,7 +39,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use p7_03_support::{
     TestApp, add_membership, bearer_headers, create_agent_token, login, seed_account, seed_project,
-    seed_worker, send, send_json,
+    seed_worker_at, send, send_json,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -112,6 +114,11 @@ struct GiteaState {
     requests: Vec<(String, String, Value)>,
     max_page_size: Option<usize>,
     substitute_number: Option<u64>,
+    expire_at: Option<(
+        Method,
+        Arc<atrium_server::auth::ManualClock>,
+        OffsetDateTime,
+    )>,
     push: push::Fixture,
 }
 
@@ -293,6 +300,12 @@ async fn gitea_handler(
     state
         .requests
         .push((method.to_string(), uri.clone(), body.clone()));
+    if let Some((on, clock, time)) = &state.expire_at
+        && *on == method
+    {
+        clock.set(*time);
+        state.expire_at = None;
+    }
     if observing {
         return push::gitea(&mut state, &method, &path, &uri);
     }
@@ -683,7 +696,13 @@ async fn worker_http<'a>(
     project_id: Uuid,
     owner: Uuid,
 ) -> WorkerHttp<'a> {
-    let worker_id = seed_worker(pool, &format!("ats161-worker-{}", Uuid::now_v7())).await;
+    let worker_id = seed_worker_at(
+        pool,
+        &format!("ats161-worker-{}", Uuid::now_v7()),
+        app.clock.current(),
+        &["run_task"],
+    )
+    .await;
     let (token, _) = create_agent_token(
         pool,
         owner,
@@ -1896,6 +1915,86 @@ async fn protected_integration_requires_independent_review_for_this_exact_run_an
 }
 
 #[tokio::test]
+async fn protected_integration_preserves_the_original_parents_and_publication_policy() {
+    let Some(db) = migrated_test_db_or_skip("ats161_request_receipt").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(
+        &db,
+        now(),
+        EnvironmentProviderRegistry::with_fake(),
+        gitea_client(),
+    );
+    let pool = &app.pool;
+    let email = "original-owner@example.test";
+    let owner = seed_account(pool, email, "owner").await;
+    let project = seed_project(pool, "original", "Original request", owner).await;
+    set_project_repository_url(pool, project, &gitea.base_url).await;
+    let session = login(&app, email).await;
+    create_binding(&app, &session, project, &gitea.base_url).await;
+    let response = patch_project_settings(
+        &app,
+        &session,
+        project,
+        protected_settings(&gitea.base_url, false),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let worker = worker_http(&app, pool, project, owner).await;
+    for commit in [MERGE_A, MERGE_B] {
+        let (task, run) =
+            seed_verified_merge(pool, project, "Recorded", commit, Some(0), Some("approve")).await;
+        let job = enqueue_sync(pool, project, task, run, owner, commit).await;
+        let id = Uuid::parse_str(&job).unwrap();
+        if commit == MERGE_A {
+            // Every mutable copy of the head now agrees on a different commit.
+            sqlx::query("UPDATE runs SET head_commit=repeat('c',40) WHERE id=$1 RETURNING id")
+                .bind(run)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE review_decisions SET policy_snapshot=jsonb_set(policy_snapshot,
+                '{approved_head}',to_jsonb(repeat('c',40))) WHERE run_id=$1 RETURNING id",
+            )
+            .bind(run)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE checkout_sync_jobs SET reviewed_head_commit=repeat('c',40) WHERE id=$1 RETURNING id")
+                .bind(id).fetch_one(pool).await.unwrap();
+        } else {
+            sqlx::query(
+                "UPDATE projects SET settings=jsonb_set(settings,
+                '{checkout_sync,gitea,auto_merge}', 'true') WHERE id=$1 RETURNING id",
+            )
+            .bind(project)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE checkout_sync_jobs SET auto_merge=true,
+                sync_config=jsonb_set(sync_config, '{gitea,auto_merge}', 'true') WHERE id=$1 RETURNING id")
+                .bind(id).fetch_one(pool).await.unwrap();
+        }
+        assert!(worker.claim().await.is_none());
+        let row: (String, i32, bool, String) = sqlx::query_as(
+            "SELECT status,attempt,lease_id IS NULL,last_error_code FROM checkout_sync_jobs WHERE id=$1",
+        ).bind(id).fetch_one(pool).await.unwrap();
+        assert_eq!(
+            row,
+            (
+                "needs_attention".to_owned(),
+                0,
+                true,
+                "sync_target_changed".to_owned()
+            )
+        );
+        assert_eq!(gitea.request_count(), 0);
+    }
+}
+
+#[tokio::test]
 async fn protected_integration_rejects_a_different_pr_number_even_with_identical_refs_and_sha() {
     let Some(db) = migrated_test_db_or_skip("ats161_wrong_number").await else {
         return;
@@ -2462,6 +2561,17 @@ async fn offline_worker_recovery_preserves_unknown_remote_state_and_refuses_a_la
     let id = Uuid::parse_str(&job).unwrap();
     let mut time = now();
     for attempt in 1..=3 {
+        // The third recovery reaches the exact five-minute offline threshold.
+        // A returning worker has to advertise availability before a new push.
+        if attempt == 3 {
+            assert!(worker.claim().await.is_none());
+            sqlx::query("UPDATE workers SET last_heartbeat_at=$2 WHERE id=$1 RETURNING id")
+                .bind(worker.worker_id)
+                .bind(time)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        }
         let claim = worker.claim().await.unwrap();
         let branch = claim["integration_branch"].as_str().unwrap();
         assert_eq!(claim["attempt"], attempt);
@@ -2497,6 +2607,18 @@ async fn offline_worker_recovery_preserves_unknown_remote_state_and_refuses_a_la
             )
             .await;
         assert_eq!(late.status, StatusCode::CONFLICT, "{}", late.text);
+        // The server recorded this expiry on its own. It cannot acknowledge
+        // the worker's later message as if that message caused the failure.
+        let expired = worker
+            .submit(
+                &job,
+                &claim,
+                json!({
+                    "status":"failed","error_code":"lease_expired","retryable":true,
+                }),
+            )
+            .await;
+        assert_eq!(expired.status, StatusCode::CONFLICT, "{}", expired.text);
         assert!(worker.claim().await.is_none());
         time += time::Duration::seconds(30);
         app.set_now(time);

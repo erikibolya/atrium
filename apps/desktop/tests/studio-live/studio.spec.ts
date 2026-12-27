@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
 
 async function withStudioServer(
-  page: Page, scenario: "1" | "capture" | "handoff" | "backlog" | "review", perform: (url: string) => Promise<void>,
+  page: Page, scenario: "1" | "capture" | "handoff" | "backlog" | "review" | "delivery", perform: (url: string) => Promise<void>,
 ) {
   const binary = process.env.ATRIUM_STUDIO_TEST_BINARY;
   if (!binary) throw new Error("Studio fixture was not built");
@@ -449,6 +449,115 @@ test("Hub separates a stopped run from a failed retry and a pending review until
     await expect(card(retry.id)).toBeVisible();
     await expect(tab("Blokované: 0")).toBeVisible();
     await expect(tab("Probíhá: 1")).toBeVisible();
+  });
+});
+
+test("Hub recovers a committed beta request, confirms both destinations and reopens the delivered task", async ({ page }) => {
+  await withStudioServer(page, "delivery", async url => {
+    const writes: string[] = [];
+    page.on("request", r => {
+      if (r.method() === "POST") writes.push(new URL(r.url()).pathname);
+    });
+    await page.goto(`${url}/?hub`);
+    const done = page.getByRole("tab", { name: "Done: 1", exact: true });
+    await done.click();
+    const card = page.locator("[data-board-card]").filter({ hasText: "Return the verified answer" });
+    await expect(card.locator('[data-board-deployment="not_deployed"]')).toBeVisible();
+    const task = await card.getAttribute("data-board-card");
+    const saved = await (await page.request.get(`${url}/api/v1/tasks/${task}`)).json();
+    const root = `/api/v1/projects/${saved.project_id}`;
+    const tab = page.getByRole("tab", { name: "Environments" });
+    await tab.click();
+    const panel = page.getByRole("region", { name: "Environment Management" });
+    const beta = panel.locator('[data-environment-kind="beta"]');
+    const production = panel.locator('[data-environment-kind="production"]');
+    await beta.getByRole("button", { name: "Choose candidate" }).click();
+    const picker = panel.getByLabel("Beta environment");
+    await expect(picker).toBeFocused();
+    const lane = await picker.inputValue();
+    expect(await beta.getAttribute("data-environment-id")).toBe(lane);
+    await expect(production.locator("[data-production-no-stable-beta]")).toBeVisible();
+    await panel.getByLabel("Candidate name").fill("Approved calculation");
+    await panel.getByLabel(/Return the verified answer/).check();
+    await panel.getByLabel("Test evidence summary").fill("Checked the function on dev");
+    await panel.getByLabel("Candidate tests passed").check();
+    const post = (path: string) => page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith(path));
+    const frozen = post("/environment-candidates");
+    await panel.getByRole("button", { name: "Freeze candidate" }).click();
+    const receipt = await frozen;
+    expect(receipt.status()).toBe(200);
+    expect(receipt.request().postDataJSON()).toMatchObject({
+      environment_id: lane, expected_revision: 1, task_ids: [task], expected_task_revisions: [saved.revision],
+    });
+    const candidate = await receipt.json();
+    expect(candidate.manifest.verified).toBe(true);
+    const head = candidate.manifest.head_commit;
+    const promotion = `${root}/environments/${lane}/candidates/${candidate.id}/promote`;
+    let betaId: string | undefined;
+    await page.route(`**${promotion}`, async route => {
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      const row = await response.json();
+      expect(row).toMatchObject({ status: "building", commit_sha: head, candidate_id: candidate.id });
+      betaId = row.id;
+      await route.abort("connectionreset");
+    }, { times: 1 });
+    await panel.getByRole("button", { name: "Promote to beta" }).click();
+    const error = panel.locator("[data-environments-action-error]");
+    await expect(error).toBeVisible();
+    expect(betaId).toBeTruthy();
+    await expect(beta.locator("[data-environment-current-deployment]")).toHaveCount(0);
+    // Leaving the tab and receiving a fresh GET must not repeat or dismiss the uncertain write.
+    await page.getByRole("tab", { name: "Board", exact: true }).click();
+    await tab.click();
+    await expect(error).toBeVisible();
+    await expect(panel.locator("[data-candidate-promote]")).toBeDisabled();
+    await panel.getByRole("button", { name: "Refresh status" }).first().click();
+    await expect(error).toHaveCount(0);
+    const confirm = async (id: string) => {
+      const row = panel.locator(`[data-deployment-id="${id}"]`);
+      await expect(row).toHaveAttribute("data-deployment-status", "building");
+      const refreshed = post(`/deployments/${id}/refresh`);
+      await row.getByRole("button", { name: "Refresh status" }).click();
+      const response = await refreshed;
+      expect(response.status()).toBe(200);
+      expect(await response.json()).toMatchObject({ id, status: "succeeded", confirmed_commit_sha: head });
+      await expect(row).toHaveAttribute("data-deployment-status", "succeeded");
+      await expect(panel.locator(`[data-environment-current-deployment="${id}"]`)).toContainText(head.slice(0, 12));
+      await expect(error).toHaveCount(0);
+    };
+    await confirm(betaId!);
+    await production.getByRole("button", { name: "Deploy to production" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.locator("[data-production-confirm-target]")).toHaveAttribute("data-production-confirm-target", betaId!);
+    await expect(dialog).toContainText(head);
+    const submit = dialog.getByRole("button", { name: "Approve and deploy" });
+    await expect(submit).toBeDisabled();
+    await dialog.getByLabel("Approval reason (required)").fill("Verified the frozen beta");
+    await dialog.getByLabel("I confirm this explicit production deployment").check();
+    const approved = post("/production-deployments");
+    await submit.click();
+    const reply = await approved;
+    expect(reply.status()).toBe(200);
+    expect(reply.request().postDataJSON()).toMatchObject({
+      beta_deployment_id: betaId, expected_revision: 1, confirmed: true, reason: "Verified the frozen beta",
+    });
+    const release = await reply.json();
+    expect(release).toMatchObject({ source_ref: `beta:${betaId}`, candidate_id: candidate.id, commit_sha: head });
+    await expect(panel.locator("[data-environments-notice]")).toHaveText("Production deployment requested");
+    await confirm(release.id);
+    await page.reload();
+    await done.click();
+    await expect(card.locator('[data-board-deployment="deployed"]')).toBeVisible();
+    await expect(card.locator("[data-board-deployment-environments]")).toContainText("Test beta, Test production");
+    await card.getByRole("button").click();
+    await expect(page.locator('[data-task-deployments][data-task-deployed="true"]')).toBeVisible();
+    await expect(page.locator('[data-task-deployment-deployed="true"]')).toHaveCount(2);
+    expect(writes).toEqual([
+      `${root}/environment-candidates`, promotion, `${root}/environments/${lane}/deployments/${betaId}/refresh`,
+      `${root}/environments/${release.environment_id}/production-deployments`,
+      `${root}/environments/${release.environment_id}/deployments/${release.id}/refresh`,
+    ]);
   });
 });
 

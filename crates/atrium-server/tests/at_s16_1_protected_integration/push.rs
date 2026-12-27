@@ -340,7 +340,7 @@ pub(super) async fn configure(
     env
 }
 
-async fn setup(app: &TestApp, gitea: &MockGitea) -> (Uuid, Uuid, Session) {
+pub(super) async fn setup(app: &TestApp, gitea: &MockGitea) -> (Uuid, Uuid, Session) {
     let owner = seed_account(&app.pool, "alpha@example.test", "owner").await;
     let project = seed_project(&app.pool, "alpha", "Alpha", owner).await;
     set_project_repository_url(&app.pool, project, &gitea.base_url).await;
@@ -557,15 +557,14 @@ pub(super) async fn summary(app: &TestApp, session: &Session, task: Uuid) -> Val
     result.body
 }
 
-async fn merge(
+async fn publish(
     worker: &WorkerHttp<'_>,
     session: &Session,
     project: Uuid,
     gitea: &MockGitea,
     base: &str,
     local: &str,
-    remote: &str,
-) -> Uuid {
+) -> (Uuid, String, Value, u64) {
     let app = worker.app;
     let (task, task_run) = seed_verified_merge_with_evidence(
         &app.pool,
@@ -599,10 +598,16 @@ async fn merge(
         )
         .await;
     assert_eq!(pushed.status, StatusCode::OK, "{}", pushed.text);
-    gitea.mark_merged(
+    assert_eq!(pushed.body["status"], "awaiting_merge", "{}", pushed.text);
+    (
+        task,
+        job,
+        dispatch,
         pushed.body["job"]["pull_request_number"].as_u64().unwrap(),
-        remote,
-    );
+    )
+}
+
+async fn reconcile_pull(app: &TestApp, session: &Session) -> Value {
     let merged = send_json(
         app,
         Method::POST,
@@ -612,6 +617,23 @@ async fn merge(
     )
     .await;
     assert_eq!(merged.status, StatusCode::OK, "{}", merged.text);
+    merged.body
+}
+
+async fn merge(
+    worker: &WorkerHttp<'_>,
+    session: &Session,
+    project: Uuid,
+    gitea: &MockGitea,
+    base: &str,
+    local: &str,
+    remote: &str,
+) -> Uuid {
+    let app = worker.app;
+    let (task, job, dispatch, number) = publish(worker, session, project, gitea, base, local).await;
+    let branch = dispatch["integration_branch"].as_str().unwrap();
+    gitea.mark_merged(number, remote);
+    reconcile_pull(app, session).await;
     let verify = worker.claim().await.unwrap();
     assert_eq!(verify["sync_phase"], "verify_merge");
     reconcile_once(&app.state).await.unwrap();
@@ -628,6 +650,594 @@ async fn merge(
         assert_eq!(response.body["status"], "succeeded");
     }
     task
+}
+
+#[tokio::test]
+async fn busy_approval_defers_the_checkout_and_the_pr_poll_without_spending_an_attempt() {
+    let Some(db) = migrated_test_db_or_skip("push_busy_approval").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let (project, owner, session) = setup(&app, &gitea).await;
+    let worker = worker_http(&app, &app.pool, project, owner).await;
+    let (task, run) = seed_verified_merge(
+        &app.pool,
+        project,
+        "Held approval",
+        MERGE_A,
+        Some(0),
+        Some("approve"),
+    )
+    .await;
+    let job = enqueue_sync(&app.pool, project, task, run, owner, MERGE_A).await;
+    let lock = || async {
+        let mut editing = app.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM review_decisions WHERE run_id=$1 FOR UPDATE")
+            .bind(run)
+            .fetch_one(editing.as_mut())
+            .await
+            .unwrap();
+        editing
+    };
+    for sql in [
+        "SELECT id FROM environment_secret_bindings WHERE project_id=$1 AND provider='gitea_actions' FOR UPDATE",
+        "SELECT id FROM projects WHERE id=$1 FOR NO KEY UPDATE",
+    ] {
+        let mut editing = app.pool.begin().await.unwrap();
+        sqlx::query(sql)
+            .bind(project)
+            .fetch_one(editing.as_mut())
+            .await
+            .unwrap();
+        let claim = tokio::time::timeout(std::time::Duration::from_secs(3), worker.claim()).await;
+        editing.rollback().await.unwrap();
+        assert!(
+            claim
+                .expect("locked authority must not stall claims")
+                .is_none(),
+            "{sql}"
+        );
+    }
+    let editing = lock().await;
+    let claim = tokio::time::timeout(std::time::Duration::from_secs(3), worker.claim()).await;
+    editing.rollback().await.unwrap();
+    assert!(
+        claim
+            .expect("locked review must not stall claims")
+            .is_none()
+    );
+    let dispatch = worker.claim().await.unwrap();
+    assert_eq!(dispatch["attempt"], 1);
+    let branch = dispatch["integration_branch"].as_str().unwrap();
+    gitea.set_branch_head(branch, MERGE_A);
+    let publication = json!({
+        "status":"awaiting_merge","remote_ref":format!("refs/heads/{branch}"),"remote_head":MERGE_A,
+        "integration_branch":branch,"local_merge_commit":MERGE_A,
+    });
+    let before = gitea.request_count();
+    let editing = lock().await;
+    let busy = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        worker.submit(&job, &dispatch, publication.clone()),
+    )
+    .await;
+    editing.rollback().await.unwrap();
+    let busy = busy.expect("busy approval must not block worker results");
+    busy.assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(busy.body["error"]["retryable"], true);
+    assert!(
+        busy.body["error"]["details"]["retry_after_ms"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(gitea.request_count(), before);
+    let posted = worker.submit(&job, &dispatch, publication).await;
+    assert_eq!(posted.status, StatusCode::OK, "{}", posted.text);
+    let number = posted.body["job"]["pull_request_number"].as_u64().unwrap();
+    gitea.mark_merged(number, REMOTE_MERGE_A);
+    let before = gitea.request_count();
+    let editing = lock().await;
+    let poll = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        reconcile_pull(&app, &session),
+    )
+    .await;
+    editing.rollback().await.unwrap();
+    let report = poll.expect("busy approval must not block other jobs");
+    assert_eq!(report["polled_jobs"], 0);
+    assert_eq!(gitea.request_count(), before);
+    assert_eq!(audit_count(&app.pool, project, EVENT_PR_MERGED).await, 0);
+    assert_eq!(reconcile_pull(&app, &session).await["merged_jobs"], 1);
+    let verify = worker.claim().await.unwrap();
+    assert_eq!(verify["attempt"], 2);
+    assert_eq!(verify["sync_phase"], "verify_merge");
+    assert_eq!(gitea.create_calls(), 1);
+}
+
+#[tokio::test]
+async fn locked_first_approval_leaves_an_independent_checkout_eligible_in_the_same_claim() {
+    let Some(db) = migrated_test_db_or_skip("push_independent_claim").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let (project, owner, _) = setup(&app, &gitea).await;
+    let worker = worker_http(&app, &app.pool, project, owner).await;
+    for commit in [MERGE_A, MERGE_B] {
+        let (task, run) =
+            seed_verified_merge(&app.pool, project, commit, commit, Some(0), Some("approve")).await;
+        enqueue_sync(&app.pool, project, task, run, owner, commit).await;
+    }
+    let order: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id,run_id FROM checkout_sync_jobs WHERE project_id=$1 ORDER BY created_at,id",
+    )
+    .bind(project)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(order.len(), 2);
+    let mut editing = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM review_decisions WHERE run_id=$1 FOR UPDATE")
+        .bind(order[0].1)
+        .fetch_one(editing.as_mut())
+        .await
+        .unwrap();
+    let claim = tokio::time::timeout(std::time::Duration::from_secs(3), worker.claim()).await;
+    let second = claim.expect("busy job must not stall others").unwrap();
+    assert_eq!(second["job_id"], order[1].0.to_string());
+    assert_eq!(second["attempt"], 1);
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT status='queued' AND attempt=0 AND lease_id IS NULL AND last_error_code IS NULL
+         FROM checkout_sync_jobs WHERE id=$1 FOR UPDATE NOWAIT",
+    )
+    .bind(order[0].0)
+    .fetch_one(editing.as_mut())
+    .await
+    .unwrap();
+    assert!(untouched);
+    editing.rollback().await.unwrap();
+    let first = worker.claim().await.unwrap();
+    assert_eq!(first["job_id"], order[0].0.to_string());
+    assert_eq!(first["attempt"], 1);
+    assert_eq!(gitea.create_calls(), 0);
+}
+
+#[tokio::test]
+async fn locked_checkout_or_grants_leave_the_push_observer_idle_and_ready_to_resume() {
+    let Some(db) = migrated_test_db_or_skip("push_busy_observer").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let (project, owner, session) = setup(&app, &gitea).await;
+    configure(&app, &session, project, &gitea).await;
+    let worker = worker_http(&app, &app.pool, project, owner).await;
+    let task = merge(
+        &worker,
+        &session,
+        project,
+        &gitea,
+        &"0".repeat(40),
+        MERGE_A,
+        REMOTE_MERGE_A,
+    )
+    .await;
+    run(&gitea, REMOTE_MERGE_A, 101);
+    for sql in [
+        "SELECT id FROM checkout_sync_jobs WHERE project_id=$1 FOR UPDATE",
+        "SELECT id FROM review_decisions WHERE task_id IN (SELECT id FROM tasks WHERE project_id=$1) FOR UPDATE",
+        "SELECT id FROM environment_secret_bindings WHERE project_id=$1 FOR UPDATE",
+        "SELECT id FROM projects WHERE id=$1 FOR NO KEY UPDATE",
+    ] {
+        let mut editing = app.pool.begin().await.unwrap();
+        sqlx::query(sql)
+            .bind(project)
+            .fetch_one(editing.as_mut())
+            .await
+            .unwrap();
+        let sweep = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            reconcile_once(&app.state),
+        )
+        .await;
+        editing.rollback().await.unwrap();
+        let report = sweep.expect("busy observation must be deferred").unwrap();
+        assert_eq!(
+            (
+                report.polled_deployments,
+                report.failed_environments,
+                report.transient_failures
+            ),
+            (0, 0, 0),
+            "{sql}"
+        );
+        let unchanged: bool = sqlx::query_scalar(
+            "SELECT stage='push_ci' AND poll_id IS NULL AND retry_at IS NULL AND deployment_id IS NULL
+             FROM environment_push_observations WHERE project_id=$1",
+        ).bind(project).fetch_one(&app.pool).await.unwrap();
+        assert!(unchanged, "{sql}");
+        assert_eq!(
+            gitea.state.lock().unwrap().push.requests,
+            Vec::<String>::new()
+        );
+    }
+    assert_eq!(
+        reconcile_once(&app.state)
+            .await
+            .unwrap()
+            .confirmed_deployments,
+        1
+    );
+    assert_eq!(summary(&app, &session, task).await["deployed"], true);
+}
+
+#[tokio::test]
+async fn an_altered_intermediate_result_cannot_authorize_verifying_a_pull_request() {
+    let Some(db) = migrated_test_db_or_skip("push_altered_merge").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let (project, owner, session) = setup(&app, &gitea).await;
+    let worker = worker_http(&app, &app.pool, project, owner).await;
+    let (task, _, _, number) =
+        publish(&worker, &session, project, &gitea, &"0".repeat(40), MERGE_A).await;
+    gitea.mark_merged(number, REMOTE_MERGE_A);
+    assert_eq!(reconcile_pull(&app, &session).await["merged_jobs"], 1);
+    sqlx::query("UPDATE checkout_sync_jobs SET result=result-'merge_commit_sha' WHERE task_id=$1 RETURNING id")
+        .bind(task).fetch_one(&app.pool).await.unwrap();
+    assert!(worker.claim().await.is_none());
+    let stopped: bool = sqlx::query_scalar(
+        "SELECT status='needs_attention' AND attempt=1 AND lease_id IS NULL AND last_error_code='sync_target_changed'
+         FROM checkout_sync_jobs WHERE task_id=$1",
+    ).bind(task).fetch_one(&app.pool).await.unwrap();
+    assert!(stopped);
+    assert_eq!(audit_count(&app.pool, project, EVENT_PR_MERGED).await, 1);
+    assert_eq!(
+        audit_count(&app.pool, project, EVENT_SYNC_COMPLETED).await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_rediscovered_merged_pr_survives_a_retried_verification_on_another_worker() {
+    let Some(db) = migrated_test_db_or_skip("push_already_merged").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let (project, owner, session) = setup(&app, &gitea).await;
+    configure(&app, &session, project, &gitea).await;
+    let worker = worker_http(&app, &app.pool, project, owner).await;
+    let (task, run_id) = seed_verified_merge(
+        &app.pool,
+        project,
+        "Merged earlier",
+        MERGE_A,
+        Some(0),
+        Some("approve"),
+    )
+    .await;
+    let job = enqueue_sync(&app.pool, project, task, run_id, owner, MERGE_A).await;
+    let dispatch = worker.claim().await.unwrap();
+    let branch = dispatch["integration_branch"].as_str().unwrap();
+    gitea.set_branch_head(branch, MERGE_A);
+    let number = gitea.seed_existing_pull(branch, MERGE_A, "dev", true, Some(REMOTE_MERGE_A));
+    let result=worker.submit(&job,&dispatch,json!({
+        "status":"awaiting_merge","remote_ref":format!("refs/heads/{branch}"),"remote_head":MERGE_A,
+        "integration_branch":branch,"local_merge_commit":MERGE_A,
+    })).await;
+    assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+    assert_eq!(result.body["job"]["pull_request_number"], number);
+    assert_eq!(result.body["job"]["sync_phase"], "verify_merge");
+    let verify = worker.claim().await.unwrap();
+    let failed = worker
+        .submit(
+            &job,
+            &verify,
+            json!({
+                "status":"failed","error_code":"network_timeout","retryable":true,
+            }),
+        )
+        .await;
+    assert_eq!(failed.status, StatusCode::OK, "{}", failed.text);
+    assert_eq!(failed.body["status"], "queued", "{}", failed.text);
+    assert!(worker.claim().await.is_none());
+    app.set_now(now() + time::Duration::seconds(31));
+    let replacement = worker_http(&app, &app.pool, project, owner).await;
+    let verify = replacement.claim().await.unwrap();
+    assert_eq!(verify["attempt"], 3);
+    assert_eq!(verify["remote_merge_commit"], REMOTE_MERGE_A);
+    let body = json!({"status":"succeeded","remote_ref":"refs/heads/dev","remote_head":REMOTE_MERGE_A,
+       "integration_branch":branch,"local_merge_commit":MERGE_A,"remote_merge_commit":REMOTE_MERGE_A,
+       "ancestry_verified":true});
+    for replay in [false, true] {
+        let done = replacement.submit(&job, &verify, body.clone()).await;
+        assert_eq!(done.status, StatusCode::OK, "{}", done.text);
+        assert_eq!(done.body["status"], "succeeded", "{}", done.text);
+        assert_eq!(done.body["replayed"], replay);
+    }
+    assert_eq!(gitea.create_calls(), 0);
+    assert_eq!(audit_count(&app.pool, project, EVENT_PR_MERGED).await, 1);
+    assert_eq!(
+        audit_count(&app.pool, project, EVENT_SYNC_COMPLETED).await,
+        1
+    );
+    run(&gitea, REMOTE_MERGE_A, 101);
+    assert_eq!(
+        reconcile_once(&app.state)
+            .await
+            .unwrap()
+            .confirmed_deployments,
+        1
+    );
+    assert_eq!(summary(&app, &session, task).await["deployed"], true);
+}
+
+#[tokio::test]
+async fn a_stored_pr_cannot_be_substituted_before_replay_or_reconciliation() {
+    let Some(db) = migrated_test_db_or_skip("push_stored_pr").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let (project, owner, session) = setup(&app, &gitea).await;
+    let worker = worker_http(&app, &app.pool, project, owner).await;
+    let (_, job, dispatch, original) =
+        publish(&worker, &session, project, &gitea, &"0".repeat(40), MERGE_A).await;
+    let branch = dispatch["integration_branch"].as_str().unwrap();
+    let other = gitea.seed_existing_pull(branch, MERGE_A, "dev", true, Some(REMOTE_MERGE_B));
+    assert_ne!(other, original);
+    let id = Uuid::parse_str(&job).unwrap();
+    sqlx::query("UPDATE checkout_sync_jobs SET pull_request_number=$2,pull_request_url=$3,
+        result=result||jsonb_build_object('pull_request_number',$2::bigint,'pull_request_url',$3::text)
+        WHERE id=$1 RETURNING id")
+        .bind(id).bind(i64::try_from(other).unwrap()).bind(format!("{}/org/repo/pulls/{other}", gitea.base_url))
+        .fetch_one(&app.pool).await.unwrap();
+    let before = gitea.request_count();
+    let replay = worker
+        .submit(
+            &job,
+            &dispatch,
+            json!({
+                "status":"awaiting_merge","remote_ref":format!("refs/heads/{branch}"),
+                "remote_head":MERGE_A, "integration_branch":branch,"local_merge_commit":MERGE_A
+            }),
+        )
+        .await;
+    let sweep = reconcile_pull(&app, &session).await;
+    let saved: (String, i32, bool) = sqlx::query_as(
+        "SELECT status,attempt,remote_merge_commit IS NULL FROM checkout_sync_jobs WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(gitea.request_count(), before);
+    replay.assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(sweep["needs_attention_jobs"], 1);
+    assert_eq!(saved, ("needs_attention".to_owned(), 1, true));
+    assert_eq!(event_count(&app.pool, project, EVENT_PR_MERGED).await, 0);
+    assert!(worker.claim().await.is_none());
+}
+
+#[tokio::test]
+async fn verify_merge_requires_the_merge_previously_observed_from_gitea() {
+    let Some(db) = migrated_test_db_or_skip("push_verify_merge").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let (project, owner, session) = setup(&app, &gitea).await;
+    configure(&app, &session, project, &gitea).await;
+    let worker = worker_http(&app, &app.pool, project, owner).await;
+    for (local, before_claim) in [(MERGE_A, true), (MERGE_B, false)] {
+        let (_, job, dispatch, number) =
+            publish(&worker, &session, project, &gitea, &"0".repeat(40), local).await;
+        gitea.mark_merged(number, REMOTE_MERGE_A);
+        assert_eq!(reconcile_pull(&app, &session).await["merged_jobs"], 1);
+        let lease = if before_claim {
+            None
+        } else {
+            worker.claim().await
+        };
+        let job_id = Uuid::parse_str(&job).unwrap();
+        sqlx::query("UPDATE checkout_sync_jobs SET remote_merge_commit=$2,
+            result=result||jsonb_build_object('merge_commit_sha',$2::text,'remote_merge_commit',$2::text)
+            WHERE id=$1 RETURNING id")
+            .bind(job_id).bind(REMOTE_MERGE_B).fetch_one(&app.pool).await.unwrap();
+        if before_claim {
+            assert!(worker.claim().await.is_none());
+        } else {
+            let result = worker.submit(&job, &lease.unwrap(), json!({
+                "status":"succeeded","remote_ref":"refs/heads/dev","remote_head":REMOTE_MERGE_B,
+                "integration_branch":dispatch["integration_branch"],"local_merge_commit":local,
+                "remote_merge_commit":REMOTE_MERGE_B,"ancestry_verified":true
+            })).await;
+            assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+            assert_eq!(result.body["status"], "needs_attention");
+        }
+        let saved: (String, i32, bool) = sqlx::query_as(
+            "SELECT status,attempt,merge_verified_at IS NULL FROM checkout_sync_jobs WHERE id=$1",
+        )
+        .bind(job_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            saved,
+            (
+                "needs_attention".into(),
+                if before_claim { 1 } else { 2 },
+                true
+            )
+        );
+    }
+    assert_eq!(
+        audit_count(&app.pool, project, EVENT_SYNC_COMPLETED).await,
+        0
+    );
+    assert_eq!(
+        audit_count(&app.pool, project, "environment.push_observed").await,
+        0
+    );
+    assert_eq!(
+        gitea.state.lock().unwrap().push.requests,
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn a_confirmed_push_requires_the_unmodified_worker_and_deployment_evidence() {
+    let Some(db) = migrated_test_db_or_skip("push_current_receipt").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let (project, owner, session) = setup(&app, &gitea).await;
+    let env = configure(&app, &session, project, &gitea).await;
+    let worker = worker_http(&app, &app.pool, project, owner).await;
+    let task = merge(
+        &worker,
+        &session,
+        project,
+        &gitea,
+        &"0".repeat(40),
+        MERGE_A,
+        REMOTE_MERGE_A,
+    )
+    .await;
+    run(&gitea, REMOTE_MERGE_A, 101);
+    assert_eq!(
+        reconcile_once(&app.state)
+            .await
+            .unwrap()
+            .confirmed_deployments,
+        1
+    );
+    let read = || async {
+        let result = send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/projects/{project}/environments/{env}"),
+            session.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+        result.body
+    };
+    let initial = read().await;
+    assert_eq!(
+        initial["current_deployment"]["confirmed_commit_sha"],
+        REMOTE_MERGE_A
+    );
+    let environment_id = Uuid::parse_str(&env).unwrap();
+    let included = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM push_included_commits(current_deployment_id) WHERE task_id=$2)
+             FROM environments WHERE id=$1",
+        )
+        .bind(environment_id)
+        .bind(task)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
+    };
+    assert!(included().await);
+    let before = gitea.request_count();
+    sqlx::query("CREATE TABLE saved_keys AS SELECT j.idempotency_key AS original_key,
+        d.external_run_url AS url FROM checkout_sync_jobs j JOIN environment_deployments d USING(task_id)")
+        .execute(&app.pool).await.unwrap();
+    for (change, restore) in [
+        (
+            "UPDATE checkout_sync_jobs SET result=jsonb_set(result,'{fingerprint,ancestry_verified}','false') WHERE task_id=$1",
+            "UPDATE checkout_sync_jobs SET result=jsonb_set(result,'{fingerprint,ancestry_verified}','true') WHERE task_id=$1",
+        ),
+        (
+            "UPDATE checkout_sync_jobs SET worker_id=NULL WHERE task_id=$1",
+            "UPDATE checkout_sync_jobs j SET worker_id=(SELECT actor_id FROM audit_events a
+            WHERE a.target_id=j.id AND a.action='checkout.sync_completed') WHERE task_id=$1",
+        ),
+        (
+            "UPDATE checkout_sync_jobs SET idempotency_key='other' WHERE task_id=$1",
+            "UPDATE checkout_sync_jobs SET idempotency_key=(SELECT original_key FROM saved_keys) WHERE task_id=$1",
+        ),
+        (
+            "UPDATE environment_deployments SET idempotency_key='other' WHERE task_id=$1",
+            "UPDATE environment_deployments SET idempotency_key='push:'||(snapshot->>'job_id') WHERE task_id=$1",
+        ),
+        (
+            "UPDATE environment_deployments SET external_run_url='https://other.invalid/actions/2' WHERE task_id=$1",
+            "UPDATE environment_deployments SET external_run_url=(SELECT url FROM saved_keys) WHERE task_id=$1",
+        ),
+    ] {
+        assert_eq!(
+            sqlx::query(change)
+                .bind(task)
+                .execute(&app.pool)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        let invalid = read().await;
+        assert!(invalid["current_deployment"].is_null(), "{change}");
+        assert!(invalid["push_observation"].is_null(), "{change}");
+        assert_eq!(
+            invalid["last_deployment"]["id"],
+            initial["current_deployment"]["id"]
+        );
+        assert_eq!(
+            summary(&app, &session, task).await["deployed"],
+            false,
+            "{change}"
+        );
+        assert!(!included().await, "invalid SQL lineage: {change}");
+        assert_eq!(
+            sqlx::query(restore)
+                .bind(task)
+                .execute(&app.pool)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert_eq!(
+            read().await["current_deployment"],
+            initial["current_deployment"]
+        );
+        assert!(included().await);
+    }
+    // Two terminal events for the same deployment are ambiguous, even if
+    // someone copied the payload and claimed the same provider result.
+    sqlx::query(
+        "INSERT INTO environment_deployment_events
+         (project_id,environment_id,deployment_id,event_type,from_status,to_status,actor_id,payload)
+         SELECT project_id,environment_id,deployment_id,event_type,from_status,to_status,actor_id,payload
+         FROM environment_deployment_events WHERE environment_id=$1 AND event_type='push_confirmed'
+         RETURNING id",
+    )
+    .bind(environment_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(!included().await);
+    let ambiguous = read().await;
+    assert!(ambiguous["current_deployment"].is_null());
+    assert!(ambiguous["push_observation"].is_null());
+    assert_eq!(
+        ambiguous["last_deployment"]["id"],
+        initial["current_deployment"]["id"]
+    );
+    assert_eq!(summary(&app, &session, task).await["deployed"], false);
+    assert_eq!(gitea.request_count(), before);
+    assert_eq!(
+        audit_count(&app.pool, project, EVENT_SYNC_COMPLETED).await,
+        1
+    );
 }
 
 #[tokio::test]
@@ -1263,6 +1873,37 @@ async fn independent_acceptance_uses_remote_build_and_rechecks_every_original_lo
             rejected.text
         );
     }
+    // Keep both SHAs and the ancestry flag, but change the parent's worker
+    // result. The newer task remains deployed; the parent is no longer proven.
+    sqlx::query(
+        "UPDATE checkout_sync_jobs SET result=jsonb_set(result,
+        '{fingerprint,ancestry_verified}','false') WHERE task_id=$1 RETURNING id",
+    )
+    .bind(first)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let stale = send(&app, Method::GET, &path, bearer_headers(&token), None).await;
+    assert!(stale.body["items"][0]["checks"][0]["deployment_id"].is_null());
+    assert_eq!(summary(&app, &session, first).await["deployed"], false);
+    assert_eq!(summary(&app, &session, task).await["deployed"], true);
+    let denied = send_json(
+        &app,
+        Method::POST,
+        &report_path,
+        bearer_headers(&token),
+        Some(&report),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::CONFLICT);
+    sqlx::query(
+        "UPDATE checkout_sync_jobs SET result=jsonb_set(result,
+        '{fingerprint,ancestry_verified}','true') WHERE task_id=$1 RETURNING id",
+    )
+    .bind(first)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
     // Drop the ancestry edge, without changing either SHA being reported.
     sqlx::query("UPDATE checkout_sync_jobs SET result=result-'ancestry_verified' WHERE task_id=$1")
         .bind(first)
@@ -1282,6 +1923,42 @@ async fn independent_acceptance_uses_remote_build_and_rechecks_every_original_lo
     assert_eq!(denied.status, StatusCode::CONFLICT);
     sqlx::query("UPDATE checkout_sync_jobs SET result=result||'{\"ancestry_verified\":true}' WHERE task_id=$1")
         .bind(first).execute(&app.pool).await.unwrap();
+    for sql in [
+        "SELECT id FROM checkout_sync_jobs WHERE task_id=$1 FOR UPDATE",
+        "SELECT id FROM runs WHERE task_id=$1 FOR UPDATE",
+        "SELECT id FROM review_decisions WHERE task_id=$1 FOR UPDATE",
+    ] {
+        let mut editing = app.pool.begin().await.unwrap();
+        sqlx::query(sql)
+            .bind(first)
+            .fetch_one(editing.as_mut())
+            .await
+            .unwrap();
+        let denied = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            send_json(
+                &app,
+                Method::POST,
+                &report_path,
+                bearer_headers(&token),
+                Some(&report),
+            ),
+        )
+        .await;
+        editing.rollback().await.unwrap();
+        assert_eq!(
+            denied
+                .expect("busy evidence must not block acceptance")
+                .status,
+            StatusCode::CONFLICT,
+            "{sql}"
+        );
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT accepted_at IS NULL AND NOT EXISTS (SELECT FROM goal_acceptance_reports WHERE version=$1)
+                FROM goal_acceptance_plans WHERE version=$1"
+        ).bind(version).fetch_one(&app.pool).await.unwrap();
+        assert!(untouched);
+    }
     let accepted = send_json(
         &app,
         Method::POST,
@@ -1593,6 +2270,185 @@ async fn pause_at_readiness(
 }
 
 #[tokio::test]
+async fn deploy_drain_wins_before_poll_commit_and_counts_projects_once_after_resume() {
+    let Some(db) = migrated_test_db_or_skip("push_drain_race").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let pool = &app.pool;
+    let (project, owner, session) = setup(&app, &gitea).await;
+    configure(&app, &session, project, &gitea).await;
+    let worker = worker_http(&app, pool, project, owner).await;
+    let task = merge(
+        &worker,
+        &session,
+        project,
+        &gitea,
+        &"0".repeat(40),
+        MERGE_A,
+        REMOTE_MERGE_A,
+    )
+    .await;
+    run(&gitea, REMOTE_MERGE_A, 101);
+    let drain = async |action: &str| {
+        let response = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/ops/drain/{action}"),
+            session.mutation_headers(),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        response.body
+    };
+    let before = gitea.request_count();
+    let skipped = support::db::during_write(
+        pool,
+        "environment_push_observations",
+        Box::pin(reconcile_once(&app.state)),
+        async {
+            let started = drain("start").await;
+            assert_eq!(started["drained"], true);
+            assert_eq!(started["active_leases"], 0);
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (skipped.polled_deployments, skipped.failed_environments),
+        (0, 0)
+    );
+    assert_eq!(gitea.request_count(), before);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT poll_id IS NULL AND poll_until IS NULL AND checked_at IS NULL
+         FROM environment_push_observations WHERE project_id=$1"
+        )
+        .bind(project)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    );
+    assert_eq!(drain("resume").await["active"], false);
+    let (next, run_id) = seed_verified_merge_with_evidence(
+        pool,
+        project,
+        "Next change",
+        MERGE_B,
+        MERGE_A,
+        MERGE_B,
+        Some(0),
+        Some("approve"),
+    )
+    .await;
+    let job = enqueue_sync(pool, project, next, run_id, owner, MERGE_B).await;
+    assert_eq!(worker.claim().await.unwrap()["job_id"], job);
+    let other = seed_project(pool, "other-drain", "Other drain", owner).await;
+    let other_worker = seed_worker_at(pool, "other-worker", now(), &["run_task"]).await;
+    let command_task =
+        p7_03_support::seed_task(pool, other, "Other task", "running", 1, 0, 3, 3).await;
+    p7_03_support::seed_command(
+        pool,
+        other,
+        command_task,
+        None,
+        Some(other_worker),
+        "running",
+        Some(now() + time::Duration::seconds(60)),
+        Some(&"a".repeat(64)),
+    )
+    .await;
+    let (pause, poll) = pause_at_readiness(&app, &gitea).await;
+    let started = drain("start").await;
+    pause.1.notify_one();
+    assert_eq!(started["active_leases"], 3);
+    assert_eq!(started["active_projects"], 2);
+    assert_eq!(started["drained"], false);
+    assert_eq!(poll.await.unwrap(), 1);
+    assert_eq!(summary(&app, &session, task).await["deployed"], true);
+    app.clock.advance(time::Duration::seconds(60));
+    let remaining = drain("start").await;
+    assert_eq!(remaining["active_leases"], 1);
+    assert_eq!(remaining["active_projects"], 1);
+    assert_eq!(remaining["drained"], false);
+    app.clock.advance(time::Duration::seconds(60));
+    let finished = drain("wait").await;
+    assert_eq!(finished["active_leases"], 0);
+    assert_eq!(finished["active_projects"], 0);
+    assert_eq!(finished["drained"], true);
+}
+
+#[tokio::test]
+async fn deploy_drain_defers_new_pr_and_observation_work_and_counts_the_running_poll() {
+    let Some(db) = migrated_test_db_or_skip("push_deploy_drain").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let (project, owner, session) = setup(&app, &gitea).await;
+    configure(&app, &session, project, &gitea).await;
+    let worker = worker_http(&app, &app.pool, project, owner).await;
+    let drain = async |action: &str| {
+        let response = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/ops/drain/{action}"),
+            session.mutation_headers(),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        response.body
+    };
+    let (_, job, dispatch, number) =
+        publish(&worker, &session, project, &gitea, &"0".repeat(40), MERGE_A).await;
+    gitea.mark_merged(number, REMOTE_MERGE_A);
+    assert_eq!(drain("start").await["drained"], true);
+    let before = gitea.request_count();
+    assert_eq!(reconcile_pull(&app, &session).await["polled_jobs"], 0);
+    assert_eq!(gitea.request_count(), before);
+    assert_eq!(drain("resume").await["active"], false);
+    assert_eq!(reconcile_pull(&app, &session).await["merged_jobs"], 1);
+    let verify = worker.claim().await.unwrap();
+    let result = worker
+        .submit(
+            &job,
+            &verify,
+            json!({
+                "status":"succeeded","remote_ref":"refs/heads/dev","remote_head":REMOTE_MERGE_A,
+                "integration_branch":dispatch["integration_branch"],"local_merge_commit":MERGE_A,
+                "remote_merge_commit":REMOTE_MERGE_A,"ancestry_verified":true,
+            }),
+        )
+        .await;
+    assert_eq!(result.body["status"], "succeeded");
+    run(&gitea, REMOTE_MERGE_A, 101);
+    assert_eq!(drain("start").await["drained"], true);
+    let before = gitea.request_count();
+    let held = reconcile_once(&app.state).await.unwrap();
+    assert_eq!(held.polled_deployments, 0);
+    assert_eq!(held.failed_environments, 0);
+    assert_eq!(gitea.request_count(), before);
+    drain("resume").await;
+    let (pause, poll) = pause_at_readiness(&app, &gitea).await;
+    let started = drain("start").await;
+    pause.1.notify_one();
+    assert_eq!(started["active_leases"], 1);
+    assert_eq!(started["active_projects"], 1);
+    assert_eq!(started["drained"], false);
+    assert_eq!(poll.await.unwrap(), 1);
+    let drained = drain("wait").await;
+    assert_eq!(drained["drained"], true);
+    assert_eq!(drained["active_leases"], 0);
+    assert_eq!(
+        audit_count(&app.pool, project, EVENT_SYNC_COMPLETED).await,
+        1
+    );
+}
+
+#[tokio::test]
 async fn withdrawn_review_or_demoted_evidence_owner_stops_further_http_during_a_poll() {
     let Some(db) = migrated_test_db_or_skip("push_permissions").await else {
         return;
@@ -1874,6 +2730,134 @@ async fn final_write_rechecks_grant_identity_and_review_after_database_waits() {
         1
     );
     assert_eq!(summary(&app, &session, task).await["deployed"], true);
+}
+
+#[tokio::test]
+async fn extending_the_poll_in_storage_cannot_authorize_another_read_or_confirmation() {
+    let Some(db) = migrated_test_db_or_skip("push_poll_changed").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let (project, owner, session) = setup(&app, &gitea).await;
+    configure(&app, &session, project, &gitea).await;
+    let worker = worker_http(&app, &app.pool, project, owner).await;
+    let task = merge(
+        &worker,
+        &session,
+        project,
+        &gitea,
+        &"0".repeat(40),
+        MERGE_A,
+        REMOTE_MERGE_A,
+    )
+    .await;
+    run(&gitea, REMOTE_MERGE_A, 101);
+    let before = audit_count(&app.pool, project, "environment.push_observed").await;
+    let (pause, poll) = pause_at_readiness(&app, &gitea).await;
+    let requests = gitea.request_count();
+    let changed = sqlx::query(
+        "UPDATE environment_push_observations SET poll_until=poll_until+interval '1 minute'
+         WHERE project_id=$1 AND poll_id IS NOT NULL",
+    )
+    .bind(project)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    pause.1.notify_one();
+    assert_eq!(changed.rows_affected(), 1);
+    assert_eq!(poll.await.unwrap(), 0);
+    assert_eq!(gitea.request_count(), requests);
+    assert_eq!(gitea.state.lock().unwrap().push.receipts, 1);
+    assert_eq!(summary(&app, &session, task).await["deployed"], false);
+    assert_eq!(
+        audit_count(&app.pool, project, "environment.push_observed").await,
+        before
+    );
+    sqlx::query("UPDATE environment_push_observations SET poll_until=clock_timestamp() WHERE poll_id IS NOT NULL")
+        .execute(&app.pool).await.unwrap();
+    assert_eq!(
+        reconcile_once(&app.state)
+            .await
+            .unwrap()
+            .confirmed_deployments,
+        1
+    );
+    assert_eq!(summary(&app, &session, task).await["deployed"], true);
+}
+
+#[tokio::test]
+async fn saving_the_observation_audit_cannot_publish_a_withdrawn_grant_or_changed_receipt() {
+    let Some(db) = migrated_test_db_or_skip("push_final_audit").await else {
+        return;
+    };
+    let gitea = MockGitea::start().await;
+    let app = TestApp::new_with_providers_and_gitea(&db, now(), registry(), gitea_client());
+    let (project, owner, session) = setup(&app, &gitea).await;
+    configure(&app, &session, project, &gitea).await;
+    let worker = worker_http(&app, &app.pool, project, owner).await;
+    let task = merge(
+        &worker,
+        &session,
+        project,
+        &gitea,
+        &"0".repeat(40),
+        MERGE_A,
+        REMOTE_MERGE_A,
+    )
+    .await;
+    run(&gitea, REMOTE_MERGE_A, 101);
+    let before = audit_count(&app.pool, project, "environment.push_observed").await;
+    for sql in [
+        "UPDATE environment_secret_bindings SET id=gen_random_uuid()
+             WHERE project_id=NEW.project_id AND provider='push_evidence'",
+        "UPDATE environment_deployments SET external_run_url='https://invalid.example.invalid/run'
+             WHERE id=(NEW.metadata->>'deployment_id')::uuid",
+        "UPDATE environment_push_observations SET checked_at=checked_at+interval '1 second'
+             WHERE deployment_id=(NEW.metadata->>'deployment_id')::uuid",
+    ] {
+        let trigger = format!(
+            "CREATE OR REPLACE FUNCTION change_final_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN {sql}; RETURN NEW; END; $$;
+             CREATE OR REPLACE TRIGGER change_final_receipt AFTER INSERT ON audit_events
+             FOR EACH ROW WHEN (NEW.action='environment.push_observed' AND NEW.metadata->>'stage'='confirmed')
+             EXECUTE FUNCTION change_final_receipt();"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(trigger))
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let report = reconcile_once(&app.state).await.unwrap();
+        assert_eq!(
+            (report.confirmed_deployments, report.failed_environments),
+            (0, 0),
+            "{sql}"
+        );
+        assert_eq!(
+            audit_count(&app.pool, project, "environment.push_observed").await,
+            before
+        );
+        assert_eq!(summary(&app, &session, task).await["deployed"], false);
+        let untouched:bool = sqlx::query_scalar(
+            "SELECT current_deployment_id IS NULL AND NOT EXISTS(SELECT FROM environment_deployments)
+                 AND NOT EXISTS(SELECT FROM environment_deployment_events)
+             FROM environments WHERE project_id=$1",
+        ).bind(project).fetch_one(&app.pool).await.unwrap();
+        assert!(untouched);
+        sqlx::query("UPDATE environment_push_observations SET poll_until=clock_timestamp()-interval '1 second' WHERE poll_id IS NOT NULL")
+            .execute(&app.pool).await.unwrap();
+    }
+    sqlx::query("DROP TRIGGER change_final_receipt ON audit_events")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let fresh = reconcile_once(&app.state).await.unwrap();
+    assert_eq!(fresh.confirmed_deployments, 1);
+    assert_eq!(summary(&app, &session, task).await["deployed"], true);
+    assert_eq!(
+        audit_count(&app.pool, project, "environment.push_observed").await,
+        before + 1
+    );
 }
 
 #[tokio::test]

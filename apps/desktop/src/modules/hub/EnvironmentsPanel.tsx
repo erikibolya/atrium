@@ -17,9 +17,16 @@ import {
 } from "@atrium/ui";
 import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 
-import { queryKeys, taskRemoved } from "../../lib/events/reconcile";
-import type { HubMessageKey, TranslateParams } from "./catalog";
-import { isNetworkError, isRevokedError, localizedError } from "./errors";
+import { observedTaskRevision, queryKeys, taskRemoved } from "../../lib/events/reconcile";
+import { isNetworkError, isRevokedError, localizedError, requireResponseMatch } from "./errors";
+import { canPromote, checkCandidates, checkEnvironments, checkEnvironmentWrite, checkFreeze, checkPromotion, verifiedCandidate } from "./candidates";
+import { currentQuery, useEnvironmentActions, type RunEnvironmentAction } from "./environmentActions";
+import {
+  activeDeployments, approvalNumber, approvalOutstanding,
+  checkCancel, checkDeployments, checkEvents, checkProduction, checkProductionTarget, checkReceipt,
+  checkRollback, checkTrigger, confirmed as isConfirmed, currentDeployment, matchesProductionTarget,
+  isActiveDeployment, openApproval, safeExternalLink, sameBuild, sameDeployment,
+} from "./deployments";
 import {
   DEPLOY_POLICIES,
   ENVIRONMENT_KINDS,
@@ -44,12 +51,8 @@ import type { HubApi } from "./types";
 export interface EnvironmentsPanelProps {
   api: HubApi;
   projectId: string;
+  currentAccountId: string;
   permissions: HubPermissions;
-}
-
-interface Notice {
-  key: HubMessageKey;
-  params?: TranslateParams;
 }
 
 const STATUS_TONE: Record<DeploymentStatus, "neutral" | "info" | "warning" | "success" | "danger"> = {
@@ -67,21 +70,6 @@ const ENV_STATUS_TONE: Record<string, "success" | "neutral"> = {
   disabled: "neutral",
 };
 
-const ACTIVE_STATUSES: DeploymentStatus[] = ["queued", "building", "deploying"];
-
-function isActiveDeployment(deployment: EnvironmentDeploymentView | null | undefined): boolean {
-  return Boolean(deployment && ACTIVE_STATUSES.includes(deployment.status));
-}
-
-function snapshotNumber(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim() !== "") {
-    const parsed = Number.parseInt(value, 10);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
 /**
  * Refresh and cancel are lane operations: non-production environments require deploy rights,
  * while production requires a manager/owner human session with approve rights (the server
@@ -95,62 +83,6 @@ function canOperateDeploymentLane(
   return environment.kind === "production"
     ? permissions.canApproveEnvironment
     : permissions.canDeployEnvironment;
-}
-
-function isProductionApprovalPending(
-  environment: EnvironmentView,
-  deployment: EnvironmentDeploymentView,
-): boolean {
-  // Any queued deployment is pre-dispatch awaiting approvals on the server (regardless of a
-  // current/reclassified environment kind), and a snapshot still flagged approval_pending must
-  // never expose a provider refresh path. The frozen threshold/approval count stays authoritative
-  // even if a tampered snapshot lost the boolean flag.
-  if (deployment.status === "queued") return true;
-  const snapshot = deployment.snapshot ?? {};
-  if (snapshot.approval_pending === true) return true;
-  const rollback =
-    Boolean(deployment.rollback_of_deployment_id) ||
-    snapshot.rollback_of_deployment_id !== undefined &&
-      snapshot.rollback_of_deployment_id !== null;
-  if (!rollback) {
-    const productionProvenance =
-      environment.kind === "production" || snapshot.environment_kind === "production";
-    const hasApprovalEvidence =
-      snapshot.approval_pending !== undefined ||
-      snapshot.required_approvals !== undefined ||
-      snapshot.approval_count !== undefined;
-    // A production deployment whose snapshot lost every approval key (tamper/legacy) still has
-    // no safe provider refresh path; rollbacks are excluded because they carry their own human
-    // approval session path.
-    if (productionProvenance && !hasApprovalEvidence) return true;
-  }
-  const required = snapshotNumber(snapshot.required_approvals);
-  if (required !== null && required > 1) {
-    const collected = snapshotNumber(snapshot.approval_count);
-    if (collected === null || collected < required) return true;
-  }
-  return false;
-}
-
-function safeExternalLink(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (
-    !trimmed ||
-    trimmed.length > 2048 ||
-    /[\u0000-\u0020\u007f\\]/.test(trimmed)
-  ) {
-    return null;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    if (parsed.username || parsed.password) return null;
-    if (parsed.hash) return null;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
 }
 
 function shortSha(value: string | null | undefined): string {
@@ -333,6 +265,11 @@ interface EnvironmentFormState {
   };
 }
 
+function waitingForAlpha(environment: EnvironmentView) {
+  return environment.kind === "alpha" && environment.deploy_policy === "auto" &&
+    !environment.protected && environment.pending_alpha === true;
+}
+
 function toggleWatch(form: EnvironmentFormState, watch: boolean): EnvironmentFormState {
   const { targetBranch, targetTag, deployPolicy, protected: protectedTarget, provider, beforeWatch } = form;
   if (watch) {
@@ -385,14 +322,13 @@ function formFromView(view: EnvironmentView): EnvironmentFormState {
   };
 }
 
-export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsPanelProps) {
+export function EnvironmentsPanel({ api, projectId, currentAccountId, permissions }: EnvironmentsPanelProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
   const queryClient = useQueryClient();
   const [selectedEnvironmentId, setSelectedEnvironmentId] = React.useState<string | null>(null);
-  const [notice, setNotice] = React.useState<Notice | null>(null);
-  const [actionError, setActionError] = React.useState<unknown>(null);
-  const [pending, setPending] = React.useState<string | null>(null);
+  const { notice, actionError, pending, check, runAction, refreshStatus } =
+    useEnvironmentActions(projectId, setSelectedEnvironmentId);
 
   const [formOpen, setFormOpen] = React.useState(false);
   const [formMode, setFormMode] = React.useState<"create" | "edit">("create");
@@ -401,6 +337,8 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
   const [formError, setFormError] = React.useState<string | null>(null);
 
   const [deleteTarget, setDeleteTarget] = React.useState<EnvironmentView | null>(null);
+  const [confirmationError, setConfirmationError] = React.useState<string | null>(null);
+  const showRejection = (error: unknown) => setConfirmationError(localizedError(i18n, error));
   const [deployTarget, setDeployTarget] = React.useState<EnvironmentView | null>(null);
   const [deploySourceType, setDeploySourceType] = React.useState<DeploymentSourceType>("commit");
   const [deployCommit, setDeployCommit] = React.useState("");
@@ -426,35 +364,33 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
   const [testSummary, setTestSummary] = React.useState("");
   const [candidateError, setCandidateError] = React.useState<string | null>(null);
   const [betaEnvironmentId, setBetaEnvironmentId] = React.useState<string>("");
+  const betaPicker = React.useRef<HTMLSelectElement>(null);
 
   const environmentsKey = queryKeys.environments(projectId);
+  const candidatesKey = [...environmentsKey, "candidates"] as const;
   const environmentsQuery = useQuery({
     queryKey: environmentsKey,
-    queryFn: () => api.listEnvironments(projectId),
+    queryFn: async () => checkEnvironments(projectId, await api.listEnvironments(projectId)),
+    retry: false,
   });
-  const environments = environmentsQuery.data ?? [];
+  const environments = environmentsQuery.isSuccess ? environmentsQuery.data : [];
+  const checking = environmentsQuery.fetchStatus !== "idle" || !environmentsQuery.isSuccess;
+  const blocked = pending !== null || !!check || checking;
   const selectedEnvironment =
     environments.find((environment) => environment.id === selectedEnvironmentId) ?? null;
 
   React.useEffect(() => {
-    setSelectedEnvironmentId(null);
-    setNotice(null);
-    setActionError(null);
-    setSelection([]);
-    setCandidateName("");
-    setTestsPassed(false);
-    setTestSummary("");
-    setBetaEnvironmentId("");
-  }, [projectId]);
-
-  React.useEffect(() => {
+    if (check?.history && environments.some(env => env.id === check.history)) {
+      setSelectedEnvironmentId(check.history);
+      return;
+    }
     if (selectedEnvironmentId && environments.some((env) => env.id === selectedEnvironmentId)) {
       return;
     }
     if (!environmentsQuery.isPending) {
       setSelectedEnvironmentId(environments[0]?.id ?? null);
     }
-  }, [environments, environmentsQuery.isPending, selectedEnvironmentId]);
+  }, [check, environments, environmentsQuery.isPending, selectedEnvironmentId]);
 
   React.useEffect(() => {
     const betas = environments.filter((environment) => environment.kind === "beta");
@@ -468,35 +404,83 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
     }
   }, [betaEnvironmentId, environments]);
 
+  const deploymentsKey = [...environmentsKey, selectedEnvironmentId ?? "none", "deployments"];
+  const eventsKey = [...environmentsKey, selectedEnvironmentId ?? "none", "events"];
   const deploymentsQuery = useQuery({
-    queryKey: [...environmentsKey, selectedEnvironmentId ?? "none", "deployments"],
-    queryFn: () =>
+    queryKey: deploymentsKey,
+    queryFn: async () =>
       selectedEnvironmentId
-        ? api.listEnvironmentDeployments(projectId, selectedEnvironmentId)
-        : Promise.resolve([]),
-    enabled: Boolean(selectedEnvironmentId),
+        ? checkDeployments(projectId, selectedEnvironmentId, await api.listEnvironmentDeployments(projectId, selectedEnvironmentId))
+        : [],
+    enabled: !!selectedEnvironment,
+    retry: false,
   });
   const eventsQuery = useQuery({
-    queryKey: [...environmentsKey, selectedEnvironmentId ?? "none", "events"],
-    queryFn: () =>
+    queryKey: eventsKey,
+    queryFn: async () =>
       selectedEnvironmentId
-        ? api.listEnvironmentEvents(projectId, selectedEnvironmentId)
-        : Promise.resolve([]),
-    enabled: Boolean(selectedEnvironmentId),
+        ? checkEvents(selectedEnvironmentId, await api.listEnvironmentEvents(projectId, selectedEnvironmentId))
+        : [],
+    enabled: !!selectedEnvironment,
+    retry: false,
   });
   const candidatesQuery = useQuery({
-    queryKey: [...environmentsKey, "candidates"],
-    queryFn: () => api.listEnvironmentCandidates(projectId),
+    queryKey: candidatesKey,
+    queryFn: async () => checkCandidates(projectId, await api.listEnvironmentCandidates(projectId)),
+    retry: false,
   });
   const doneTasksQuery = useCandidateTasks(api, projectId, permissions.canDeployEnvironment);
 
-  const deployments: EnvironmentDeploymentView[] = deploymentsQuery.data ?? [];
-  const events: EnvironmentDeploymentEventView[] = eventsQuery.data ?? [];
+  const deployments = deploymentsQuery.isSuccess ? deploymentsQuery.data : [];
+  const events = eventsQuery.isSuccess ? eventsQuery.data : [];
+  const selectedActive = selectedEnvironment ? activeDeployments(selectedEnvironment, deployments) : [];
+  const activeFor = (env: EnvironmentView) => env.id === selectedEnvironmentId ? selectedActive : activeDeployments(env, []);
+  const votes = new Set(events.filter(event => event.event_type === "approval_recorded" && event.actor_id === currentAccountId)
+    .map(event => event.deployment_id));
+  const voted = (env: EnvironmentView) => activeFor(env).some(row => row.requested_by === currentAccountId ||
+    row.approved_by === currentAccountId || votes.has(row.id));
+  const historyReady = !blocked && deploymentsQuery.isSuccess && deploymentsQuery.fetchStatus === "idle" &&
+    eventsQuery.isSuccess && eventsQuery.fetchStatus === "idle";
+  const currentHistory = () => historyReady && currentQuery(queryClient, environmentsKey, environments) &&
+    currentQuery(queryClient, deploymentsKey, deployments) && currentQuery(queryClient, eventsKey, events);
+  const canOperate = selectedEnvironment && canOperateDeploymentLane(selectedEnvironment, permissions);
+  const canCancel = canOperate && cancelTarget && deployments.some(row => row.id === cancelTarget.id &&
+    sameBuild(row, cancelTarget) && isActiveDeployment(row));
+  const canRollback = canOperate && rollbackTarget && !selectedActive.length && !waitingForAlpha(selectedEnvironment) &&
+    selectedEnvironment.status === "active" &&
+    selectedEnvironment.kind === rollbackTarget.environment.kind &&
+    selectedEnvironment.current_deployment_id !== rollbackTarget.deployment.id &&
+    deployments.some(row => row.id === rollbackTarget.deployment.id && sameBuild(row, rollbackTarget.deployment) && isConfirmed(row));
+  const canDeploy = permissions.canDeployEnvironment && deployTarget && environments.some(env =>
+    env.id === deployTarget.id && env.kind === deployTarget.kind && env.status === "active" &&
+    (env.kind === "alpha" || env.kind === "custom") && !observesPush(env) && !waitingForAlpha(env) && !activeFor(env).length);
+  const canManage = (target: EnvironmentView | null) => permissions.canManageEnvironments &&
+    (!target || environments.some(row => row.id === target.id && (!observesPush(row) || permissions.canManagePushObservation)));
+  const canDelete = (row: EnvironmentView) => !row.pending_alpha && !row.unresolved_dispatch &&
+    !row.last_deployment && !row.current_deployment &&
+    !row.current_deployment_id && (row.id !== selectedEnvironmentId || (!deployments.length && !events.length));
+  const canConfirmDelete = !!deleteTarget && canManage(deleteTarget) &&
+    environments.some(row => row.id === deleteTarget.id && canDelete(row));
+  React.useLayoutEffect(() => {
+    if (deployTarget && !canDeploy) setDeployTarget(null);
+    if (cancelTarget && (!canCancel || eventsQuery.isError)) setCancelTarget(null);
+    if (rollbackTarget && (!canRollback || eventsQuery.isError)) setRollbackTarget(null);
+    if (formOpen && (!environmentsQuery.isSuccess || !canManage(editing))) setFormOpen(false);
+    if (deleteTarget && !canConfirmDelete) setDeleteTarget(null);
+  });
   const sortedEvents = React.useMemo(
     () => [...events].sort((left, right) => left.id - right.id),
     [events],
   );
-  const candidates: EnvironmentCandidateView[] = candidatesQuery.data ?? [];
+  const candidates = candidatesQuery.isSuccess ? candidatesQuery.data : [];
+  const beta = environments.find(env => env.kind === "beta" && env.id === betaEnvironmentId && env.status === "active");
+  const betaActive = beta ? activeFor(beta) : [];
+  const betaReady = !!beta && !blocked &&
+    candidatesQuery.isSuccess && candidatesQuery.fetchStatus === "idle";
+  React.useLayoutEffect(() => {
+    setTestsPassed(false);
+    setCandidateError(null);
+  }, [beta?.id, beta?.revision, candidatesQuery.isSuccess, permissions.canDeployEnvironment]);
   const doneTasks = doneTasksQuery.isSuccess && permissions.canDeployEnvironment ? doneTasksQuery.data : [];
   const versions = React.useMemo(() => new Map(doneTasks.map(task => [task.id, task.revision])), [doneTasks]);
   React.useLayoutEffect(() => {
@@ -505,34 +489,6 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
     setSelection(remaining);
     setTestsPassed(false);
   }, [selection, versions]);
-
-  const refreshAll = React.useCallback(async () => {
-    await queryClient.invalidateQueries({ queryKey: environmentsKey });
-  }, [environmentsKey, queryClient]);
-
-  const runAction = React.useCallback(
-    async (
-      key: string,
-      action: () => Promise<unknown>,
-      successKey?: HubMessageKey,
-    ): Promise<boolean> => {
-      setPending(key);
-      setActionError(null);
-      setNotice(null);
-      try {
-        await action();
-        if (successKey) setNotice({ key: successKey });
-        await refreshAll();
-        return true;
-      } catch (caught: unknown) {
-        setActionError(caught);
-        return false;
-      } finally {
-        setPending(null);
-      }
-    },
-    [refreshAll],
-  );
 
   const openCreateForm = (kind: EnvironmentKind = "custom") => {
     setFormMode("create");
@@ -562,7 +518,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
   };
 
   const handleSaveEnvironment = () => {
-    if (!permissions.canManageEnvironments) return;
+    if (blocked || !canManage(editing) || !currentQuery(queryClient, environmentsKey, environments)) return;
     if (!form.name.trim() || !form.slug.trim()) {
       setFormError(t("common.error.validation"));
       return;
@@ -615,12 +571,14 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
         return;
       }
     }
-    const order = Number.parseInt(form.order, 10);
-    const approvals = Number.parseInt(form.requiredApprovals, 10);
-    if (
-      (!Number.isFinite(order) || !Number.isFinite(approvals) || approvals < 1 || approvals > 10)
-    ) {
-      setFormError(t("common.error.validation"));
+    const order = Number(form.order);
+    const approvals = Number(form.requiredApprovals);
+    if (!/^-?\d+$/.test(form.order) || order < -2147483648 || order > 2147483647) {
+      setFormError(t("environments.invalidOrder"));
+      return;
+    }
+    if (!/^\d+$/.test(form.requiredApprovals) || !approvalNumber(approvals)) {
+      setFormError(t("environments.invalidApprovals"));
       return;
     }
     const providerConfig = buildProviderConfig(
@@ -634,7 +592,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
       key,
       async () => {
         if (formMode === "edit" && editing) {
-          await api.updateEnvironment(projectId, editing.id, {
+          const input = {
             name: form.name.trim(),
             kind: form.kind,
             order,
@@ -647,9 +605,10 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
             protected: form.protected,
             status: form.status,
             expected_revision: editing.revision,
-          });
+          };
+          checkEnvironmentWrite(projectId, input, await api.updateEnvironment(projectId, editing.id, input), editing.id);
         } else {
-          const created = await api.createEnvironment(projectId, {
+          const input = {
             name: form.name.trim(),
             slug: form.slug.trim(),
             kind: form.kind,
@@ -662,30 +621,45 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
             required_approvals: approvals,
             protected: form.protected,
             status: form.status,
-          });
+          };
+          const created = checkEnvironmentWrite(projectId, input, await api.createEnvironment(projectId, input));
           setSelectedEnvironmentId(created.id);
         }
       },
       formMode === "edit" ? "environments.updated" : "environments.created",
-    ).then((ok) => {
-      if (ok) setFormOpen(false);
+      undefined, error => setFormError(localizedError(i18n, error)),
+    ).then((result) => {
+      if (result !== "rejected") setFormOpen(false);
     });
   };
 
-  const handleDelete = (environment: EnvironmentView) => {
-    if (!permissions.canManageEnvironments) return;
+  const handleDelete = () => {
+    if (!canConfirmDelete || blocked || !currentQuery(queryClient, environmentsKey, environments)) return;
+    const environment = deleteTarget;
+    if (environment.id === selectedEnvironmentId && !currentHistory()) return;
+    setConfirmationError(null);
     void runAction(
       `delete:${environment.id}`,
       () => api.deleteEnvironment(projectId, environment.id, environment.revision),
       "environments.deleted",
-    ).then((ok) => {
-      if (ok) setDeleteTarget(null);
+      undefined, showRejection,
+    ).then((result) => {
+      if (result !== "rejected") setDeleteTarget(null);
     });
   };
 
   const openDeployDialog = (environment: EnvironmentView) => {
+    if (blocked || !permissions.canDeployEnvironment || environment.status !== "active" ||
+        environment.kind === "production" || observesPush(environment)) return;
+    if (environment.kind === "beta") {
+      setBetaEnvironmentId(environment.id);
+      setSelectedEnvironmentId(environment.id);
+      betaPicker.current?.focus();
+      return;
+    }
+    if (activeFor(environment).length || waitingForAlpha(environment)) return;
     setDeployTarget(environment);
-    setDeploySourceType(environment.kind === "beta" ? "candidate" : "commit");
+    setDeploySourceType("commit");
     setDeployCommit("");
     setDeployRef(environment.target_branch ?? "");
     setDeployVersion("");
@@ -694,7 +668,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
   };
 
   const handleTriggerDeployment = () => {
-    if (!deployTarget || !permissions.canDeployEnvironment) return;
+    if (!deployTarget || !canDeploy || blocked || !currentQuery(queryClient, environmentsKey, environments)) return;
     if (!/^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$/.test(deployCommit.trim())) {
       setDeployError(t("common.error.validation"));
       return;
@@ -709,8 +683,9 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
     setDeployError(null);
     void runAction(
       `deploy:${deployTarget.id}`,
-      () =>
-        api.triggerEnvironmentDeployment(projectId, deployTarget.id, {
+      async () => {
+        const input = {
+          expected_revision: deployTarget.revision,
           source_type: deploySourceType,
           commit_sha: deployCommit.trim().toLowerCase(),
           ...(deploySourceType === "branch" || deploySourceType === "tag"
@@ -718,10 +693,14 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
             : {}),
           ...(deployVersion.trim() ? { version_tag: deployVersion.trim() } : {}),
           ...(deployReason.trim() ? { reason: deployReason.trim() } : {}),
-        }),
+        };
+        return checkTrigger(projectId, deployTarget.id, input, await api.triggerEnvironmentDeployment(projectId, deployTarget.id, input));
+      },
       "environments.deploy.done",
-    ).then((ok) => {
-      if (ok) setDeployTarget(null);
+      deployTarget,
+      error => setDeployError(localizedError(i18n, error)),
+    ).then((result) => {
+      if (result !== "rejected") setDeployTarget(null);
     });
   };
 
@@ -729,29 +708,32 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
     environment: EnvironmentView,
     deployment: EnvironmentDeploymentView,
   ) => {
-    if (!canOperateDeploymentLane(environment, permissions)) return;
-    if (isProductionApprovalPending(environment, deployment)) return;
-    void runAction(`refresh:${deployment.id}`, () =>
-      api.refreshEnvironmentDeployment(projectId, environment.id, deployment.id),
-    );
+    if (!currentHistory() || !deployments.includes(deployment) || !canOperateDeploymentLane(environment, permissions)) return;
+    if (!isActiveDeployment(deployment) || approvalOutstanding(environment, deployment)) return;
+    void runAction(`refresh:${deployment.id}`, async () => {
+      const reply = checkReceipt(projectId, environment.id,
+        await api.refreshEnvironmentDeployment(projectId, environment.id, deployment.id), deployment.id);
+      requireResponseMatch(sameBuild(reply, deployment));
+      return reply;
+    }, undefined, environment);
   };
 
   const handleCancelDeployment = () => {
-    if (!cancelTarget || !selectedEnvironment) return;
-    if (!canOperateDeploymentLane(selectedEnvironment, permissions)) return;
+    if (!cancelTarget || !selectedEnvironment || !canCancel || !currentHistory()) return;
     const environmentId = cancelTarget.environment_id;
     const reason = cancelReason.trim();
+    setConfirmationError(null);
     void runAction(
       `cancel:${cancelTarget.id}`,
-      () =>
-        api.cancelEnvironmentDeployment(
-          projectId,
-          environmentId,
-          cancelTarget.id,
-          reason || undefined,
-        ),
-    ).then((ok) => {
-      if (ok) {
+      async () => {
+        const reply = checkCancel(projectId, environmentId, cancelTarget.id,
+          await api.cancelEnvironmentDeployment(projectId, environmentId, cancelTarget.id, reason || undefined));
+        requireResponseMatch(sameBuild(reply, cancelTarget));
+        return reply;
+      },
+      undefined, selectedEnvironment, showRejection,
+    ).then((result) => {
+      if (result !== "rejected") {
         setCancelTarget(null);
         setCancelReason("");
       }
@@ -759,24 +741,22 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
   };
 
   const handleRollback = () => {
-    if (!rollbackTarget) return;
+    if (!rollbackTarget || !canRollback || !currentHistory()) return;
     const { environment, deployment, expected_revision } = rollbackTarget;
-    const allowed =
-      environment.kind === "production"
-        ? permissions.canApproveEnvironment
-        : permissions.canDeployEnvironment;
-    if (!allowed) return;
+    setConfirmationError(null);
     void runAction(
       `rollback:${deployment.id}`,
-      () =>
-        api.rollbackEnvironmentDeployment(projectId, environment.id, {
+      async () =>
+        checkRollback(projectId, environment.id, deployment.id, await api.rollbackEnvironmentDeployment(projectId, environment.id, {
           target_deployment_id: deployment.id,
           expected_revision,
           ...(rollbackReason.trim() ? { reason: rollbackReason.trim() } : {}),
-        }),
+        }), deployment),
       "environments.rollback.done",
-    ).then((ok) => {
-      if (ok) {
+      environment,
+      showRejection,
+    ).then((result) => {
+      if (result !== "rejected") {
         setRollbackTarget(null);
         setRollbackReason("");
       }
@@ -794,11 +774,17 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
     );
   };
 
+  const currentBeta = () => {
+    if (!permissions.canDeployEnvironment || pending !== null || !betaReady) return false;
+    return currentQuery(queryClient, environmentsKey, environments) && currentQuery(queryClient, candidatesKey, candidates);
+  };
+
   const handleCreateCandidate = () => {
-    if (!permissions.canDeployEnvironment) return;
+    if (!beta || !currentBeta()) return;
     const current = queryClient.getQueryState<CandidateTask[]>(queryKeys.candidateTasks(projectId));
-    if (current?.status !== "success" || current.fetchStatus !== "idle" || current.data !== doneTasks ||
-        selection.some(task => taskRemoved(queryClient, projectId, task.id) || versions.get(task.id) !== task.revision)) return;
+    if (current?.status !== "success" || current.fetchStatus !== "idle" || current.isInvalidated || current.data !== doneTasks ||
+        selection.some(task => taskRemoved(queryClient, projectId, task.id) || versions.get(task.id) !== task.revision ||
+          observedTaskRevision(queryClient, projectId, task.id) > task.revision)) return;
     if (
       !candidateName.trim() ||
       selectedTaskIds.length === 0 ||
@@ -812,31 +798,39 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
     void runAction(
       "candidate:create",
       async () => {
-        await api.createEnvironmentCandidate(projectId, {
+        const input = {
           name: candidateName.trim(),
           task_ids: selectedTaskIds,
+          expected_task_revisions: selection.map(task => task.revision),
           tests_passed: testsPassed,
           test_summary: testSummary.trim(),
-          ...(betaEnvironmentId ? { environment_id: betaEnvironmentId } : {}),
-        });
+          environment_id: beta.id,
+          expected_revision: beta.revision,
+        };
+        checkFreeze(projectId, input, await api.createEnvironmentCandidate(projectId, input));
         setCandidateName("");
         setSelection([]);
         setTestsPassed(false);
         setTestSummary("");
       },
       "environments.beta.frozen",
-    );
+    ).then(() => setTestsPassed(false));
   };
 
   const handlePromote = (candidate: EnvironmentCandidateView) => {
-    if (!permissions.canDeployEnvironment) return;
-    const environmentId = betaEnvironmentId || candidate.environment_id || "";
-    if (!environmentId) return;
+    if (!beta || !currentBeta() || !candidates.includes(candidate) ||
+        !verifiedCandidate(candidate, beta.id) || !canPromote(candidate, betaActive)) return;
     void runAction(
       `promote:${candidate.id}`,
-      () => api.promoteEnvironmentCandidate(projectId, environmentId, candidate.id, {}),
+      async () => {
+        const reply = await api.promoteEnvironmentCandidate(projectId, beta.id, candidate.id, {
+          expected_revision: beta.revision,
+        });
+        return checkPromotion(projectId, beta.id, candidate.id, reply, candidate.manifest.head_commit);
+      },
       "environments.beta.promoted",
-    );
+      beta,
+    ).then(() => setTestsPassed(false));
   };
 
   const listErrorState = isRevokedError(environmentsQuery.error)
@@ -848,7 +842,8 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
   return (
     <section
       data-hub-view="environments"
-      data-update-pending={pending !== null || Boolean(candidateName || selectedTaskIds.length || testsPassed || testSummary)}
+      data-update-pending={pending !== null || Boolean(formOpen || deployTarget || rollbackTarget || cancelTarget ||
+        candidateName || selectedTaskIds.length || testsPassed || testSummary)}
       aria-label={t("environments.title")}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas"
     >
@@ -861,7 +856,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => void refreshAll()}
+            onClick={() => void refreshStatus()}
             aria-label={t("environments.refresh")}
             disabled={pending !== null}
             className="motion-reduce:transition-none"
@@ -869,11 +864,12 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
             <RefreshCw className="size-3.5" aria-hidden="true" />
             {t("environments.refresh")}
           </Button>
-          {permissions.canManageEnvironments ? (
+          {permissions.canManageEnvironments && environmentsQuery.isSuccess ? (
             <Button
               variant="primary"
               size="sm"
               onClick={() => openCreateForm("custom")}
+              disabled={blocked}
               data-environments-add="true"
               className="motion-reduce:transition-none"
             >
@@ -888,19 +884,20 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
         <div
           role="status"
           aria-live="polite"
-          data-environments-notice={notice.key}
+          data-environments-notice={notice}
           className="shrink-0 border-b border-success-border bg-success-bg px-3 py-1.5 text-xs text-success"
         >
-          {t(notice.key, notice.params)}
+          {t(notice)}
         </div>
       ) : null}
-      {actionError ? (
+      {actionError || check ? (
         <div
           role="alert"
           data-environments-action-error="true"
           className="shrink-0 border-b border-danger-border bg-danger-bg px-3 py-1.5 text-xs text-danger"
         >
-          {localizedError(i18n, actionError)}
+          {actionError ? localizedError(i18n, actionError) : t("environments.deploy.checkResult")}
+          {check && !check.beta && actionError ? ` ${t("environments.deploy.checkResult")}` : null}
         </div>
       ) : null}
 
@@ -940,6 +937,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                   variant="primary"
                   size="sm"
                   onClick={() => openCreateForm("alpha")}
+                  disabled={blocked}
                   className="motion-reduce:transition-none"
                 >
                   <Plus className="size-3.5" aria-hidden="true" />
@@ -956,13 +954,17 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                   <EnvironmentCard
                     api={api}
                     projectId={projectId}
+                    environments={environments}
                     environment={environment}
                     permissions={permissions}
                     selected={environment.id === selectedEnvironmentId}
-                    pending={pending}
+                    blocked={blocked}
+                    active={activeFor(environment)}
+                    voted={voted(environment)}
+                    lockedHistory={!!check?.history && environments.some(env => env.id === check.history)}
                     onSelect={() => setSelectedEnvironmentId(environment.id)}
                     onEdit={() => openEditForm(environment)}
-                    onDelete={() => setDeleteTarget(environment)}
+                    onDelete={canDelete(environment) ? () => { setConfirmationError(null); setDeleteTarget(environment); } : undefined}
                     onDeploy={() => openDeployDialog(environment)}
                     onAction={runAction}
                   />
@@ -1010,7 +1012,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                           {deployment.version_tag ? (
                             <span className="text-secondary">{deployment.version_tag}</span>
                           ) : null}
-                          {isProductionApprovalPending(selectedEnvironment, deployment) ? (
+                          {approvalOutstanding(selectedEnvironment, deployment) ? (
                             <span data-deployment-awaiting-approval="true" className="text-warning">
                               {t("environments.awaitingApproval")}
                             </span>
@@ -1022,14 +1024,14 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                             {canOperateDeploymentLane(selectedEnvironment, permissions) &&
                             isActiveDeployment(deployment) ? (
                               <>
-                                {!isProductionApprovalPending(selectedEnvironment, deployment) ? (
+                                {!approvalOutstanding(selectedEnvironment, deployment) ? (
                                   <Button
                                     variant="ghost"
                                     size="sm"
                                     onClick={() =>
                                       handleRefreshDeployment(selectedEnvironment, deployment)
                                     }
-                                    disabled={pending !== null}
+                                    disabled={!historyReady}
                                   >
                                     {t("environments.refresh")}
                                   </Button>
@@ -1038,22 +1040,24 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                                   variant="ghost"
                                   size="sm"
                                   onClick={() => {
+                                    setConfirmationError(null);
                                     setCancelTarget(deployment);
                                     setCancelReason("");
                                   }}
-                                  disabled={pending !== null}
+                                  disabled={!historyReady}
                                 >
                                   {t("environments.cancel")}
                                 </Button>
                               </>
                             ) : null}
-                            {deployment.status === "succeeded" &&
+                            {isConfirmed(deployment) && selectedEnvironment.status === "active" &&
                             deployment.id !== selectedEnvironment.current_deployment_id &&
                             canOperateDeploymentLane(selectedEnvironment, permissions) ? (
                               <Button
                                 variant="ghost"
                                 size="sm"
                                 onClick={() => {
+                                  setConfirmationError(null);
                                   setRollbackTarget({
                                     environment: selectedEnvironment,
                                     deployment,
@@ -1061,7 +1065,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                                   });
                                   setRollbackReason("");
                                 }}
-                                disabled={pending !== null}
+                                disabled={!historyReady || selectedActive.length > 0 || waitingForAlpha(selectedEnvironment)}
                               >
                                 <RotateCcw className="size-3.5" aria-hidden="true" />
                                 {t("environments.rollback")}
@@ -1087,7 +1091,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                               data-unsafe-provider-url="true"
                               className="break-all text-muted"
                             >
-                              {deployment.external_run_url}
+                              {t("environments.unavailableLink")}
                             </span>
                           )
                         ) : null}
@@ -1187,12 +1191,16 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
 
             <BetaCandidateSection
               environments={environments}
+              betaPicker={betaPicker}
               betaEnvironmentId={betaEnvironmentId}
+              betaReady={betaReady}
+              betaActive={betaActive}
+              checkBetaResult={check?.beta ?? false}
               onBetaEnvironmentChange={setBetaEnvironmentId}
               permissions={permissions}
               doneTasks={doneTasks}
               doneTasksLoading={doneTasksQuery.isPending}
-              checkingTasks={doneTasksQuery.isFetching}
+              checkingTasks={doneTasksQuery.fetchStatus !== "idle"}
               doneTasksError={doneTasksQuery.error}
               onRetryDoneTasks={() => void doneTasksQuery.refetch()}
               candidates={candidates}
@@ -1217,14 +1225,14 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
       </div>
 
       {/* Create / edit environment dialog */}
-      <Dialog open={formOpen} onOpenChange={setFormOpen}>
+      <Dialog open={formOpen} onOpenChange={(open) => pending === null && setFormOpen(open)}>
         <DialogContent className="max-h-[85vh] max-w-lg overflow-y-auto">
           <DialogHeader>
             <DialogTitle>
               {formMode === "edit" ? t("environments.editTitle") : t("environments.createTitle")}
             </DialogTitle>
           </DialogHeader>
-          <div className="grid gap-2">
+          <fieldset className="grid min-w-0 gap-2" disabled={pending !== null}>
             <label className="grid gap-1 text-xs text-secondary" htmlFor="env-form-name">
               {t("environments.name")}
               <Input
@@ -1543,15 +1551,15 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                 {formError}
               </p>
             ) : null}
-          </div>
+          </fieldset>
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setFormOpen(false)}>
+            <Button variant="ghost" disabled={pending !== null} onClick={() => setFormOpen(false)}>
               {t("common.cancel")}
             </Button>
             <Button
               variant="primary"
               onClick={handleSaveEnvironment}
-              disabled={!permissions.canManageEnvironments || pending !== null}
+              disabled={!canManage(editing) || blocked}
               data-environments-save="true"
             >
               {pending ? t("environments.saving") : t("environments.save")}
@@ -1560,8 +1568,8 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
         </DialogContent>
       </Dialog>
 
-      {/* Deploy (non-production) dialog */}
-      <Dialog open={deployTarget !== null} onOpenChange={(open) => !open && setDeployTarget(null)}>
+      {/* Only alpha and custom lanes accept a manual commit. */}
+      <Dialog open={deployTarget !== null} onOpenChange={(open) => !open && pending === null && setDeployTarget(null)}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>
@@ -1570,7 +1578,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
             <DialogDescription>{t("environments.deploy.desc")}</DialogDescription>
           </DialogHeader>
           {deployTarget ? (
-            <div className="grid gap-2">
+            <fieldset className="grid min-w-0 gap-2" disabled={pending !== null}>
               <label className="grid gap-1 text-xs text-secondary" htmlFor="env-deploy-source">
                 {t("environments.deploy.sourceType")}
                 <Select
@@ -1583,9 +1591,6 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                   <option value="commit">{t("environments.source.commit")}</option>
                   <option value="tag">{t("environments.source.tag")}</option>
                   <option value="branch">{t("environments.source.branch")}</option>
-                  {deployTarget.kind === "beta" ? (
-                    <option value="candidate">{t("environments.source.candidate")}</option>
-                  ) : null}
                 </Select>
               </label>
               <label className="grid gap-1 text-xs text-secondary" htmlFor="env-deploy-commit">
@@ -1628,16 +1633,16 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
                   {deployError}
                 </p>
               ) : null}
-            </div>
+            </fieldset>
           ) : null}
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setDeployTarget(null)}>
+            <Button variant="ghost" disabled={pending !== null} onClick={() => setDeployTarget(null)}>
               {t("common.cancel")}
             </Button>
             <Button
               variant="primary"
               onClick={handleTriggerDeployment}
-              disabled={!permissions.canDeployEnvironment || pending !== null}
+              disabled={!canDeploy || blocked}
               data-environments-deploy-submit="true"
             >
               {t("environments.deploy.submit")}
@@ -1648,19 +1653,23 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
 
       <ConfirmDialog
         open={deleteTarget !== null}
-        onOpenChange={(open) => !open && setDeleteTarget(null)}
+        onOpenChange={(open) => !open && pending === null && setDeleteTarget(null)}
         title={t("environments.deleteTitle")}
-        description={t("environments.deleteDesc")}
-        consequences={[t("environments.deleteDesc")]}
+        description={<>
+          <strong className="block break-all">{deleteTarget?.name}</strong>
+          {t("environments.deleteDesc")}
+          {confirmationError && <span role="alert" className="block text-danger">{confirmationError}</span>}
+        </>}
         confirmLabel={t("environments.delete")}
         cancelLabel={t("common.cancel")}
         tone="destructive"
         loading={pending !== null}
+        confirmDisabled={blocked || !canConfirmDelete || (deleteTarget.id === selectedEnvironmentId && !historyReady)}
         onCancel={() => setDeleteTarget(null)}
-        onConfirm={() => deleteTarget && handleDelete(deleteTarget)}
+        onConfirm={handleDelete}
       />
 
-      <Dialog open={cancelTarget !== null} onOpenChange={(open) => !open && setCancelTarget(null)}>
+      <Dialog open={cancelTarget !== null} onOpenChange={(open) => !open && pending === null && setCancelTarget(null)}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t("environments.cancel")}</DialogTitle>
@@ -1669,22 +1678,20 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
             {t("environments.cancelReason")}
             <Input
               id="env-cancel-reason"
+              disabled={pending !== null}
               value={cancelReason}
               onChange={(event) => setCancelReason(event.target.value)}
             />
           </label>
+          {confirmationError && <p role="alert" className="text-xs text-danger">{confirmationError}</p>}
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setCancelTarget(null)}>
+            <Button variant="ghost" disabled={pending !== null} onClick={() => setCancelTarget(null)}>
               {t("common.cancel")}
             </Button>
             <Button
               variant="danger"
               onClick={handleCancelDeployment}
-              disabled={
-                pending !== null ||
-                !selectedEnvironment ||
-                !canOperateDeploymentLane(selectedEnvironment, permissions)
-              }
+              disabled={!historyReady || !canCancel}
               data-environments-cancel-confirm="true"
             >
               {t("environments.cancel")}
@@ -1693,7 +1700,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
         </DialogContent>
       </Dialog>
 
-      <Dialog open={rollbackTarget !== null} onOpenChange={(open) => !open && setRollbackTarget(null)}>
+      <Dialog open={rollbackTarget !== null} onOpenChange={(open) => !open && pending === null && setRollbackTarget(null)}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t("environments.rollback.title")}</DialogTitle>
@@ -1720,18 +1727,20 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
             {t("environments.rollback.reason")}
             <Input
               id="env-rollback-reason"
+              disabled={pending !== null}
               value={rollbackReason}
               onChange={(event) => setRollbackReason(event.target.value)}
             />
           </label>
+          {confirmationError && <p role="alert" className="text-xs text-danger">{confirmationError}</p>}
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setRollbackTarget(null)}>
+            <Button variant="ghost" disabled={pending !== null} onClick={() => setRollbackTarget(null)}>
               {t("common.cancel")}
             </Button>
             <Button
               variant="primary"
               onClick={handleRollback}
-              disabled={pending !== null}
+              disabled={!historyReady || !canRollback}
               data-environments-rollback-confirm="true"
             >
               {t("environments.rollback.confirm")}
@@ -1746,10 +1755,14 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
 function EnvironmentCard({
   api,
   projectId,
+  environments,
   environment,
   permissions,
   selected,
-  pending,
+  blocked,
+  active,
+  voted,
+  lockedHistory,
   onSelect,
   onEdit,
   onDelete,
@@ -1758,27 +1771,27 @@ function EnvironmentCard({
 }: {
   api: HubApi;
   projectId: string;
+  environments: EnvironmentView[];
   environment: EnvironmentView;
   permissions: HubPermissions;
   selected: boolean;
-  pending: string | null;
+  blocked: boolean;
+  active: EnvironmentDeploymentView[];
+  voted: boolean;
+  lockedHistory: boolean;
   onSelect: () => void;
   onEdit: () => void;
-  onDelete: () => void;
+  onDelete: (() => void) | undefined;
   onDeploy: () => void;
-  onAction: (key: string, action: () => Promise<unknown>, successKey?: HubMessageKey) => Promise<boolean>;
+  onAction: RunEnvironmentAction;
 }) {
   const i18n = useHubI18n();
   const { t } = i18n;
   const last = environment.last_deployment ?? null;
-  const current =
-    environment.current_deployment ??
-    (environment.current_deployment_id && last?.id === environment.current_deployment_id
-      ? last
-      : null);
-  const hasLive = Boolean(current || environment.current_deployment_id);
+  const current = currentDeployment(environment);
   const isProduction = environment.kind === "production";
   const watching = observesPush(environment);
+  const knownHistory = last || (!environment.pending_alpha && !environment.unresolved_dispatch);
   return (
     <article
       data-environment-id={environment.id}
@@ -1795,6 +1808,7 @@ function EnvironmentCard({
         <button
           type="button"
           onClick={onSelect}
+          disabled={lockedHistory && !selected}
           aria-label={t("environments.select", { name: environment.name })}
           className="rounded-sm text-left text-sm font-semibold text-primary underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-brand"
         >
@@ -1816,10 +1830,10 @@ function EnvironmentCard({
               variant="secondary"
               size="sm"
               onClick={onDeploy}
-              disabled={pending !== null}
+              disabled={blocked || waitingForAlpha(environment) || (environment.kind !== "beta" && active.length > 0)}
               data-environment-deploy={environment.id}
             >
-              {t("environments.deploy")}
+              {t(environment.kind === "beta" ? "environments.beta.choose" : "environments.deploy")}
             </Button>
           ) : null}
           {permissions.canManageEnvironments && (!watching || permissions.canManagePushObservation) ? (
@@ -1828,21 +1842,23 @@ function EnvironmentCard({
                 variant="ghost"
                 size="sm"
                 onClick={onEdit}
-                disabled={pending !== null}
+                disabled={blocked}
                 data-environment-edit={environment.id}
               >
                 {t("environments.edit")}
               </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={onDelete}
-                disabled={pending !== null}
-                data-environment-delete={environment.id}
-              >
-                <Trash2 className="size-3.5" aria-hidden="true" />
-                {t("environments.delete")}
-              </Button>
+              {onDelete && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={onDelete}
+                  disabled={blocked}
+                  data-environment-delete={environment.id}
+                >
+                  <Trash2 className="size-3.5" aria-hidden="true" />
+                  {t("environments.delete")}
+                </Button>
+              )}
             </>
           ) : null}
         </div>
@@ -1860,7 +1876,7 @@ function EnvironmentCard({
             </a>
           ) : (
             <span data-unsafe-environment-url="true" className="break-all text-muted">
-              {environment.url}
+              {t("environments.unavailableLink")}
             </span>
           )
         ) : null}
@@ -1875,33 +1891,19 @@ function EnvironmentCard({
           </span>
         ) : null}
       </div>
-      {hasLive ? (
+      {current ? (
         <div
-          data-environment-current-deployment={current?.id ?? environment.current_deployment_id ?? "true"}
+          data-environment-current-deployment={current.id}
           className="flex flex-wrap items-center gap-2"
         >
           <span className="text-muted">{t("environments.current")}:</span>
-          {current ? (
-            <>
-              <Badge variant={STATUS_TONE[current.status]}>
-                {t(`environments.status.${current.status}`)}
-              </Badge>
-              <span className="font-mono text-xs text-secondary">
-                {shortSha(current.confirmed_commit_sha ?? current.commit_sha)}
-              </span>
-              {current.version_tag ? (
-                <span className="text-secondary">{current.version_tag}</span>
-              ) : null}
-            </>
-          ) : (
-            <span className="font-mono text-xs text-secondary">
-              {shortSha(environment.current_deployment_id)}
-            </span>
-          )}
+          <Badge variant={STATUS_TONE[current.status]}>{t(`environments.status.${current.status}`)}</Badge>
+          <span className="font-mono text-xs text-secondary">{shortSha(current.commit_sha)}</span>
+          {current.version_tag && <span className="text-secondary">{current.version_tag}</span>}
         </div>
       ) : null}
       {watching && environment.push_observation && <PushProgress observation={environment.push_observation} />}
-      {(!watching || !hasLive) && <div
+      {knownHistory && (!watching || !current) && <div
         data-environment-last-deployment={last?.id ?? "none"}
         className="flex flex-wrap items-center gap-2"
       >
@@ -1912,7 +1914,7 @@ function EnvironmentCard({
               {t(`environments.status.${last.status}`)}
             </Badge>
             <span className="font-mono text-xs text-secondary">
-              {shortSha(last.confirmed_commit_sha ?? last.commit_sha)}
+              {shortSha(last.commit_sha)}
             </span>
             {last.version_tag ? <span className="text-secondary">{last.version_tag}</span> : null}
           </>
@@ -1922,13 +1924,21 @@ function EnvironmentCard({
           </span>
         )}
       </div>}
+      {!isProduction && active.length > 0 && (
+        <p className="text-secondary">{t("environments.busy")}</p>
+      )}
+      {environment.pending_alpha && <p className="text-secondary">{t("environments.pendingAlpha")}</p>}
+      {environment.unresolved_dispatch && <p role="alert" className="text-warning">{t("environments.unresolved")}</p>}
       {isProduction ? (
         <ProductionPanel
           api={api}
           projectId={projectId}
+          environments={environments}
           environment={environment}
           permissions={permissions}
-          pending={pending}
+          blocked={blocked}
+          active={active}
+          voted={voted}
           onAction={onAction}
         />
       ) : null}
@@ -1939,38 +1949,70 @@ function EnvironmentCard({
 function ProductionPanel({
   api,
   projectId,
+  environments,
   environment,
   permissions,
-  pending,
+  blocked,
+  active,
+  voted,
   onAction,
 }: {
   api: HubApi;
   projectId: string;
+  environments: EnvironmentView[];
   environment: EnvironmentView;
   permissions: HubPermissions;
-  pending: string | null;
-  onAction: (key: string, action: () => Promise<unknown>, successKey?: HubMessageKey) => Promise<boolean>;
+  blocked: boolean;
+  active: EnvironmentDeploymentView[];
+  voted: boolean;
+  onAction: RunEnvironmentAction;
 }) {
   const i18n = useHubI18n();
   const { t } = i18n;
+  const client = useQueryClient();
+  const key = [...queryKeys.environments(projectId), environment.id, "production-target"];
   const targetQuery = useQuery({
-    queryKey: [...queryKeys.environments(projectId), environment.id, "production-target"],
-    queryFn: () => api.getProductionTarget(projectId, environment.id),
+    queryKey: key,
+    queryFn: async () => checkProductionTarget(projectId, environment.id, await api.getProductionTarget(projectId, environment.id)),
+    retry: false,
   });
-  const target: ProductionTargetView | null = targetQuery.data ?? null;
+  const target: ProductionTargetView | null = targetQuery.isSuccess ? targetQuery.data : null;
+  const consistent = !!target && matchesProductionTarget(environments, target);
+  const checking = blocked || targetQuery.fetchStatus !== "idle";
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [confirmTarget, setConfirmTarget] = React.useState<{
-    id: string;
-    commit_sha: string;
-    version_tag: string | null;
+    beta: EnvironmentDeploymentView;
     expected_revision: number;
+    required: number;
+    approval: ReturnType<typeof openApproval>;
   } | null>(null);
+  const latest = target?.latest_stable_beta;
+  const approval = latest && consistent ? openApproval(environment, latest, active) : null;
+  const allowed = !!latest && environment.status === "active" &&
+    environment.protected && environment.deploy_policy === "approval" && permissions.canApproveEnvironment &&
+    (active.length === 0 || (!!approval && !voted));
+  // A newer legitimate beta gets its own ID. Reusing the frozen ID for
+  // different content would change what the pending approval authorizes.
+  const changed = !!confirmTarget && (
+    (!!latest && latest.id === confirmTarget.beta.id && !sameDeployment(latest, confirmTarget.beta)) ||
+    (!checking && (approval?.id !== confirmTarget.approval?.id || approval?.count !== confirmTarget.approval?.count)));
+  const ready = allowed && consistent && !checking && !changed;
+  const current = () => currentQuery(client, key, target) &&
+    currentQuery(client, queryKeys.environments(projectId), environments);
   const [reason, setReason] = React.useState("");
   const [confirmed, setConfirmed] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
+  React.useLayoutEffect(() => {
+    if (!dialogOpen || (allowed && !changed && (consistent || checking))) return;
+    setDialogOpen(false);
+    setConfirmTarget(null);
+    setReason("");
+    setConfirmed(false);
+  }, [allowed, changed, consistent, checking, dialogOpen]);
+
   const handleSubmit = () => {
-    if (!confirmTarget || !permissions.canApproveEnvironment) return;
+    if (!confirmTarget || !ready || !current()) return;
     if (!reason.trim() || !confirmed) {
       setError(t("common.error.validation"));
       return;
@@ -1978,19 +2020,21 @@ function ProductionPanel({
     setError(null);
     void onAction(
       `production:${environment.id}`,
-      () =>
-        api.deployProduction(projectId, environment.id, {
+      async () =>
+        checkProduction(projectId, environment.id, confirmTarget.beta.id, await api.deployProduction(projectId, environment.id, {
           // Submit the exact beta snapshot and destination environment revision frozen when the
           // confirmation dialog opened, never a target/destination refetched while the user was
           // confirming (an edit in the meantime must surface a revision conflict).
-          beta_deployment_id: confirmTarget.id,
+          beta_deployment_id: confirmTarget.beta.id,
           reason: reason.trim(),
           confirmed: true,
           expected_revision: confirmTarget.expected_revision,
-        }),
+        }), confirmTarget),
       "environments.production.done",
-    ).then((ok) => {
-      if (ok) {
+      environment,
+      cause => setError(localizedError(i18n, cause)),
+    ).then((result) => {
+      if (result !== "rejected") {
         setDialogOpen(false);
         setConfirmTarget(null);
         setReason("");
@@ -2003,6 +2047,7 @@ function ProductionPanel({
     <section
       aria-label={t("environments.production.title")}
       data-production-environment={environment.id}
+      data-update-pending={dialogOpen}
       className="grid gap-1.5 rounded-sm border border-subtle bg-panel-raised p-2"
     >
       <h4 className="text-xs font-semibold text-primary">{t("environments.production.title")}</h4>
@@ -2011,12 +2056,20 @@ function ProductionPanel({
           count: environment.required_approvals,
         })}
       </p>
+      {approval ? (
+        <p className="text-secondary">{t("environments.production.progress", approval)}
+          {voted && ` ${t("environments.production.voted")}`}
+        </p>
+      ) : active.length > 0 && <p className="text-secondary">{t("environments.busy")}</p>}
       {targetQuery.isPending ? (
         <p className="text-secondary">{t("common.loading")}</p>
       ) : targetQuery.error ? (
         <p role="alert" className="text-danger">
           {localizedError(i18n, targetQuery.error)}
         </p>
+      ) : !consistent ? (
+        checking ? <p className="text-secondary">{t("common.loading")}</p> :
+          <p role="alert" className="text-danger">{t("common.error.unverified")}</p>
       ) : !target?.latest_stable_beta ? (
         <p data-production-no-stable-beta="true" className="text-secondary">
           {t("environments.production.noStableBeta")}
@@ -2032,17 +2085,6 @@ function ProductionPanel({
               <Badge variant="outline">{target.latest_stable_beta.version_tag}</Badge>
             ) : null}
           </div>
-          {target.current_deployment ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-muted">{t("environments.production.current")}:</span>
-              <Badge variant={STATUS_TONE[target.current_deployment.status]}>
-                {t(`environments.status.${target.current_deployment.status}`)}
-              </Badge>
-              <span className="font-mono text-xs">
-                {shortSha(target.current_deployment.confirmed_commit_sha ?? target.current_deployment.commit_sha)}
-              </span>
-            </div>
-          ) : null}
           {target.previous_succeeded_deployment ? (
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-muted">{t("environments.production.previous")}:</span>
@@ -2058,19 +2100,19 @@ function ProductionPanel({
                 size="sm"
                 onClick={() => {
                   const beta = target.latest_stable_beta;
-                  if (!beta) return;
+                  if (!beta || !ready || !current()) return;
                   setConfirmTarget({
-                    id: beta.id,
-                    commit_sha: beta.commit_sha,
-                    version_tag: beta.version_tag ?? null,
+                    beta: { ...beta },
                     expected_revision: environment.revision,
+                    required: environment.required_approvals,
+                    approval,
                   });
                   setReason("");
                   setConfirmed(false);
                   setError(null);
                   setDialogOpen(true);
                 }}
-                disabled={pending !== null || !environment.protected}
+                disabled={!ready}
                 data-production-deploy={environment.id}
               >
                 {t("environments.production.deploy")}
@@ -2083,7 +2125,11 @@ function ProductionPanel({
           )}
         </>
       )}
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+      <Dialog open={dialogOpen} onOpenChange={open => {
+        if (blocked) return;
+        setDialogOpen(open);
+        if (!open) setConfirmTarget(null);
+      }}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t("environments.production.confirmTitle")}</DialogTitle>
@@ -2092,18 +2138,23 @@ function ProductionPanel({
           <div className="grid gap-2">
             {confirmTarget ? (
               <div
-                data-production-confirm-target={confirmTarget.id}
+                data-production-confirm-target={confirmTarget.beta.id}
                 data-production-confirm-revision={confirmTarget.expected_revision}
                 className="grid gap-1 rounded-sm border border-subtle bg-panel-raised p-2 text-xs"
               >
                 <span className="text-muted">{t("environments.production.confirmTarget")}:</span>
-                <span className="font-mono text-xs">{confirmTarget.commit_sha}</span>
-                {confirmTarget.version_tag ? (
-                  <Badge variant="outline">{confirmTarget.version_tag}</Badge>
+                <span className="break-all font-mono text-xs">{confirmTarget.beta.commit_sha}</span>
+                {confirmTarget.beta.version_tag ? (
+                  <Badge variant="outline">{confirmTarget.beta.version_tag}</Badge>
                 ) : null}
                 <span className="text-muted">
                   {t("environments.production.confirmRevision", {
                     revision: confirmTarget.expected_revision,
+                  })}
+                </span>
+                <span className="text-secondary">
+                  {t("environments.production.progress", {
+                    count: confirmTarget.approval?.count ?? 0, required: confirmTarget.required,
                   })}
                 </span>
               </div>
@@ -2111,7 +2162,8 @@ function ProductionPanel({
             <label className="grid gap-1 text-xs text-secondary" htmlFor={`prod-reason-${environment.id}`}>
               {t("environments.production.reason")}
               <Textarea
-                id={`prod-reason-${environment.id}`}
+                  id={`prod-reason-${environment.id}`}
+                  disabled={blocked}
                 value={reason}
                 onChange={(event) => setReason(event.target.value)}
                 required
@@ -2120,6 +2172,7 @@ function ProductionPanel({
             <label className="flex items-center gap-2 text-xs text-secondary" htmlFor={`prod-confirm-${environment.id}`}>
               <input
                 id={`prod-confirm-${environment.id}`}
+                disabled={blocked}
                 type="checkbox"
                 checked={confirmed}
                 onChange={(event) => setConfirmed(event.target.checked)}
@@ -2133,18 +2186,13 @@ function ProductionPanel({
             ) : null}
           </div>
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setDialogOpen(false)}>
+            <Button variant="ghost" disabled={blocked} onClick={() => { setDialogOpen(false); setConfirmTarget(null); }}>
               {t("common.cancel")}
             </Button>
             <Button
               variant="primary"
               onClick={handleSubmit}
-              disabled={
-                !permissions.canApproveEnvironment ||
-                !reason.trim() ||
-                !confirmed ||
-                pending !== null
-              }
+              disabled={!ready || !reason.trim() || !confirmed}
               data-production-confirm="true"
             >
               {t("environments.production.submit")}
@@ -2158,7 +2206,11 @@ function ProductionPanel({
 
 function BetaCandidateSection({
   environments,
+  betaPicker,
   betaEnvironmentId,
+  betaReady,
+  betaActive,
+  checkBetaResult,
   onBetaEnvironmentChange,
   permissions,
   doneTasks,
@@ -2184,7 +2236,11 @@ function BetaCandidateSection({
   onPromote,
 }: {
   environments: EnvironmentView[];
+  betaPicker: React.Ref<HTMLSelectElement>;
   betaEnvironmentId: string;
+  betaReady: boolean;
+  betaActive: EnvironmentDeploymentView[];
+  checkBetaResult: boolean;
   onBetaEnvironmentChange: (value: string) => void;
   permissions: HubPermissions;
   doneTasks: Array<{ id: string; title: string; status: string }>;
@@ -2212,6 +2268,7 @@ function BetaCandidateSection({
   const i18n = useHubI18n();
   const { t } = i18n;
   const betaEnvironments = environments.filter((environment) => environment.kind === "beta");
+  const active = betaEnvironments.some(row => row.id === betaEnvironmentId && row.status === "active");
   return (
     <section
       aria-label={t("environments.beta.title")}
@@ -2225,19 +2282,26 @@ function BetaCandidateSection({
           {t("environments.beta.environment")}
           <Select
             id="env-beta-environment"
+            ref={betaPicker}
+            disabled={pending !== null}
             value={betaEnvironmentId}
             onChange={(event) => onBetaEnvironmentChange(event.target.value)}
           >
             {betaEnvironments.map((environment) => (
               <option key={environment.id} value={environment.id}>
-                {environment.name}
+                {environment.name}{environment.status === "disabled" ? ` (${t("environments.status.disabled")})` : ""}
               </option>
             ))}
           </Select>
         </label>
       ) : null}
+      {checkBetaResult ? (
+        <p role="status" className="text-secondary">{t("environments.beta.checkResult")}</p>
+      ) : !active && permissions.canDeployEnvironment ? (
+        <p className="text-secondary">{t("environments.beta.selectActive")}</p>
+      ) : null}
       {permissions.canDeployEnvironment ? (
-        <div className="grid gap-2 rounded-sm border border-subtle bg-panel-raised p-2">
+        <fieldset disabled={pending === "candidate:create"} className="grid min-w-0 gap-2 rounded-sm border border-subtle bg-panel-raised p-2">
           <label className="grid gap-1 text-secondary" htmlFor="env-candidate-name">
             {t("environments.beta.name")}
             <Input
@@ -2290,6 +2354,7 @@ function BetaCandidateSection({
             <input
               id="env-candidate-tests"
               type="checkbox"
+              disabled={!betaReady || checkingTasks || !!doneTasksError || selectedTaskIds.length === 0}
               checked={testsPassed}
               onChange={(event) => onTestsPassedChange(event.target.checked)}
             />
@@ -2313,13 +2378,13 @@ function BetaCandidateSection({
               variant="primary"
               size="sm"
               onClick={onCreate}
-              disabled={pending !== null || checkingTasks || !!doneTasksError || selectedTaskIds.length === 0 || !testsPassed}
+              disabled={pending !== null || !betaReady || checkingTasks || !!doneTasksError || selectedTaskIds.length === 0 || !testsPassed}
               data-beta-freeze="true"
             >
               {t("environments.beta.freeze")}
             </Button>
           </div>
-        </div>
+        </fieldset>
       ) : null}
       <div className="grid gap-1">
         <h4 className="font-semibold text-secondary">{t("environments.beta.candidates")}</h4>
@@ -2362,14 +2427,13 @@ function BetaCandidateSection({
                   {t("environments.beta.digest")}: {shortSha(candidate.digest)}
                 </span>
                 {permissions.canDeployEnvironment &&
-                betaEnvironmentId &&
-                candidate.status !== "superseded" ? (
+                active && verifiedCandidate(candidate, betaEnvironmentId) ? (
                   <Button
                     variant="secondary"
                     size="sm"
                     className="ml-auto"
                     onClick={() => onPromote(candidate)}
-                    disabled={pending !== null}
+                    disabled={pending !== null || !betaReady || !canPromote(candidate, betaActive)}
                     data-candidate-promote={candidate.id}
                     data-candidate-promote-mode={
                       candidate.status === "promoted" ? "retry" : "promote"

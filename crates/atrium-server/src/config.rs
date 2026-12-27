@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use atrium_contracts::updates::PlatformExpectation;
 use atrium_contracts::worker::{DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS, RunTaskLimits};
 use thiserror::Error;
 use url::Url;
@@ -97,7 +98,7 @@ pub struct ServerConfig {
     log_filter: String,
     public_url: Option<Url>,
     dev_insecure_cookies: bool,
-    expected_commit: Option<String>,
+    expected_platform: PlatformExpectation,
     supervisor_enabled: bool,
     supervisor_tick_interval_ms: u64,
     supervisor_wake_fallback_ms: u64,
@@ -157,8 +158,7 @@ impl ServerConfig {
             Some(value) => parse_bool(DEV_INSECURE_COOKIES_ENV, &value)?,
             None => false,
         };
-        let expected_commit =
-            lookup_value(&lookup, EXPECTED_COMMIT_ENV).filter(|value| !value.is_empty());
+        let expected_platform = crate::updates::validate_expected_platform(None, &lookup)?;
         let supervisor_enabled = match lookup_value(&lookup, SUPERVISOR_ENABLED_ENV) {
             Some(value) => parse_bool(SUPERVISOR_ENABLED_ENV, &value)?,
             None => true,
@@ -227,7 +227,7 @@ impl ServerConfig {
             log_filter,
             public_url,
             dev_insecure_cookies,
-            expected_commit,
+            expected_platform,
             supervisor_enabled,
             supervisor_tick_interval_ms,
             supervisor_wake_fallback_ms,
@@ -284,7 +284,13 @@ impl ServerConfig {
     /// Expected worker build commit used for stale-build reporting, when configured.
     #[must_use]
     pub fn expected_commit(&self) -> Option<&str> {
-        self.expected_commit.as_deref()
+        self.expected_platform.expected_commit.as_deref()
+    }
+
+    /// Validated once for update scheduling, Ops, registration and worker admission.
+    #[must_use]
+    pub const fn expected_platform(&self) -> &PlatformExpectation {
+        &self.expected_platform
     }
 
     /// True when the deterministic supervisor path is enabled (default on).
@@ -413,7 +419,7 @@ impl fmt::Debug for ServerConfig {
             .field("log_filter", &self.log_filter)
             .field("public_url", &self.public_url)
             .field("dev_insecure_cookies", &self.dev_insecure_cookies)
-            .field("expected_commit", &self.expected_commit)
+            .field("expected_commit", &self.expected_platform.expected_commit)
             .field("supervisor_enabled", &self.supervisor_enabled)
             .field(
                 "supervisor_tick_interval_ms",
@@ -459,6 +465,9 @@ pub enum ConfigError {
     /// `ATRIUM_PUBLIC_URL` is not a valid HTTP(S) URL without credentials.
     #[error("ATRIUM_PUBLIC_URL is not a valid http(s) URL")]
     InvalidPublicUrl,
+    /// A worker build or renderer expectation is malformed.
+    #[error(transparent)]
+    InvalidPlatform(#[from] crate::updates::ExpectedConfigError),
     /// A boolean environment variable has an unsupported value.
     #[error("{0} must be one of 0, 1, true or false")]
     InvalidBoolean(&'static str),

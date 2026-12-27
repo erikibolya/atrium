@@ -291,7 +291,8 @@ pub fn parse_query_u32(
 
 /// Parses an optional `If-Match` weak `ETag` header into a revision number.
 pub fn parse_if_match(headers: &HeaderMap) -> ApiResult<Option<u64>> {
-    let Some(value) = headers.get(header::IF_MATCH) else {
+    let mut values = headers.get_all(header::IF_MATCH).iter();
+    let Some(value) = values.next() else {
         return Ok(None);
     };
     let format_issue = || {
@@ -301,6 +302,11 @@ pub fn parse_if_match(headers: &HeaderMap) -> ApiResult<Option<u64>> {
             "If-Match must be W/\"<revision>\".",
         )])
     };
+    // This API accepts one ETag. Repeated field lines have the same meaning
+    // as a comma-separated list; never silently use just the first one.
+    if values.next().is_some() {
+        return Err(format_issue());
+    }
     let raw = value.to_str().map_err(|_| format_issue())?;
     let trimmed = raw.trim();
     if trimmed == "*" {

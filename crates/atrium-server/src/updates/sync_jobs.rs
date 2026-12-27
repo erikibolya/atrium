@@ -21,7 +21,7 @@ use atrium_contracts::updates::{
 use atrium_contracts::validation::{Validate, ValidationIssue, is_valid_repository_url};
 use serde_json::{Value, json};
 use sqlx::types::Json;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{Acquire, PgPool, Postgres, Row, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -36,7 +36,7 @@ use crate::queue::tx::{NewEvent, append_event_in_tx, record_audit_in_tx};
 use crate::queue::{
     CommandCompletionStatus, CommandKind, CompletionContext, QueueActor, QueueError,
 };
-
+use crate::tokens::grant::{Check, CheckoutGrant, Credential};
 use crate::updates::error::UpdateError;
 use crate::updates::gitea_pr::{
     GiteaPullRequest, GiteaPullRequestClient, config_has_owner_authorized_binding,
@@ -260,24 +260,53 @@ impl CheckoutSyncRow {
             })
         })
     }
+
+    // The caller holds the job lock. Use the same ordered audit check as
+    // direct delivery, observed push ancestry and independent acceptance.
+    async fn receipts_match(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<bool, UpdateError> {
+        Ok(sqlx::query_scalar(
+            "SELECT checkout_receipts_match(j) FROM checkout_sync_jobs j WHERE j.id=$1",
+        )
+        .bind(self.id)
+        .fetch_one(tx.as_mut())
+        .await?)
+    }
 }
 
-/// Sync has its own lifecycle after a reviewed merge. An explicit preview
-/// restriction keeps it on hold even when the preview finishes or is stopped.
+pub(crate) enum CheckoutAction {
+    /// Recheck the deploy flag under lock immediately before issuing the lease.
+    NewLease,
+    /// An automatic provider operation completed in this transaction.
+    Provider,
+    /// The drain counts an existing poll and allows it to finish.
+    FinishPoll,
+}
+
+/// Sync has its own lifecycle after a reviewed merge. Explicit preview
+/// selection holds it even after the preview stops. A drain stops new work
+/// and serializes with the transaction on the project loop.
 pub(crate) async fn checkout_permitted_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
+    action: CheckoutAction,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM projects WHERE id=$1 AND status='active' AND deleted_at IS NULL \
-                        FOR KEY SHARE SKIP LOCKED) \
-         AND COALESCE((SELECT only_generation_job_id IS NULL FROM project_loops \
-                       WHERE project_id=$1 FOR SHARE SKIP LOCKED), \
-                      NOT EXISTS(SELECT FROM project_loops WHERE project_id=$1))",
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM projects p JOIN project_loops l ON l.project_id=p.id
+            WHERE p.id=$1 AND p.status='active' AND p.deleted_at IS NULL
+              AND l.only_generation_job_id IS NULL AND ($2 OR l.state<>'draining')
+            FOR KEY SHARE OF p SKIP LOCKED FOR SHARE OF l SKIP LOCKED)",
     )
     .bind(project_id)
+    .bind(matches!(action, CheckoutAction::FinishPoll))
     .fetch_one(tx.as_mut())
-    .await
+    .await?;
+    if allowed && matches!(action, CheckoutAction::Provider) {
+        return crate::supervisor::service::begin_automatic_delivery_in_tx(tx).await;
+    }
+    Ok(allowed)
 }
 
 /// Input to record a checkout sync job for a reviewed merge commit inside a transaction.
@@ -312,10 +341,22 @@ pub struct CheckoutSyncRecordOutcome {
 ///
 /// Returns [`QueueError`] when the project/run is missing, the target branch is protected, the
 /// merge commit is invalid, or persistence/event/audit writes fail.
-#[allow(clippy::too_many_lines)]
 pub async fn record_checkout_sync_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &RecordCheckoutSyncInput,
+) -> Result<CheckoutSyncRecordOutcome, QueueError> {
+    let limit = i32::try_from(DEFAULT_SYNC_MAX_ATTEMPTS)
+        .map_err(|_| QueueError::Internal("sync_max_attempts"))?;
+    record_with_limit(tx, input, limit).await
+}
+
+// The first audit records the actual policy, including custom retry limits.
+// Replaying a merge through a differently configured service retains that policy.
+#[allow(clippy::too_many_lines)]
+async fn record_with_limit(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &RecordCheckoutSyncInput,
+    max_attempts: i32,
 ) -> Result<CheckoutSyncRecordOutcome, QueueError> {
     let merge_commit = input.merge_commit.trim().to_ascii_lowercase();
     if !is_full_commit_oid(&merge_commit) {
@@ -406,6 +447,9 @@ pub async fn record_checkout_sync_in_tx(
         ),
     };
     let job_id = Uuid::now_v7();
+    // The unique key serializes concurrent inserts. Also check the permanent
+    // history: losing the row or its lookup key must never authorize a second
+    // publication of the same merge.
     let insert_sql = format!(
         "INSERT INTO checkout_sync_jobs ( \
              id, project_id, task_id, run_id, target_branch, target_commit, merge_commit, \
@@ -413,8 +457,11 @@ pub async fn record_checkout_sync_in_tx(
              last_error_code, last_error_message, created_at, updated_at, finished_at, \
              sync_mode, sync_phase, integration_branch, protected_base_branch, sync_config, \
              auto_merge, source_repository_url, reviewed_base_commit, reviewed_head_commit \
-         ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, 0, $9, $10, $11, $12, $10, $10, $13, \
-                   $14, 'push', $15, $16, $17, $18, $19, $20, $21) \
+         ) SELECT $1, $2, $3, $4, $5, $6, $6, $7, $8, 0, $9, $10, $11, $12, $10, $10, $13, \
+                  $14, 'push', $15, $16, $17, $18, $19, $20, $21 \
+           WHERE NOT EXISTS (SELECT FROM audit_events WHERE target_type='checkout_sync_job' \
+               AND outcome='success' AND project_id=$2 AND metadata->>'run_id'=$4::uuid::text \
+               AND metadata->>'target_commit'=$6) \
          ON CONFLICT (idempotency_key) DO NOTHING \
          RETURNING {SYNC_COLUMNS}"
     );
@@ -428,7 +475,7 @@ pub async fn record_checkout_sync_in_tx(
         .bind(&merge_commit)
         .bind(initial_status.as_str())
         .bind(&idempotency_key)
-        .bind(i32::try_from(DEFAULT_SYNC_MAX_ATTEMPTS).unwrap_or(3))
+        .bind(max_attempts)
         .bind(input.now)
         .bind(initial_error.map(|(code, _)| code))
         .bind(initial_error.map(|(_, message)| message))
@@ -450,9 +497,19 @@ pub async fn record_checkout_sync_in_tx(
             false,
         )
     } else {
+        let mismatch =
+            || QueueError::IdempotencyConflict("Checkout sync history does not match the merge.");
         let existing = load_by_idempotency_key_in_tx(tx, &idempotency_key)
             .await?
-            .ok_or(QueueError::Internal("checkout sync idempotency replay"))?;
+            .ok_or_else(mismatch)?;
+        if existing.project_id != input.project_id
+            || existing.task_id != input.task_id
+            || existing.run_id != Some(input.run_id)
+            || existing.target_commit != merge_commit
+            || !existing.receipts_match(tx).await?
+        {
+            return Err(mismatch());
+        }
         (existing, true)
     };
     if !replayed {
@@ -500,7 +557,9 @@ async fn load_by_idempotency_key_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     idempotency_key: &str,
 ) -> Result<Option<CheckoutSyncRow>, QueueError> {
-    let sql = format!("SELECT {SYNC_COLUMNS} FROM checkout_sync_jobs WHERE idempotency_key = $1");
+    let sql = format!(
+        "SELECT {SYNC_COLUMNS} FROM checkout_sync_jobs WHERE idempotency_key = $1 FOR UPDATE"
+    );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(idempotency_key)
         .fetch_optional(tx.as_mut())
@@ -780,7 +839,7 @@ impl CheckoutSyncService {
                 "Maximum attempts must be positive.",
             )]));
         }
-        let record = record_checkout_sync_in_tx(
+        Ok(record_with_limit(
             tx,
             &RecordCheckoutSyncInput {
                 project_id: input.project_id,
@@ -790,29 +849,9 @@ impl CheckoutSyncService {
                 actor: input.actor,
                 now: input.now,
             },
+            max_attempts,
         )
-        .await?;
-        let job_id = Uuid::parse_str(&record.job.job_id)
-            .map_err(|_| UpdateError::Internal("sync_job_id"))?;
-        // Apply the configured attempt cap for newly created rows; duplicate replay keeps the
-        // existing row unchanged.
-        if !record.replayed {
-            sqlx::query(
-                "UPDATE checkout_sync_jobs SET max_attempts = $2 \
-                 WHERE id = $1 AND max_attempts <> $2",
-            )
-            .bind(job_id)
-            .bind(max_attempts)
-            .execute(tx.as_mut())
-            .await?;
-        }
-        let row = load_job_in_tx(tx, job_id)
-            .await?
-            .ok_or(UpdateError::Internal("sync_job_reload"))?;
-        Ok(CheckoutSyncRecordOutcome {
-            job: row.to_view()?,
-            replayed: record.replayed,
-        })
+        .await?)
     }
 
     /// Enqueues a checkout sync job idempotently in its own transaction.
@@ -863,6 +902,11 @@ impl CheckoutSyncService {
         let mut recovered = Vec::with_capacity(rows.len());
         for row in &rows {
             let job = CheckoutSyncRow::from_row(row)?;
+            if !job.receipts_match(tx).await? {
+                hold_unverified_checkout(tx, &job, now).await?;
+                recovered.push(job.id);
+                continue;
+            }
             self.fail_running_job_in_tx(
                 tx,
                 &job,
@@ -887,7 +931,7 @@ impl CheckoutSyncService {
         &self,
         request: &ClaimCheckoutSyncRequest,
     ) -> Result<Option<ClaimedCheckoutSyncJob>, UpdateError> {
-        self.claim_for_worker(request, false).await
+        self.claim_for_worker(request, false, None).await
     }
 
     // The feature bit must be present on this particular claim. A previous
@@ -897,12 +941,66 @@ impl CheckoutSyncService {
         &self,
         request: &ClaimCheckoutSyncRequest,
         supports_protected: bool,
+        access: Option<(&Credential, Duration)>,
     ) -> Result<Option<ClaimedCheckoutSyncJob>, UpdateError> {
         if request.allowed_project_ids.is_empty() {
             return Ok(None);
         }
         let mut tx = self.pool.begin().await?;
-        self.recover_expired_in_tx(&mut tx, request.now, Some(&request.allowed_project_ids))
+        if crate::supervisor::deploy_draining_in_tx(&mut tx).await? {
+            return Ok(None);
+        }
+        // All callers, including the server's own queue interface, serialize
+        // against scheduling and revocation. A second statement sees updates
+        // that committed just before the worker lock was acquired.
+        let heartbeat = sqlx::query_scalar::<_, OffsetDateTime>(
+            "SELECT last_heartbeat_at FROM workers
+             WHERE id=$1 AND revoked_at IS NULL AND last_heartbeat_at IS NOT NULL
+               AND status IN ('idle','busy','degraded') FOR SHARE SKIP LOCKED",
+        )
+        .bind(request.worker_id)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        let Some(heartbeat) = heartbeat else {
+            return Ok(None);
+        };
+        let offline_after =
+            access.map_or(crate::queue::DEFAULT_WORKER_OFFLINE_AFTER, |(_, ttl)| ttl);
+        let heartbeat_until = heartbeat.saturating_add(offline_after);
+        let now = || access.map_or(request.now, |(credential, _)| credential.now());
+        if now() >= heartbeat_until
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM active_worker_updates WHERE worker_id=$1)",
+            )
+            .bind(request.worker_id)
+            .fetch_one(tx.as_mut())
+            .await?
+        {
+            return Ok(None);
+        }
+        let grant = if let Some((credential, _)) = access {
+            let Some(grant) = credential
+                .lock_checkout(
+                    tx.as_mut(),
+                    request.worker_id,
+                    &request.allowed_project_ids,
+                    Check::Claim,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            Some(grant)
+        } else {
+            None
+        };
+        // A later heartbeat gap must never shorten an already issued lease.
+        let expired =
+            || now() >= heartbeat_until || grant.as_ref().is_some_and(CheckoutGrant::expired);
+        let projects = grant
+            .as_ref()
+            .map_or(&request.allowed_project_ids, |g| &g.projects);
+        self.recover_expired_in_tx(&mut tx, request.now, Some(projects))
             .await?;
         // A second reviewed task can be based on a local merge that is still
         // waiting for its own PR. The worker must refuse to publish that base
@@ -913,6 +1011,7 @@ impl CheckoutSyncService {
               WHERE status = 'queued' AND next_attempt_at <= $1 \
                 AND project_id = ANY($2) \
                 AND ($3 OR sync_mode = 'direct') \
+                AND id <> ALL($4::uuid[]) \
                 AND NOT EXISTS (SELECT FROM checkout_sync_jobs parent \
                     WHERE checkout_sync_jobs.sync_mode='protected_integration' \
                       AND checkout_sync_jobs.sync_phase='push' \
@@ -923,38 +1022,60 @@ impl CheckoutSyncService {
                       AND parent.status IN ('queued','running','awaiting_merge')) \
                 AND EXISTS (SELECT FROM projects p WHERE p.id=checkout_sync_jobs.project_id \
                     AND p.status='active' AND p.deleted_at IS NULL) \
-                AND NOT EXISTS (SELECT FROM project_loops pl \
+                AND EXISTS (SELECT FROM project_loops pl \
                     WHERE pl.project_id=checkout_sync_jobs.project_id \
-                    AND pl.only_generation_job_id IS NOT NULL) \
+                    AND pl.only_generation_job_id IS NULL AND pl.state<>'draining') \
               ORDER BY created_at ASC, id ASC \
              LIMIT 1 FOR UPDATE SKIP LOCKED"
         );
+        let mut deferred = Vec::<Uuid>::new();
         loop {
+            // A locked review or binding belongs to this job. Release all
+            // its locks, then consider independent work in the same claim.
+            let mut check = tx.begin().await?;
             let row = sqlx::query(sqlx::AssertSqlSafe(select_sql.clone()))
                 .bind(request.now)
-                .bind(request.allowed_project_ids.clone())
+                .bind(projects)
                 .bind(supports_protected)
-                .fetch_optional(tx.as_mut())
+                .bind(&deferred)
+                .fetch_optional(check.as_mut())
                 .await?;
             let Some(row) = row else {
+                check.rollback().await?;
+                if expired() {
+                    return Ok(None);
+                }
                 tx.commit().await?;
                 return Ok(None);
             };
             let job = CheckoutSyncRow::from_row(&row)?;
             // A checkout lease can publish an earlier merge outside the command
             // queue. Serialize it with preview selection and owner policy changes.
-            if !checkout_permitted_in_tx(&mut tx, job.project_id).await? {
-                tx.commit().await?;
-                return Ok(None);
+            if !checkout_permitted_in_tx(&mut check, job.project_id, CheckoutAction::NewLease)
+                .await?
+            {
+                check.rollback().await?;
+                deferred.push(job.id);
+                continue;
             }
-            let repository_url = match validate_claimable_sync_job_in_tx(&mut tx, &job).await? {
-                Ok(repository_url) => repository_url,
-                Err((code, message)) => {
-                    mark_job_needs_attention_in_tx(&mut tx, &job, code, message, request.now)
+            let repository_url = match validate_claimable_sync_job_in_tx(&mut check, &job).await {
+                Ok(Ok(repository_url)) => repository_url,
+                Ok(Err((code, message))) => {
+                    mark_job_needs_attention_in_tx(&mut check, &job, code, message, request.now)
                         .await?;
+                    check.commit().await?;
                     continue;
                 }
+                Err(UpdateError::Database(error))
+                    if crate::queue::error::lock_unavailable(&error) =>
+                {
+                    check.rollback().await?;
+                    deferred.push(job.id);
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
+            check.commit().await?;
             let lease_id = Uuid::now_v7();
             let lease_token = generate_session_token().map_err(|error| {
                 tracing::error!(
@@ -964,7 +1085,8 @@ impl CheckoutSyncService {
                 UpdateError::Internal("sync_lease_token")
             })?;
             let lease_token_hash = hash_secret(&lease_token);
-            let lease_expires_at = request.now + self.config.lease_ttl;
+            let lease_end = request.now + self.config.lease_ttl;
+            let lease_expires_at = grant.as_ref().map_or(lease_end, |g| g.deadline(lease_end));
             let update_sql = format!(
                 "UPDATE checkout_sync_jobs SET \
                      status = 'running', worker_id = $2, lease_id = $3, lease_token_hash = $4, \
@@ -988,7 +1110,22 @@ impl CheckoutSyncService {
                     "Checkout sync job was claimed concurrently.",
                 ))?;
             let claimed = CheckoutSyncRow::from_row(&updated)?;
+            // A lease can cause an external Git write even if the worker
+            // disappears before it reports anything. Keep the claim durable.
+            audit_sync_transition(
+                &mut tx,
+                &claimed,
+                "checkout.sync_claimed",
+                QueueActor::Worker(request.worker_id),
+            )
+            .await?;
             let view = claimed.to_view()?;
+            if !crate::queue::claim::deploy_permits_dispatch(&mut tx).await?
+                || expired()
+                || now() >= lease_expires_at
+            {
+                return Ok(None);
+            }
             tx.commit().await?;
             return Ok(Some(ClaimedCheckoutSyncJob {
                 job: view,
@@ -1013,20 +1150,86 @@ impl CheckoutSyncService {
         Box::pin(self.complete_scoped(input, None, &CheckoutSyncEvidence::default())).await
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn complete_scoped(
         &self,
         input: &CompleteCheckoutSyncInput,
-        projects: Option<&[ProjectId]>,
+        access: Option<(&Credential, &[ProjectId])>,
         evidence: &CheckoutSyncEvidence,
     ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
         let mut tx = self.pool.begin().await?;
         let job = load_job_in_tx(&mut tx, input.job_id)
             .await?
             .ok_or(UpdateError::NotFound)?;
-        if projects.is_some_and(|ids| !ids.contains(&ProjectId::from_uuid(job.project_id))) {
-            return Err(UpdateError::NotFound);
+        let grant = if let Some((credential, projects)) = access {
+            if !projects.contains(&ProjectId::from_uuid(job.project_id)) {
+                return Err(UpdateError::NotFound);
+            }
+            Some(
+                credential
+                    .lock_checkout(
+                        tx.as_mut(),
+                        input.worker_id,
+                        &[job.project_id],
+                        Check::Delivery,
+                    )
+                    .await?
+                    .ok_or(UpdateError::NotFound)?,
+            )
+        } else {
+            None
+        };
+        // A terminal replay still needs the original request's authority.
+        // Only a new transition needs a live lease. Check the original row
+        // even after a retry has cleared the lease inside this transaction.
+        let current = || {
+            if grant.as_ref().is_some_and(CheckoutGrant::expired) {
+                return Err(UpdateError::NotFound);
+            }
+            let now = grant.as_ref().map_or(input.now, |g| g.clock.now());
+            if job.status == CheckoutSyncStatus::Running
+                && job.lease_expires_at.is_none_or(|end| end <= now)
+            {
+                return Err(UpdateError::LeaseLost);
+            }
+            Ok(())
+        };
+        current()?;
+        let mut pending = Vec::new();
+        let outcome = Box::pin(self.apply_report_in_tx(
+            &mut tx,
+            &job,
+            input,
+            evidence,
+            grant.as_ref(),
+            &mut pending,
+        ))
+        .await;
+        current()?;
+        let outcome = outcome?;
+        tx.commit().await?;
+        for environment in pending {
+            crate::environments::service::resume_pending_alpha(
+                &self.pool,
+                self.environment_providers.as_ref(),
+                job.project_id,
+                environment,
+                input.now,
+            )
+            .await;
         }
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn apply_report_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        job: &CheckoutSyncRow,
+        input: &CompleteCheckoutSyncInput,
+        evidence: &CheckoutSyncEvidence,
+        grant: Option<&CheckoutGrant>,
+        pending: &mut Vec<Uuid>,
+    ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
         let lease_matches = job.worker_id == Some(input.worker_id)
             && job.lease_id == Some(input.lease_id)
             && job
@@ -1046,7 +1249,9 @@ impl CheckoutSyncService {
             if !lease_matches {
                 return Err(UpdateError::LeaseLost);
             }
-            if job.result_fingerprint().as_ref() == Some(&fingerprint) {
+            if job.result_fingerprint().as_ref() == Some(&fingerprint)
+                && job.receipts_match(tx).await?
+            {
                 return Ok(CompleteCheckoutSyncOutcome {
                     job: job.to_view()?,
                     replayed: true,
@@ -1062,11 +1267,19 @@ impl CheckoutSyncService {
         if !lease_matches {
             return Err(UpdateError::LeaseLost);
         }
-        if job
-            .lease_expires_at
-            .is_none_or(|expires| expires <= input.now)
+        // Successful reports reauthorize the destination and check the same
+        // receipts below. A negative report can also grant another Git write
+        // by scheduling a retry, so check the issued lease before replacing it.
+        if matches!(
+            input.status,
+            CheckoutSyncResultStatus::Failed | CheckoutSyncResultStatus::Skipped
+        ) && !job.receipts_match(tx).await?
         {
-            return Err(UpdateError::LeaseLost);
+            let held = hold_unverified_checkout(tx, job, input.now).await?;
+            return Ok(CompleteCheckoutSyncOutcome {
+                job: held.to_view()?,
+                replayed: false,
+            });
         }
         let mut result_json = json!({
             "status": match input.status {
@@ -1155,13 +1368,10 @@ impl CheckoutSyncService {
                             "Protected integration sync requires fetch/ancestry verification of the exact approved and remote merge commits.",
                         )]));
                     }
-                    if let Err((code, message)) =
-                        authorize_protected_sync_in_tx(&mut tx, &job).await?
-                    {
+                    if let Err((code, message)) = authorize_protected_sync_in_tx(tx, job).await? {
                         let updated =
-                            mark_job_needs_attention_in_tx(&mut tx, &job, code, message, input.now)
+                            mark_job_needs_attention_in_tx(tx, job, code, message, input.now)
                                 .await?;
-                        tx.commit().await?;
                         return Ok(CompleteCheckoutSyncOutcome {
                             job: updated.to_view()?,
                             replayed: false,
@@ -1173,6 +1383,15 @@ impl CheckoutSyncService {
                         json!(job.pull_request_number.and_then(|n| u64::try_from(n).ok()));
                     result_json["pull_request_url"] = json!(job.pull_request_url);
                     result_json["ancestry_verified"] = json!(true);
+                } else if let Err((code, message)) =
+                    validate_claimable_sync_job_in_tx(tx, job).await?
+                {
+                    let updated =
+                        mark_job_needs_attention_in_tx(tx, job, code, message, input.now).await?;
+                    return Ok(CompleteCheckoutSyncOutcome {
+                        job: updated.to_view()?,
+                        replayed: false,
+                    });
                 }
                 let update_sql = format!(
                     "UPDATE checkout_sync_jobs SET \
@@ -1196,7 +1415,7 @@ impl CheckoutSyncService {
                     .ok_or(UpdateError::LeaseLost)?;
                 let updated = CheckoutSyncRow::from_row(&row)?;
                 emit_sync_transition_event(
-                    &mut tx,
+                    tx,
                     &updated,
                     EVENT_SYNC_COMPLETED,
                     QueueActor::Worker(input.worker_id),
@@ -1223,7 +1442,7 @@ impl CheckoutSyncService {
                     // This is a local subscription to an existing push. No
                     // CI requests or provider dispatch in the worker lease.
                     crate::environments::service::push::subscribe(
-                        &mut tx,
+                        tx,
                         updated.project_id,
                         updated.id,
                         input.now,
@@ -1236,10 +1455,8 @@ impl CheckoutSyncService {
                         _ => UpdateError::Internal("push_observation"),
                     })?;
                 }
-                // AT-S16: a confirmed checkout sync of the exact reviewed merge commit on the
-                // default branch idempotently triggers alpha auto-deployments. Failures here
-                // never undo the confirmed sync; they are logged and remain visible through the
-                // environment deployment/provider state.
+                // Commit the checkout proof and pending alpha work together. An
+                // external provider request cannot be rolled back with this transaction.
                 if updated.sync_mode == CheckoutSyncMode::Direct
                     && updated
                         .merge_commit
@@ -1249,11 +1466,10 @@ impl CheckoutSyncService {
                     sqlx::query("SAVEPOINT atrium_alpha_auto_deploy")
                         .execute(tx.as_mut())
                         .await?;
-                    match crate::environments::service::auto_deploy_alpha_after_checkout_sync_in_tx(
-                        &mut tx,
-                        &self.pool,
-                        self.environment_providers.as_ref(),
+                    match crate::environments::service::queue_alpha_after_checkout_sync_in_tx(
+                        tx,
                         updated.project_id,
+                        updated.id,
                         updated.task_id,
                         updated.run_id,
                         &remote_head,
@@ -1263,10 +1479,11 @@ impl CheckoutSyncService {
                     )
                     .await
                     {
-                        Ok(_) => {
+                        Ok(environments) => {
                             sqlx::query("RELEASE SAVEPOINT atrium_alpha_auto_deploy")
                                 .execute(tx.as_mut())
                                 .await?;
+                            *pending = environments;
                         }
                         Err(error) => {
                             tracing::warn!(
@@ -1283,7 +1500,6 @@ impl CheckoutSyncService {
                         }
                     }
                 }
-                tx.commit().await?;
                 Ok(CompleteCheckoutSyncOutcome {
                     job: updated.to_view()?,
                     replayed: false,
@@ -1356,17 +1572,15 @@ impl CheckoutSyncService {
                         "Local merge commit evidence must equal the approved commit.",
                     )]));
                 }
-                let outcome = self
-                    .complete_protected_push_in_tx(
-                        &mut tx,
-                        &job,
-                        input.worker_id,
-                        result_json,
-                        input.now,
-                    )
-                    .await?;
-                tx.commit().await?;
-                Ok(outcome)
+                self.complete_protected_push_in_tx(
+                    tx,
+                    job,
+                    input.worker_id,
+                    result_json,
+                    input.now,
+                    grant,
+                )
+                .await
             }
             CheckoutSyncResultStatus::Skipped => {
                 let error_code = input
@@ -1399,7 +1613,7 @@ impl CheckoutSyncService {
                     .ok_or(UpdateError::LeaseLost)?;
                 let updated = CheckoutSyncRow::from_row(&row)?;
                 emit_sync_transition_event(
-                    &mut tx,
+                    tx,
                     &updated,
                     EVENT_SYNC_SKIPPED,
                     QueueActor::Worker(input.worker_id),
@@ -1416,7 +1630,6 @@ impl CheckoutSyncService {
                     }),
                 )
                 .await?;
-                tx.commit().await?;
                 Ok(CompleteCheckoutSyncOutcome {
                     job: updated.to_view()?,
                     replayed: false,
@@ -1489,7 +1702,7 @@ impl CheckoutSyncService {
                         .ok_or(UpdateError::LeaseLost)?;
                     let updated = CheckoutSyncRow::from_row(&row)?;
                     emit_sync_transition_event(
-                        &mut tx,
+                        tx,
                         &updated,
                         EVENT_SYNC_RETRY_SCHEDULED,
                         QueueActor::Worker(input.worker_id),
@@ -1509,7 +1722,6 @@ impl CheckoutSyncService {
                         }),
                     )
                     .await?;
-                    tx.commit().await?;
                     return Ok(CompleteCheckoutSyncOutcome {
                         job: updated.to_view()?,
                         replayed: false,
@@ -1539,7 +1751,7 @@ impl CheckoutSyncService {
                     .ok_or(UpdateError::LeaseLost)?;
                 let updated = CheckoutSyncRow::from_row(&row)?;
                 emit_sync_transition_event(
-                    &mut tx,
+                    tx,
                     &updated,
                     if terminal_status == CheckoutSyncStatus::Skipped {
                         EVENT_SYNC_SKIPPED
@@ -1565,7 +1777,6 @@ impl CheckoutSyncService {
                     }),
                 )
                 .await?;
-                tx.commit().await?;
                 Ok(CompleteCheckoutSyncOutcome {
                     job: updated.to_view()?,
                     replayed: false,
@@ -1594,7 +1805,7 @@ impl CheckoutSyncService {
         job_id: Uuid,
         request: &WorkerCheckoutSyncResultRequest,
         now: OffsetDateTime,
-        projects: Option<&[ProjectId]>,
+        access: Option<(&Credential, &[ProjectId])>,
     ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
         request.validate().map_err(UpdateError::Validation)?;
         Box::pin(self.complete_scoped(
@@ -1612,7 +1823,7 @@ impl CheckoutSyncService {
                 retryable: request.retryable,
                 now,
             },
-            projects,
+            access,
             &CheckoutSyncEvidence {
                 integration_branch: request.integration_branch.clone(),
                 local_merge_commit: request.local_merge_commit.clone(),
@@ -1634,6 +1845,7 @@ impl CheckoutSyncService {
         worker_id: Uuid,
         mut result_json: Value,
         now: OffsetDateTime,
+        grant: Option<&CheckoutGrant>,
     ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
         let ProtectedTarget {
             gitea, bindings, ..
@@ -1655,8 +1867,12 @@ impl CheckoutSyncService {
             .protected_base_branch
             .clone()
             .ok_or_else(|| UpdateError::Internal("protected_base_branch_missing"))?;
-        let existing = match self
-            .gitea_pull_requests
+        let mut client = self.gitea_pull_requests.as_ref().clone();
+        if let Some(grant) = grant {
+            let end = job.lease_expires_at.ok_or(UpdateError::LeaseLost)?;
+            client.limit_to_lease(grant.clock.clone(), grant.deadline(end));
+        }
+        let existing = match client
             .find_matching_pull_requests(
                 job.project_id,
                 &gitea,
@@ -1697,8 +1913,7 @@ impl CheckoutSyncService {
                 job.target_commit, integration_branch, base_branch, job.target_commit
             );
             let mut created = true;
-            let pull = match self
-                .gitea_pull_requests
+            let pull = match client
                 .create_pull_request(
                     job.project_id,
                     &gitea,
@@ -1720,8 +1935,7 @@ impl CheckoutSyncService {
                 {
                     // Concurrency: another request/worker created the PR between list and create.
                     // Re-find the exact matching PR; ambiguous/missing re-find fails closed.
-                    let mut raced = match self
-                        .gitea_pull_requests
+                    let mut raced = match client
                         .find_matching_pull_requests(
                             job.project_id,
                             &gitea,
@@ -1763,8 +1977,7 @@ impl CheckoutSyncService {
         // A newly created PR may omit a head SHA. A contradictory SHA is
         // never treated as missing and must not be retried as a success.
         if created && pull.head_sha.is_none() {
-            pull = match self
-                .gitea_pull_requests
+            pull = match client
                 .get_pull_request(job.project_id, &gitea, &bindings, pull.number)
                 .await
             {
@@ -1821,8 +2034,7 @@ impl CheckoutSyncService {
         let mut last_error_code: Option<String> = None;
         let mut last_error_message: Option<String> = None;
         if gitea.auto_merge && !auto_merge_armed {
-            match self
-                .gitea_pull_requests
+            match client
                 .arm_native_auto_merge(
                     job.project_id,
                     &gitea,
@@ -2119,9 +2331,10 @@ impl CheckoutSyncService {
              AND sync_mode='protected_integration' \
              AND EXISTS (SELECT FROM projects p WHERE p.id=checkout_sync_jobs.project_id \
                  AND p.status='active' AND p.deleted_at IS NULL) \
-             AND NOT EXISTS (SELECT FROM project_loops pl \
+             AND EXISTS (SELECT FROM project_loops pl \
                  WHERE pl.project_id=checkout_sync_jobs.project_id \
-                 AND pl.only_generation_job_id IS NOT NULL) \
+                 AND pl.only_generation_job_id IS NULL AND pl.state<>'draining') \
+             AND EXISTS (SELECT FROM supervisor_state WHERE id=1 AND NOT deploy_draining) \
              ORDER BY updated_at ASC, id ASC LIMIT 100",
         )
         .fetch_all(&self.pool)
@@ -2144,21 +2357,23 @@ impl CheckoutSyncService {
             let job = CheckoutSyncRow::from_row(&row)?;
             // The first pass is an unlocked shortlist. Recheck before any
             // provider I/O and retain the selection lock through commit.
-            if !checkout_permitted_in_tx(&mut tx, job.project_id).await? {
+            if !checkout_permitted_in_tx(&mut tx, job.project_id, CheckoutAction::Provider).await? {
                 tx.rollback().await?;
                 continue;
             }
-            report.polled_jobs += 1;
-            if let Some(outcome) = self
+            let Some(outcome) = self
                 .reconcile_protected_job_in_tx(&mut tx, &job, now)
                 .await?
-            {
-                match outcome {
-                    ProtectedReconcileOutcome::Merged => report.merged_jobs += 1,
-                    ProtectedReconcileOutcome::Rejected => report.rejected_jobs += 1,
-                    ProtectedReconcileOutcome::NeedsAttention => report.needs_attention_jobs += 1,
-                    ProtectedReconcileOutcome::Pending => {}
-                }
+            else {
+                tx.rollback().await?;
+                continue;
+            };
+            report.polled_jobs += 1;
+            match outcome {
+                ProtectedReconcileOutcome::Merged => report.merged_jobs += 1,
+                ProtectedReconcileOutcome::Rejected => report.rejected_jobs += 1,
+                ProtectedReconcileOutcome::NeedsAttention => report.needs_attention_jobs += 1,
+                ProtectedReconcileOutcome::Pending => {}
             }
             tx.commit().await?;
         }
@@ -2174,9 +2389,13 @@ impl CheckoutSyncService {
     ) -> Result<Option<ProtectedReconcileOutcome>, UpdateError> {
         let ProtectedTarget {
             gitea, bindings, ..
-        } = match authorize_protected_sync_in_tx(tx, job).await? {
-            Ok(target) => target,
-            Err((code, message)) => {
+        } = match authorize_protected_sync_in_tx(tx, job).await {
+            Ok(Ok(target)) => target,
+            Err(UpdateError::Database(error)) if crate::queue::error::lock_unavailable(&error) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+            Ok(Err((code, message))) => {
                 mark_job_needs_attention_in_tx(tx, job, code, message, now).await?;
                 return Ok(Some(ProtectedReconcileOutcome::NeedsAttention));
             }
@@ -2407,9 +2626,11 @@ impl CheckoutSyncService {
                 SyncFailureClass::Skipped => CheckoutSyncStatus::Skipped,
                 SyncFailureClass::Infrastructure => CheckoutSyncStatus::Failed,
             };
+            // This failure was recorded by the server, not submitted by the
+            // worker. Preserve attribution but invalidate the report credential.
             let update_sql = format!(
                 "UPDATE checkout_sync_jobs SET \
-                     status = $2, result = $3, last_error_code = $4, \
+                     status = $2, result = $3, last_error_code = $4, lease_token_hash = NULL, \
                      last_error_message = $5, finished_at = $6, updated_at = $6 \
                  WHERE id = $1 AND status = 'running' \
                  RETURNING {SYNC_COLUMNS}"
@@ -2563,8 +2784,8 @@ fn result_fingerprint(input: &CompleteCheckoutSyncInput, evidence: &CheckoutSync
 ///
 /// Protected jobs require current owner configuration matching the job snapshot, an active
 /// owner-authorized Gitea binding, and persisted verify + independent approve evidence for the
-/// exact reviewed merge commit. Direct jobs remain compatible unless the project has since
-/// switched to protected integration mode (stale direct jobs fail closed).
+/// exact reviewed merge commit. Direct jobs must retain their original
+/// destination and cannot continue after a switch to protected integration.
 async fn validate_claimable_sync_job_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     job: &CheckoutSyncRow,
@@ -2576,7 +2797,7 @@ async fn validate_claimable_sync_job_in_tx(
     }
     let row = sqlx::query(
         "SELECT default_branch, repository_url, settings FROM projects \
-         WHERE id = $1 AND deleted_at IS NULL",
+         WHERE id = $1 AND status='active' AND deleted_at IS NULL FOR SHARE NOWAIT",
     )
     .bind(job.project_id)
     .fetch_optional(tx.as_mut())
@@ -2616,14 +2837,12 @@ async fn validate_claimable_sync_job_in_tx(
     if !is_valid_repository_url(&repository_url) {
         return Ok(Err(UNSAFE_REPOSITORY_URL));
     }
-    if job
-        .source_repository_url
-        .as_deref()
-        .is_some_and(|snapshot| snapshot != repository_url)
+    if job.source_repository_url.as_deref() != Some(&repository_url)
+        || !job.receipts_match(tx).await?
     {
         return Ok(Err((
             "sync_target_changed",
-            "Project repository changed since the sync job was recorded.",
+            "The original checkout request or its repository could not be verified.",
         )));
     }
     if current
@@ -2679,7 +2898,7 @@ async fn authorize_protected_sync_in_tx(
     );
     let row = sqlx::query(
         "SELECT default_branch, repository_url, settings FROM projects \
-         WHERE id = $1 AND status='active' AND deleted_at IS NULL FOR SHARE",
+         WHERE id = $1 AND status='active' AND deleted_at IS NULL FOR SHARE NOWAIT",
     )
     .bind(job.project_id)
     .fetch_optional(tx.as_mut())
@@ -2703,6 +2922,7 @@ async fn authorize_protected_sync_in_tx(
         || job.source_repository_url.as_deref() != Some(repository_url)
         || current.mode != CheckoutSyncMode::ProtectedIntegration
         || job.protected_config().as_ref() != Some(&current)
+        || !job.receipts_match(tx).await?
     {
         return Ok(Err(CHANGED));
     }
@@ -2759,7 +2979,7 @@ pub(crate) async fn observation_bindings(
     repository: &str,
 ) -> Result<Result<Vec<ProviderSecretBinding>, &'static str>, UpdateError> {
     let sql = format!("SELECT {SYNC_COLUMNS} FROM checkout_sync_jobs
-        WHERE id=$1 AND project_id=$2 AND status='succeeded' AND sync_phase='verify_merge' FOR SHARE");
+        WHERE id=$1 AND project_id=$2 AND status='succeeded' AND sync_phase='verify_merge' FOR SHARE NOWAIT");
     let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(job_id)
         .bind(project_id)
@@ -2796,8 +3016,10 @@ async fn verified_reviewed_commit_evidence_in_tx(
         &job.target_commit,
     )
     .await
-    .map_err(|_| UpdateError::Internal("sync_review_evidence"))?
-    {
+    .map_err(|error| match error {
+        crate::environments::EnvironmentError::Database(db) => UpdateError::Database(db),
+        _ => UpdateError::Internal("sync_review_evidence"),
+    })? {
         return Ok(false);
     }
     let (Some(base), Some(head)) = (
@@ -2904,6 +3126,21 @@ fn protected_provider_error_code(
     }
 }
 
+async fn hold_unverified_checkout(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &CheckoutSyncRow,
+    now: OffsetDateTime,
+) -> Result<CheckoutSyncRow, UpdateError> {
+    mark_job_needs_attention_in_tx(
+        tx,
+        job,
+        "sync_target_changed",
+        "The original checkout request or its lease history could not be verified.",
+        now,
+    )
+    .await
+}
+
 async fn mark_job_needs_attention_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     job: &CheckoutSyncRow,
@@ -2926,7 +3163,7 @@ async fn mark_job_needs_attention_in_tx(
     });
     let update_sql = format!(
         "UPDATE checkout_sync_jobs SET \
-             status = 'needs_attention', result = $2, last_error_code = $3, \
+             status = 'needs_attention', result = $2, last_error_code = $3, lease_token_hash = NULL, \
              last_error_message = $4, finished_at = $5, updated_at = $5 \
          WHERE id = $1 AND status IN ('queued', 'running', 'awaiting_merge') \
          RETURNING {SYNC_COLUMNS}"
@@ -3002,6 +3239,27 @@ async fn emit_sync_transition_event(
         .with_links(job.task_id, job.run_id, job.worker_id)
         .with_resource("checkout_sync_job", job.id.to_string(), None);
     append_event_in_tx(tx, &event).await?;
+    audit_sync_transition(tx, job, event_type, actor).await
+}
+
+async fn audit_sync_transition(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &CheckoutSyncRow,
+    event_type: &str,
+    actor: QueueActor,
+) -> Result<(), UpdateError> {
+    let repository_sha256 = job
+        .source_repository_url
+        .as_deref()
+        .filter(|url| is_valid_repository_url(url))
+        .map(|url| crate::artifacts::sha256_hex(url.as_bytes()));
+    let (request_sha256, progress_sha256, result_sha256): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT checkout_request_sha256(j),checkout_progress_sha256(j),checkout_json_sha256(j.result)
+         FROM checkout_sync_jobs j WHERE j.id=$1",
+    )
+    .bind(job.id)
+    .fetch_one(tx.as_mut())
+    .await?;
     record_audit_in_tx(
         tx,
         actor,
@@ -3016,8 +3274,13 @@ async fn emit_sync_transition_event(
             "run_id": job.run_id,
             "target_branch": job.target_branch,
             "target_commit": job.target_commit,
+            "repository_sha256": repository_sha256,
+            "request_sha256": request_sha256,
+            "progress_sha256": progress_sha256,
+            "result_sha256": result_sha256,
             "status": job.status.as_str(),
             "attempt": job.attempt,
+            "max_attempts": job.max_attempts,
             "remote_ref": job.remote_ref,
             "remote_head": job.remote_head,
             "sync_mode": job.sync_mode.as_str(),

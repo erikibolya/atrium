@@ -1189,10 +1189,10 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     remediationChats: options.state?.remediationChats ?? [],
     artifacts: options.state?.artifacts ?? [],
     environments: options.state?.environments ?? [],
-    environmentDeployments: options.state?.environmentDeployments ?? {},
+    environmentDeployments: { ...options.state?.environmentDeployments },
     environmentEvents: options.state?.environmentEvents ?? {},
     environmentCandidates: options.state?.environmentCandidates ?? [],
-    productionTargets: options.state?.productionTargets ?? {},
+    productionTargets: { ...options.state?.productionTargets },
     taskDeployments: options.state?.taskDeployments ?? {},
     providerDispatches:
       options.state?.providerDispatches ??
@@ -3625,8 +3625,11 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         method: "triggerEnvironmentDeployment",
         args: [projectId, environmentId, clone(input)],
       });
-      const environment = state.environments.find((item) => item.id === environmentId);
+      const environment = state.environments.find((item) => item.id === environmentId && item.project_id === projectId);
       if (!environment) throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      if (input.expected_revision !== undefined && input.expected_revision !== environment.revision) {
+        throw new HubApiError(409, { code: "revision_conflict", details: { revision: environment.revision } });
+      }
       const deployment: EnvironmentDeploymentView = {
         id: `0193b7a2-5c1e-7f30-9a44-${String(
           (state.environmentDeployments[environmentId]?.length ?? 0) + 100,
@@ -3684,9 +3687,14 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       );
       state.environments = state.environments.map((item) =>
         item.id === environmentId
-          ? { ...item, current_deployment_id: updated.id, last_deployment: updated }
+          ? { ...item, revision: item.revision + 1,
+              current_deployment_id: updated.id, current_deployment: updated, last_deployment: updated }
           : item,
       );
+      const targetView = state.productionTargets[environmentId];
+      if (targetView) state.productionTargets[environmentId] = {
+        ...targetView, previous_succeeded_deployment: targetView.current_deployment, current_deployment: updated,
+      };
       return clone(updated);
     },
     async cancelEnvironmentDeployment(projectId, environmentId, deploymentId, reason) {
@@ -3707,6 +3715,9 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       state.environmentDeployments[environmentId] = list.map((item) =>
         item.id === deploymentId ? updated : item,
       );
+      state.environments = state.environments.map(item =>
+        item.id === environmentId && item.last_deployment?.id === deploymentId
+          ? { ...item, last_deployment: updated } : item);
       return clone(updated);
     },
     async rollbackEnvironmentDeployment(projectId, environmentId, input) {
@@ -3746,6 +3757,8 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         finished_at: null,
       };
       state.environmentDeployments[environmentId] = [deployment, ...list];
+      state.environments = state.environments.map(item =>
+        item.id === environmentId ? { ...item, last_deployment: deployment } : item);
       return clone(deployment);
     },
     async listEnvironmentCandidates(projectId) {
@@ -3756,6 +3769,11 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       calls.push({ method: "createEnvironmentCandidate", args: [projectId, clone(input)] });
       const digest = "d".repeat(64);
       const headCommit = "a".repeat(40);
+      const base = "0".repeat(40);
+      const tasks = input.task_ids.map((task_id, index) => {
+        const head = (index + 1).toString(16).padStart(40, "0");
+        return { task_id, merge_commit: head, head_commit: head, base_commit: base };
+      });
       const candidate: EnvironmentCandidateView = {
         id: `0193b7a2-5c1e-7f30-9a44-${String(state.environmentCandidates.length + 300).padStart(12, "0")}`,
         project_id: projectId,
@@ -3766,9 +3784,16 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         manifest: {
           name: input.name,
           head_commit: headCommit,
-          tasks: input.task_ids.map((taskId) => ({ task_id: taskId, merge_commit: headCommit })),
+          tasks,
           test_summary: input.test_summary,
           digest,
+          verified: true,
+          selection_contiguous: true,
+          tree_sha: "b".repeat(40),
+          artifact_digest: `sha256:${"e".repeat(64)}`,
+          request_digest: "f".repeat(64),
+          base_commit: base,
+          verified_ancestors: [base, ...tasks.map(task => task.head_commit)],
         },
         created_by: state.session.account.id,
         created_at: "2026-12-23T10:00:00.000Z",
@@ -3852,6 +3877,8 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         finished_at: null,
       };
       state.environmentDeployments[environmentId] = [deployment, ...existingList];
+      state.environments = state.environments.map(item =>
+        item.id === environmentId ? { ...item, last_deployment: deployment } : item);
       state.providerDispatches[environmentId] =
         (state.providerDispatches[environmentId] ?? 0) + 1;
       state.environmentCandidates = state.environmentCandidates.map((item) =>
@@ -3876,10 +3903,10 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       return clone({
         environment_id: environmentId,
         project_id: projectId,
-        latest_stable_beta: succeeded[0] ?? null,
+        latest_stable_beta: succeeded.find(row => row.environment_id !== environmentId && row.source_type === "candidate") ?? null,
         current_deployment: current,
         previous_succeeded_deployment:
-          succeeded.find((deployment) => deployment.id !== current?.id) ?? null,
+          succeeded.find((deployment) => deployment.environment_id === environmentId && deployment.id !== current?.id) ?? null,
         requires_approval: environment?.deploy_policy === "approval",
       });
     },
@@ -3904,27 +3931,43 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       const all = Object.values(state.environmentDeployments).flat();
       const beta = all.find((deployment) => deployment.id === input.beta_deployment_id);
       if (!beta) throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      const list = state.environmentDeployments[environmentId] ?? [];
+      const open = list.find(row => row.status === "queued" && row.snapshot.beta_deployment_id === beta.id);
+      if (open && (open.approved_by === state.session.account.id || open.requested_by === state.session.account.id)) {
+        throw new HubApiError(409, { code: "conflict" });
+      }
+      const count = open ? Number(open.snapshot.approval_count) + 1 : 1;
+      const pending = count < environment.required_approvals;
       const deployment: EnvironmentDeploymentView = {
         ...beta,
-        id: `0193b7a2-5c1e-7f30-9a44-${String(
-          (state.environmentDeployments[environmentId]?.length ?? 0) + 500,
-        ).padStart(12, "0")}`,
+        id: open?.id ?? `0193b7a2-5c1e-7f30-9a44-${String(list.length + 500).padStart(12, "0")}`,
         project_id: projectId,
         environment_id: environmentId,
+        source_type: "tag",
         source_ref: `beta:${beta.id}`,
-        status: "building",
+        rollback_of_deployment_id: null,
+        version_tag: beta.version_tag ?? `production-${beta.commit_sha.slice(0, 12)}`,
+        snapshot: {
+          environment_id: environmentId, environment_kind: "production", environment_revision: environment.revision,
+          beta_environment_id: beta.environment_id, beta_deployment_id: beta.id,
+          beta_commit_sha: beta.commit_sha, beta_version_tag: beta.version_tag ?? null,
+          approval_pending: pending, required_approvals: environment.required_approvals, approval_count: count,
+        },
+        status: pending ? "queued" : "building",
+        provider_status: pending ? null : "building",
+        requested_by: open?.requested_by ?? state.session.account.id,
         approved_by: state.session.account.id,
-        reason: input.reason,
+        reason: open?.reason ?? input.reason,
         confirmed_commit_sha: null,
         confirmed_version_tag: null,
         created_at: "2026-12-23T10:00:00.000Z",
         updated_at: "2026-12-23T10:00:00.000Z",
         finished_at: null,
       };
-      state.environmentDeployments[environmentId] = [
-        deployment,
-        ...(state.environmentDeployments[environmentId] ?? []),
-      ];
+      state.environmentDeployments[environmentId] = [deployment, ...list.filter(row => row.id !== deployment.id)];
+      state.environments = state.environments.map(item =>
+        item.id === environmentId ? { ...item, last_deployment: deployment } : item);
+      if (!pending) state.providerDispatches[environmentId] = (state.providerDispatches[environmentId] ?? 0) + 1;
       return clone(deployment);
     },
     async getTaskDeployments(taskId) {

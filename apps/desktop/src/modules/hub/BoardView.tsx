@@ -593,6 +593,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
                       attention={attentionByTaskId.get(item.id)}
                       childAttention={attentionByTaskId}
                       readOnlyProject={permissions.readOnlyProject}
+                      canReadEnvironments={permissions.canReadEnvironments}
                       onSelect={openTask}
                       onToggleGoal={() => handleToggleGoal(item.id, item.expanded)}
                     />
@@ -691,6 +692,7 @@ interface BoardCardProps {
   attention?: NeedsAttentionItemView;
   childAttention: Map<string, NeedsAttentionItemView>;
   readOnlyProject: boolean;
+  canReadEnvironments: boolean;
   onSelect: (id: string) => void;
   onToggleGoal: () => void;
 }
@@ -733,6 +735,7 @@ function BoardCard({
   attention,
   childAttention,
   readOnlyProject,
+  canReadEnvironments,
   onSelect,
   onToggleGoal,
 }: BoardCardProps) {
@@ -779,12 +782,12 @@ function BoardCard({
             <Badge variant={item.priority >= 5 ? "warning" : "neutral"}>
               {t("board.priorityValue", { priority: item.priority })}
             </Badge>
-            <BoardDeploymentBadge
+            {canReadEnvironments && <BoardDeploymentBadge
               projectId={projectId}
               api={api}
               taskId={item.id}
               done={item.status === "done" || item.tab === "done"}
-            />
+            />}
             {needsAttention ? (
               <Badge
                 variant="warning"
@@ -864,6 +867,7 @@ function BoardCard({
               key={child.id}
               api={api}
               child={child}
+              canReadEnvironments={canReadEnvironments}
               onSelect={onSelect}
               attention={childAttention.get(child.id)}
             />
@@ -947,12 +951,14 @@ function BoardChild({
   account,
   api,
   child,
+  canReadEnvironments,
   onSelect,
   attention,
 }: {
   projectId: string;
   api: HubApi;
   child: BoardChildView;
+  canReadEnvironments: boolean;
   onSelect: (id: string) => void;
   account?: string;
   attention?: NeedsAttentionItemView;
@@ -985,12 +991,12 @@ function BoardChild({
       {child.priority !== 0 ? (
         <Badge variant="outline">{t("board.priorityValue", { priority: child.priority })}</Badge>
       ) : null}
-      <BoardDeploymentBadge
+      {canReadEnvironments && <BoardDeploymentBadge
         projectId={projectId}
         api={api}
         taskId={child.id}
         done={child.status === "done"}
-      />
+      />}
       {needsAttention ? (
         <Badge variant="warning" data-board-attention="child" title={attentionReason} className="gap-1">
           <AlertTriangle className="size-3" aria-hidden="true" />

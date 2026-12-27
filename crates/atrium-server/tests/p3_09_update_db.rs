@@ -252,6 +252,7 @@ async fn update_state_machine_events_audit_replay_and_desired_state() {
 
     let report = |status: UpdateJobStatus| WorkerUpdateStateReport {
         worker_id: worker_id(worker),
+        attempt: redelivered.attempt,
         status,
         installed_version: None,
         drained: None,
@@ -296,8 +297,9 @@ async fn update_state_machine_events_audit_replay_and_desired_state() {
     let command_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO worker_commands (id, project_id, task_id, kind, status, idempotency_key, \
-         payload, worker_id, lease_id, lease_token_hash, lease_expires_at, attempt, claimed_at) \
-         VALUES ($1, $2, $3, 'run_task', 'running', $4, '{}'::jsonb, $5, $6, $7, $8, 1, $9)",
+         payload, worker_id, lease_id, lease_token_hash, lease_expires_at, attempt, claimed_at, \
+         created_at, updated_at) \
+         VALUES ($1, $2, $3, 'run_task', 'running', $4, '{}'::jsonb, $5, $6, $7, $8, 1, $9, $9, $9)",
     )
     .bind(command_id)
     .bind(project)
@@ -330,6 +332,32 @@ async fn update_state_machine_events_audit_replay_and_desired_state() {
     installed_report.installed_version = Some(TARGET_VERSION.to_owned());
     installed_report.drained = Some(true);
     installed_report.restart_scheduled = Some(false);
+    assert!(
+        matches!(
+            service
+                .report_state(job_id, worker, &installed_report, at(7))
+                .await,
+            Err(UpdateError::Conflict(_))
+        ),
+        "a live command still prevents the swap"
+    );
+    assert_eq!(audit_count(pool, EVENT_UPDATE_INSTALLED, job_id).await, 0);
+    sqlx::query(
+        "UPDATE worker_commands SET status='cancelled',finished_at=$2,updated_at=$2 WHERE id=$1",
+    )
+    .bind(command_id)
+    .bind(at(7))
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut unconfirmed = installed_report.clone();
+    unconfirmed.drained = Some(false);
+    assert!(matches!(
+        service
+            .report_state(job_id, worker, &unconfirmed, at(7))
+            .await,
+        Err(UpdateError::Conflict(_))
+    ));
     let (installed, replayed) = service
         .report_state(job_id, worker, &installed_report, at(8))
         .await
@@ -381,11 +409,25 @@ async fn update_state_machine_events_audit_replay_and_desired_state() {
 
     // The restarted job's desired state no longer forces update (external pause wins).
     let next_id = Uuid::parse_str(&next[0].0.job_id).expect("uuid");
+    assert_eq!(
+        service
+            .claim_for_worker(worker, at(12))
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id,
+        next[0].0.job_id
+    );
+    let mut next_report = report(UpdateJobStatus::Verified);
+    next_report.attempt = 1;
     let (_, _) = service
-        .report_state(next_id, worker, &report(UpdateJobStatus::Verified), at(13))
+        .report_state(next_id, worker, &next_report, at(13))
         .await
         .expect("verify next");
-    let mut failed_report = report(UpdateJobStatus::Failed);
+    let mut failed_report = WorkerUpdateStateReport {
+        status: UpdateJobStatus::Failed,
+        ..next_report
+    };
     failed_report.error_code = Some("drain_timeout".to_owned());
     failed_report.error_message = Some("Drain timed out; old build remains active.".to_owned());
     let (failed, _) = service

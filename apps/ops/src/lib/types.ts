@@ -1256,6 +1256,8 @@ export interface OpsActionCall<T> {
 }
 
 export interface OpsActionOptions {
+  /** Revision the operator saw when opening the maintenance dialog. */
+  expectedRevision?: number;
   /** Optional caller-supplied Idempotency-Key; generated when omitted. */
   idempotencyKey?: string;
   /** Optional explicit CSRF token; the browser transport supplies the in-memory token otherwise. */

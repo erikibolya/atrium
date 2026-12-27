@@ -42,6 +42,7 @@ impl LockedCredential {
 /// without its role changing, even between two children of the same split.
 pub(crate) struct WriteAccess {
     pub(crate) checked_at: OffsetDateTime,
+    pub(crate) credential: LockedCredential,
     project: Uuid,
     author: Uuid,
     approver: Option<Uuid>,
@@ -121,6 +122,7 @@ impl<'a> MutationCredential<'a> {
         )?;
         Ok(WriteAccess {
             checked_at: locked.current(state)?,
+            credential: locked,
             project,
             author: actor.account_id,
             approver: membership.and_then(|(_, approver)| approver),

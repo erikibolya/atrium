@@ -2,7 +2,7 @@
 
 use atrium_contracts::validation::ValidationIssue;
 
-use crate::api::http::{database_error, validation_failed_error};
+use crate::api::http::{lock_error, validation_failed_error};
 use crate::error::{ApiError, ErrorCode};
 use crate::queue::QueueError;
 
@@ -56,7 +56,7 @@ impl UpdateError {
                 tracing::error!(context, "P3-09 updates internal error");
                 ApiError::internal_error()
             }
-            Self::Database(error) => database_error(&error),
+            Self::Database(error) => lock_error(&error),
         }
     }
 }

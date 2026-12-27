@@ -1094,7 +1094,7 @@ async fn build_command_envelope(
     Ok(envelope)
 }
 
-/// Builds the shared `worker.registered`/`worker.status_changed`/`worker.stale_build` payload.
+/// Builds the shared `worker.registered`/`worker.status_changed` payload.
 #[must_use]
 pub(crate) fn worker_event_payload(
     worker_id: Uuid,
@@ -1117,34 +1117,4 @@ pub(crate) fn worker_event_payload(
         object.insert("stale_build".to_owned(), Value::Bool(stale_build));
     }
     payload
-}
-
-/// Returns true when `build_commit` is stale relative to the configured expected commit.
-///
-/// A missing/empty/`unknown` build commit is treated as stale whenever an expected commit is
-/// configured. Short/full commit comparisons accept case-insensitive 7+ hex prefix matches.
-#[must_use]
-pub(crate) fn build_is_stale(build_commit: &str, expected_commit: Option<&str>) -> bool {
-    let Some(expected) = expected_commit
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return false;
-    };
-    let actual = build_commit.trim();
-    if actual.is_empty() || actual.eq_ignore_ascii_case("unknown") {
-        return true;
-    }
-    let actual = actual.to_ascii_lowercase();
-    let expected = expected.to_ascii_lowercase();
-    if actual == expected {
-        return false;
-    }
-    if actual.len() >= 7 && expected.starts_with(&actual) {
-        return false;
-    }
-    if expected.len() >= 7 && actual.starts_with(&expected) {
-        return false;
-    }
-    true
 }

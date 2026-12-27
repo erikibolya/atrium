@@ -546,6 +546,33 @@ pub async fn delayed_delivery(
         Delivery::Result => "worker:result",
         _ => unreachable!(),
     };
+    // Busy is a rolled-back request, distinct from a lost lease. The
+    // identical batch/result/extension can still be submitted after release.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT project_id FROM agent_token_projects WHERE token_id=$1 AND project_id=$2 FOR UPDATE")
+        .bind(token).bind(project).fetch_one(lock.as_mut()).await.unwrap();
+    let (status, response) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), post(&path, &body))
+            .await
+            .expect("grant contention must not stall delivery");
+    lock.commit().await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response["error"]["code"], "conflict");
+    assert_eq!(
+        snapshot().await,
+        before,
+        "committed {delivery:?} with a busy grant"
+    );
+    assert_eq!(
+        response["error"]["retryable"], true,
+        "busy {delivery:?}: {}",
+        response["error"]["message"]
+    );
+    assert!(
+        response["error"]["details"]["retry_after_ms"]
+            .as_u64()
+            .is_some_and(|ms| (1..=1000).contains(&ms))
+    );
     let team = Uuid::now_v7();
     sqlx::query("INSERT INTO teams (id,project_id,name,slug) VALUES($1,$2,'Isolated','isolated')")
         .bind(team)
@@ -613,6 +640,7 @@ pub async fn delayed_delivery(
             "{delivery:?} accepted after {edit}"
         );
         assert_eq!(response["error"]["code"], "lease_lost");
+        assert_eq!(response["error"]["retryable"], false);
         assert_eq!(
             before,
             snapshot().await,

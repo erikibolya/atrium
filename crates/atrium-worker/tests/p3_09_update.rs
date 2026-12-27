@@ -83,6 +83,36 @@ fn assert_old_release_intact(executor: &UpdateExecutor, old_release: &str, old_b
 }
 
 #[test]
+fn update_target_check_requires_a_full_configured_commit_and_a_valid_bundle() {
+    use atrium_worker::update::manifest_matches_expectation;
+    let bundle = fixture_bundle(
+        TARGET_VERSION,
+        EXPECTED_COMMIT,
+        wire_ts(1_800_000_000),
+        wire_ts(1_800_000_600),
+        BTreeMap::new(),
+    );
+    let manifest = &bundle.dispatch.signed_manifest.manifest;
+    let mut expected = PlatformExpectation {
+        expected_version: Some(TARGET_VERSION.to_owned()),
+        expected_commit: Some(EXPECTED_COMMIT.to_owned()),
+        expected_renderers: fixture_renderers(TARGET_VERSION),
+    };
+    assert!(manifest_matches_expectation(manifest, &expected));
+    let mut incomplete = manifest.clone();
+    incomplete.dependencies.clear();
+    assert!(!manifest_matches_expectation(&incomplete, &expected));
+    for pin in [
+        None,
+        Some(EXPECTED_COMMIT[..12].to_owned()),
+        Some(format!("{EXPECTED_COMMIT}{}", "a".repeat(24))),
+    ] {
+        expected.expected_commit = pin;
+        assert!(!manifest_matches_expectation(manifest, &expected));
+    }
+}
+
+#[test]
 fn signed_update_stages_verifies_swaps_and_requests_restart_safely() {
     let env = TestEnv::new();
     let update_root = env.data_dir.join("updates");
@@ -195,6 +225,235 @@ fn signed_update_stages_verifies_swaps_and_requests_restart_safely() {
     assert_eq!(
         fs::read_to_string(&sentinel).expect("sentinel"),
         "sentinel-config\n"
+    );
+}
+
+#[test]
+fn redelivered_update_rechecks_installed_bytes_before_restart() {
+    let mut failures = Vec::new();
+    for relative in [
+        "worker/atrium-worker",
+        "renderers/static-html/adapter",
+        "dependencies/runtime-deps/bundle",
+        "manifest.json",
+    ] {
+        for active in [true, false] {
+            let env = TestEnv::new();
+            let root = env.data_dir.join("updates");
+            let (old, _) = seed_old_release(&root);
+            let bundle = fixture_bundle(
+                TARGET_VERSION,
+                EXPECTED_COMMIT,
+                wire_ts(1_800_000_000),
+                wire_ts(1_800_000_600),
+                BTreeMap::new(),
+            );
+            let restart = Arc::new(RecordingRestartRequester::handed_off());
+            let executor = fixture_executor(
+                &env,
+                Arc::new(FixtureFetcher::new(&bundle.artifacts)),
+                Arc::new(RecordingDrainGate::drained(0)),
+                restart.clone(),
+            );
+            let installed = executor.execute(&bundle.dispatch, wire_ts(1_800_000_100));
+            assert!(installed.succeeded());
+            let release = installed.release_id.unwrap();
+            let file = root.join("releases").join(&release).join(relative);
+            let mut bytes = fs::read(&file).unwrap();
+            bytes[0] ^= 1;
+            fs::write(file, bytes).unwrap();
+            if !active {
+                seed_old_release(&root);
+            }
+            let report = executor.execute(&bundle.dispatch, wire_ts(1_800_000_200));
+            let expected = if active { &release } else { &old };
+            assert_eq!(
+                &executor.current_pointer().unwrap().release_id,
+                expected,
+                "{relative}"
+            );
+            if report.succeeded() || restart.plans.lock().unwrap().len() != 1 {
+                failures.push((relative, active));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "unverified release selected for restart: {failures:?}"
+    );
+}
+
+#[test]
+fn update_rejects_an_aliased_release_component_or_current_pointer() {
+    let bundle = fixture_bundle(
+        TARGET_VERSION,
+        EXPECTED_COMMIT,
+        wire_ts(1_800_000_000),
+        wire_ts(1_800_000_600),
+        BTreeMap::new(),
+    );
+    let mut failures = Vec::new();
+    for relative in ["worker/atrium-worker", "manifest.json", "current"] {
+        let env = TestEnv::new();
+        let root = env.data_dir.join("updates");
+        seed_old_release(&root);
+        let restart = Arc::new(RecordingRestartRequester::handed_off());
+        let executor = fixture_executor(
+            &env,
+            Arc::new(FixtureFetcher::new(&bundle.artifacts)),
+            Arc::new(RecordingDrainGate::drained(0)),
+            restart.clone(),
+        );
+        let installed = executor.execute(&bundle.dispatch, wire_ts(1_800_000_100));
+        let release = root.join("releases").join(installed.release_id.unwrap());
+        let source = if relative == "current" {
+            root.join(relative)
+        } else {
+            release.join(relative)
+        };
+        let alias = env.fixture_home.join("alias");
+        fs::hard_link(&source, &alias).unwrap();
+        let expected = fs::read(&alias).unwrap();
+        let outcome = executor.execute(&bundle.dispatch, wire_ts(1_800_000_200));
+        assert_eq!(fs::read(&alias).unwrap(), expected);
+        if outcome.succeeded() || restart.plans.lock().unwrap().len() != 1 {
+            failures.push(relative);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "linked release data reached restart: {failures:?}"
+    );
+}
+
+#[test]
+fn update_never_overwrites_a_changed_current_pointer_or_installs_after_expiry() {
+    use atrium_worker::update::{UpdateArtifactFetcher, UpdateFailure};
+    struct DuringFetch {
+        fetcher: FixtureFetcher,
+        pointer: PathBuf,
+        replacement: Option<Vec<u8>>,
+    }
+    impl UpdateArtifactFetcher for DuringFetch {
+        fn fetch(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, UpdateFailure> {
+            if self.fetcher.calls() == 0 {
+                if let Some(bytes) = &self.replacement {
+                    fs::write(&self.pointer, bytes).unwrap();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            self.fetcher.fetch(url, max_bytes)
+        }
+    }
+    let mut failures = Vec::new();
+    for changed in [true, false] {
+        let env = TestEnv::new();
+        let root = env.data_dir.join("updates");
+        seed_old_release(&root);
+        let pointer = root.join("current");
+        let mut current: serde_json::Value =
+            serde_json::from_slice(&fs::read(&pointer).unwrap()).unwrap();
+        current["release_id"] = serde_json::json!("rolled-back-during-fetch");
+        let replacement = changed.then(|| serde_json::to_vec(&current).unwrap());
+        let expected = replacement
+            .clone()
+            .unwrap_or_else(|| fs::read(&pointer).unwrap());
+        let bundle = fixture_bundle(
+            TARGET_VERSION,
+            EXPECTED_COMMIT,
+            wire_ts(1_800_000_000),
+            wire_ts(1_800_000_600),
+            BTreeMap::new(),
+        );
+        let now = if changed {
+            wire_ts(1_800_000_100)
+        } else {
+            Timestamp::from_unix_millis(bundle.manifest.expires_at.unix_millis() - 50).unwrap()
+        };
+        let restart = Arc::new(RecordingRestartRequester::handed_off());
+        let executor = UpdateExecutor::new(
+            &root,
+            UpdateVerifierConfig::with_verifier(
+                fixture_trusted_keys(),
+                Arc::new(FixtureUpdateVerifier),
+            ),
+            Arc::new(DuringFetch {
+                fetcher: FixtureFetcher::new(&bundle.artifacts),
+                pointer: pointer.clone(),
+                replacement,
+            }),
+            Arc::new(RecordingDrainGate::drained(0)),
+            restart.clone(),
+            10 * 1024 * 1024,
+        );
+        let report = executor.execute(&bundle.dispatch, now);
+        if report.succeeded()
+            || fs::read(&pointer).unwrap() != expected
+            || !restart.plans.lock().unwrap().is_empty()
+        {
+            failures.push(if changed {
+                "concurrent rollback"
+            } else {
+                "expired manifest"
+            });
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "stale release activation: {failures:?}"
+    );
+}
+
+#[test]
+fn update_rejects_an_inconsistent_drain_or_dispatch_before_fetching() {
+    let bundle = fixture_bundle(
+        TARGET_VERSION,
+        EXPECTED_COMMIT,
+        wire_ts(1_800_000_000),
+        wire_ts(1_800_000_600),
+        BTreeMap::new(),
+    );
+    let mut failures = Vec::new();
+    for case in [
+        "busy",
+        "over time",
+        "cancelled",
+        "terminal",
+        "unclaimed",
+        "payload signature",
+    ] {
+        let mut dispatch = bundle.dispatch.clone();
+        let env = TestEnv::new();
+        let (old, _) = seed_old_release(&env.data_dir.join("updates"));
+        let gate = Arc::new(RecordingDrainGate::drained(1));
+        {
+            let mut observed = gate.report.lock().unwrap();
+            let report = observed.as_mut().unwrap();
+            match case {
+                "busy" => report.active_at_end = 1,
+                "over time" => report.waited_ms = dispatch.payload.drain_timeout_ms + 1,
+                "cancelled" => report.cancelled = true,
+                "terminal" => dispatch.status = UpdateJobStatus::Failed,
+                "unclaimed" => dispatch.attempt = 0,
+                _ => dispatch.payload.signature = "inconsistent".to_owned(),
+            }
+        }
+        let fetcher = Arc::new(FixtureFetcher::new(&bundle.artifacts));
+        let restart = Arc::new(RecordingRestartRequester::handed_off());
+        let executor = fixture_executor(&env, fetcher.clone(), gate, restart.clone());
+        let outcome = executor.execute(&dispatch, wire_ts(1_800_000_100));
+        if outcome.succeeded()
+            || fetcher.calls() != 0
+            || !restart.plans.lock().unwrap().is_empty()
+            || executor.current_pointer().unwrap().release_id != old
+        {
+            failures.push(case);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "installation started despite invalid evidence: {failures:?}"
     );
 }
 
@@ -716,6 +975,63 @@ fn design_render_payload() -> DesignRenderCommandPayload {
         }],
         limits: RenderLimits::default(),
         output_prefix: "out".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn worker_update_command_cannot_install_another_payload_or_repeat_a_completed_handoff() {
+    let env = TestEnv::new();
+    let services = env.services();
+    let bundle = fixture_bundle(
+        TARGET_VERSION,
+        EXPECTED_COMMIT,
+        wire_ts(1_800_000_000),
+        wire_ts(1_800_000_600),
+        BTreeMap::new(),
+    );
+    let fetcher = Arc::new(FixtureFetcher::new(&bundle.artifacts));
+    let restart = Arc::new(RecordingRestartRequester::exit_for_restart());
+    let executor = Arc::new(fixture_executor(
+        &env,
+        fetcher.clone(),
+        Arc::new(RecordingDrainGate::drained(0)),
+        restart.clone(),
+    ));
+    let source = Arc::new(FixedDispatchProvider {
+        dispatch: Mutex::new(None),
+    });
+    let router = UpdateAwareExecutor::new(
+        Arc::new(RecordingInnerHandler {
+            calls: Arc::default(),
+        }),
+        WorkerBuildProfile::current(vec![]),
+        PlatformExpectation::default(),
+        executor.clone(),
+        source.clone(),
+        Arc::new(|| wire_ts(1_800_000_100)),
+    );
+    for status in [
+        UpdateJobStatus::Restarted,
+        UpdateJobStatus::Failed,
+        UpdateJobStatus::Requested,
+    ] {
+        let mut dispatch = bundle.dispatch.clone();
+        dispatch.status = status;
+        let mut payload = dispatch.payload.clone();
+        if !status.is_terminal() {
+            payload.expected_commit = "b".repeat(40);
+        }
+        *source.dispatch.lock().unwrap() = Some(dispatch);
+        let (context, _events) = context_for(&services, CommandPayload::WorkerUpdate(payload));
+        let rejected = router.handle(context).await;
+        assert!(rejected.result.is_none(), "{status:?}");
+        assert_eq!(
+            rejected.error.unwrap().classification,
+            ProtocolFailureClass::Infrastructure
+        );
+        assert!(executor.current_pointer().is_none());
+        assert_eq!(fetcher.calls(), 0);
+        assert!(restart.plans.lock().unwrap().is_empty());
     }
 }
 

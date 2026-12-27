@@ -601,7 +601,9 @@ pub struct WorkerHealthFact {
     pub stale_build: bool,
     /// Advertised capacity slots.
     pub capacity_slots: u64,
-    /// Valid active leases held by the worker.
+    /// Command slots in use, excluding independent Git work.
+    pub used_slots: u64,
+    /// Active command and Git leases held by the worker.
     pub active_leases: u64,
 }
 
@@ -680,7 +682,7 @@ pub fn summarize_worker_health(
             summary.total_capacity_slots =
                 add_u64(summary.total_capacity_slots, fact.capacity_slots);
         }
-        summary.used_slots = add_u64(summary.used_slots, fact.active_leases);
+        summary.used_slots = add_u64(summary.used_slots, fact.used_slots);
         summary.active_leases = add_u64(summary.active_leases, fact.active_leases);
     }
     summary

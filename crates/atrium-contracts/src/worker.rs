@@ -37,6 +37,7 @@ use crate::ids::{
 };
 use crate::renderer::{
     RenderLimits, RenderManifest, RenderVariantRequest, RendererAdapter, RendererRegistration,
+    renderer_registration_issues,
 };
 use crate::time::Timestamp;
 use crate::validation::{
@@ -396,8 +397,9 @@ pub struct WorkerCapabilities {
     /// Detected toolchains.
     #[serde(default)]
     pub toolchains: Vec<ToolchainInfo>,
-    /// Installed renderer adapters.
+    /// Installed renderer adapters, one registration per adapter name.
     #[serde(default)]
+    #[schemars(length(max = 3), extend("uniqueItems" = true))]
     pub renderers: Vec<RendererRegistration>,
     /// `OpenCode` capability.
     pub opencode: OpencodeCapability,
@@ -617,6 +619,10 @@ impl Validate for RegisterRequest {
             self.capabilities.opencode_live.as_ref(),
         );
         validate_model_catalog(&mut issues, &self.capabilities.opencode);
+        issues.extend(renderer_registration_issues(
+            &self.capabilities.renderers,
+            "/capabilities/renderers",
+        ));
         for mut issue in self.capacity.validation_issues() {
             issue.path = format!("/capacity{}", issue.path);
             issues.push(issue);
@@ -642,7 +648,7 @@ pub struct RegisterResponse {
     pub claim_wait_max_ms: u64,
     /// Desired worker state.
     pub desired_state: WorkerDesiredState,
-    /// True when the worker build/adapters are stale.
+    /// True when the worker binary is stale. Ops reports adapter compatibility separately.
     #[serde(default)]
     pub stale_build: bool,
     /// Desired server-side capacity override; `null` means no override (clear it).
@@ -740,6 +746,10 @@ impl Validate for HeartbeatRequest {
         );
         if let Some(capabilities) = &self.capabilities {
             validate_model_catalog(&mut issues, &capabilities.opencode);
+            issues.extend(renderer_registration_issues(
+                &capabilities.renderers,
+                "/capabilities/renderers",
+            ));
             if capabilities.opencode.version.trim().is_empty() {
                 issues.push(ValidationIssue::body(
                     "/capabilities/opencode/version",
@@ -816,7 +826,7 @@ pub struct HeartbeatResponse {
     pub cancel_requested: Vec<CommandId>,
     /// Accepted protocol version.
     pub protocol_version: u32,
-    /// True when the worker build/adapters are stale.
+    /// True when the worker binary is stale. Ops reports adapter compatibility separately.
     #[serde(default)]
     pub stale_build: bool,
     /// True when the server has revoked the worker registration; the worker must stop.
@@ -3513,7 +3523,7 @@ pub struct WorkerView {
     pub capacity_slots: u32,
     /// Presence/registration status.
     pub status: WorkerViewStatus,
-    /// True when build/adapters are stale.
+    /// True when the worker binary is stale. Ops reports adapter compatibility separately.
     #[serde(default)]
     pub stale_build: bool,
     /// Last heartbeat time.

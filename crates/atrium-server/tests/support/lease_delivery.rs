@@ -57,6 +57,7 @@ impl Proxy {
         &self,
         req: Request<Body>,
         next: axum::middleware::Next,
+        pool: &sqlx::PgPool,
     ) -> axum::response::Response {
         let result = req.uri().path().ends_with("/result");
         let counter = if result {
@@ -86,9 +87,22 @@ impl Proxy {
             }
             return (status, [(header::RETRY_AFTER, "0")]).into_response();
         }
+        if attempt == 9 {
+            // Actual authorization conflict (no SQL mutation can commit).
+            // The same worker must resend the batch and the result.
+            let mut lock = pool.begin().await.unwrap();
+            sqlx::query("SELECT project_id FROM agent_token_projects FOR UPDATE")
+                .fetch_one(lock.as_mut())
+                .await
+                .unwrap();
+            let response = next.run(req).await;
+            lock.commit().await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            return response;
+        }
         let response = next.run(req).await;
         assert_eq!(response.status(), StatusCode::OK);
-        if attempt == 9 {
+        if attempt == 10 {
             // The transaction committed but the client never receives the acknowledgement.
             tokio::time::sleep(Duration::from_secs(12)).await;
             return response;
@@ -126,11 +140,13 @@ async fn deploy_gap_and_post_commit_timeouts_preserve_sequence_and_result() {
     .await;
     let proxy = Arc::new(Proxy::default());
     let faults = proxy.clone();
+    let pool = app.pool.clone();
     let router = app
         .router
         .layer(axum::middleware::from_fn(move |req, next| {
             let faults = faults.clone();
-            async move { faults.forward(req, next).await }
+            let pool = pool.clone();
+            async move { faults.forward(req, next, &pool).await }
         }));
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", socket.local_addr().unwrap());
@@ -181,8 +197,8 @@ async fn deploy_gap_and_post_commit_timeouts_preserve_sequence_and_result() {
     .unwrap();
     assert_eq!(seq, (1..=31).collect::<Vec<_>>());
     delivered.expect("result replay acknowledged");
-    assert_eq!(proxy.events.load(Ordering::SeqCst), 12);
-    assert_eq!(proxy.results.load(Ordering::SeqCst), 11);
+    assert_eq!(proxy.events.load(Ordering::SeqCst), 13);
+    assert_eq!(proxy.results.load(Ordering::SeqCst), 12);
     let audit: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_events WHERE action='queue.command_completed' AND target_id=$1",
     )

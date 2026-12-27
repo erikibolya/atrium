@@ -216,6 +216,18 @@ async fn only_compatible_worker_claims_render_without_charging_ineligible_worker
     );
     assert_eq!(state().await, before);
     // Exercise the locked worker row, including a renderer that changed after registration.
+    sqlx::query(
+        "UPDATE workers SET capabilities=jsonb_set(capabilities,'{renderers}',
+                 (capabilities->'renderers') || (capabilities->'renderers')) WHERE id=$1",
+    )
+    .bind(compatible)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let duplicate = send_json(&app, Method::POST, "/api/v1/worker/claim", worker_headers(&second),
+        Some(&json!({"worker_id":compatible,"available_slots":1,"supported_kinds":["design.render"],"wait_ms":0}))).await;
+    assert_eq!(duplicate.status, StatusCode::NO_CONTENT);
+    assert_eq!(state().await, before);
     for (name, protocol, stale) in [
         ("playwright-web", 1, false),
         ("static-html", 99, false),

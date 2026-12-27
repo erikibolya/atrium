@@ -614,9 +614,9 @@ pub struct WorkerHealthView {
     /// Desired server-side build-capacity override (applied on the worker's next heartbeat).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_capacity_override: Option<u32>,
-    /// Active (unexpired) lease slots used by this worker.
+    /// Command slots used by this worker. Git checkouts run separately.
     pub used_slots: u64,
-    /// Number of active (unexpired) leases owned by this worker.
+    /// Unexpired command and Git checkout leases owned by this worker.
     pub active_leases: u64,
 }
 
@@ -645,9 +645,9 @@ pub struct WorkerHealthSummaryView {
     pub stale_build: u64,
     /// Sum of capacity slots across reachable (fresh, non-revoked) workers.
     pub total_capacity_slots: u64,
-    /// Sum of active (unexpired) lease slots across all workers.
+    /// Sum of command slots in use across all workers.
     pub used_slots: u64,
-    /// Total active (unexpired) leases across all workers.
+    /// Unexpired command and Git checkout leases across all workers.
     pub active_leases: u64,
 }
 

@@ -1,8 +1,12 @@
 //! A live worker, git worktree, multipart artifact store and authenticated preview server.
-//! Only the model response is scripted. No provider, external repository or desktop profile.
+//! The model response is scripted. The delivery scenario uses an isolated deployment provider.
+//! No external repository or desktop profile.
 use super::*;
 use atrium_worker::renderer::upload::HttpRenderArtifactUploader;
 use axum::http::StatusCode;
+
+#[path = "delivery.rs"]
+mod delivery;
 
 fn concepts(revision: u32) -> FakeScript {
     let mut script =
@@ -173,7 +177,8 @@ async fn studio_worker_uploads_sanitized_relative_assets_and_preserves_three_pre
     let (owner, project, job) =
         seed_design_generation_for_worker(pool, &app, "studio-worker").await;
     let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
-    let server = LiveServer::spawn(app.router.clone()).await;
+    let (router, contended) = busy_fifth_upload(&app, job);
+    let server = LiveServer::spawn(router).await;
     let fixture = WorkerFixture::new(project, &token);
     let fake = Arc::new(FakeRuntime::with_scripts(vec![concepts(1)]));
     let runtime = studio_runtime(&fixture, &server, &fake);
@@ -186,6 +191,10 @@ async fn studio_worker_uploads_sanitized_relative_assets_and_preserves_three_pre
         .await
         .unwrap();
     completed_job(pool, job).await;
+    assert!(
+        contended.load(std::sync::atomic::Ordering::SeqCst),
+        "missed the fifth file"
+    );
     stop.cancel(CommandCancelReason::Shutdown);
     tokio::time::timeout(Duration::from_secs(10), worker)
         .await
@@ -310,9 +319,64 @@ async fn studio_worker_uploads_sanitized_relative_assets_and_preserves_three_pre
         Ok("handoff") => Scenario::Handoff,
         Ok("backlog") => Scenario::Backlog,
         Ok("review") => Scenario::Review,
+        Ok("delivery") => Scenario::Delivery,
         _ => return,
     };
     browser_scenario(scenario).await;
+}
+
+// Reproduce a live Studio run which stopped at four of six files. Lock only
+// the existing project grant for the fifth upload; the server must roll back
+// the write, and the same worker must finish without regenerating the study.
+fn busy_fifth_upload(
+    app: &TestApp,
+    job: Uuid,
+) -> (axum::Router, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let pool = app.pool.clone();
+    let seen = Arc::new(AtomicBool::new(false));
+    let gate = seen.clone();
+    let router = app.router.clone().layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let pool = pool.clone();
+            let gate = gate.clone();
+            async move {
+                if req.uri().path() != "/api/v1/worker/artifacts" || gate.load(Ordering::SeqCst) {
+                    return next.run(req).await;
+                }
+                let count = async || {
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT count(*) FROM artifacts a JOIN design_generation_jobs j
+                      ON j.command_id=a.worker_command_id WHERE j.id=$1",
+                    )
+                    .bind(job)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                };
+                if count().await != 4 {
+                    return next.run(req).await;
+                }
+                let mut lock = pool.begin().await.unwrap();
+                sqlx::query(
+                    "SELECT p.token_id FROM agent_token_projects p
+                             JOIN design_generation_jobs j ON j.project_id=p.project_id
+                             WHERE j.id=$1 FOR UPDATE OF p",
+                )
+                .bind(job)
+                .fetch_one(lock.as_mut())
+                .await
+                .unwrap();
+                let response = next.run(req).await;
+                lock.commit().await.unwrap();
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                assert_eq!(count().await, 4);
+                gate.store(true, Ordering::SeqCst);
+                response
+            }
+        },
+    ));
+    (router, seen)
 }
 
 #[derive(Clone, Copy)]
@@ -322,6 +386,7 @@ enum Scenario {
     Handoff,
     Backlog,
     Review,
+    Delivery,
 }
 
 // Exercise the real membership approval gate before giving the browser a session.
@@ -392,7 +457,10 @@ async fn browser_scenario(scenario: Scenario) {
         .await
         .expect("PostgreSQL required");
     let pool = db.pool();
-    let app = TestApp::new(&db);
+    let mut app = TestApp::new(&db);
+    if matches!(scenario, Scenario::Delivery) {
+        delivery::isolate(&mut app);
+    }
     let email = "studio-browser@atrium.test";
     let owner = seed_account(pool, email, "member").await;
     let project = seed_project(pool, "studio-preview", owner).await;
@@ -443,6 +511,7 @@ async fn browser_scenario(scenario: Scenario) {
     let scripts = match scenario {
         Scenario::Capture | Scenario::Handoff => vec![concepts(1)],
         Scenario::Backlog => vec![],
+        Scenario::Delivery => delivery::prepare(&app, project, &session).await,
         Scenario::Review => {
             // Waiting for human review occupies the assigned programmer.
             support::provision_programmers(pool, project, 3).await;
@@ -472,13 +541,17 @@ async fn browser_scenario(scenario: Scenario) {
         ],
     };
     let fake = Arc::new(FakeRuntime::with_scripts(scripts));
-    let runtime = if matches!(scenario, Scenario::Review) {
+    let runtime = if matches!(scenario, Scenario::Review | Scenario::Delivery) {
         WorkerRuntime::new(
             fixture.config_with_lease_ttl(&server.url, "60000"),
             Arc::new(AtriumExecutor::with_runtime(fake.clone())),
         )
         .unwrap()
-        .with_command_kinds(vec![CommandKind::RunTask])
+        .with_command_kinds(if matches!(scenario, Scenario::Delivery) {
+            vec![CommandKind::RunTask, CommandKind::MergeRun]
+        } else {
+            vec![CommandKind::RunTask]
+        })
     } else {
         studio_runtime(&fixture, &server, &fake)
     };
@@ -486,10 +559,13 @@ async fn browser_scenario(scenario: Scenario) {
     let shutdown = stop.clone();
     let worker = tokio::spawn(async move { runtime.run_with_shutdown(shutdown).await });
     wait_for_worker_registration(pool, Duration::from_secs(10)).await;
-    // In single-threaded libtest the test name is already on stdout without a newline.
-    println!("\nSTUDIO_TEST_URL={}", server.url);
     let supervisor =
         SupervisorService::new(pool.clone()).with_artifact_store(app.state.artifact_store());
+    if matches!(scenario, Scenario::Delivery) {
+        Box::pin(delivery::verify_merge(&app, &fixture, project, &supervisor)).await;
+    }
+    // In single-threaded libtest the test name is already on stdout without a newline.
+    println!("\nSTUDIO_TEST_URL={}", server.url);
     let mut ticks = tokio::time::interval(Duration::from_millis(500));
     tokio::time::timeout(Duration::from_secs(600), async {
         loop {
@@ -513,6 +589,7 @@ async fn browser_scenario(scenario: Scenario) {
         Scenario::Handoff => check_approval(pool, project, owner, &fake).await,
         Scenario::Backlog => check_backlog(pool, project, &fake).await,
         Scenario::Review => check_review(pool, project, &fake).await,
+        Scenario::Delivery => delivery::check(pool, project, owner, &fake).await,
     }
     drop(server);
     db.cleanup().await.unwrap();

@@ -158,6 +158,9 @@ async function postOpsAction<T>(
     Accept: "application/json",
     "Content-Type": "application/json",
     "Idempotency-Key": idempotencyKey,
+    ...(options.expectedRevision !== undefined
+      ? { "If-Match": `W/"${options.expectedRevision}"` }
+      : {}),
     ...(options.csrfToken ? { "X-CSRF-Token": options.csrfToken } : {}),
   };
   const response = await sendRaw(transport, {

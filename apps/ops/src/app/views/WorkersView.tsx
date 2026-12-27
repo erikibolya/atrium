@@ -273,6 +273,13 @@ export function WorkersView({
                                   ? ` (${t("workers.capacityOverride")} ${formatNumber(worker.capacity_override)})`
                                   : ""}
                               </div>
+                              {worker.active_leases > worker.used_slots && (
+                                <div className="text-[11px] text-secondary">
+                                  {t("workers.gitCheckouts", {
+                                    count: formatNumber(worker.active_leases - worker.used_slots),
+                                  })}
+                                </div>
+                              )}
                               <div className="text-[10px] text-muted">
                                 {t("workers.recommendedCapacity")} {formatNumber(worker.recommended_capacity_slots ?? worker.capacity_slots)}
                                 {" · "}
@@ -532,6 +539,14 @@ function WorkerDetail({
         </KeyValue>
         <KeyValue label={t("workers.activeLeases")}>
           {formatNumber(detail.active_leases)}
+          {detail.active_leases > detail.used_slots && (
+            <span className="text-secondary">
+              {" · "}
+              {t("workers.gitCheckouts", {
+                count: formatNumber(detail.active_leases - detail.used_slots),
+              })}
+            </span>
+          )}
         </KeyValue>
         <KeyValue label={t("workers.staleBuild")}>
           <StateBadge
@@ -541,6 +556,9 @@ function WorkerDetail({
         </KeyValue>
         <KeyValue label={t("workers.usedSlots")}>{formatNumber(detail.used_slots)}</KeyValue>
       </dl>
+      {detail.desired_state === "update" && detail.active_leases > 0 && (
+        <p className="m-0 text-xs text-secondary">{t("workers.updateWaiting")}</p>
+      )}
 
       <section
         aria-label={t("workers.capacityControls")}

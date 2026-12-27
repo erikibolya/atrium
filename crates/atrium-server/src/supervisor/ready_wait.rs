@@ -534,6 +534,7 @@ async fn load_worker_snapshot_in_tx(
          FROM workers w \
          WHERE w.revoked_at IS NULL \
            AND w.status IN ('idle', 'busy', 'degraded') \
+           AND NOT EXISTS (SELECT FROM active_worker_updates u WHERE u.worker_id=w.id) \
            AND w.last_heartbeat_at > $3 \
            AND ( \
              jsonb_typeof(w.capabilities->'command_kinds') IS DISTINCT FROM 'array' \

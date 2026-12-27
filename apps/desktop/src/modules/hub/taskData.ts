@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { observedTaskRevision, queryKeys, taskRemoved, visibleTaskRows } from "../../lib/events/reconcile";
 import { requireResponseMatch } from "./errors";
+import { checkTaskDeployments } from "./deployments";
 import type { BoardCardView, CommentView, HubApi, TaskView } from "./types";
 
 /** Validate before returning from a query so another task's data cannot enter
@@ -82,15 +83,12 @@ export function checkComment(row: CommentView, project: string, task: string, id
 }
 
 /** Both board badges and the detail panel use the same validated snapshot. */
-export function useTaskDeployments(api: HubApi, projectId: string, taskId: string) {
+export function useTaskDeployments(api: HubApi, projectId: string, taskId: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.taskDeployments(taskId),
     meta: { projectId },
-    queryFn: async () => {
-      const summary = await api.getTaskDeployments(taskId);
-      requireResponseMatch(summary?.project_id === projectId && summary.task_id === taskId);
-      return summary;
-    },
+    enabled,
+    queryFn: async () => checkTaskDeployments(taskId, await api.getTaskDeployments(taskId), projectId),
     retry: false,
   });
 }

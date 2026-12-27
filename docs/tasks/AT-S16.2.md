@@ -24,7 +24,21 @@ Every observed transition has a project event and audit record. Repeating an
 unchanged result does not create another event. Only the server reads the
 provider. A slow response holds no database transaction. A short lease allows
 recovery after a crash. Each additional GET checks the current authorization,
-review and target. Final persistence checks the lease again under lock.
+review, target, poll ID and original deadline. Extending the deadline in
+storage invalidates the poll. The observer locks the row again before saving.
+After recording the timeline and audit, it compares the stored observation
+with the row returned by the update and revalidates the grants, Git evidence,
+confirmed deployment and deadline. Any mismatch rolls back the transaction.
+The next eligible poll starts with fresh evidence.
+
+Deploy and project drains stop new observations. A poll already in progress
+can finish under its original lease. Its deadline uses the database clock.
+The supervisor counts this lease until completion or expiry. During a deploy
+drain it also waits for automatic provider and PR transactions to commit or
+roll back before emitting the completion event.
+Ops counts projects once across command, Git and observation leases. Check
+that the same maintenance window is active, drained and within its deadline
+before proceeding. A replaced window requires a new confirmation.
 
 A newer verified Git tip supersedes earlier unfinished observations, even if
 the provider still returns a complete response for the old commit. A late
@@ -34,6 +48,16 @@ a retry discovered during the final checks. Publication facts belong to that
 attempt alone. A later successful build can cover previous tasks only through
 verified local base or remote merge edges. An earlier deployment remains in
 the timeline after replacement.
+
+Migration 0100 checks each checkout in this chain against the original request,
+worker claims, retries, PR merge and worker completion. A changed predecessor
+removes its contribution to the build. A changed tip, dispatch key, workflow attempt URL or duplicate
+confirmation removes the live indication for the entire deployment. The
+timeline remains available for investigation.
+
+When a checkout, approval, project or authorization is being edited, the
+observer leaves the observation for a later sweep. It does not record a
+provider failure or change the last confirmed version.
 
 An isolated Design selection and a live observation lease are mutually
 exclusive. Disabling observation invalidates ongoing reads. Revoking and
@@ -48,6 +72,9 @@ For a service check, the CLI measures `deployment_commit` on the confirmed
 environment. When the two differ, the verifier must also prove inclusion of
 the original build. Missing ancestry, a replacement deployment or unavailable
 service blocks acceptance. A confirmed alpha alone cannot complete a goal.
+While recording a report, the server holds the contributing checkouts, tasks,
+runs and review decisions. A concurrent edit returns HTTP 409 and leaves the
+report and acceptance unchanged.
 The [verification guide](../runbooks/goal-acceptance.md) describes the
 separate verifier account and the approved checks.
 

@@ -43,12 +43,26 @@ use crate::supervisor::planner::{
 
 /// Fixed advisory transaction lock key serialising supervisor publishers with deploy drain.
 const SUPERVISOR_ADVISORY_LOCK_KEY: i64 = 7_301_041_091_701;
+// PR reconciliation, automatic deployment and provider status checks run
+// inside transactions without worker leases. Keep them off the common
+// scheduler lock; a drain can start and report progress during provider I/O.
+const AUTOMATIC_DELIVERY_LOCK_KEY: i64 = 7_301_041_091_703;
 /// Highest command priority used for the first planned task; subsequent entries decrement.
 // Reserve 1_000_000 for urgent policy-required commands (merge_run) so planner-scheduled
 // run_task commands cannot starve merges.
 const PLAN_PRIORITY_TOP: i32 = 999_999;
 /// Maximum number of entries embedded in the bounded `supervisor.plan_published` event payload.
 const EVENT_ENTRY_PREVIEW_LIMIT: usize = 8;
+
+#[derive(Clone, Copy)]
+pub(crate) enum DrainAction<'a> {
+    Start {
+        timeout_ms: Option<u32>,
+        reason: Option<&'a str>,
+    },
+    Resume,
+    Evaluate,
+}
 
 #[derive(Debug, Clone)]
 struct StateRow {
@@ -66,6 +80,17 @@ struct StateRow {
     deploy_drain_resumed_at: Option<OffsetDateTime>,
     last_tick_at: Option<OffsetDateTime>,
     updated_at: OffsetDateTime,
+}
+
+impl StateRow {
+    fn drain_deadline_elapsed(&self, now: OffsetDateTime) -> bool {
+        self.deploy_draining
+            && self.deploy_drain_drained_at.is_none()
+            && self
+                .deploy_drain_started_at
+                .zip(self.deploy_drain_timeout_ms)
+                .is_some_and(|(start, ms)| now >= start + Duration::milliseconds(i64::from(ms)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -298,6 +323,7 @@ impl SupervisorService {
             self.artifacts.as_ref(),
             now,
             self.config.heartbeat_threshold(now),
+            &self.config.expected_platform,
             state.deploy_draining,
         )
         .await?;
@@ -962,7 +988,6 @@ impl SupervisorService {
     /// # Errors
     ///
     /// Returns validation/storage errors or a queue/wake-independent failure.
-    #[allow(clippy::too_many_lines)]
     pub async fn start_deploy_drain(
         &self,
         now: OffsetDateTime,
@@ -970,6 +995,76 @@ impl SupervisorService {
         reason: Option<&str>,
         actor_account_id: Option<Uuid>,
     ) -> Result<DeployDrainStatus, SupervisorError> {
+        self.apply_drain_action(
+            now,
+            actor_account_id,
+            DrainAction::Start { timeout_ms, reason },
+        )
+        .await
+    }
+
+    async fn apply_drain_action(
+        &self,
+        now: OffsetDateTime,
+        actor_account_id: Option<Uuid>,
+        action: DrainAction<'_>,
+    ) -> Result<DeployDrainStatus, SupervisorError> {
+        let mut tx = self.pool.begin().await?;
+        let status = self
+            .drain_action_in_tx(&mut tx, || now, actor_account_id, action, None)
+            .await?;
+        tx.commit().await?;
+        if !matches!(action, DrainAction::Evaluate) {
+            wake_supervisor(WakeReason::DeployDrain);
+        }
+        Ok(status)
+    }
+
+    // Ops keeps this transaction open until the original operator grant has
+    // been rechecked, including after any wait for an audit write.
+    pub(crate) async fn drain_action_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        clock: impl Fn() -> OffsetDateTime,
+        actor_account_id: Option<Uuid>,
+        action: DrainAction<'_>,
+        expected_revision: Option<u64>,
+    ) -> Result<DeployDrainStatus, SupervisorError> {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SUPERVISOR_ADVISORY_LOCK_KEY)
+            .execute(tx.as_mut())
+            .await?;
+        let mut state = ensure_and_lock_state_in_tx(tx, clock()).await?;
+        let now = clock();
+        if expected_revision.is_some_and(|expected| expected != state.deploy_drain_revision) {
+            return Err(SupervisorError::RevisionConflict {
+                current: state.deploy_drain_revision,
+            });
+        }
+        let actor = actor_account_id.map_or(QueueActor::System, QueueActor::User);
+        match action {
+            DrainAction::Start { timeout_ms, reason } => {
+                self.start_drain_in_tx(tx, &mut state, now, timeout_ms, reason, actor_account_id)
+                    .await?;
+            }
+            DrainAction::Resume => {
+                Self::resume_drain_in_tx(tx, &mut state, now, actor).await?;
+                return deploy_status_from_state(tx, &state, now, &self.config).await;
+            }
+            DrainAction::Evaluate => {}
+        }
+        evaluate_deploy_drain_in_tx(tx, &mut state, clock(), actor, &self.config).await
+    }
+
+    async fn start_drain_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        state: &mut StateRow,
+        now: OffsetDateTime,
+        timeout_ms: Option<u32>,
+        reason: Option<&str>,
+        actor_account_id: Option<Uuid>,
+    ) -> Result<(), SupervisorError> {
         let timeout = match timeout_ms {
             Some(0) => {
                 return Err(SupervisorError::Validation(
@@ -986,12 +1081,6 @@ impl SupervisorService {
         };
         let sanitized_reason = sanitize_reason(reason)?;
         let actor = actor_account_id.map_or(QueueActor::System, QueueActor::User);
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SUPERVISOR_ADVISORY_LOCK_KEY)
-            .execute(tx.as_mut())
-            .await?;
-        let mut state = ensure_and_lock_state_in_tx(&mut tx, now).await?;
         if !state.deploy_draining {
             let revision = state.deploy_drain_revision.saturating_add(1);
             sqlx::query(
@@ -1013,7 +1102,7 @@ impl SupervisorService {
             state.deploy_drain_revision = revision;
             state.deploy_drain_started_at = Some(now);
             state.deploy_drain_timeout_ms = Some(timeout);
-            state.deploy_drain_reason = sanitized_reason.clone();
+            state.deploy_drain_reason = sanitized_reason;
             state.deploy_drain_started_by = actor_account_id;
             state.deploy_drain_drained_at = None;
             state.deploy_drain_timed_out_at = None;
@@ -1024,35 +1113,22 @@ impl SupervisorService {
                 "timeout_ms": timeout,
                 "active": true,
             });
-            if let Some(reason) = sanitized_reason.as_deref()
+            if let Some(reason) = state.deploy_drain_reason.as_deref()
                 && let Some(object) = payload.as_object_mut()
             {
                 object.insert("reason".to_owned(), Value::String(reason.to_owned()));
             }
-            append_global_event_in_tx(
-                &mut tx,
-                "supervisor.deploy_drain_started",
-                payload.clone(),
-                Some(revision),
-                now,
-            )
-            .await?;
-            record_audit_in_tx(
-                &mut tx,
+            record_drain_transition_in_tx(
+                tx,
                 actor,
                 "supervisor.deploy_drain_started",
-                None,
-                "supervisor_deploy_drain",
-                deploy_transition_target_id(revision, now),
+                revision,
+                now,
                 payload,
             )
             .await?;
         }
-        let status =
-            evaluate_deploy_drain_in_tx(&mut tx, &mut state, now, actor, &self.config).await?;
-        tx.commit().await?;
-        wake_supervisor(WakeReason::DeployDrain);
-        Ok(status)
+        Ok(())
     }
 
     /// Resumes from deploy-wide drain (idempotent while already inactive) and wakes the scheduler.
@@ -1065,13 +1141,16 @@ impl SupervisorService {
         now: OffsetDateTime,
         actor_account_id: Option<Uuid>,
     ) -> Result<DeployDrainStatus, SupervisorError> {
-        let actor = actor_account_id.map_or(QueueActor::System, QueueActor::User);
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SUPERVISOR_ADVISORY_LOCK_KEY)
-            .execute(tx.as_mut())
-            .await?;
-        let mut state = ensure_and_lock_state_in_tx(&mut tx, now).await?;
+        self.apply_drain_action(now, actor_account_id, DrainAction::Resume)
+            .await
+    }
+
+    async fn resume_drain_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        state: &mut StateRow,
+        now: OffsetDateTime,
+        actor: QueueActor,
+    ) -> Result<(), SupervisorError> {
         if state.deploy_draining {
             let revision = state.deploy_drain_revision.saturating_add(1);
             sqlx::query(
@@ -1093,29 +1172,17 @@ impl SupervisorService {
                 "drained": state.deploy_drain_drained_at.is_some(),
                 "timed_out": state.deploy_drain_timed_out_at.is_some(),
             });
-            append_global_event_in_tx(
-                &mut tx,
-                "supervisor.deploy_drain_resumed",
-                payload.clone(),
-                Some(revision),
-                now,
-            )
-            .await?;
-            record_audit_in_tx(
-                &mut tx,
+            record_drain_transition_in_tx(
+                tx,
                 actor,
                 "supervisor.deploy_drain_resumed",
-                None,
-                "supervisor_deploy_drain",
-                deploy_transition_target_id(revision, now),
+                revision,
+                now,
                 payload,
             )
             .await?;
         }
-        let status = deploy_status_from_state(&mut tx, &state, now, &self.config).await?;
-        tx.commit().await?;
-        wake_supervisor(WakeReason::DeployDrain);
-        Ok(status)
+        Ok(())
     }
 
     /// Evaluates deploy drain progress at an explicit `now`, persisting one-shot drained/timeout
@@ -1128,17 +1195,8 @@ impl SupervisorService {
         &self,
         now: OffsetDateTime,
     ) -> Result<DeployDrainStatus, SupervisorError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SUPERVISOR_ADVISORY_LOCK_KEY)
-            .execute(tx.as_mut())
-            .await?;
-        let mut state = ensure_and_lock_state_in_tx(&mut tx, now).await?;
-        let status =
-            evaluate_deploy_drain_in_tx(&mut tx, &mut state, now, QueueActor::System, &self.config)
-                .await?;
-        tx.commit().await?;
-        Ok(status)
+        self.apply_drain_action(now, None, DrainAction::Evaluate)
+            .await
     }
 
     /// Returns the current deploy drain status without mutating state.
@@ -1172,22 +1230,11 @@ impl SupervisorService {
         poll: std::time::Duration,
     ) -> Result<DeployDrainStatus, SupervisorError> {
         let started = tokio::time::Instant::now();
-        let poll = poll.max(std::time::Duration::from_millis(5));
-        loop {
-            let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-            let step = now + Duration::milliseconds(elapsed_ms);
-            let status = self.evaluate_deploy_drain(step).await?;
-            if !status.active || status.drained || status.timed_out {
-                return Ok(status);
-            }
-            if started.elapsed() >= timeout {
-                let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-                return self
-                    .evaluate_deploy_drain(now + Duration::milliseconds(elapsed_ms))
-                    .await;
-            }
-            tokio::time::sleep(poll).await;
-        }
+        wait_for_drain(timeout, poll, || {
+            let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+            self.evaluate_deploy_drain(now + Duration::milliseconds(elapsed))
+        })
+        .await
     }
 
     /// Transitions a project's persisted loop state and updates supervisor drain bookkeeping in a
@@ -1284,6 +1331,27 @@ pub async fn deploy_draining_in_tx(
             .fetch_optional(tx.as_mut())
             .await?;
     Ok(value.unwrap_or(false))
+}
+
+/// Acquire shared ownership before the fresh state read. A concurrent drain
+/// either observes this transaction or excludes it until the flag is visible.
+/// A durable worker or observation lease uses the ordinary claim guard instead.
+pub(crate) async fn begin_automatic_delivery_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<bool, sqlx::Error> {
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+        .bind(AUTOMATIC_DELIVERY_LOCK_KEY)
+        .fetch_one(tx.as_mut())
+        .await?;
+    if !acquired {
+        return Ok(false);
+    }
+    Ok(
+        sqlx::query_scalar("SELECT NOT deploy_draining FROM supervisor_state WHERE id=1")
+            .fetch_optional(tx.as_mut())
+            .await?
+            .unwrap_or(false),
+    )
 }
 
 /// Transitions project loop state inside an existing transaction, manages one-shot drain
@@ -1651,7 +1719,45 @@ async fn emit_project_drained_once_in_tx(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+pub(crate) async fn wait_for_drain<E, F: Future<Output = Result<DeployDrainStatus, E>>>(
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+    mut evaluate: impl FnMut() -> F,
+) -> Result<DeployDrainStatus, E> {
+    let started = tokio::time::Instant::now();
+    let poll = poll.max(std::time::Duration::from_millis(5));
+    loop {
+        let status = evaluate().await?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if !status.active || status.drained || status.timed_out || remaining.is_zero() {
+            return Ok(status);
+        }
+        tokio::time::sleep(poll.min(remaining)).await;
+    }
+}
+
+async fn record_drain_transition_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: QueueActor,
+    action: &str,
+    revision: u64,
+    now: OffsetDateTime,
+    payload: Value,
+) -> Result<(), SupervisorError> {
+    append_global_event_in_tx(tx, action, payload.clone(), Some(revision), now).await?;
+    record_audit_in_tx(
+        tx,
+        actor,
+        action,
+        None,
+        "supervisor_deploy_drain",
+        deploy_transition_target_id(revision, now),
+        payload,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn evaluate_deploy_drain_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     state: &mut StateRow,
@@ -1659,13 +1765,48 @@ async fn evaluate_deploy_drain_in_tx(
     actor: QueueActor,
     config: &SupervisorConfig,
 ) -> Result<DeployDrainStatus, SupervisorError> {
-    let (active_leases, active_projects) = count_active_lease_summary_in_tx(tx, now).await?;
+    let (active_leases, active_projects) = count_active_lease_summary_in_tx(tx, None, now).await?;
     let active_workers = load_worker_capacity_in_tx(tx, config.heartbeat_threshold(now))
         .await?
         .active;
     if state.deploy_draining {
         let mut changed = false;
-        if active_leases == 0 && state.deploy_drain_drained_at.is_none() {
+        // A read may already have exposed a timeout. Record it before the
+        // first completion observed after the deadline, even with zero leases.
+        if state.deploy_drain_timed_out_at.is_none() && state.drain_deadline_elapsed(now) {
+            sqlx::query(
+                "UPDATE supervisor_state SET deploy_drain_timed_out_at = $1, updated_at = $1 \
+                 WHERE id = 1",
+            )
+            .bind(now)
+            .execute(tx.as_mut())
+            .await?;
+            state.deploy_drain_timed_out_at = Some(now);
+            state.updated_at = now;
+            changed = true;
+            let payload = json!({
+                "revision": state.deploy_drain_revision,
+                "timeout_ms": state.deploy_drain_timeout_ms,
+                "active_leases": active_leases,
+                "timed_out_at": timestamp_millis(now),
+            });
+            record_drain_transition_in_tx(
+                tx,
+                actor,
+                "supervisor.deploy_drain_timed_out",
+                state.deploy_drain_revision,
+                now,
+                payload,
+            )
+            .await?;
+        }
+        if active_leases == 0
+            && state.deploy_drain_drained_at.is_none()
+            && sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock($1)")
+                .bind(AUTOMATIC_DELIVERY_LOCK_KEY)
+                .fetch_one(tx.as_mut())
+                .await?
+        {
             sqlx::query(
                 "UPDATE supervisor_state SET deploy_drain_drained_at = $1, updated_at = $1 \
                  WHERE id = 1",
@@ -1681,69 +1822,15 @@ async fn evaluate_deploy_drain_in_tx(
                 "active_leases": 0,
                 "drained_at": timestamp_millis(now),
             });
-            append_global_event_in_tx(
-                tx,
-                "supervisor.deploy_drain_drained",
-                payload.clone(),
-                Some(state.deploy_drain_revision),
-                now,
-            )
-            .await?;
-            record_audit_in_tx(
+            record_drain_transition_in_tx(
                 tx,
                 actor,
                 "supervisor.deploy_drain_drained",
-                None,
-                "supervisor_deploy_drain",
-                deploy_transition_target_id(state.deploy_drain_revision, now),
+                state.deploy_drain_revision,
+                now,
                 payload,
             )
             .await?;
-        }
-        if let Some(started_at) = state.deploy_drain_started_at
-            && let Some(timeout_ms) = state.deploy_drain_timeout_ms
-        {
-            let deadline = started_at + Duration::milliseconds(i64::from(timeout_ms));
-            if active_leases > 0
-                && state.deploy_drain_drained_at.is_none()
-                && state.deploy_drain_timed_out_at.is_none()
-                && now >= deadline
-            {
-                sqlx::query(
-                    "UPDATE supervisor_state SET deploy_drain_timed_out_at = $1, updated_at = $1 \
-                     WHERE id = 1",
-                )
-                .bind(now)
-                .execute(tx.as_mut())
-                .await?;
-                state.deploy_drain_timed_out_at = Some(now);
-                state.updated_at = now;
-                changed = true;
-                let payload = json!({
-                    "revision": state.deploy_drain_revision,
-                    "timeout_ms": timeout_ms,
-                    "active_leases": active_leases,
-                    "timed_out_at": timestamp_millis(now),
-                });
-                append_global_event_in_tx(
-                    tx,
-                    "supervisor.deploy_drain_timed_out",
-                    payload.clone(),
-                    Some(state.deploy_drain_revision),
-                    now,
-                )
-                .await?;
-                record_audit_in_tx(
-                    tx,
-                    actor,
-                    "supervisor.deploy_drain_timed_out",
-                    None,
-                    "supervisor_deploy_drain",
-                    deploy_transition_target_id(state.deploy_drain_revision, now),
-                    payload,
-                )
-                .await?;
-            }
         }
         let report = json!({
             "revision": state.deploy_drain_revision,
@@ -1778,7 +1865,7 @@ async fn deploy_status_from_state(
     now: OffsetDateTime,
     config: &SupervisorConfig,
 ) -> Result<DeployDrainStatus, SupervisorError> {
-    let (active_leases, active_projects) = count_active_lease_summary_in_tx(tx, now).await?;
+    let (active_leases, active_projects) = count_active_lease_summary_in_tx(tx, None, now).await?;
     let active_workers = load_worker_capacity_in_tx(tx, config.heartbeat_threshold(now))
         .await?
         .active;
@@ -1798,14 +1885,8 @@ fn deploy_status_from_counts(
     active_projects: u64,
     active_workers: u64,
 ) -> DeployDrainStatus {
-    let effective_timed_out = state.deploy_drain_timed_out_at.is_some()
-        || (state.deploy_draining
-            && state.deploy_drain_drained_at.is_none()
-            && state.deploy_drain_started_at.is_some_and(|started_at| {
-                state.deploy_drain_timeout_ms.is_some_and(|timeout_ms| {
-                    now >= started_at + Duration::milliseconds(i64::from(timeout_ms))
-                })
-            }));
+    let effective_timed_out =
+        state.deploy_drain_timed_out_at.is_some() || state.drain_deadline_elapsed(now);
     DeployDrainStatus {
         active: state.deploy_draining,
         drained: state.deploy_drain_drained_at.is_some(),
@@ -1900,6 +1981,7 @@ async fn load_worker_capacity_in_tx(
         "SELECT count(*), COALESCE(sum(LEAST(capacity_slots,capacity_override)),0) \
          FROM workers WHERE revoked_at IS NULL \
          AND status IN ('idle', 'busy', 'degraded') \
+         AND NOT EXISTS (SELECT FROM active_worker_updates u WHERE u.worker_id=workers.id) \
          AND last_heartbeat_at > $1",
     )
     .bind(threshold)
@@ -2663,33 +2745,29 @@ async fn count_active_leases_in_tx(
     project_id: Option<Uuid>,
     now: OffsetDateTime,
 ) -> Result<u64, SupervisorError> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM worker_commands \
-         WHERE status IN ('claimed', 'running') \
-           AND command_lease_deadline(lease_expires_at, lease_renewed_at, $3) > $2 \
-           AND ($1::uuid IS NULL OR project_id = $1)",
-    )
-    .bind(project_id)
-    .bind(now)
-    .bind(crate::queue::DEFAULT_LEASE_TTL)
-    .fetch_one(tx.as_mut())
-    .await?;
-    Ok(u64::try_from(count.max(0)).unwrap_or(0))
+    let (leases, _) = count_active_lease_summary_in_tx(tx, project_id, now).await?;
+    Ok(leases)
 }
 
+// Push observers use the database clock for both claiming and expiring
+// their short poll leases. Command and Git workers use the server clock.
 async fn count_active_lease_summary_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    project_id: Option<Uuid>,
     now: OffsetDateTime,
 ) -> Result<(u64, u64), SupervisorError> {
     let row = sqlx::query(
-        "SELECT count(*)::bigint AS active_leases, \
-                count(DISTINCT project_id)::bigint AS active_projects \
-         FROM worker_commands \
-         WHERE status IN ('claimed', 'running') \
-           AND command_lease_deadline(lease_expires_at, lease_renewed_at, $2) > $1",
+        "SELECT count(*) AS active_leases, count(DISTINCT project_id) AS active_projects
+         FROM (
+             SELECT project_id FROM live_worker_leases($1,$2)
+             UNION ALL
+             SELECT project_id FROM environment_push_observations
+              WHERE poll_id IS NOT NULL AND poll_until>clock_timestamp()
+         ) live WHERE ($3::uuid IS NULL OR project_id=$3)",
     )
     .bind(now)
     .bind(crate::queue::DEFAULT_LEASE_TTL)
+    .bind(project_id)
     .fetch_one(tx.as_mut())
     .await?;
     let active_leases: i64 = row.try_get("active_leases")?;

@@ -11,7 +11,7 @@ use crate::environments::provider::push::{
     Authorization, Config, Identity, Progress, Request, enabled,
 };
 use crate::environments::provider::{ProviderSecretBinding, provider_secret_bindings_cover};
-use crate::updates::sync_jobs::{checkout_permitted_in_tx, observation_bindings};
+use crate::updates::sync_jobs::{CheckoutAction, checkout_permitted_in_tx, observation_bindings};
 use atrium_contracts::auth::{GlobalRole, PrincipalKind};
 use atrium_contracts::environments::{
     PUSH_OBSERVED_EVENT, PushObservationStage as Stage, PushObservationView,
@@ -199,8 +199,8 @@ fn view(row: &PgRow) -> Result<PushObservationView, EnvironmentError> {
     })
 }
 
-pub(super) async fn attach(
-    pool: &PgPool,
+pub(super) async fn attach<'c>(
+    executor: impl Executor<'c, Database = Postgres>,
     mut environment: EnvironmentView,
 ) -> Result<EnvironmentView, EnvironmentError> {
     if environment.provider_config.contains_key("observe_push") {
@@ -219,15 +219,15 @@ pub(super) async fn attach(
                 .current_deployment_id
                 .map(atrium_contracts::environments::EnvironmentDeploymentId::as_uuid),
         )
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?;
         environment.push_observation = row.as_ref().map(view).transpose()?;
     }
     Ok(environment)
 }
 
-pub(super) async fn for_task(
-    pool: &PgPool,
+pub(super) async fn for_task<'c>(
+    executor: impl Executor<'c, Database = Postgres>,
     project: Uuid,
     task: Uuid,
 ) -> Result<Vec<PushObservationView>, EnvironmentError> {
@@ -245,7 +245,7 @@ pub(super) async fn for_task(
     )
     .bind(project)
     .bind(task)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
     rows.iter().map(view).collect()
 }
@@ -255,6 +255,23 @@ pub(super) async fn is_current<'c>(
     environment: &EnvironmentRecord,
     deployment: &DeploymentRecord,
 ) -> Result<bool, EnvironmentError> {
+    let (Ok(config), Some(run), Some(attempt), Some(job)) = (
+        Config::parse(&environment.provider_config),
+        deployment.snapshot["run_id"].as_i64(),
+        deployment.snapshot["run_attempt"].as_i64(),
+        deployment.snapshot["job_id"].as_str(),
+    ) else {
+        return Ok(false);
+    };
+    if deployment.idempotency_key != format!("push:{job}")
+        || deployment.external_run_url.as_deref() != Some(config.run_url(run, attempt).as_str())
+        || deployment.requested_by.is_some()
+        || deployment.approved_by.is_some()
+        || deployment.error.is_some()
+        || deployment.finished_at.is_none()
+    {
+        return Ok(false);
+    }
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM confirmed_push_deployments d
         JOIN environments e ON e.id=d.environment_id
@@ -269,6 +286,45 @@ pub(super) async fn is_current<'c>(
     .bind(&environment.url)
     .fetch_one(executor)
     .await?)
+}
+
+/// A service report can accept several local changes via one remote merge.
+/// Hold every contributing checkout, run and decision until the final check.
+/// Task locks also prevent new decisions through the review foreign key.
+pub(super) async fn lock_history(
+    tx: &mut Transaction<'_, Postgres>,
+    deployment: &DeploymentRecord,
+) -> Result<(), EnvironmentError> {
+    sqlx::query(
+        "SELECT o.job_id FROM environment_push_observations o JOIN projects p ON p.id=o.project_id
+         WHERE o.deployment_id=$1 AND o.project_id=$2 AND o.environment_id=$3
+         FOR SHARE OF o,p NOWAIT",
+    )
+    .bind(deployment.id)
+    .bind(deployment.project_id)
+    .bind(deployment.environment_id)
+    .execute(tx.as_mut())
+    .await?;
+    let runs: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT r.id FROM push_included_commits($1) inc
+         JOIN checkout_sync_jobs j ON j.project_id=$2 AND j.task_id=inc.task_id
+             AND j.local_merge_commit=inc.local_commit AND j.sync_mode='protected_integration'
+             AND j.status='succeeded'
+         JOIN tasks t ON t.id=j.task_id AND t.project_id=j.project_id
+         JOIN runs r ON r.id=j.run_id AND r.task_id=j.task_id
+         ORDER BY t.id,j.id FOR UPDATE OF t NOWAIT FOR SHARE OF j,r NOWAIT",
+    )
+    .bind(deployment.id)
+    .bind(deployment.project_id)
+    .fetch_all(tx.as_mut())
+    .await?;
+    sqlx::query(
+        "SELECT id FROM review_decisions WHERE run_id=ANY($1) ORDER BY id FOR SHARE NOWAIT",
+    )
+    .bind(runs)
+    .execute(tx.as_mut())
+    .await?;
+    Ok(())
 }
 
 async fn record(
@@ -432,7 +488,10 @@ async fn authorize(
     }
     let bindings = observation_bindings(tx, project, job, &config.base_url, &config.repository)
         .await
-        .map_err(|_| EnvironmentError::CorruptRow("checkout_evidence"))?;
+        .map_err(|error| match error {
+            crate::updates::UpdateError::Database(db) => EnvironmentError::Database(db),
+            _ => EnvironmentError::CorruptRow("checkout_evidence"),
+        })?;
     let bindings = match bindings {
         Ok(bindings) => bindings,
         Err(reason) => {
@@ -481,21 +540,28 @@ struct Permit<'a> {
     pool: &'a PgPool,
     key: Key,
     id: Uuid,
+    until: OffsetDateTime,
     grants: Vec<Uuid>,
     checkout: Value,
 }
 
 impl Permit<'_> {
+    // Saving a result clears the poll fields. While still holding the row
+    // lock, compare the exact row returned by UPDATE and the live deployment
+    // proof. Check the original deadline after the evidence checks, including
+    // any time spent writing timeline, event and audit rows.
     async fn valid<'c>(
         &self,
         executor: impl Executor<'c, Database = Postgres>,
+        saved: Option<&Value>,
     ) -> Result<bool, sqlx::Error> {
         let Key {
             project,
             environment,
             job,
         } = self.key;
-        sqlx::query_scalar("SELECT EXISTS(
+        sqlx::query_scalar(
+            "SELECT CASE WHEN EXISTS(
             SELECT FROM environment_push_observations o
             JOIN environments e ON e.id=o.environment_id AND e.project_id=o.project_id
             JOIN projects p ON p.id=o.project_id
@@ -503,31 +569,47 @@ impl Permit<'_> {
               AND j.local_merge_commit=o.local_commit AND j.remote_merge_commit=o.remote_commit
               AND j.remote_head=o.remote_commit AND j.target_branch=e.target_branch
             JOIN tasks t ON t.id=j.task_id AND t.project_id=j.project_id
-            LEFT JOIN project_loops l ON l.project_id=o.project_id
+            JOIN project_loops l ON l.project_id=o.project_id
             WHERE o.environment_id=$1 AND o.project_id=$2 AND o.job_id=$3
-              AND o.poll_id=$4 AND o.poll_until>clock_timestamp() AND o.destination=push_destination(e)
+              AND CASE WHEN $8::jsonb IS NULL THEN o.poll_id=$4 AND o.poll_until=$7
+                  ELSE o.poll_id IS NULL AND to_jsonb(o)=$8 AND (
+                      o.deployment_id IS NULL OR EXISTS(
+                          SELECT FROM confirmed_push_deployments d WHERE d.id=o.deployment_id
+                            AND d.environment_id=$1 AND d.project_id=$2 AND d.job_id=$3))
+                  END
+              AND o.destination=push_destination(e)
               AND p.status='active' AND p.deleted_at IS NULL AND e.status='active'
               AND (t.status='done' OR (t.status='blocked' AND EXISTS (
                   SELECT FROM goal_acceptance_plans a WHERE a.task_id=t.id AND a.accepted_at IS NULL
                   AND a.build_commit=o.local_commit AND a.requested_at IS NOT NULL)))
               AND l.only_generation_job_id IS NULL AND p.settings->'checkout_sync'=$5
-              AND push_grants(o.project_id,e.provider_config,j.sync_config)=$6)")
-            .bind(environment).bind(project).bind(job).bind(self.id).bind(&self.checkout)
-            .bind(&self.grants).fetch_one(executor).await
+              AND push_grants(o.project_id,e.provider_config,j.sync_config)=$6)
+            THEN clock_timestamp()<$7 ELSE false END",
+        )
+        .bind(environment)
+        .bind(project)
+        .bind(job)
+        .bind(self.id)
+        .bind(&self.checkout)
+        .bind(&self.grants)
+        .bind(self.until)
+        .bind(saved)
+        .fetch_one(executor)
+        .await
     }
 }
 
 #[async_trait::async_trait]
 impl Authorization for Permit<'_> {
     async fn active(&self) -> bool {
-        self.valid(self.pool).await.unwrap_or(false)
+        self.valid(self.pool, None).await.unwrap_or(false)
     }
 }
 
 async fn load(
     tx: &mut Transaction<'_, Postgres>,
     key: Key,
-    poll: Option<Uuid>,
+    poll: Option<&Permit<'_>>,
     now: OffsetDateTime,
 ) -> Result<Option<PgRow>, EnvironmentError> {
     let Key {
@@ -535,7 +617,12 @@ async fn load(
         environment,
         job,
     } = key;
-    if !checkout_permitted_in_tx(tx, project).await? {
+    let action = if poll.is_some() {
+        CheckoutAction::FinishPoll
+    } else {
+        CheckoutAction::NewLease
+    };
+    if !checkout_permitted_in_tx(tx, project, action).await? {
         return Ok(None);
     }
     Ok(sqlx::query(
@@ -555,14 +642,15 @@ async fn load(
           AND e.provider_config ? 'observe_push' AND o.stage NOT IN ('confirmed','superseded')
           AND (($4::uuid IS NULL AND (o.retry_at IS NULL OR o.retry_at<=$5)
                AND (o.poll_id IS NULL OR o.poll_until<=clock_timestamp()))
-              OR (o.poll_id=$4 AND o.poll_until>clock_timestamp()))
+              OR (o.poll_id=$4 AND o.poll_until=$6 AND o.poll_until>clock_timestamp()))
          FOR UPDATE OF e,o SKIP LOCKED",
     )
     .bind(environment)
     .bind(project)
     .bind(job)
-    .bind(poll)
+    .bind(poll.map(|p| p.id))
     .bind(now)
+    .bind(poll.map(|p| p.until))
     .fetch_optional(tx.as_mut())
     .await?)
 }
@@ -601,22 +689,18 @@ async fn save(
     };
     let retry =
         (outages >= 3).then(|| now + time::Duration::seconds((30_i64 << (outages - 3)).min(300)));
-    // Checks made before waiting for a row lock can describe an older grant
-    // or review. Validate every provider result again in the same transaction
-    // after any deployment writes and check the lease as part of the update.
-    if let Some(permit) = provider_permit
-        && !permit.valid(tx.as_mut()).await?
-    {
-        tx.rollback().await?;
-        return Ok(None);
-    }
+    let expected_poll: Option<Uuid> = row.try_get("expected_poll")?;
+    let deadline = expected_poll
+        .map(|_| row.try_get::<OffsetDateTime, _>("poll_until"))
+        .transpose()?;
     let Some(updated) = sqlx::query(
-        "UPDATE environment_push_observations SET stage=$3,reason=$4,
+        "UPDATE environment_push_observations AS o SET stage=$3,reason=$4,
         run_id=$5,run_attempt=$6,publish_job_id=$7,image_digest=$8,deployment_id=$9,
         checked_at=$10,updated_at=CASE WHEN $11 THEN $10 ELSE updated_at END,
         poll_id=NULL,poll_until=NULL,outage_count=$12,retry_at=$13
         WHERE environment_id=$1 AND job_id=$2
-          AND ($14::uuid IS NULL OR (poll_id=$14 AND poll_until>clock_timestamp())) RETURNING *",
+          AND ($14::uuid IS NULL OR (poll_id=$14 AND poll_until=$15 AND poll_until>clock_timestamp()))
+         RETURNING o.*,to_jsonb(o) AS receipt",
     )
     .bind(row.try_get::<Uuid, _>("environment_id")?)
     .bind(row.try_get::<Uuid, _>("job_id")?)
@@ -631,7 +715,8 @@ async fn save(
     .bind(changed)
     .bind(outages)
     .bind(retry)
-    .bind(row.try_get::<Option<Uuid>, _>("expected_poll")?)
+    .bind(expected_poll)
+    .bind(deadline)
     .fetch_optional(tx.as_mut())
     .await?
     else {
@@ -640,6 +725,24 @@ async fn save(
     };
     if changed {
         record(&mut tx, &updated, now).await?;
+    }
+    let valid = if let Some(permit) = provider_permit {
+        let receipt = updated.try_get("receipt")?;
+        permit.valid(tx.as_mut(), Some(&receipt)).await?
+    } else if let Some(until) = deadline {
+        // A local denial (for example a withdrawn grant) may explain why a
+        // poll stopped. It still cannot be published by an expired observer.
+        sqlx::query_scalar("SELECT clock_timestamp()<$1")
+            .bind(until)
+            .fetch_one(tx.as_mut())
+            .await?
+    } else {
+        // A denial discovered before issuing a lease races a maintenance drain.
+        crate::queue::claim::deploy_permits_dispatch(&mut tx).await?
+    };
+    if !valid {
+        tx.rollback().await?;
+        return Ok(None);
     }
     tx.commit().await?;
     Ok(Some((changed, progress.stage, progress.reason)))
@@ -661,16 +764,27 @@ async fn reconcile_one(
     let Some(access) = authorize(&mut tx, &row, &config, &raw, &mut progress).await? else {
         return save(tx, &row, &config, &progress, None, state.auth().now()).await;
     };
+    let id = Uuid::now_v7();
+    let until = sqlx::query_scalar(
+        "UPDATE environment_push_observations SET poll_id=$3,poll_until=clock_timestamp()+interval '20 seconds'
+         WHERE environment_id=$1 AND job_id=$2 RETURNING poll_until",
+    )
+    .bind(key.environment)
+    .bind(key.job)
+    .bind(id)
+    .fetch_one(tx.as_mut())
+    .await?;
     let permit = Permit {
         pool: state.pool(),
         key,
-        id: Uuid::now_v7(),
+        id,
+        until,
         grants: row.try_get("grants")?,
         checkout: row.try_get("checkout")?,
     };
-    sqlx::query("UPDATE environment_push_observations SET poll_id=$3,poll_until=clock_timestamp()+interval '20 seconds'
-        WHERE environment_id=$1 AND job_id=$2")
-        .bind(key.environment).bind(key.job).bind(permit.id).execute(tx.as_mut()).await?;
+    if !crate::queue::claim::deploy_permits_dispatch(&mut tx).await? {
+        return Ok(None);
+    }
     tx.commit().await?;
     let request = Request {
         config: &config,
@@ -689,7 +803,7 @@ async fn reconcile_one(
         .await;
 
     let mut tx = state.pool().begin().await?;
-    let Some(current) = load(&mut tx, key, Some(permit.id), state.auth().now()).await? else {
+    let Some(current) = load(&mut tx, key, Some(&permit), state.auth().now()).await? else {
         return Ok(None);
     };
     let mut guard = Progress::new(identity(&current)?);
@@ -726,10 +840,11 @@ pub(super) async fn reconcile(
             o.checked_at,o.observation_seq,o.retry_at,o.poll_until
         FROM environment_push_observations o JOIN environments e ON e.id=o.environment_id
         JOIN projects p ON p.id=o.project_id
-        LEFT JOIN project_loops l ON l.project_id=p.id
+        JOIN project_loops l ON l.project_id=p.id
         WHERE e.project_id=p.id AND p.status='active' AND p.deleted_at IS NULL
           AND e.status='active' AND e.kind='alpha' AND e.deploy_policy='auto' AND NOT e.protected
-          AND e.provider_config ? 'observe_push' AND l.only_generation_job_id IS NULL
+          AND e.provider_config ? 'observe_push' AND l.only_generation_job_id IS NULL AND l.state<>'draining'
+          AND EXISTS (SELECT FROM supervisor_state WHERE id=1 AND NOT deploy_draining)
           AND o.stage NOT IN ('confirmed','superseded')
         ORDER BY o.environment_id,o.observation_seq DESC
         ) latest WHERE (retry_at IS NULL OR retry_at<=$1) AND (poll_until IS NULL OR poll_until<=clock_timestamp())
@@ -770,6 +885,7 @@ pub(super) async fn reconcile(
                 report.transient_failures += usize::from(reason == Some("provider_unavailable"));
             }
             Ok(None) => {}
+            Err(error) if error.is_busy() => {}
             Err(error) => {
                 report.failed_environments += 1;
                 tracing::warn!(project_id=%key.project,environment_id=%key.environment,job_id=%key.job,

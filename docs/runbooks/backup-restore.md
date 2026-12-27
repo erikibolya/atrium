@@ -114,14 +114,16 @@ tools and runs the full drill.
 P3-01 owns deploy drain state and P2-07/P3-01 own claim gating. The safe deploy/backup sequence is:
 
 1. **Announce maintenance** and record the operator/reason.
-2. **Stop new claims and allow in-flight work to finish:** start deploy-wide drain through the
-   existing supervisor/deploy controls where enabled, or pause/drain every active project loop
-   using the product loop controls or Ops actions
-   (`POST /api/v1/ops/actions/loops/{project_id}/drain`).
-3. **Verify drained:** no active command leases (`worker_commands` claimed/running whose
-   `lease_expires_at` is in the future); workers heartbeat `desired_state: drain`; active runs
-   are zero or explicitly expired/recovered per P2-01 policy. Bounded deploy drain timeout and
-   timed-out state are recorded by `supervisor_state`.
+2. **Stop new claims and allow in-flight work to finish:** start the deploy-wide drain
+   in Ops (`POST /api/v1/ops/drain/start`). A project drain applies only to the selected
+   project. Pausing task scheduling alone leaves post-merge delivery eligible.
+3. **Verify drained:** use `POST /api/v1/ops/drain/wait`. Require `active: true`,
+   `drained: true` and `timed_out: false`. Check worker heartbeats for `desired_state: drain`
+   and confirm that active runs finished or recovered per P2-01 policy. The lease count
+   covers worker commands, Git checkouts and push observations. Even at zero, an automatic
+   PR or deployment transaction can still be in progress. On timeout, stop the procedure
+   and inspect the outstanding work and remote state. The supervisor persists timeout and
+   completion separately.
 4. **Quiesce writes:** stop the server/worker processes (or enter the maintenance window) before
    taking a production backup or restoring. Workers must be stopped or draining so they cannot
    write metadata/artifacts during the dump.
@@ -131,7 +133,8 @@ P3-01 owns deploy drain state and P2-07/P3-01 own claim gating. The safe deploy/
    see §6 and `deploy/backup/restore-live-checklist.md`).
 7. **Rolling restart:** start Postgres/targets, start `atrium-server` (migrations must report
    current; `/health/ready` must be `ready`), start workers, resume deploy drain
-   (`supervisor.deploy_drain_resumed`) and resume paused/drained project loops (`resume`).
+   (`POST /api/v1/ops/drain/resume`, event `supervisor.deploy_drain_resumed`). Restore only
+   project loops suspended for this maintenance window with explicit approval.
 8. **Post-deploy check:** Ops overview/logs/alerts show healthy DB/storage/workers; one smoke run
    completes and audits; queued tasks resume; keep the pre-deploy backup according to retention.
 

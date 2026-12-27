@@ -20,7 +20,7 @@ use atrium_contracts::renderer::RenderArtifactKind;
 use atrium_contracts::worker::{WORKER_PROTOCOL_VERSION, WorkerArtifactRef};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use url::Url;
 
 use crate::config::{SecretToken, WorkerConfig, worker_version};
@@ -293,21 +293,55 @@ impl HttpRenderArtifactUploader {
 
 impl RenderArtifactUploader for HttpRenderArtifactUploader {
     fn upload_artifact(&self, request: RenderArtifactUploadRequest) -> ArtifactUploadFuture<'_> {
-        Box::pin(async move { self.upload_inner(&request).await })
+        Box::pin(async move {
+            tokio::time::timeout(self.request_timeout, self.upload_inner(&request))
+                .await
+                .map_err(|_| {
+                    ArtifactUploadError::new("Render artifact upload request timed out.", true)
+                })?
+        })
     }
 }
 
 impl HttpRenderArtifactUploader {
-    #[allow(clippy::too_many_lines)]
     async fn upload_inner(
         &self,
         request: &RenderArtifactUploadRequest,
     ) -> Result<UploadedRenderArtifact, ArtifactUploadError> {
         let expected_hash = Sha256Hash::parse(&request.sha256)
             .map_err(|_| ArtifactUploadError::new("Render artifact hash is invalid.", false))?;
-        verify_local_file(&request.file_path, request.size_bytes, &request.sha256).await?;
-        let filename = safe_upload_filename(&request.artifact_path);
         let kind = super::artifact_kind_wire(request.kind);
+        // A lost response could already have created a file. Replay only when
+        // the authority explicitly reports a rolled-back, temporary conflict.
+        let mut retries = 0;
+        loop {
+            let (status, body) = self.upload_once(request, kind).await?;
+            if status == 409
+                && let Some(delay) = busy_delay(&body)
+            {
+                if retries == 3 || delay >= self.request_timeout {
+                    return Err(ArtifactUploadError::new(
+                        "Render artifact upload is busy.",
+                        true,
+                    ));
+                }
+                retries += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return map_artifact_response(status, &body, request, kind, &expected_hash);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn upload_once(
+        &self,
+        request: &RenderArtifactUploadRequest,
+        kind: &str,
+    ) -> Result<(u16, Vec<u8>), ArtifactUploadError> {
+        let file =
+            verify_local_file(&request.file_path, request.size_bytes, &request.sha256).await?;
+        let filename = safe_upload_filename(&request.artifact_path);
         let boundary = format!(
             "atrium-artifact-{}-{}",
             request.command_id, request.lease_id
@@ -365,7 +399,7 @@ impl HttpRenderArtifactUploader {
         let _ = write!(head, "Content-Length: {content_length}\r\n");
         head.push_str("Connection: close\r\n\r\n");
 
-        let stream = net::connect(
+        let mut stream = net::connect(
             &self.endpoint.host,
             self.endpoint.port,
             self.endpoint.tls,
@@ -384,147 +418,142 @@ impl HttpRenderArtifactUploader {
                 true,
             ),
         })?;
-        let exchange = async {
-            let mut stream = stream;
-            stream.write_all(head.as_bytes()).await.map_err(|_| {
-                ArtifactUploadError::new(
-                    "Render artifact upload failed while writing the request.",
-                    true,
-                )
-            })?;
-            stream.write_all(&preamble).await.map_err(|_| {
-                ArtifactUploadError::new(
-                    "Render artifact upload failed while writing the request.",
-                    true,
-                )
-            })?;
-            stream
-                .write_all(file_header.as_bytes())
-                .await
-                .map_err(|_| {
-                    ArtifactUploadError::new(
-                        "Render artifact upload failed while writing the request.",
-                        true,
-                    )
-                })?;
-            let mut file = tokio::fs::File::open(&request.file_path)
-                .await
-                .map_err(|_| {
-                    ArtifactUploadError::new("Render artifact file could not be read.", false)
-                })?;
-            let mut buffer = vec![0_u8; STREAM_CHUNK_BYTES];
-            let mut written = 0u64;
-            loop {
-                let read = file.read(&mut buffer).await.map_err(|_| {
-                    ArtifactUploadError::new("Render artifact file could not be read.", false)
-                })?;
-                if read == 0 {
-                    break;
-                }
-                written = written.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-                if written > request.size_bytes {
-                    return Err(ArtifactUploadError::new(
-                        "Render artifact size changed before upload.",
-                        false,
-                    ));
-                }
-                stream.write_all(&buffer[..read]).await.map_err(|_| {
-                    ArtifactUploadError::new(
-                        "Render artifact upload failed while writing the request.",
-                        true,
-                    )
-                })?;
-            }
-            if written != request.size_bytes {
-                return Err(ArtifactUploadError::new(
-                    "Render artifact size changed before upload.",
-                    false,
-                ));
-            }
-            stream.write_all(b"\r\n").await.map_err(|_| {
-                ArtifactUploadError::new(
-                    "Render artifact upload failed while writing the request.",
-                    true,
-                )
-            })?;
-            stream.write_all(closing.as_bytes()).await.map_err(|_| {
-                ArtifactUploadError::new(
-                    "Render artifact upload failed while writing the request.",
-                    true,
-                )
-            })?;
-            stream.flush().await.map_err(|_| {
-                ArtifactUploadError::new(
-                    "Render artifact upload failed while flushing the request.",
-                    true,
-                )
-            })?;
-            let (status, body) = read_http_response(stream).await?;
-            map_artifact_response(status, &body, request, kind, &expected_hash)
-        };
-        tokio::time::timeout(self.request_timeout, exchange)
+        for bytes in [head.as_bytes(), &preamble, file_header.as_bytes()] {
+            stream.write_all(bytes).await.map_err(write_error)?;
+        }
+        file.send(&mut stream).await?;
+        stream.write_all(b"\r\n").await.map_err(write_error)?;
+        stream
+            .write_all(closing.as_bytes())
             .await
-            .map_err(|_| {
-                ArtifactUploadError::new("Render artifact upload request timed out.", true)
-            })?
+            .map_err(write_error)?;
+        stream.flush().await.map_err(write_error)?;
+        read_http_response(stream).await
     }
+}
+
+fn busy_delay(body: &[u8]) -> Option<Duration> {
+    let response: serde_json::Value = serde_json::from_slice(body).ok()?;
+    crate::client::delivery_retry_ms(&response).map(Duration::from_millis)
+}
+
+fn write_error(_: std::io::Error) -> ArtifactUploadError {
+    ArtifactUploadError::new(
+        "Render artifact upload failed while writing the request.",
+        true,
+    )
+}
+
+fn read_error(_: std::io::Error) -> ArtifactUploadError {
+    ArtifactUploadError::new("Render artifact file could not be read.", false)
+}
+
+fn changed_content() -> ArtifactUploadError {
+    ArtifactUploadError::new("Render artifact content changed before upload.", false)
+}
+
+// Keep the verified handle open. The path could be replaced during connect,
+// and the same handle can still see edits. Check each buffer before sending
+// it, using 32 bytes per 64 KiB instead of buffering the whole artifact.
+struct VerifiedFile {
+    file: tokio::fs::File,
+    size: usize,
+    chunks: Vec<[u8; 32]>,
+}
+
+impl VerifiedFile {
+    async fn send(mut self, stream: &mut BoxedIo) -> Result<(), ArtifactUploadError> {
+        let mut buffer = vec![0_u8; STREAM_CHUNK_BYTES];
+        let mut remaining = self.size;
+        for expected in self.chunks {
+            let chunk = &mut buffer[..remaining.min(STREAM_CHUNK_BYTES)];
+            self.file.read_exact(chunk).await.map_err(read_error)?;
+            let actual: [u8; 32] = Sha256::digest(&*chunk).into();
+            if actual != expected {
+                return Err(changed_content());
+            }
+            stream.write_all(chunk).await.map_err(write_error)?;
+            remaining -= chunk.len();
+        }
+        if remaining != 0 || self.file.read(&mut buffer[..1]).await.map_err(read_error)? != 0 {
+            return Err(changed_content());
+        }
+        Ok(())
+    }
+}
+
+// Reject links on the handle we will actually read, even if a renderer
+// replaces its output path at the last moment. A FIFO must not block a
+// background thread past cancellation or the lease deadline.
+fn open_output(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    let links = std::os::unix::fs::MetadataExt::nlink(&metadata);
+    #[cfg(windows)]
+    let links = winapi_util::file::information(&file)?.number_of_links();
+    #[cfg(not(any(unix, windows)))]
+    let links = 0;
+    if links != 1 || !metadata.is_file() || crate::cleanup::cargo::is_link(&metadata) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
 }
 
 async fn verify_local_file(
     path: &std::path::Path,
     expected_size: u64,
     expected_sha256: &str,
-) -> Result<(), ArtifactUploadError> {
-    let metadata = tokio::fs::metadata(path)
+) -> Result<VerifiedFile, ArtifactUploadError> {
+    if expected_size > atrium_core::renderer::RendererLimitCaps::default().max_artifact_bytes {
+        return Err(ArtifactUploadError::new(
+            "Render artifact exceeds the upload limit.",
+            false,
+        ));
+    }
+    let path = path.to_owned();
+    let handle = tokio::task::spawn_blocking(move || open_output(&path))
         .await
-        .map_err(|_| ArtifactUploadError::new("Render artifact file could not be read.", false))?;
-    if !metadata.is_file() || metadata.len() != expected_size {
+        .map_err(|_| changed_content())?
+        .map_err(read_error)?;
+    let mut file = tokio::fs::File::from_std(handle);
+    let metadata = file.metadata().await.map_err(read_error)?;
+    if metadata.len() != expected_size {
         return Err(ArtifactUploadError::new(
             "Render artifact size changed before upload.",
             false,
         ));
     }
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|_| ArtifactUploadError::new("Render artifact file could not be read.", false))?;
+    let size = usize::try_from(expected_size).map_err(|_| changed_content())?;
+    let mut chunks = Vec::with_capacity(size.div_ceil(STREAM_CHUNK_BYTES));
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; STREAM_CHUNK_BYTES];
-    let mut total = 0u64;
-    loop {
-        let read = file.read(&mut buffer).await.map_err(|_| {
-            ArtifactUploadError::new("Render artifact file could not be read.", false)
-        })?;
-        if read == 0 {
-            break;
-        }
-        total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-        if total > expected_size {
-            return Err(ArtifactUploadError::new(
-                "Render artifact size changed before upload.",
-                false,
-            ));
-        }
-        hasher.update(&buffer[..read]);
+    for offset in (0..size).step_by(STREAM_CHUNK_BYTES) {
+        let chunk = &mut buffer[..(size - offset).min(STREAM_CHUNK_BYTES)];
+        file.read_exact(chunk).await.map_err(read_error)?;
+        hasher.update(&*chunk);
+        chunks.push(Sha256::digest(&*chunk).into());
     }
-    if total != expected_size {
-        return Err(ArtifactUploadError::new(
-            "Render artifact size changed before upload.",
-            false,
-        ));
+    if format!("sha256:{:x}", hasher.finalize()) != expected_sha256
+        || file.read(&mut buffer[..1]).await.map_err(read_error)? != 0
+    {
+        return Err(changed_content());
     }
-    let digest = hasher.finalize();
-    let mut actual = String::with_capacity(7 + 64);
-    actual.push_str("sha256:");
-    for byte in digest {
-        let _ = write!(actual, "{byte:02x}");
-    }
-    if actual != expected_sha256 {
-        return Err(ArtifactUploadError::new(
-            "Render artifact content changed before upload.",
-            false,
-        ));
-    }
-    Ok(())
+    file.rewind().await.map_err(read_error)?;
+    Ok(VerifiedFile { file, size, chunks })
 }
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -893,47 +922,296 @@ mod tests {
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut buffer = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let head_end = loop {
-                let read = stream.read(&mut chunk).await.expect("read");
-                assert!(read != 0, "connection closed before headers");
-                buffer.extend_from_slice(&chunk[..read]);
-                if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-                    break index + 4;
-                }
-            };
-            let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
-            let content_length = head
-                .lines()
-                .find_map(|line| {
-                    line.split_once(':')
-                        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            let mut body = buffer[head_end..].to_vec();
-            while body.len() < content_length {
-                let read = stream.read(&mut chunk).await.expect("read body");
-                if read == 0 {
+        let handle = tokio::spawn(async move { answer(&listener, status, response_body).await });
+        (addr, handle)
+    }
+
+    async fn answer(
+        listener: &tokio::net::TcpListener,
+        status: u16,
+        response_body: &str,
+    ) -> CapturedRequest {
+        answer_after_read(listener, status, response_body, || {}).await
+    }
+
+    async fn answer_after_read(
+        listener: &tokio::net::TcpListener,
+        status: u16,
+        response_body: &str,
+        before_response: impl FnOnce(),
+    ) -> CapturedRequest {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            let read = stream.read(&mut chunk).await.expect("read");
+            assert!(read != 0, "connection closed before headers");
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                line.split_once(':')
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let mut body = buffer[head_end..].to_vec();
+        while body.len() < content_length {
+            let read = stream.read(&mut chunk).await.expect("read body");
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read]);
+        }
+        before_response();
+        let response = format!(
+            "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+            response_body.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write response");
+        let _ = stream.flush().await;
+        CapturedRequest { head, body }
+    }
+
+    const BUSY: &str =
+        r#"{"error":{"code":"conflict","retryable":true,"details":{"retry_after_ms":10}}}"#;
+
+    #[tokio::test]
+    async fn http_uploader_retries_only_an_explicitly_rolled_back_conflict_under_the_same_lease() {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let request = test_request(file.clone(), &std::fs::read(file).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uploader = HttpRenderArtifactUploader::from_url_and_token(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            SecretToken::new("atr_agt_TEST_worker_token_123"),
+        )
+        .unwrap();
+        let response = format!(
+            r#"{{"id":"0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e22","sha256":"{}","size_bytes":{}}}"#,
+            request.sha256, request.size_bytes
+        );
+        let server = tokio::spawn(async move {
+            let first = answer(&listener, 409, BUSY).await;
+            let second = answer(&listener, 409, BUSY).await;
+            let third = answer(&listener, 201, &response).await;
+            for retry in [second, third] {
+                assert!(
+                    retry.head == first.head && retry.body == first.body,
+                    "upload changed after contention"
+                );
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let receipt = uploader
+            .upload_artifact(request.clone())
+            .await
+            .expect("transient contention");
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert_eq!(receipt.artifact.sha256.as_str(), request.sha256);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_uploader_rechecks_bytes_before_resending_the_same_file() {
+        let file = std::env::temp_dir().join(format!(
+            "atrium-upload-recheck-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&file, b"original").unwrap();
+        let request = test_request(file.clone(), b"original");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uploader = HttpRenderArtifactUploader::from_url_and_token(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            SecretToken::new("atr_agt_TEST_worker_token_123"),
+        )
+        .unwrap();
+        let (result, ()) = tokio::join!(uploader.upload_artifact(request), async {
+            answer_after_read(&listener, 409, BUSY, || {
+                std::fs::write(&file, b"modified").unwrap();
+            })
+            .await;
+            drop(listener);
+        });
+        std::fs::remove_file(file).unwrap();
+        let error = result.unwrap_err();
+        assert!(!error.retryable && error.message.contains("content changed"));
+    }
+
+    #[tokio::test]
+    async fn http_uploader_rejects_shared_output_before_a_connection() {
+        let path = std::env::temp_dir().join(format!(
+            "atrium-upload-regular-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let linked = path.with_extension("html");
+        std::fs::write(&path, b"unchanged").unwrap();
+        std::fs::hard_link(&path, &linked).unwrap();
+        let request = test_request(linked.clone(), b"unchanged");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uploader = HttpRenderArtifactUploader::from_url_and_token(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            SecretToken::new("atr_agt_TEST_token"),
+        )
+        .unwrap();
+        let denied = tokio::select! {
+            _ = listener.accept() => false,
+            result = uploader.upload_artifact(request) => result.is_err_and(|e| !e.retryable),
+        };
+        std::fs::remove_file(linked).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(denied, "shared output reached the upload endpoint");
+    }
+
+    #[tokio::test]
+    async fn http_uploader_never_transmits_bytes_modified_after_the_preflight() {
+        use std::io::{Seek as _, Write as _};
+        let path = std::env::temp_dir().join(format!(
+            "atrium-upload-change-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let original = vec![b'a'; STREAM_CHUNK_BYTES * 8 + 37];
+        std::fs::write(&path, &original).unwrap();
+        let request = test_request(path.clone(), &original);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uploader = HttpRenderArtifactUploader::from_url_and_token(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            SecretToken::new("atr_agt_TEST_token"),
+        )
+        .unwrap();
+        let marker = b"changed-after-preflight";
+        let (result, captured) = tokio::join!(uploader.upload_artifact(request), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            writer
+                .seek(std::io::SeekFrom::End(
+                    -i64::try_from(marker.len()).unwrap(),
+                ))
+                .unwrap();
+            writer.write_all(marker).unwrap();
+            drop(writer);
+            let mut captured = vec![];
+            let mut buffer = [0; 4096];
+            // Return a failure immediately after a complete multipart body.
+            while let Ok(n) = socket.read(&mut buffer).await {
+                if n == 0 {
                     break;
                 }
-                body.extend_from_slice(&chunk[..read]);
+                captured.extend_from_slice(&buffer[..n]);
+                if captured.ends_with(b"--\r\n") {
+                    break;
+                }
             }
-            let response = format!(
-                "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
-                response_body.len()
-            );
-            stream
-                .write_all(response.as_bytes())
-                .await
-                .expect("write response");
-            let _ = stream.flush().await;
-            CapturedRequest { head, body }
+            captured
         });
-        (addr, handle)
+        std::fs::remove_file(&path).unwrap();
+        assert!(captured.windows(64).any(|s| s == &original[..64]));
+        assert!(!captured.windows(marker.len()).any(|s| s == marker));
+        assert!(result.is_err_and(|e| !e.retryable && e.message.contains("content changed")));
+    }
+
+    #[tokio::test]
+    async fn http_uploader_cancellation_during_contention_never_spawns_a_later_request() {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let request = test_request(file.clone(), &std::fs::read(file).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uploader = HttpRenderArtifactUploader::from_url_and_token(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            SecretToken::new("atr_agt_TEST_worker_token_123"),
+        )
+        .unwrap();
+        let mut upload = uploader.upload_artifact(request);
+        tokio::select! {
+            _ = answer(&listener,409,BUSY) => {},
+            response = &mut upload => panic!("premature result: {response:?}"),
+        }
+        // The render and Design command handlers drop the future on lease loss.
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(1)) => {},
+            response = &mut upload => panic!("premature result: {response:?}"),
+        }
+        drop(upload);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_uploader_busy_sleeps_and_requests_share_one_timeout() {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let request = test_request(file.clone(), &std::fs::read(file).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uploader = HttpRenderArtifactUploader::from_url_and_token(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            SecretToken::new("atr_agt_TEST_worker_token_123"),
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+        let mut upload = uploader.upload_artifact(request);
+        let busy = BUSY.replace(":10}", ":1500}");
+        tokio::select! {
+            _ = answer(&listener,409,&busy) => {},
+            response = &mut upload => panic!("premature result: {response:?}"),
+        }
+        // Advance only the time spent waiting on the server's retry delay.
+        // Run the loopback HTTP and filesystem work on the normal clock.
+        tokio::time::pause();
+        tokio::select! {
+            ()=tokio::time::sleep(Duration::from_millis(1))=>{},
+            response=&mut upload=>panic!("premature result: {response:?}"),
+        }
+        tokio::time::advance(Duration::from_millis(1520)).await;
+        tokio::time::resume();
+        tokio::select! {
+            _=answer(&listener,409,&busy)=>{},
+            response=&mut upload=>panic!("premature result: {response:?}"),
+        }
+        let error = tokio::select! {
+            _=listener.accept()=>panic!("the third request outlived the shared timeout"),
+            response=&mut upload=>response.unwrap_err(),
+        };
+        assert!(error.retryable && error.message.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn http_uploader_bounds_retries_if_the_grant_stays_busy() {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let request = test_request(file.clone(), &std::fs::read(file).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uploader = HttpRenderArtifactUploader::from_url_and_token(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            SecretToken::new("atr_agt_TEST_worker_token_123"),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                answer(&listener, 409, BUSY).await;
+            }
+        });
+        let error = uploader.upload_artifact(request).await.unwrap_err();
+        assert!(error.retryable && error.message.contains("busy"));
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -1028,6 +1306,24 @@ mod tests {
         let content = b"artifact";
         std::fs::write(&file, content).expect("write artifact");
         let cases = [
+            (
+                409,
+                r#"{"error":{"code":"conflict","retryable":false,"details":{"retry_after_ms":1}}}"#,
+                false,
+                "conflict",
+            ),
+            (
+                409,
+                r#"{"error":{"code":"conflict","retryable":true}}"#,
+                false,
+                "conflict",
+            ),
+            (
+                409,
+                r#"{"error":{"code":"lease_lost","retryable":true,"details":{"retry_after_ms":1}}}"#,
+                false,
+                "lease",
+            ),
             (
                 409,
                 r#"{"error":{"code":"lease_lost","message":"secret TEST_LeaseSecret_123"}}"#,

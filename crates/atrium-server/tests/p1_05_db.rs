@@ -791,6 +791,9 @@ async fn pat_authentication_scopes_read_only_allowlist_visibility_and_csrf_bypas
     assert_eq!(me.body["principal"]["scopes"], json!(["project:read"]));
     assert_eq!(me.body["principal"]["project_ids"], json!([project_a]));
     assert_eq!(me.body["principal"]["read_only"], false);
+    assert_eq!(me.body["available_projects"].as_array().unwrap().len(), 1);
+    assert_eq!(me.body["available_projects"][0]["id"], project_a);
+    assert!(!me.text.contains(&project_b));
     assert!(me.body.get("csrf_token").is_none());
     assert!(me.body.get("session_id").is_none());
     assert!(!me.text.contains(&read_token));
@@ -922,6 +925,52 @@ async fn pat_authentication_scopes_read_only_allowlist_visibility_and_csrf_bypas
             .await
             .expect("member pat count");
     assert_eq!(member_pat_count, 0);
+
+    let viewer_pat = create_pat(
+        &app,
+        &member_session,
+        "Read granted projects",
+        &["project:read"],
+        &[&project_a],
+        Some(true),
+        None,
+    )
+    .await;
+    assert_eq!(viewer_pat.status, StatusCode::OK);
+    let viewer_token = viewer_pat.body["token"].as_str().unwrap();
+    let viewer = send(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        bearer_headers(viewer_token),
+        None,
+    )
+    .await;
+    assert_eq!(viewer.status, StatusCode::OK);
+    assert_eq!(viewer.body["principal"]["kind"], "pat");
+    assert_eq!(viewer.body["principal"]["read_only"], true);
+    assert_eq!(viewer.body["principal"]["scopes"], json!(["project:read"]));
+    assert_eq!(viewer.body["account"]["email"], "member@example.test");
+    assert_eq!(
+        viewer.body["available_projects"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(viewer.body["available_projects"][0]["id"], project_a);
+    assert_eq!(viewer.body["available_projects"][0]["role"], "viewer");
+    assert!(viewer.body.get("session_id").is_none());
+    assert!(viewer.body.get("csrf_token").is_none());
+    assert!(!viewer.text.contains(viewer_token));
+    let password = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/change-password",
+        bearer_headers(viewer_token),
+        Some(
+            r#"{"current_password":"TEST_old_password","new_password":"TEST_new_password_value"}"#,
+        ),
+    )
+    .await;
+    assert_error(&password, StatusCode::FORBIDDEN, "insufficient_scope");
 
     let member_pat = create_pat(
         &app,

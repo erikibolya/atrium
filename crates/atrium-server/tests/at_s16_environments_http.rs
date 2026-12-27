@@ -12,8 +12,14 @@
     clippy::unreadable_literal
 )]
 
+#[path = "at_s16_environments_http/alpha.rs"]
+mod alpha;
+#[path = "at_s16_environments_http/delivery.rs"]
+mod delivery;
 #[path = "p7_03_support/mod.rs"]
 mod p7_03_support;
+#[path = "at_s16_environments_http/selection.rs"]
+mod selection;
 #[path = "support/mod.rs"]
 mod support;
 
@@ -35,7 +41,7 @@ use atrium_server::updates::sync_jobs::{
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use p7_03_support::{
     TestApp, add_membership, bearer_headers, create_agent_token, create_pat, login, seed_account,
-    seed_project, seed_worker, send, send_json,
+    seed_project, send, send_json,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -53,6 +59,10 @@ const MERGE_D: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
 fn now() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("timestamp")
+}
+
+async fn seed_worker(pool: &PgPool, key: &str) -> Uuid {
+    p7_03_support::seed_worker_at(pool, key, now(), &["run_task"]).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1708,7 +1718,7 @@ async fn complete_checkout_sync_via_http(
     worker_headers: &HeaderMap,
     task_id: Uuid,
     merge_commit: &str,
-    job_branch_override: Option<&str>,
+    recorded_branch: Option<&str>,
     remote_ref: &str,
 ) -> p7_03_support::TestResponse {
     let run_id: Uuid = sqlx::query_scalar(
@@ -1722,6 +1732,24 @@ async fn complete_checkout_sync_via_http(
         pool.clone(),
         EnvironmentProviderRegistry::with_fake(),
     );
+    // Record a genuine request for the old default. Its receipt and the job
+    // must agree even if the project's current default subsequently changes.
+    let original: Option<String> = if let Some(branch) = recorded_branch {
+        let current = sqlx::query_scalar("SELECT default_branch FROM projects WHERE id=$1")
+            .bind(project)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE projects SET default_branch=$2 WHERE id=$1")
+            .bind(project)
+            .bind(branch)
+            .execute(pool)
+            .await
+            .unwrap();
+        Some(current)
+    } else {
+        None
+    };
     let job = service
         .enqueue(&EnqueueCheckoutSyncRequest {
             project_id: project,
@@ -1734,15 +1762,6 @@ async fn complete_checkout_sync_via_http(
         .await
         .expect("enqueue")
         .job;
-    let job_uuid = Uuid::parse_str(&job.job_id).expect("job uuid");
-    if let Some(branch) = job_branch_override {
-        sqlx::query("UPDATE checkout_sync_jobs SET target_branch = $2 WHERE id = $1")
-            .bind(job_uuid)
-            .bind(branch)
-            .execute(pool)
-            .await
-            .expect("override job branch");
-    }
     let claimed = send_json(
         app,
         Method::POST,
@@ -1770,6 +1789,14 @@ async fn complete_checkout_sync_via_http(
         .as_str()
         .expect("lease token")
         .to_owned();
+    if let Some(branch) = original {
+        sqlx::query("UPDATE projects SET default_branch=$2 WHERE id=$1")
+            .bind(project)
+            .bind(branch)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
     send_json(
         app,
         Method::POST,
@@ -8914,6 +8941,26 @@ async fn commit_failure_after_provider_dispatch_never_replays_the_provider_trigg
     .unwrap();
     assert_eq!(claims_after_rollback, 1);
 
+    let destination = format!("/api/v1/projects/{project}/environments/{env_id_value}");
+    let after = send(
+        &app,
+        Method::GET,
+        &destination,
+        owner_session.mutation_headers(),
+        None,
+    )
+    .await;
+    let deletion = send(
+        &app,
+        Method::DELETE,
+        &format!("{destination}?expected_revision=1"),
+        owner_session.mutation_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(deletion.status, StatusCode::CONFLICT, "{}", deletion.text);
+    assert_eq!(after.body["unresolved_dispatch"], true);
+
     sqlx::query("DROP TRIGGER ats16_fail_commit_after_dispatch_tg ON environment_deployments")
         .execute(pool)
         .await
@@ -8931,6 +8978,16 @@ async fn commit_failure_after_provider_dispatch_never_replays_the_provider_trigg
     assert_eq!(replay.body["error"], "provider_dispatch_outcome_unknown");
     assert_eq!(replay.body["confirmed_commit_sha"], Value::Null);
     assert_eq!(transport.request_count(), 1);
+    let after = send(
+        &app,
+        Method::GET,
+        &destination,
+        owner_session.mutation_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(after.body["unresolved_dispatch"], false);
+    assert_eq!(after.body["last_deployment"]["id"], replay.body["id"]);
     let persisted: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT status::text, error, provider_status FROM environment_deployments \
          WHERE environment_id = $1 ORDER BY created_at ASC, id ASC",
@@ -9134,6 +9191,37 @@ async fn task_attribution_is_bound_to_persisted_merge_evidence_and_events_carry_
         "{}",
         summary_a_tampered.text
     );
+    // The attribution can be recovered for display only. Do not authorize a replay
+    // of the altered task id, or overlook any other changes to the frozen request.
+    refresh(
+        &app,
+        owner_session.mutation_headers(),
+        project,
+        &env_id_value,
+        &dep_id,
+    )
+    .await
+    .assert_error(StatusCode::CONFLICT, "conflict");
+    sqlx::query(
+        "UPDATE environment_deployments SET snapshot=jsonb_set(snapshot,'{task_merge_commit}',to_jsonb($2::text))
+         WHERE id=$1",
+    )
+    .bind(Uuid::parse_str(&dep_id).unwrap())
+    .bind(MERGE_B)
+    .execute(pool)
+    .await
+    .unwrap();
+    for task in [task_a, task_b] {
+        let damaged = send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/tasks/{task}/deployments"),
+            owner_session.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(damaged.body["deployed"], false, "{}", damaged.text);
+    }
 }
 
 #[tokio::test]
@@ -10394,6 +10482,8 @@ async fn beta_candidate_can_promote_new_change_after_more_than_one_thousand_merg
         Some(&json!({
             "name": "After 1001 merges",
             "task_ids": all_task_ids.clone(),
+            "expected_task_revisions": vec![1; all_task_ids.len()],
+            "expected_revision": beta_resp.body["revision"],
             "tests_passed": true,
             "test_summary": "cargo test: 1001 merged tasks",
             "environment_id": beta_id

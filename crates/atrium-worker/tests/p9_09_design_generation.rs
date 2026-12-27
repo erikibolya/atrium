@@ -382,6 +382,59 @@ fn drain_events(
 }
 
 #[tokio::test]
+async fn generation_requires_a_current_binary_but_can_run_during_a_manual_renderer_upgrade() {
+    use atrium_contracts::updates::PlatformExpectation;
+    use atrium_worker::update::{
+        WorkerBuildProfile,
+        gate::{StaleBuildGuard, first_party_renderer_profile},
+    };
+    let env = TestEnv::new("p909_adapter_change");
+    let repo = env.init_repo(PROJECT_ID);
+    let head = env.head_of(&repo, "dev");
+    let services = env.services();
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![generation_script()]));
+    let uploader = RecordingUploader::new(false);
+    let (handler, _) = build_handler(fake.clone(), uploader.clone());
+    let inner: Arc<dyn CommandHandler> = Arc::new(handler);
+    let expected = PlatformExpectation {
+        expected_version: Some("0.2.0".to_owned()),
+        expected_commit: Some(head.clone()),
+        expected_renderers: first_party_renderer_profile("0.2.0", &[1]),
+    };
+    for version in ["0.1.0", "0.2.0"] {
+        let profile = WorkerBuildProfile {
+            version: version.to_owned(),
+            build_commit: head.clone(),
+            renderers: first_party_renderer_profile("0.1.0", &[1]),
+        };
+        let guarded = StaleBuildGuard::new(inner.clone(), profile, expected.clone());
+        let (context, _events) = context_for(
+            &services,
+            CommandPayload::DesignGenerate(generation_payload(3)),
+            Cancellation::new(),
+        );
+        let result = guarded.handle(context).await;
+        if version == "0.1.0" {
+            let error = result.error.unwrap();
+            assert_eq!(error.code, "renderer_stale_build");
+            assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+            assert_eq!(fake.recorded().prompts.len(), 0);
+            assert!(uploader.uploads().is_empty());
+        } else {
+            assert_eq!(
+                result.status,
+                CommandResultStatus::Succeeded,
+                "{:?}",
+                result.error
+            );
+            assert_eq!(fake.recorded().prompts.len(), 1);
+            assert_eq!(uploader.uploads().len(), 4);
+            assert_eq!(env.head_of(&repo, "dev"), head);
+        }
+    }
+}
+
+#[tokio::test]
 async fn fake_opencode_generates_variants_uploads_previews_and_leaves_default_branch_untouched() {
     let env = TestEnv::new("p909genok");
     let repo = env.init_repo(PROJECT_ID);

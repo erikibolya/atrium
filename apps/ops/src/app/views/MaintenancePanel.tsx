@@ -26,7 +26,7 @@ import {
   noteCharCount,
   validateActionNote,
 } from "../../features/actions/reason-codes";
-import { generateIdempotencyKey } from "../../lib/api";
+import { generateIdempotencyKey, OpsApiError } from "../../lib/api";
 import type { OpsMessageKey } from "../../lib/catalog";
 import { useOpsI18n } from "../../lib/i18n";
 import type { OpsPermissions } from "../../lib/permissions";
@@ -63,10 +63,22 @@ function drainStateInfo(drain: DeployDrainView): {
   if (drain.timed_out) {
     return { tone: "warning", labelKey: "maintenance.state.timed_out" };
   }
-  if (drain.drained) {
+  if (drain.drained && drain.active_leases === 0 && drain.active_projects === 0) {
     return { tone: "success", labelKey: "maintenance.state.drained" };
   }
   return { tone: "draining", labelKey: "maintenance.state.draining" };
+}
+
+function DrainNotice({ drain }: { drain: DeployDrainView }) {
+  const { t } = useOpsI18n();
+  const { tone } = drainStateInfo(drain);
+  if (tone === "warning") {
+    return <p className="m-0 mt-1 text-xs font-medium text-warning">{t("maintenance.receiptTimedOut")}</p>;
+  }
+  if (tone === "draining" && drain.active_leases === 0) {
+    return <p className="m-0 mt-1 text-xs text-secondary">{t("maintenance.receiptPending")}</p>;
+  }
+  return null;
 }
 
 function parseTimeoutMs(
@@ -90,17 +102,35 @@ function drainStateLabel(
   return t(drainStateInfo(drain).labelKey);
 }
 
+function sameWindow(view: DeployDrainView | undefined, expected: DeployDrainView) {
+  return view?.revision === expected.revision && view.active === expected.active;
+}
+
+function matchesAction(kind: DrainActionKind, before: DeployDrainView, after: DeployDrainView) {
+  const active = kind === "wait" ? before.active : kind === "start";
+  const revision = before.revision + (active === before.active ? 0 : 1);
+  return after?.active === active && after.revision === revision &&
+    (revision !== before.revision ||
+      ((!before.timed_out || after.timed_out) && (!before.drained || after.drained)));
+}
+
 function DrainActionDialog({
   kind,
+  initial,
+  current,
   api,
   onClose,
   onUpdated,
+  onConflict,
   onAuthError,
 }: {
   kind: DrainActionKind;
+  initial: DeployDrainView;
+  current?: DeployDrainView;
   api: Api;
   onClose: () => void;
   onUpdated: (view: DeployDrainView) => void;
+  onConflict: () => void;
   onAuthError: AuthHandler;
 }) {
   const i18n = useOpsI18n();
@@ -112,6 +142,9 @@ function DrainActionDialog({
   const [formError, setFormError] = React.useState<string | undefined>(undefined);
   const [submitError, setSubmitError] = React.useState<unknown>(undefined);
   const [busy, setBusy] = React.useState(false);
+  const [conflict, setConflict] = React.useState(false);
+  const latest = React.useRef(current);
+  latest.current = current;
   const [receipt, setReceipt] = React.useState<{
     call: OpsActionCall<DeployDrainView>;
   } | null>(null);
@@ -149,74 +182,51 @@ function DrainActionDialog({
         ? t("actions.note.tooLong", { max: OPS_ACTION_NOTE_MAX_CHARS })
         : null;
 
+  const changed = conflict || (current && !sameWindow(current, receipt?.call.data ?? initial));
+  const invalidate = () => {
+    setConflict(true);
+    onConflict();
+  };
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (busy || receipt) return;
+    if (busy || receipt || changed || !current) return;
     setFormError(undefined);
     setSubmitError(undefined);
-    if (kind === "start") {
-      if (noteErrorCode) return;
-      const timeout = parseTimeoutMs(timeoutText, MAX_START_TIMEOUT_MS);
-      if (timeout.error) {
-        setFormError(t("maintenance.invalidTimeout"));
-        return;
-      }
-      setBusy(true);
-      try {
-        const call = await api.startDeployDrain(
-          {
-            reason: note.trim() ? note.trim() : reasonCode,
-            ...(timeout.value !== undefined ? { timeout_ms: timeout.value } : {}),
-          },
-          { idempotencyKey: idempotencyKeyRef.current },
-        );
-        setReceipt({ call });
-        onUpdated(call.data);
-      } catch (caught) {
-        if (onAuthError(caught)) {
-          onClose();
-          return;
-        }
-        setSubmitError(caught);
-      } finally {
-        setBusy(false);
-      }
+    if (noteErrorCode) return;
+    const timeout = parseTimeoutMs(timeoutText, kind === "start" ? MAX_START_TIMEOUT_MS : MAX_WAIT_TIMEOUT_MS);
+    if (timeout.error) {
+      setFormError(t("maintenance.invalidTimeout"));
       return;
     }
-    if (kind === "wait") {
-      const timeout = parseTimeoutMs(timeoutText, MAX_WAIT_TIMEOUT_MS);
-      if (timeout.error) {
-        setFormError(t("maintenance.invalidTimeout"));
-        return;
+    const options = { idempotencyKey: idempotencyKeyRef.current, expectedRevision: initial.revision };
+    const input = timeout.value !== undefined ? { timeout_ms: timeout.value } : {};
+    const send = () => {
+      switch (kind) {
+        case "start":
+          return api.startDeployDrain({ ...input, reason: note.trim() || reasonCode }, options);
+        case "wait":
+          return api.waitDeployDrain(input, options);
+        case "resume":
+          return api.resumeDeployDrain(options);
+        case "abort":
+          return api.abortDeployDrain(options);
       }
-      setBusy(true);
-      try {
-        const call = await api.waitDeployDrain(
-          timeout.value !== undefined ? { timeout_ms: timeout.value } : {},
-          { idempotencyKey: idempotencyKeyRef.current },
-        );
-        setReceipt({ call });
-        onUpdated(call.data);
-      } catch (caught) {
-        if (onAuthError(caught)) {
-          onClose();
-          return;
-        }
-        setSubmitError(caught);
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
+    };
     setBusy(true);
     try {
-      const call =
-        kind === "resume"
-          ? await api.resumeDeployDrain({ idempotencyKey: idempotencyKeyRef.current })
-          : await api.abortDeployDrain({ idempotencyKey: idempotencyKeyRef.current });
+      const call = await send();
+      const view = latest.current;
+      if (!view || !sameWindow(view, initial) || !matchesAction(kind, view, call.data)) {
+        invalidate();
+        return;
+      }
       setReceipt({ call });
       onUpdated(call.data);
     } catch (caught) {
+      if (caught instanceof OpsApiError && caught.code === "revision_conflict") {
+        invalidate();
+        return;
+      }
       if (onAuthError(caught)) {
         onClose();
         return;
@@ -263,7 +273,7 @@ function DrainActionDialog({
           </div>
         </DialogHeader>
 
-        {receipt && receiptView && receiptState ? (
+        {!changed && receipt && receiptView && receiptState ? (
           <>
             <div
               role="status"
@@ -272,14 +282,18 @@ function DrainActionDialog({
               data-kind={kind}
               className={cn(
                 "rounded-sm border px-2.5 py-2 text-xs",
-                receiptView.timed_out
+                receiptState.tone === "warning"
                   ? "border-warning-border bg-warning-bg"
-                  : "border-success-border bg-success-bg",
+                  : receiptState.tone === "draining"
+                    ? "border-default bg-panel"
+                    : "border-success-border bg-success-bg",
               )}
             >
               <p className="mb-1 flex items-start gap-1.5 font-semibold text-primary">
-                {receiptView.timed_out ? (
+                {receiptState.tone === "warning" ? (
                   <AlertTriangle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-warning" />
+                ) : receiptState.tone === "draining" ? (
+                  <Info aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-secondary" />
                 ) : (
                   <CheckCircle2 aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-success" />
                 )}
@@ -309,11 +323,7 @@ function DrainActionDialog({
                   })}
                 </li>
               </ul>
-              {receiptView.timed_out ? (
-                <p className="mb-0 mt-1 font-medium text-warning">
-                  {t("maintenance.receiptTimedOut")}
-                </p>
-              ) : null}
+              <DrainNotice drain={receiptView} />
             </div>
             <DialogFooter>
               <Button type="button" variant="secondary" size="sm" onClick={onClose}>
@@ -336,6 +346,7 @@ function DrainActionDialog({
                 {t("actions.consequences")}
               </p>
               <p className="m-0 text-primary">{t(consequenceKey[kind])}</p>
+              <p className="mt-1 text-secondary">{t("maintenance.revision")}: {formatNumber(initial.revision)}</p>
             </div>
 
             {kind === "start" ? (
@@ -409,12 +420,12 @@ function DrainActionDialog({
               </label>
             ) : null}
 
-            {formError ? (
+            {changed || formError ? (
               <div
                 role="alert"
                 className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
               >
-                {formError}
+                {changed ? t("maintenance.changed") : formError}
               </div>
             ) : null}
             <ParityError error={submitError} />
@@ -433,7 +444,7 @@ function DrainActionDialog({
                 type="submit"
                 variant={destructive ? "danger" : "primary"}
                 size="sm"
-                disabled={busy}
+                disabled={busy || changed || !current}
                 aria-busy={busy ? "true" : "false"}
               >
                 {busy ? (
@@ -472,7 +483,7 @@ export function MaintenancePanel({
     onAuthError,
   );
   const [override, setOverride] = React.useState<DeployDrainView | undefined>(undefined);
-  const [dialogKind, setDialogKind] = React.useState<DrainActionKind | null>(null);
+  const [dialog, setDialog] = React.useState<{ kind: DrainActionKind; initial: DeployDrainView } | null>(null);
   React.useEffect(() => {
     setOverride(undefined);
   }, [refreshKey]);
@@ -527,6 +538,7 @@ export function MaintenancePanel({
                 ) : null}
               </div>
 
+              <DrainNotice drain={drain} />
               <div className="grid grid-cols-3 gap-1.5">
                 <MetricTile
                   label={t("maintenance.activeLeases")}
@@ -581,7 +593,7 @@ export function MaintenancePanel({
                   data-testid="maintenance-start"
                   disabled={!canMutate}
                   title={lockReason}
-                  onClick={() => setDialogKind("start")}
+                  onClick={() => setDialog({ kind: "start", initial: drain })}
                 >
                   {t("maintenance.start")}
                 </Button>
@@ -592,7 +604,7 @@ export function MaintenancePanel({
                   data-testid="maintenance-wait"
                   disabled={!canMutate}
                   title={lockReason}
-                  onClick={() => setDialogKind("wait")}
+                  onClick={() => setDialog({ kind: "wait", initial: drain })}
                 >
                   {t("maintenance.wait")}
                 </Button>
@@ -603,7 +615,7 @@ export function MaintenancePanel({
                   data-testid="maintenance-resume"
                   disabled={!canMutate}
                   title={lockReason}
-                  onClick={() => setDialogKind("resume")}
+                  onClick={() => setDialog({ kind: "resume", initial: drain })}
                 >
                   {t("maintenance.resume")}
                 </Button>
@@ -614,7 +626,7 @@ export function MaintenancePanel({
                   data-testid="maintenance-abort"
                   disabled={!canMutate}
                   title={lockReason}
-                  onClick={() => setDialogKind("abort")}
+                  onClick={() => setDialog({ kind: "abort", initial: drain })}
                 >
                   {t("maintenance.abort")}
                 </Button>
@@ -623,13 +635,19 @@ export function MaintenancePanel({
           ) : null}
         </ErrorOrLoading>
       </OpsPanel>
-      {dialogKind ? (
+      {dialog && canMutate ? (
         <DrainActionDialog
-          key={dialogKind}
-          kind={dialogKind}
+          key={dialog.kind}
+          kind={dialog.kind}
+          initial={dialog.initial}
+          current={drain}
           api={api}
-          onClose={() => setDialogKind(null)}
+          onClose={() => setDialog(null)}
           onUpdated={(view) => setOverride(view)}
+          onConflict={() => {
+            setOverride(undefined);
+            query.reload();
+          }}
           onAuthError={onAuthError}
         />
       ) : null}

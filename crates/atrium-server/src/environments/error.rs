@@ -33,6 +33,9 @@ pub enum EnvironmentError {
     /// Idempotency key reuse with a different request.
     #[error("idempotency conflict")]
     IdempotencyConflict,
+    /// The stored deployment no longer matches independent evidence.
+    #[error("Deployment evidence no longer matches the frozen request.")]
+    EvidenceMismatch,
     /// Duplicate slug/name constraint.
     #[error("{0}")]
     Conflict(String),
@@ -52,6 +55,12 @@ pub enum EnvironmentError {
 }
 
 impl EnvironmentError {
+    /// Keep a contended row distinct from a permanent conflict until the
+    /// HTTP handler or background sweep decides whether to defer the work.
+    pub(super) fn is_busy(&self) -> bool {
+        matches!(self, Self::Database(error) if crate::queue::error::lock_unavailable(error))
+    }
+
     /// Maps to the shared API error envelope.
     #[must_use]
     pub fn into_api_error(self) -> ApiError {
@@ -77,6 +86,7 @@ impl EnvironmentError {
                 ErrorCode::IdempotencyConflict,
                 "Idempotency key was reused with a different deployment request.",
             ),
+            Self::EvidenceMismatch => ApiError::new(ErrorCode::Conflict, self.to_string()),
             Self::Conflict(message) => ApiError::new(ErrorCode::Conflict, message),
             Self::CorruptRow(context) => {
                 tracing::error!(context, "stored environment row is malformed");
@@ -87,6 +97,12 @@ impl EnvironmentError {
                 ApiError::new(ErrorCode::DependencyUnavailable, "Provider is unavailable.")
             }
             Self::Authorization(error) => error,
+            Self::Database(ref error) if crate::queue::error::lock_unavailable(error) => {
+                ApiError::new(
+                    ErrorCode::Conflict,
+                    "Delivery evidence is being updated. Refresh and retry.",
+                )
+            }
             Self::Database(error) => database_error(&error),
         }
     }

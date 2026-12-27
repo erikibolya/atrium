@@ -1698,6 +1698,49 @@ async fn check_acceptance(
         "revoked export observation"
     );
     observation["expected_revision"] = again.body["revision"].clone();
+    // An old UUID, SHA and provider handle alone cannot keep a deployment eligible.
+    // Recheck the audited request on both the read-only queue and final report paths.
+    let original: Value =
+        sqlx::query_scalar("SELECT snapshot FROM environment_deployments WHERE id=$1")
+            .bind(deploy)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE environment_deployments SET snapshot=snapshot || '{\"environment_revision\":99}' WHERE id=$1")
+        .bind(deploy).execute(&app.pool).await.unwrap();
+    let queue = send_json(app, Method::GET, &list, bearer_headers(&token), None).await;
+    let changed = queue.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["task_id"] == json!(goal))
+        .unwrap();
+    assert!(
+        changed["checks"][0]["deployment_id"].is_null(),
+        "deployment request changed"
+    );
+    assert_eq!(changed["checks"][0]["fresh"], false);
+    export["expected_revision"] = observation["expected_revision"].clone();
+    let changed_request = send_json(
+        app,
+        Method::POST,
+        &path,
+        bearer_headers(&token),
+        Some(&export),
+    )
+    .await;
+    assert_eq!(
+        changed_request.body["reason"], "goal_external_dependency",
+        "{}",
+        changed_request.text
+    );
+    observation["expected_revision"] = changed_request.body["revision"].clone();
+    sqlx::query("UPDATE environment_deployments SET snapshot=$2 WHERE id=$1")
+        .bind(deploy)
+        .bind(original)
+        .execute(&app.pool)
+        .await
+        .unwrap();
     // A changed provider handle with the same deployment UUID and SHA is no longer
     // bound to its original dispatch. Neither the queue nor a local pass may trust it.
     let handle: Value =

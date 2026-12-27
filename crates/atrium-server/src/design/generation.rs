@@ -1471,6 +1471,7 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
     store: Option<&ArtifactStore>,
     now: OffsetDateTime,
     heartbeat_threshold: OffsetDateTime,
+    expected: &atrium_contracts::updates::PlatformExpectation,
     deploy_draining: bool,
 ) -> Result<Vec<Guard>, QueueError> {
     let mut guards = Vec::new();
@@ -1538,6 +1539,7 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
                 &mut inspection,
                 now,
                 heartbeat_threshold,
+                expected,
             )
             .await;
             match candidate.finish(result).await? {
@@ -1579,6 +1581,7 @@ async fn dispatch_locked(
     inspection: &mut Inspection<'_>,
     now: OffsetDateTime,
     heartbeat_threshold: OffsetDateTime,
+    expected: &atrium_contracts::updates::PlatformExpectation,
 ) -> Result<Dispatch, QueueError> {
     let task_id = job.task_id.or(study.task_id);
     if matches!(
@@ -1648,6 +1651,7 @@ async fn dispatch_locked(
     if command_payload.model.is_none()
         && super::availability::requires_explicit_model(
             tx,
+            expected,
             job.project_id,
             now,
             heartbeat_threshold,
@@ -1990,6 +1994,7 @@ async fn claim_generation_once(
     if needs_model {
         if super::availability::requires_explicit_model(
             &mut tx,
+            state.config().expected_platform(),
             job.project_id,
             now,
             now.saturating_sub(state.config().worker_offline_after()),

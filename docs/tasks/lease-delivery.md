@@ -96,6 +96,47 @@ the previous secret, even when the token ID stays the same.
   transaction. Staged bytes are checked before promotion and the lease is
   checked again after storage I/O.
 
+### Temporary delivery conflicts
+
+The server can return a retryable `409 conflict` when PostgreSQL reports
+`55P03` and the transaction has rolled back. The response includes
+`error.retryable: true`, a positive `error.details.retry_after_ms` and
+`Retry-After`. A claim, revision conflict, rejected receipt or `lease_lost`
+cannot use this signal. The worker accepts it for event batches, command
+results, lease heartbeats, checkout results and multipart artifact delivery.
+Keep the original lease, command, sequence and body. Stop on cancellation,
+revocation or expiry.
+
+The renderer can retry a busy upload up to three times. Before connecting,
+it opens a regular file with one link, checks its size and verifies its SHA-256
+against the manifest. Each attempt keeps that handle open and records one
+digest per 64 KiB block. The worker checks each buffer again before writing
+it to the socket. If a block changes, the worker closes the incomplete request
+without sending that block. Reading, attempts and waits share one timeout.
+A lost response leaves the upload outcome unknown; the renderer reports an
+infrastructure error and leaves recovery to the server. `studio-live` holds
+the fifth upload at a real database lock, checks the first four receipts,
+then verifies six committed artifacts for the same preview.
+
+### Maintenance and worker handoff
+
+`live_worker_leases` includes command and Git leases. A Git job increases the
+worker's active lease count without using a command slot. Deployment drain
+also counts active push observations, with distinct project totals. New
+checkout claims, automatic alpha dispatch, PR reconciliation and provider
+polls wait. An in-flight operation still needs its original authorization
+and deadline. A completed drain requires a current active window, zero work
+and no timeout. Reopen the confirmation if Ops reports a revision conflict.
+
+An active signed update withholds new assignments. The worker polls the
+update endpoint independently of ordinary claims and serializes installation
+with local checkout, chat and cleanup. After a lost final response it keeps
+all work paused until the same terminal POST is acknowledged, including
+under disk pressure. Loss of update authorization during handoff stops the
+process. A denied optional poll before receiving an update disables update
+polling. A process crash loses pending receipts; see the
+[operator guide](../../deploy/wsl/P3-09-UPDATES.md#3-signed-update-schedule-drain-and-restart-handoff).
+
 Run the PostgreSQL tests listed under [Queue admission and recovery](../TESTING.md#queue-admission-and-recovery)
 to exercise these cases with real competing writers.
 
