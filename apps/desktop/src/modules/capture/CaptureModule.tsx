@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import {
   MAX_NOTE_LENGTH,
+  annotationTimeSpan,
+  formatTimecode,
   isUuidV7,
   newUuidV7,
   type Annotation,
@@ -48,7 +50,9 @@ import {
   type CaptureAnnotationColor,
 } from "./annotation-state";
 import { CaptureDiscussion } from "./CaptureDiscussion";
+import { WorkspaceHeader } from "../WorkspaceHeader";
 import { CaptureEditor } from "./CaptureEditor";
+import type { VideoNavigation } from "./VideoPreview";
 import { CaptureSetup } from "./CaptureSetup";
 import { CaptureI18nProvider, useCaptureI18n } from "./i18n";
 import type { CaptureMessageKey, CaptureMessageParams } from "./catalog";
@@ -57,13 +61,14 @@ import {
   defaultIdempotencyKey,
   draftTitle,
   createScreenshotDraft,
-  createVideoDraft,
 } from "./draft";
+import { useCaptureRecording } from "./useCaptureRecording";
 import { createRecoveryWriter, recoveryKey, recoveryScope, writeRecovery } from "./recovery";
 import {
   buildCaptureDesignStudyBrief,
   captureDesignStudyDeepLink,
   defaultCaptureDesignStudyTitle,
+  validCaptureStudy,
 } from "./design-study";
 import {
   CaptureApiError,
@@ -72,7 +77,9 @@ import {
   toCaptureApiError,
 } from "./errors";
 import {
+  OfflineBundleLimitError,
   buildOfflineBundle,
+  importedCopy,
   importedDraftsFromBundle,
   offlineBundleFilename,
   parseOfflineBundle,
@@ -93,6 +100,7 @@ import type {
   CaptureDesignStudyTarget,
   CaptureDisplaySource,
   CaptureDraftStorage,
+  CaptureNavigationLock,
   CaptureLocale,
   CaptureMode,
   CaptureProvider,
@@ -111,6 +119,16 @@ interface CaptureNotice {
   key: CaptureMessageKey;
   params?: CaptureMessageParams;
   tone: NoticeTone;
+}
+
+// A replay returns the current study. Its generation may already be finished.
+function studyStatus(state: string): CaptureNotice {
+  switch (state) {
+    case "generating": return { key: "capture.designStudy.generating", tone: "info" };
+    case "variants_ready": return { key: "capture.designStudy.ready", tone: "success" };
+    case "generation_failed": return { key: "capture.designStudy.failed", tone: "danger" };
+    default: return { key: "capture.designStudy.saved", tone: "info" };
+  }
 }
 
 const NOTICE_CLASSES: Record<NoticeTone, string> = {
@@ -185,14 +203,17 @@ function firstTitleLine(text: string | null | undefined): string {
     .map((part) => part.trim())
     .find((part) => part.length > 0);
   if (!line) return "";
-  const collapsed = line.replace(/\s+/g, " ");
-  return collapsed.length > 160 ? `${collapsed.slice(0, 157)}…` : collapsed;
+  const characters = [...line.replace(/\s+/g, " ")];
+  return characters.length > 160 ? `${characters.slice(0, 157).join("")}…` : characters.join("");
 }
 
-function deriveCaptureActionTitle(
-  draft: DesktopCaptureDraft,
-  fallback: string,
-): string {
+// A replay may run with a different locale or time zone. The server requires
+// the original request body, including a title when the capture has no text.
+function untitledCapture(draft: DesktopCaptureDraft): string {
+  return `Atrium Capture · ${draft.created_at.slice(0, 19).replace("T", " ")} UTC`;
+}
+
+function deriveCaptureActionTitle(draft: DesktopCaptureDraft): string {
   const summary = firstTitleLine(draft.summary);
   if (summary) return summary;
   for (const annotation of draft.annotations) {
@@ -201,7 +222,7 @@ function deriveCaptureActionTitle(
   }
   const pageTitle = firstTitleLine(draft.page_title);
   if (pageTitle) return pageTitle;
-  return fallback;
+  return untitledCapture(draft);
 }
 
 export interface CaptureModuleProps {
@@ -214,8 +235,10 @@ export interface CaptureModuleProps {
   locale?: CaptureLocale;
   now?: () => Date;
   initialDraftId?: string;
-  /** Unsaved edits to annotations, summary or destination in the active editor. */
+  /** Unsaved media, annotations, summary or destination in the active editor. */
   onDirtyChange?: (dirty: boolean) => void;
+  /** Keep Capture mounted while waiting for media, saving, or recording. */
+  onNavigationLockChange?: (lock: CaptureNavigationLock) => void;
   /** Default true; tests can disable timer-driven retry scheduling. */
   autoFlush?: boolean;
   onOpenTask?: (task: { projectId: string; taskId: string }) => void;
@@ -229,6 +252,8 @@ export interface CaptureModuleProps {
   downloadBundle?: (filename: string, json: string) => void;
   /** Reserved for P6-05 pairing/connection status; rendered in the header. */
   connectionSlot?: React.ReactNode;
+  /** The surrounding desktop already displays the profile and connection status. */
+  shellStatus?: boolean;
   className?: string;
 }
 
@@ -258,12 +283,14 @@ function CaptureModuleInner({
   now: nowProp,
   initialDraftId,
   onDirtyChange,
+  onNavigationLockChange,
   autoFlush = true,
   onOpenTask,
   createDesignStudy,
   onOpenDesignStudy,
   downloadBundle,
   connectionSlot,
+  shellStatus = false,
   className,
 }: CaptureModuleProps) {
   const i18n = useCaptureI18n();
@@ -275,7 +302,7 @@ function CaptureModuleInner({
   runtimeRef.current = runtime;
   const identity = recoveryScope(runtime, accountId);
   const scope = React.useMemo(() => identity ? recoveryKey(identity).catch(() => null) : null, [identity]);
-  const [recoveries, setRecoveries] = React.useState<DesktopCaptureDraft[]>([]);
+  const [recoveries, setRecoveries] = React.useState<Array<{ draft: DesktopCaptureDraft; revision: string }>>([]);
   const [recoveryError, setRecoveryError] = React.useState(false);
   const writer = React.useMemo(
     () => createRecoveryWriter(storage, () => setRecoveryError(true)),
@@ -299,11 +326,11 @@ function CaptureModuleInner({
         now,
         getContext: () => runtimeRef.current,
         autoSchedule: autoFlush,
-        onRecovery: async (draft) => {
+        onRecovery: async (draft, revision) => {
           const ownerKey = await scope;
           if (!ownerKey || !draft.idempotency_key.startsWith(`${ownerKey}:`)) return;
-          setRecoveries((items) => items.some(item => item.draft_id === draft.draft_id)
-            ? items : [...items, draft]);
+          setRecoveries((items) => items.some(item => item.draft.draft_id === draft.draft_id)
+            ? items : [...items, { draft, revision }]);
         },
       }),
     [storage, api, now, autoFlush, scope],
@@ -335,15 +362,23 @@ function CaptureModuleInner({
 
   const loadSources = React.useCallback(async () => {
     const seq = ++loadSeqRef.current;
+    setCapabilities(null);
     setCapabilitiesLoading(true);
     setCapabilitiesError(null);
+    setSources([]);
+    setSourcesLoading(false);
     setSourcesError(null);
+    setCaptureError(null);
     try {
       const caps = await provider.capabilities();
       if (seq !== loadSeqRef.current) return;
       setCapabilities(caps);
       setCapabilitiesLoading(false);
-      if (caps.screenshots || caps.regions || caps.windows) {
+      if (caps.screenshots || caps.video.available) {
+        setMode((current) =>
+          (current === "window" && !caps.windows) ||
+          (current === "region" && (!caps.screenshots || !caps.regions)) ? "screen" : current
+        );
         setSourcesLoading(true);
         try {
           const list = await provider.listSources();
@@ -369,7 +404,7 @@ function CaptureModuleInner({
     }
   }, [provider]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     void loadSources();
     return () => {
       loadSeqRef.current += 1;
@@ -392,12 +427,12 @@ function CaptureModuleInner({
       modeSources.find((source) => source.primary) ?? modeSources[0] ?? null;
     setSelectedSourceId(next ? next.id : null);
   }, [modeSources, selectedSourceId]);
-  React.useEffect(() => {
-    setRegion(null);
-    setRegionError(false);
-  }, [mode, selectedSourceId]);
   const selectedSource =
     modeSources.find((source) => source.id === selectedSourceId) ?? null;
+  React.useLayoutEffect(() => {
+    setRegion(null);
+    setRegionError(false);
+  }, [mode, selectedSource]);
 
   // Capture / video state.
   const [captureBusy, setCaptureBusy] = React.useState(false);
@@ -405,30 +440,22 @@ function CaptureModuleInner({
   const [importBusy, setImportBusy] = React.useState(false);
   const [importError, setImportError] = React.useState<unknown>(null);
   const [videoConsent, setVideoConsent] = React.useState(false);
-  const [recording, setRecording] = React.useState<{ startedAt: number; elapsedMs: number } | null>(
-    null,
-  );
-  const [videoBusy, setVideoBusy] = React.useState(false);
-  const [videoError, setVideoError] = React.useState<unknown>(null);
-
+  const video = useCaptureRecording(now);
+  const setupBusy = video.locked || captureBusy || importBusy;
   React.useEffect(() => {
-    if (!recording) return undefined;
-    const startedAt = recording.startedAt;
-    const timer = setInterval(() => {
-      setRecording((previous) =>
-        previous
-          ? {
-              ...previous,
-              elapsedMs: Math.max(0, now().getTime() - startedAt),
-            }
-          : previous,
-      );
-    }, 200);
-    return () => clearInterval(timer);
-  }, [recording?.startedAt, now]);
+    setVideoConsent(false);
+  }, [mode, selectedSource, provider]);
 
   // Working draft / editor state.
   const [workingDraft, setWorkingDraft] = React.useState<DesktopCaptureDraft | null>(null);
+  const [editorSession, setEditorSession] = React.useState(0);
+  const viewportRef = React.useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    viewportRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [editorSession]);
+  const [player, setPlayer] = React.useState<VideoNavigation | null>(null);
+  const waitingForVideo = workingDraft?.kind === "video" && !player;
+  const [unsavedMedia, setUnsavedMedia] = React.useState(false);
   const [editorState, setEditorState] = React.useState<AnnotationEditorState>(() =>
     createEditorState(),
   );
@@ -445,6 +472,12 @@ function CaptureModuleInner({
   });
   const [notice, setNotice] = React.useState<CaptureNotice | null>(null);
   const [saveBusy, setSaveBusy] = React.useState(false);
+  const mediaBusy = setupBusy || saveBusy;
+  const navigationLock = video.locked ? "recording" : mediaBusy ? "media" : null;
+  React.useLayoutEffect(() => {
+    onNavigationLockChange?.(navigationLock);
+    return () => onNavigationLockChange?.(null);
+  }, [navigationLock, onNavigationLockChange]);
   const [saveError, setSaveError] = React.useState<unknown>(null);
   const [deleteTargetId, setDeleteTargetId] = React.useState<string | null>(null);
   const [recovered, setRecovered] = React.useState(false);
@@ -468,12 +501,14 @@ function CaptureModuleInner({
       annotations: editorState.annotations, summary, project_id: selectedProjectId,
     }, now());
   }, [scope, writer, dirty, workingDraft, editorState.annotations, summary, selectedProjectId, now, runtime.activeProjectId]);
-  // An image can finish decoding after the user edits the current draft.
-  const dirtyRef = React.useRef(dirty);
+  // An untouched image is still the only copy in Capture. Guard it without
+  // writing private media into recovery storage until there are actual edits.
+  const unsaved = dirty || unsavedMedia;
+  const dirtyRef = React.useRef(unsaved);
   React.useLayoutEffect(() => {
-    dirtyRef.current = dirty;
-    onDirtyChange?.(dirty);
-  }, [dirty, onDirtyChange]);
+    dirtyRef.current = unsaved;
+    onDirtyChange?.(unsaved);
+  }, [unsaved, onDirtyChange]);
   const requestReplacement = React.useCallback((replace: () => void) => {
     if (dirtyRef.current) setPendingReplacement(() => replace);
     else replace();
@@ -488,9 +523,10 @@ function CaptureModuleInner({
     | null
   >(null);
   const activeDesignStudy = actionResult?.kind === "design_study" ? actionResult.study : null;
+  const studyBadge = activeDesignStudy && studyStatus(activeDesignStudy.state);
   const [studyError, setStudyError] = React.useState(false);
-  const taskKeys = React.useRef(new Map<string, string>());
-  const studyAttempt = React.useRef<{ input: string; key: string } | null>(null);
+  const studyExpired = studyError && actionError instanceof CaptureApiError && actionError.code === "study_replay_expired";
+  const waitingForStudySave = workingDraft && !dirty && queue.errorFor(workingDraft.draft_id)?.code.startsWith("draft_study_");
   const actionVersion = React.useRef(0);
   React.useLayoutEffect(() => () => { ++actionVersion.current; }, []);
   const invalidateAction = React.useCallback(() => {
@@ -522,19 +558,16 @@ function CaptureModuleInner({
   const waiting = captureWaitingReason(runtime);
   const queuedCount = queueSnapshot.drafts.filter((draft) => draft.upload_state === "queued").length;
   const failedCount = queueSnapshot.drafts.filter((draft) => draft.upload_state === "failed").length;
-
-  const resetTransientMessages = () => {
-    setNotice(null);
-    setImportError(null);
-    setSaveError(null);
-    invalidateAction();
-    taskKeys.current.clear();
-    studyAttempt.current = null;
-  };
+  const draftCount = queueSnapshot.drafts.length;
 
   const openDraftInEditor = React.useCallback(
     (draft: DesktopCaptureDraft, restored: boolean) => {
+      // Reopening, even under the same ID, releases the old player and drag.
+      // Ordinary saves and copies retain the current paused frame.
+      setEditorSession(session => session + 1);
       setRecovered(false);
+      setUnsavedMedia(!restored);
+      setVideoConsent(false);
       setWorkingDraft(draft);
       setEditorState(createEditorState(draft.annotations));
       setSummary(draft.summary);
@@ -548,30 +581,32 @@ function CaptureModuleInner({
       setBaselineProjectId(projectId);
       setTool("select");
       setZoom(1);
-      if (!restored) resetTransientMessages();
-      else {
-        setNotice(null);
-        setImportError(null);
-        setSaveError(null);
-        invalidateAction();
-      }
+      setNotice(null);
+      setImportError(null);
+      setSaveError(null);
+      invalidateAction();
     },
-    [],
+    [invalidateAction],
   );
 
   const initialRestoredRef = React.useRef(false);
   React.useEffect(() => {
     if (initialRestoredRef.current || !queueSnapshot.loaded) return;
     if (!initialDraftId) return;
+    if (setupBusy || workingDraft) {
+      initialRestoredRef.current = true;
+      return;
+    }
     const found = queueSnapshot.drafts.find((draft) => draft.draft_id === initialDraftId);
     if (found) {
       initialRestoredRef.current = true;
       openDraftInEditor(found, true);
     }
-  }, [initialDraftId, openDraftInEditor, queueSnapshot.drafts, queueSnapshot.loaded]);
+  }, [initialDraftId, openDraftInEditor, queueSnapshot.drafts, queueSnapshot.loaded, setupBusy, workingDraft]);
 
   const startNewCapture = () => {
     setRecovered(false);
+    setUnsavedMedia(false);
     setWorkingDraft(null);
     setEditorState(createEditorState());
     setSummary("");
@@ -579,15 +614,14 @@ function CaptureModuleInner({
     setZoom(1);
     setSaveError(null);
     invalidateAction();
-    taskKeys.current.clear();
-    studyAttempt.current = null;
     setNotice(null);
     setCaptureError(null);
     setImportError(null);
-    setVideoError(null);
+    video.clearError();
   };
 
   const handleCapture = async () => {
+    if (mediaBusy || capabilitiesLoading || sourcesLoading) return;
     setCaptureError(null);
     if (!capabilities || !capabilities.screenshots) {
       setCaptureError(
@@ -612,6 +646,7 @@ function CaptureModuleInner({
       return;
     }
     setCaptureBusy(true);
+    const sourceGeneration = loadSeqRef.current;
     try {
       const snapshot =
         mode === "region"
@@ -621,6 +656,10 @@ function CaptureModuleInner({
               region,
             })
           : await provider.captureSnapshot({ mode, source_id: selectedSource.id });
+      if (sourceGeneration !== loadSeqRef.current) return;
+      if (snapshot.mode !== mode || snapshot.source_id !== selectedSource.id) {
+        throw new CaptureApiError({ code: "invalid_source", message: "Capture source changed." });
+      }
       const draft = createScreenshotDraft(snapshot, {
         now: now(),
         projectId:
@@ -632,7 +671,7 @@ function CaptureModuleInner({
       });
       openDraftInEditor(draft, false);
     } catch (error) {
-      setCaptureError(toCaptureApiError(error));
+      if (sourceGeneration === loadSeqRef.current) setCaptureError(toCaptureApiError(error));
     } finally {
       setCaptureBusy(false);
     }
@@ -640,7 +679,7 @@ function CaptureModuleInner({
 
   const handleImportFile = React.useCallback(
     async (file: File, filename?: string) => {
-      if (importBusy) return;
+      if (mediaBusy) return;
       setImportBusy(true);
       setImportError(null);
       try {
@@ -668,13 +707,15 @@ function CaptureModuleInner({
         setImportBusy(false);
       }
     },
-    [importBusy, now, openDraftInEditor, requestReplacement, selectedProjectId],
+    [mediaBusy, now, openDraftInEditor, requestReplacement, selectedProjectId],
   );
 
-  React.useEffect(() => {
+  // The paste listener must reflect the editor and its locks on the first
+  // painted frame, including the frame that replaces the import setup.
+  React.useLayoutEffect(() => {
     if (typeof window === "undefined") return undefined;
     const handlePaste = (event: ClipboardEvent) => {
-      if (importBusy || bundleDialog || deleteTargetId || pendingReplacement || saveBusy || actionBusy) return;
+      if (setupBusy || bundleDialog || deleteTargetId || pendingReplacement || saveBusy || actionBusy) return;
       const file = clipboardImageFile(event.clipboardData);
       if (!file) return;
       event.preventDefault();
@@ -687,97 +728,35 @@ function CaptureModuleInner({
     };
     window.addEventListener("paste", handlePaste);
     return () => window.removeEventListener("paste", handlePaste);
-  }, [actionBusy, bundleDialog, deleteTargetId, handleImportFile, importBusy, pendingReplacement, saveBusy, t]);
+  }, [actionBusy, bundleDialog, deleteTargetId, handleImportFile, setupBusy, pendingReplacement, saveBusy, t]);
 
   const handleStartVideo = async () => {
-    setVideoError(null);
-    const capsVideo = capabilities?.video;
-    if (!capsVideo || !capsVideo.available) {
-      setVideoError(
-        new CaptureApiError({
-          code: "video_capture_unavailable",
-          message: "Video recording is unavailable on this build.",
-        }),
-      );
-      return;
-    }
-    if (!videoConsent) {
-      setVideoError(
-        new CaptureApiError({
-          code: "consent_required",
-          message: "Recording requires explicit consent.",
-        }),
-      );
-      return;
-    }
-    if (!selectedSource) {
-      setVideoError(
-        new CaptureApiError({
-          code: "source_required",
-          message: "Select a source first.",
-        }),
-      );
-      return;
-    }
-    setVideoBusy(true);
-    try {
-      await provider.startVideo({
-        source_id: selectedSource.id,
-        consent: true,
-        max_duration_ms: capsVideo.max_duration_ms,
-      });
-      setRecording({ startedAt: now().getTime(), elapsedMs: 0 });
-    } catch (error) {
-      setVideoError(toCaptureApiError(error));
-    } finally {
-      setVideoBusy(false);
-    }
+    if (mediaBusy || !videoConsent || !selectedSource || mode === "region" ||
+      !capabilities?.video.available || capabilitiesLoading || sourcesLoading) return;
+    setVideoConsent(false);
+    await video.start(provider, selectedSource, selectedProjectId, capabilities.video.max_duration_ms);
   };
 
   const handleStopVideo = async () => {
-    setVideoBusy(true);
-    setVideoError(null);
-    try {
-      const result = await provider.stopVideo();
-      const source = selectedSource;
-      const draft = createVideoDraft(
-        result,
-        {
-          mode: mode === "window" ? "window" : "screen",
-          source_id: source?.id ?? null,
-          source_name: source?.title ?? "",
-        },
-        {
-          now: now(),
-          projectId: selectedProjectId,
-          taskId: null,
-        },
-      );
-      setRecording(null);
+    const draft = await video.finish(true);
+    if (draft) {
       openDraftInEditor(draft, false);
       setNotice({ key: "capture.video.finished", tone: "success" });
-    } catch (error) {
-      setRecording(null);
-      setVideoError(toCaptureApiError(error));
-    } finally {
-      setVideoBusy(false);
     }
   };
 
-  const handleCancelVideo = async () => {
-    setVideoBusy(true);
-    try {
-      await provider.cancelVideo();
-    } catch {
-      // Cancel is best effort; the recording session is cleared either way.
-    } finally {
-      setRecording(null);
-      setVideoBusy(false);
-    }
-  };
+  // While the local write runs, the editor stays editable but cannot be
+  // replaced. Even if typing withdraws a send, the saved copy is now the
+  // baseline. Never overwrite newer text, selection or destination with it.
+  const acceptSavedBase = React.useCallback((saved: DesktopCaptureDraft) => {
+    setRecovered(false);
+    setUnsavedMedia(false);
+    setWorkingDraft(saved);
+    setBaselineProjectId(saved.project_id);
+  }, []);
 
   const persistCurrentDraft = React.useCallback(
-    async (surface: "save" | "action" = "save", version = actionVersion.current): Promise<DesktopCaptureDraft | null> => {
+    async (surface: "save" | "action" | "copy" = "save", version = actionVersion.current): Promise<DesktopCaptureDraft | null> => {
       if (!workingDraft) return null;
       const reportError = (error: unknown) => {
         const typed = toCaptureApiError(error);
@@ -798,28 +777,34 @@ function CaptureModuleInner({
         summary,
         project_id: selectedProjectId,
       };
-      const existing = queueSnapshot.drafts.find(
+      const existing = queue.getSnapshot().drafts.find(
         (draft) => draft.draft_id === workingDraft.draft_id,
       );
       try {
         let result: { draft: DesktopCaptureDraft; forked: boolean };
-        if (existing) {
-          if (!dirty && !queue.getSnapshot().storageError) return existing;
+        if (surface === "copy") {
+          const draft_id = newUuidV7(now().getTime());
+          const edited = applyDraftEdits(workingDraft, patch, now()).draft;
+          const draft = await queue.saveLocal({
+            ...edited, draft_id, created_at: now().toISOString(), idempotency_key: defaultIdempotencyKey(draft_id),
+          });
+          result = { draft, forked: true };
+          await queue.reloadDraft(workingDraft.draft_id).catch(() => undefined);
+        } else if (existing) {
+          if (!dirty && !unsavedMedia) {
+            const error = queue.errorFor(existing.draft_id);
+            if (error) throw error;
+            return existing;
+          }
           result = await queue.editDraft(existing.draft_id, patch);
         } else {
           const edited = applyDraftEdits(workingDraft, patch, now());
-          await queue.saveLocal(edited.draft);
-          result = { draft: edited.draft, forked: false };
+          result = { draft: await queue.saveLocal(edited.draft), forked: false };
         }
+        acceptSavedBase(result.draft);
         if (version !== actionVersion.current) return null;
-        if (queue.getSnapshot().storageError) {
-          throw new CaptureApiError({ code: "storage_error", message: "Draft could not be saved." });
-        }
-        setRecovered(false);
-        setWorkingDraft(result.draft);
         setEditorState(createEditorState(result.draft.annotations));
         setSummary(result.draft.summary);
-        setBaselineProjectId(result.draft.project_id);
         if (result.forked) {
           setNotice({ key: "capture.submit.editForked", tone: "info" });
           setActionResult(null);
@@ -832,25 +817,27 @@ function CaptureModuleInner({
       }
     },
     [
+      acceptSavedBase,
       dirty,
+      unsavedMedia,
       editorState.annotations,
       now,
       queue,
-      queueSnapshot.drafts,
       selectedProjectId,
       summary,
       workingDraft,
     ],
   );
 
-  const handleSaveDraft = async () => {
+  const handleSaveDraft = async (copy = false) => {
+    if (mediaBusy || actionBusy) return;
     setSaveBusy(true);
     setSaveError(null);
     setNotice(null);
     try {
       if (!workingDraft) return;
-      const saved = await persistCurrentDraft("save");
-      if (saved) {
+      const saved = await persistCurrentDraft(copy ? "copy" : "save");
+      if (saved && !copy) {
         setNotice({ key: "capture.draft.saved", tone: "success" });
       }
     } finally {
@@ -858,8 +845,9 @@ function CaptureModuleInner({
     }
   };
 
-  const handleCreateFromCapture = async (action: "task" | "design_study" | "chat") => {
-    if (!workingDraft || actionBusy) return;
+  const handleCreateFromCapture = async (action: "task" | "design_study" | "chat", replaceExpired = false) => {
+    if (!workingDraft || mediaBusy || actionBusy || waitingForVideo) return;
+    if (action === "design_study" && (waitingForStudySave || studyExpired !== replaceExpired)) return;
     setStudyError(false);
     setActionError(null);
     setActionResult(null);
@@ -874,14 +862,11 @@ function CaptureModuleInner({
       return;
     }
     const waitingReason = captureWaitingReason(runtimeRef.current);
-    if (waitingReason !== null) {
+    if (waitingReason === "auth") {
       setActionError(
         new CaptureApiError({
-          code: waitingReason === "auth" ? "auth_required" : "network_error",
-          message:
-            waitingReason === "auth"
-              ? "Sign in to create tasks."
-              : "The server is unreachable.",
+          code: "auth_required",
+          message: "Sign in to create tasks.",
           status: null,
           retryable: false,
         }),
@@ -891,18 +876,25 @@ function CaptureModuleInner({
     const version = ++actionVersion.current;
     const current = () => version === actionVersion.current;
     setActionBusy(action);
+    let taskRequested = false;
     try {
-      let draft = await persistCurrentDraft("action", version);
+      setSaveBusy(true);
+      let draft = await persistCurrentDraft("action", version).finally(() => setSaveBusy(false));
       if (!draft || !current()) return;
+      if (waitingReason === "offline" || captureWaitingReason(runtimeRef.current) !== null) {
+        throw new CaptureApiError({ code: "network_error", message: "The server is unreachable." });
+      }
       if (draft.upload_state !== "uploaded" || !draft.receipt) {
         const queued = await queue.enqueue({
           ...draft,
           project_id: selectedProjectId,
           task_id: null,
-        });
+        }, current);
         if (!current()) return;
         await queue.flush();
         if (!current()) return;
+        const storageError = queue.errorFor(queued.draft_id);
+        if (storageError) throw storageError;
         const latest =
           queue.getSnapshot().drafts.find((item) => item.draft_id === queued.draft_id) ??
           queued;
@@ -932,7 +924,7 @@ function CaptureModuleInner({
         if (!startStudy) throw new CaptureApiError({
           code: "design_study_unavailable", message: "Studio unavailable.",
         });
-        const title = defaultCaptureDesignStudyTitle(draft) || t("capture.actions.defaultStudyTitle");
+        const title = defaultCaptureDesignStudyTitle(draft) || untitledCapture(draft);
         try {
           const request = {
             kind: draft.kind,
@@ -942,38 +934,43 @@ function CaptureModuleInner({
             title,
             // The server resolves screenshot notes from the authorized receipt.
             brief: buildCaptureDesignStudyBrief(draft.kind === "screenshot"
-              ? { ...draft, url: "", annotations: [] }
+              ? { ...draft, annotations: [] }
               : draft),
           };
-          const input = JSON.stringify([draft.draft_id, request]);
-          if (studyAttempt.current?.input !== input) {
-            studyAttempt.current = { input, key: `desktop-design_study:${newUuidV7(now().getTime())}` };
-          }
-          const study = await startStudy({ ...request, idempotency_key: studyAttempt.current.key });
+          const attempt = await queue.beginStudy(draft, replaceExpired);
           if (!current()) return;
-          if (study.project_id !== selectedProjectId || !isUuidV7(study.study_id)) {
-            throw new CaptureApiError({ code: "invalid_response", message: "Invalid study." });
+          if (captureWaitingReason(runtimeRef.current) !== null) {
+            throw new CaptureApiError({ code: "network_error", message: "The server is unreachable." });
           }
-          studyAttempt.current = null;
+          const study = await startStudy({ ...request, idempotency_key: `desktop-design_study:${attempt.request_id}` });
+          if (!current()) return;
+          if (!validCaptureStudy(study, selectedProjectId)) {
+            throw new CaptureApiError({ code: "invalid_server_response", message: "Invalid study." });
+          }
+          await queue.confirmStudy(draft.draft_id, attempt);
+          if (!current()) return;
           setActionResult({ kind: action, study: {
             ...study,
             deep_link: captureDesignStudyDeepLink(selectedProjectId, study.study_id),
           } });
-          setNotice({ key: "capture.designStudy.created", tone: "success" });
+          setNotice(study.state === "generating"
+            ? { key: "capture.designStudy.created", tone: "success" }
+            : studyStatus(study.state));
         } catch (error) {
           if (current()) setStudyError(true);
           throw error;
         }
         return;
       }
-      const taskScope = `${draft.draft_id}:${captureId}`;
-      const idempotencyKey = taskKeys.current.get(taskScope) ?? `desktop-task:${newUuidV7(now().getTime())}`;
-      taskKeys.current.set(taskScope, idempotencyKey);
+      taskRequested = true;
       const result = await api.createTaskFromCapture({
+        project_id: selectedProjectId,
         capture_id: captureId,
-        idempotency_key: idempotencyKey,
+        // The persisted receipt survives closing the window after a lost reply.
+        // A changed request under the same key is rejected by the server.
+        idempotency_key: `desktop-task:${captureId}`,
         request: {
-          title: deriveCaptureActionTitle(draft, t("capture.actions.defaultTaskTitle")),
+          title: deriveCaptureActionTitle(draft),
           kind: "implementation",
           role_key: "orchestrator",
           ...(chatOpen && approval && captureId === chatId ? { approved_draft: approval } : {}),
@@ -987,7 +984,10 @@ function CaptureModuleInner({
         tone: "success",
       });
     } catch (error) {
-      if (current()) setActionError(toCaptureApiError(error));
+      const failure = toCaptureApiError(error);
+      if (current()) setActionError(taskRequested && failure.code === "idempotency_conflict"
+        ? new CaptureApiError({ code: "task_already_requested", message: "Check the project for an existing task." })
+        : failure);
     } finally {
       if (current()) setActionBusy(null);
     }
@@ -997,37 +997,42 @@ function CaptureModuleInner({
     (nextState: AnnotationEditorState, nextSummary: string) => {
       setEditorState(nextState);
       setSummary(nextSummary);
-      setActionResult(null);
-      setActionError(null);
       if (!workingDraft || (nextState.annotations === editorState.annotations && nextSummary === summary)) return;
       invalidateAction();
-      const existing = queueSnapshot.drafts.find(
+      // React can still be showing the local badge while native storage is
+      // already reserving the upload. Cancel against the queue's current state.
+      const existing = queue.getSnapshot().drafts.find(
         (draft) => draft.draft_id === workingDraft.draft_id,
       );
       if (!existing) return;
       if (existing.upload_state === "uploaded") {
         // An automatic fork in the regular list would expose unsaved changes
         // outside this identity. Scoped editors fork on explicit save instead.
-        if (scope) return;
+        if (scope || mediaBusy) return;
+        const version = actionVersion.current;
+        setSaveBusy(true);
         void (async () => {
           try {
             const result = await queue.editDraft(existing.draft_id, {
               annotations: nextState.annotations,
               summary: nextSummary,
+              project_id: selectedProjectId,
             });
-            setWorkingDraft(result.draft);
-            if (result.forked) {
+            acceptSavedBase(result.draft);
+            if (version === actionVersion.current && result.forked) {
               setNotice({ key: "capture.submit.editForked", tone: "info" });
             }
           } catch (error) {
-            setActionError(toCaptureApiError(error));
+            if (version === actionVersion.current) setActionError(toCaptureApiError(error));
+          } finally {
+            setSaveBusy(false);
           }
         })();
       } else if (existing.upload_state === "queued" || existing.upload_state === "uploading") {
-        void queue.cancel(existing.draft_id);
+        void queue.cancel(existing.draft_id).catch(setSaveError);
       }
     },
-    [editorState.annotations, invalidateAction, queue, queueSnapshot.drafts, scope, summary, workingDraft],
+    [acceptSavedBase, editorState.annotations, invalidateAction, mediaBusy, queue, scope, selectedProjectId, summary, workingDraft],
   );
 
   const handleAnnotationNoteChange = (annotationId: string, note: string) => {
@@ -1039,17 +1044,58 @@ function CaptureModuleInner({
     }
   };
 
-  const handleSelectAnnotation = (annotationId: string) => {
-    setEditorState(selectAnnotation(editorState, annotationId));
+  const handleSelectAnnotation = (annotation: Annotation) => {
+    const span = annotationTimeSpan(annotation);
+    if (span && !player?.seek(span.startMs)) return;
+    setEditorState(selectAnnotation(editorState, annotation.id));
+    viewportRef.current?.scrollIntoView?.({ block: "nearest" });
+  };
+
+  const restoreDraft = async (id: string) => {
+    invalidateAction();
+    const version = actionVersion.current;
+    const current = () => version === actionVersion.current;
+    setSaveBusy(true);
+    setNotice(null);
+    try {
+      const latest = await queue.reloadDraft(id, current);
+      if (!current()) return;
+      if (latest) openDraftInEditor(latest, true);
+      else {
+        if (workingDraft?.draft_id === id) setUnsavedMedia(true);
+        setNotice({ key: "capture.error.draftRemoved", tone: "danger" });
+      }
+    } catch {
+      // The queue shows the storage error. Only replace after a successful read.
+    } finally {
+      setSaveBusy(false);
+    }
   };
 
   const handleDeleteDraftConfirm = async () => {
     const target = deleteTargetId;
     setDeleteTargetId(null);
     if (!target) return;
-    await queue.deleteDraft(target);
-    if (workingDraft?.draft_id === target) {
-      startNewCapture();
+    setSaveBusy(true);
+    setNotice(null);
+    if (workingDraft?.draft_id === target) invalidateAction();
+    const version = actionVersion.current;
+    try {
+      await queue.deleteDraft(target);
+      if (workingDraft?.draft_id === target) {
+        if (version === actionVersion.current) startNewCapture();
+        else {
+          // Edits made after confirmation belong to a fresh, unsaved copy.
+          // Leave text, selection, destination and recovery protection intact.
+          const copy = importedCopy(workingDraft, now());
+          setWorkingDraft(copy);
+          setUnsavedMedia(true);
+        }
+      }
+    } catch {
+      // The list shows the storage error. Keep this editor and its recovery copy.
+    } finally {
+      setSaveBusy(false);
     }
   };
 
@@ -1058,11 +1104,11 @@ function CaptureModuleInner({
     invalidateAction();
     setNotice(null);
     if (workingDraft) {
-      const existing = queueSnapshot.drafts.find(
+      const existing = queue.getSnapshot().drafts.find(
         (draft) => draft.draft_id === workingDraft.draft_id,
       );
-      if (existing?.upload_state === "queued" || existing?.upload_state === "failed") {
-        void queue.cancel(existing.draft_id);
+      if (existing && ["queued", "uploading", "failed"].includes(existing.upload_state)) {
+        void queue.cancel(existing.draft_id).catch(setSaveError);
       }
     }
   };
@@ -1079,7 +1125,10 @@ function CaptureModuleInner({
       setBundleImportText("");
       setBundleDialog({ mode: "export", json });
     } catch (error) {
-      setBundleError(toCaptureApiError(error));
+      setNotice({
+        key: error instanceof OfflineBundleLimitError ? "capture.offline.exportLimit" : "capture.offline.exportFailed",
+        tone: "danger",
+      });
     }
   };
 
@@ -1090,10 +1139,19 @@ function CaptureModuleInner({
   };
 
   const handleImportBundle = async () => {
+    if (saveBusy) return;
     setBundleError(null);
+    setNotice(null);
+    let imported: DesktopCaptureDraft[];
     try {
       const bundle = parseOfflineBundle(bundleImportText);
-      const imported = importedDraftsFromBundle(bundle, now());
+      imported = importedDraftsFromBundle(bundle, now());
+    } catch {
+      setBundleError(new CaptureApiError({ code: "offline_bundle_invalid", message: "Invalid bundle." }));
+      return;
+    }
+    setSaveBusy(true);
+    try {
       await queue.upsertMany(imported);
       setBundleDialog(null);
       setNotice({
@@ -1102,12 +1160,9 @@ function CaptureModuleInner({
         tone: "success",
       });
     } catch (error) {
-      setBundleError(
-        new CaptureApiError({
-          code: "offline_bundle_invalid",
-          message: toCaptureApiError(error).message,
-        }),
-      );
+      setBundleError(toCaptureApiError(error));
+    } finally {
+      setSaveBusy(false);
     }
   };
 
@@ -1142,81 +1197,21 @@ function CaptureModuleInner({
   return (
     <div
       data-testid="capture-module"
-      data-update-pending={Boolean(dirty || (workingDraft && !storedDraft) || recording ||
-        captureBusy || videoBusy || actionBusy || importBusy || saveBusy || queueSnapshot.storageError ||
+      data-update-pending={Boolean(unsaved || (workingDraft && !storedDraft) || setupBusy ||
+        actionBusy || saveBusy || queueSnapshot.storageError ||
         queueSnapshot.drafts.some(draft => draft.upload_state === "uploading"))}
       className={cn(
         "flex h-full min-h-0 min-w-0 flex-col bg-window text-primary",
         className,
       )}
     >
-      <header className="flex h-9 shrink-0 items-center gap-2 border-b border-subtle bg-toolbar px-2.5">
-        <ImageIcon className="size-4 text-brand" aria-hidden="true" />
-        <h1 className="text-xs font-semibold text-primary">{t("capture.title")}</h1>
-        <span className="hidden truncate text-xs text-muted lg:inline">
-          {t("capture.subtitle")}
-        </span>
-        <div className="ml-auto flex items-center gap-1.5">
-          {connectionSlot}
-          <span
-            role="status"
-            aria-label={t("capture.connection.aria")}
-            data-connection-state={runtime.connection}
-            className="inline-flex h-6 items-center gap-1 rounded-full border border-default bg-panel-raised px-2 text-xs text-secondary"
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                "size-1.5 rounded-full",
-                runtime.connection === "online" || runtime.connection === "unknown"
-                  ? "bg-success"
-                  : runtime.connection === "reconnecting"
-                    ? "bg-warning"
-                    : "bg-danger",
-              )}
-            />
-            {t(connectionLabelKey(runtime.connection))}
-          </span>
-          <span
-            role="status"
-            data-auth-state={runtime.authStatus}
-            className="inline-flex h-6 items-center gap-1 rounded-full border border-default bg-panel-raised px-2 text-xs text-secondary"
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                "size-1.5 rounded-full",
-                runtime.authStatus === "authenticated"
-                  ? "bg-success"
-                  : runtime.authStatus === "loading"
-                    ? "bg-info"
-                    : "bg-warning",
-              )}
-            />
-            {t(AUTH_LABEL_KEYS[runtime.authStatus] ?? "capture.status.auth.signed_out")}
-          </span>
-        </div>
-      </header>
-
-      {runtime.profileId || runtime.profileName ? (
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-panel px-2.5 py-1 text-xs text-muted">
-          <span>
-            {runtime.profileName
-              ? t("capture.status.profile", { profile: runtime.profileName })
-              : t("capture.status.noProfile")}
-          </span>
-          {runtime.keyring ? <span>{runtime.keyring}</span> : null}
-          <span data-testid="capture-header-drafts">
-            {t("capture.status.drafts", { count: i18n.formatNumber(queueSnapshot.drafts.length) })}
-          </span>
-          <span data-testid="capture-header-queue">
-            {t("capture.status.queue", {
-              queued: i18n.formatNumber(queuedCount),
-              failed: i18n.formatNumber(failedCount),
-            })}
-          </span>
-        </div>
-      ) : null}
+      <WorkspaceHeader
+        workspace="capture"
+        icon={ImageIcon}
+        heading={t("capture.title")}
+        description={t("capture.subtitle")}
+        actions={!video.locked && connectionSlot}
+      />
 
       {runtime.connection !== "online" && runtime.connection !== "unknown" ? (
         <div
@@ -1251,41 +1246,69 @@ function CaptureModuleInner({
         </div>
       ) : null}
 
-      <div className="flex min-h-0 flex-1">
+      <div className={cn(
+        "grid min-h-0 min-w-0 flex-1 grid-cols-1 overflow-y-auto",
+        // In the scrolling layout, let the editor grow around the preview when
+        // shortcuts wrap or the user resizes the summary. Notes scroll separately.
+        workingDraft
+          ? "grid-rows-[minmax(min-content,1fr)_max-content_auto] md:grid-cols-[minmax(0,1fr)_17rem] md:grid-rows-[minmax(min-content,1fr)_auto] lg:grid-cols-[16rem_minmax(0,1fr)_18rem] lg:grid-rows-[minmax(0,1fr)]"
+          : "grid-rows-[minmax(24rem,1fr)_auto] md:grid-cols-[16rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]",
+      )}>
         <Panel
-          className="w-60 shrink-0 border-r border-subtle"
+          className={cn(
+            "border-subtle",
+            workingDraft
+              ? "max-lg:order-last max-lg:col-span-full max-lg:h-52 max-lg:border-t lg:border-r"
+              : "max-md:order-last max-md:h-52 max-md:border-t md:border-r",
+          )}
           data-testid="capture-drafts-panel"
         >
           <PanelHeader
             title={t("capture.draft.title")}
-            actions={
-              <Button variant="secondary" size="xs" onClick={() => requestReplacement(startNewCapture)}>
+            className="h-10 px-3"
+            actions={workingDraft &&
+              <Button variant="secondary" size="xs" disabled={mediaBusy} onClick={() => requestReplacement(startNewCapture)}>
                 {t("capture.draft.new")}
               </Button>
             }
           />
+          {draftCount > 0 && (
+            <div className="flex flex-wrap gap-2 border-b border-subtle px-3 py-1.5 text-xs text-secondary" role="status">
+              <span data-testid="capture-header-drafts">
+                {t(draftCount === 1 ? "capture.status.draft" : "capture.status.drafts", {
+                  count: i18n.formatNumber(draftCount),
+                })}
+              </span>
+              <span data-testid="capture-header-queue" className={cn(failedCount > 0 && "text-warning")}>
+                {t("capture.status.queue", {
+                  queued: i18n.formatNumber(queuedCount),
+                  failed: i18n.formatNumber(failedCount),
+                })}
+              </span>
+            </div>
+          )}
           <PanelBody className="space-y-2 p-1.5">
             {recoveryError && <p role="alert" className="text-xs text-danger">{t("capture.recovery.error")}</p>}
-            {queueSnapshot.loaded && recoveries.map((copy) => {
+            {queueSnapshot.loaded && recoveries.map(({ draft: copy, revision }) => {
               if (!copy.idempotency_key.endsWith(`:${runtime.activeProjectId ?? ""}`)) return null;
               if (runtime.activeProjectId && !runtime.projects.some(p => p.id === runtime.activeProjectId)) return null;
               if (copy.project_id && !runtime.projects.some(p => p.id === copy.project_id)) return null;
-              const remove = () => setRecoveries(items => items.filter(item => item !== copy));
+              const remove = () => setRecoveries(items => items.filter(item => item.draft !== copy));
               return (
                 <section key={copy.draft_id} className="space-y-1 rounded-sm border border-warning-border bg-warning-bg p-2 text-xs">
                   <p>{t("capture.recovery.found", { when: formatDate(copy.updated_at) })}</p>
                   <div className="flex flex-wrap gap-1">
-                    <Button size="xs" onClick={() => requestReplacement(() => {
+                    <Button size="xs" disabled={mediaBusy} onClick={() => requestReplacement(() => {
                       initialRestoredRef.current = true;
                       const id = newUuidV7(now().getTime());
-                      writer.resume(copy.draft_id);
+                      writer.resume(copy.draft_id, revision);
                       openDraftInEditor({ ...copy, draft_id: id, idempotency_key: defaultIdempotencyKey(id) }, false);
                       setSelectedProjectId(copy.project_id);
                       setRecovered(true);
                       remove();
                     })}>{t("capture.recovery.restore")}</Button>
-                    <Button size="xs" variant="danger" onClick={() => writeRecovery(async () => {
-                      await storage.delete(copy.draft_id);
+                    <Button size="xs" variant="danger" disabled={mediaBusy} onClick={() => writeRecovery(async () => {
+                      await storage.delete(copy.draft_id, revision);
                       remove();
                     }, () => setRecoveryError(true))}>{t("capture.recovery.discard")}</Button>
                   </div>
@@ -1293,12 +1316,22 @@ function CaptureModuleInner({
               );
             })}
             {queueSnapshot.storageError ? (
-              <p
+              <div
                 role="alert"
                 className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
               >
-                {t("capture.error.storage")}
-              </p>
+                <p>{captureErrorLabel(t, { code: queueSnapshot.storageError })}</p>
+                {queueSnapshot.canRetryStorage && (
+                  <Button size="xs" variant="secondary" className="mt-1" disabled={mediaBusy || queueSnapshot.flushing}
+                    onClick={() => {
+                      setActionError(null);
+                      setSaveError(null);
+                      void queue.retryStorage();
+                    }}>
+                    {t("capture.draft.retryStorage")}
+                  </Button>
+                )}
+              </div>
             ) : null}
             {!queueSnapshot.loaded ? (
               <p role="status" className="flex items-center gap-1.5 px-1 py-2 text-xs text-secondary">
@@ -1307,8 +1340,8 @@ function CaptureModuleInner({
               </p>
             ) : queueSnapshot.drafts.length === 0 ? (
               <div className="px-1 py-2 text-xs text-secondary" data-testid="capture-drafts-empty">
-                <p>{t("capture.draft.empty")}</p>
-                <p className="mt-1 text-xs text-muted">{t("capture.draft.offlineNote")}</p>
+                <p>{t(capabilities?.screenshots ? "capture.draft.empty" : "capture.draft.emptyImport")}</p>
+                {waiting === "offline" && <p className="mt-1 text-xs text-muted">{t("capture.draft.offlineNote")}</p>}
               </div>
             ) : (
               <ul role="list" aria-label={t("capture.draft.title")} className="space-y-1">
@@ -1347,7 +1380,8 @@ function CaptureModuleInner({
                           variant="secondary"
                           size="xs"
                           aria-label={`${t("capture.draft.restore")}: ${title}`}
-                          onClick={() => requestReplacement(() => openDraftInEditor(draft, true))}
+                          disabled={mediaBusy}
+                          onClick={() => requestReplacement(() => void restoreDraft(draft.draft_id))}
                         >
                           {t("capture.draft.restore")}
                         </Button>
@@ -1357,7 +1391,8 @@ function CaptureModuleInner({
                               variant="secondary"
                               size="xs"
                               aria-label={`${t("capture.draft.retry")}: ${title}`}
-                              onClick={() => void queue.retry(draft.draft_id)}
+                              disabled={mediaBusy}
+                              onClick={() => void queue.retry(draft.draft_id).catch(setSaveError)}
                             >
                               <RefreshCw className="size-3" aria-hidden="true" />
                               {t("capture.draft.retry")}
@@ -1366,7 +1401,8 @@ function CaptureModuleInner({
                               variant="ghost"
                               size="xs"
                               aria-label={`${t("capture.draft.cancel")}: ${title}`}
-                              onClick={() => void queue.cancel(draft.draft_id)}
+                              disabled={mediaBusy}
+                              onClick={() => void queue.cancel(draft.draft_id).catch(setSaveError)}
                             >
                               {t("capture.draft.cancel")}
                             </Button>
@@ -1374,6 +1410,7 @@ function CaptureModuleInner({
                         ) : null}
                         <IconButton
                           label={`${t("capture.draft.delete")}: ${title}`}
+                          disabled={mediaBusy}
                           variant="danger"
                           size="xs"
                           onClick={() => setDeleteTargetId(draft.draft_id)}
@@ -1388,11 +1425,11 @@ function CaptureModuleInner({
             )}
           </PanelBody>
           <PanelFooter className="flex-wrap gap-1">
-            <Button variant="secondary" size="xs" onClick={openExportDialog}>
+            <Button variant="secondary" size="xs" disabled={mediaBusy} onClick={openExportDialog}>
               <Download className="size-3" aria-hidden="true" />
               {t("capture.offline.export")}
             </Button>
-            <Button variant="secondary" size="xs" onClick={openImportDialog}>
+            <Button variant="secondary" size="xs" disabled={mediaBusy} onClick={openImportDialog}>
               <Upload className="size-3" aria-hidden="true" />
               {t("capture.offline.import")}
             </Button>
@@ -1402,7 +1439,10 @@ function CaptureModuleInner({
         <main className="flex min-h-0 min-w-0 flex-1 flex-col">
           {workingDraft ? (
             <CaptureEditor
+              key={editorSession}
               draft={workingDraft}
+              viewportRef={viewportRef}
+              onVideoNavigation={setPlayer}
               editorState={editorState}
               onEditorChange={(next) => handleEditorMutation(next, summary)}
               summary={summary}
@@ -1430,6 +1470,7 @@ function CaptureModuleInner({
               onSelectSource={setSelectedSourceId}
               onRetrySources={() => void loadSources()}
               captureBusy={captureBusy}
+              draftBusy={saveBusy}
               captureError={captureError}
               onCapture={() => void handleCapture()}
               importBusy={importBusy}
@@ -1449,25 +1490,23 @@ function CaptureModuleInner({
               onRegionInvalid={() => setRegionError(true)}
               videoConsent={videoConsent}
               onVideoConsentChange={setVideoConsent}
-              recording={recording}
-              videoBusy={videoBusy}
-              videoError={videoError}
+              recording={video.recording}
+              videoBusy={video.busy}
+              videoError={video.error}
               onStartVideo={() => void handleStartVideo()}
               onStopVideo={() => void handleStopVideo()}
-              onCancelVideo={() => void handleCancelVideo()}
+              onCancelVideo={() => void video.finish(false)}
             />
           )}
         </main>
 
-        <Panel
-          className="w-72 shrink-0 border-l border-subtle"
+        {workingDraft && <Panel
+          className="border-subtle max-md:border-t md:border-l md:max-lg:[contain:size]"
           data-testid="capture-inspector"
         >
-          <PanelHeader title={t("capture.editor.notes.title")} />
-          <PanelBody className="space-y-3 p-2">
-            {!workingDraft ? (
-              <p className="text-xs text-muted">{t("capture.editor.notes.empty")}</p>
-            ) : selectedAnnotations.length === 0 ? (
+          <PanelHeader title={t("capture.editor.notes.title")} className="h-10 px-3" />
+          <PanelBody className="space-y-3 p-3 max-md:flex-none max-md:overflow-visible">
+            {selectedAnnotations.length === 0 ? (
               <p className="text-xs text-muted" data-testid="capture-notes-empty">
                 {t("capture.editor.notes.empty")}
               </p>
@@ -1476,6 +1515,7 @@ function CaptureModuleInner({
                 {selectedAnnotations.map((annotation: Annotation) => {
                   const name = annotationDisplayName(annotation, t);
                   const selected = annotation.id === editorState.selectedId;
+                  const span = annotationTimeSpan(annotation);
                   return (
                     <li
                       key={annotation.id}
@@ -1488,8 +1528,9 @@ function CaptureModuleInner({
                       <button
                         type="button"
                         aria-pressed={selected}
-                        onClick={() => handleSelectAnnotation(annotation.id)}
-                        className="mb-1 flex w-full items-center justify-between gap-1 rounded-sm text-left text-xs font-medium text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                        disabled={waitingForVideo}
+                        onClick={() => handleSelectAnnotation(annotation)}
+                        className="mb-1 flex w-full flex-wrap items-center justify-between gap-1 rounded-sm text-left text-xs font-medium text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                       >
                         <span className="truncate">{name}</span>
                         <span
@@ -1497,6 +1538,10 @@ function CaptureModuleInner({
                           className="size-2.5 shrink-0 rounded-full border border-default"
                           style={{ backgroundColor: annotation.style.color }}
                         />
+                        {span && <span className="basis-full font-mono text-xs tabular-nums text-brand">
+                          {formatTimecode(span.startMs)}
+                          {span.endMs !== span.startMs && ` – ${formatTimecode(span.endMs)}`}
+                        </span>}
                       </button>
                       <Textarea
                         aria-label={t("capture.editor.note.label", { name })}
@@ -1545,7 +1590,7 @@ function CaptureModuleInner({
                 projectName={runtime.projects.find(p => p.id === selectedProjectId)?.name ?? selectedProjectId}
                 image={workingDraft.media_data_url} onApprove={setApproval} onClose={() => setChatId(null)} />
             ) : (
-              <Button size="xs" variant="secondary" disabled={actionBusy !== null || saveBusy}
+              <Button size="xs" variant="secondary" disabled={actionBusy !== null || mediaBusy}
                 onClick={() => void handleCreateFromCapture("chat")}>{t("chat.open")}</Button>
             ))}
             <section aria-label={t("capture.actions.title")} className="space-y-1.5 border-t border-subtle pt-2">
@@ -1559,12 +1604,17 @@ function CaptureModuleInner({
                   </Badge>
                 ) : null}
               </div>
+              {workingDraft.kind === "video" && (
+                <p id="capture-video-privacy" className="text-xs text-secondary">
+                  {t("capture.video.privacy")}
+                </p>
+              )}
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={!workingDraft || saveBusy || actionBusy !== null}
-                  onClick={() => void handleSaveDraft()}
+                  disabled={!workingDraft || mediaBusy || actionBusy !== null}
+                  onClick={() => void handleSaveDraft(queue.errorFor(workingDraft.draft_id)?.code === "draft_changed")}
                   data-testid="capture-save-draft"
                 >
                   {saveBusy ? (
@@ -1572,12 +1622,13 @@ function CaptureModuleInner({
                   ) : (
                     <Download className="size-3" aria-hidden="true" />
                   )}
-                  {t("capture.draft.save")}
+                  {t(queue.errorFor(workingDraft.draft_id)?.code === "draft_changed" ? "capture.draft.saveCopy" : "capture.draft.save")}
                 </Button>
                 <Button
                   variant="primary"
                   size="xs"
-                  disabled={!workingDraft || actionBusy !== null || saveBusy}
+                  disabled={!workingDraft || actionBusy !== null || mediaBusy || waitingForVideo}
+                  aria-describedby={workingDraft.kind === "video" ? "capture-video-privacy" : undefined}
                   onClick={() => void handleCreateFromCapture("task")}
                   data-testid="capture-create-task"
                 >
@@ -1593,9 +1644,10 @@ function CaptureModuleInner({
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={!workingDraft || actionBusy !== null || saveBusy || !(createDesignStudy ?? api.createDesignStudy)}
+                  disabled={actionBusy !== null || mediaBusy || waitingForVideo || studyExpired ||
+                    Boolean(waitingForStudySave) || !(createDesignStudy ?? api.createDesignStudy)}
                   onClick={() => void handleCreateFromCapture("design_study")}
-                  aria-describedby={workingDraft?.kind === "screenshot" ? "capture-study-context" : undefined}
+                  aria-describedby={workingDraft.kind === "screenshot" ? "capture-study-context" : "capture-video-privacy"}
                   data-testid="capture-create-study"
                 >
                   {actionBusy === "design_study" ? (
@@ -1623,6 +1675,13 @@ function CaptureModuleInner({
                   {studyError ? designStudyErrorLabel(t, actionError) : captureErrorLabel(t, actionError)}
                 </p>
               ) : null}
+              {studyExpired && (
+                <Button variant="secondary" size="xs" className="h-auto whitespace-normal py-1"
+                  disabled={actionBusy !== null || mediaBusy || waitingForVideo}
+                  onClick={() => void handleCreateFromCapture("design_study", true)}>
+                  {t("capture.designStudy.replaceExpired")}
+                </Button>
+              )}
               {statusError && statusDraft?.upload_state === "failed" ? (
                 <p role="alert" data-testid="capture-status-error" className="text-xs text-danger">
                   {captureErrorLabel(t, statusError)}
@@ -1634,18 +1693,18 @@ function CaptureModuleInner({
               {statusDraft?.upload_state === "queued" && waiting === "auth" ? (
                 <p className="text-xs text-warning">{t("capture.status.authBanner")}</p>
               ) : null}
-              {activeDesignStudy ? (
+              {activeDesignStudy && studyBadge ? (
                 <div
                   role="status"
                   aria-live="polite"
                   data-testid="capture-design-study-result"
                   data-study-id={activeDesignStudy.study_id}
                   data-project-id={activeDesignStudy.project_id}
-                  className="space-y-1.5 rounded-sm border border-success-border bg-panel p-1.5 text-xs"
+                  className="space-y-1.5 rounded-sm border border-default bg-panel p-1.5 text-xs"
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge variant="success">
-                      {t("capture.designStudy.generating")}
+                    <Badge variant={studyBadge.tone}>
+                      {t(studyBadge.key)}
                     </Badge>
                     <span
                       className="truncate font-medium text-primary"
@@ -1654,12 +1713,12 @@ function CaptureModuleInner({
                       {activeDesignStudy.title}
                     </span>
                   </div>
-                  <p
+                  {activeDesignStudy.state === "generating" && <p
                     data-design-study-created="true"
                     className="text-xs font-medium text-success"
                   >
                     {t("capture.designStudy.created")}
-                  </p>
+                  </p>}
                   <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
                     <dt className="text-muted">{t("capture.designStudy.studyId")}</dt>
                     <dd
@@ -1725,14 +1784,17 @@ function CaptureModuleInner({
               ) : null}
             </section>
           </PanelBody>
-        </Panel>
+        </Panel>}
       </div>
 
-      <StatusBar
+      {!shellStatus && <StatusBar
         label={t("capture.title")}
         left={
           <>
             <StatusBarItem
+              role="status"
+              aria-label={t("capture.connection.aria")}
+              data-connection-state={runtime.connection}
               tone={connectionTone(runtime.connection)}
               dot
               data-testid="capture-status-connection"
@@ -1740,6 +1802,7 @@ function CaptureModuleInner({
               {t(connectionLabelKey(runtime.connection))}
             </StatusBarItem>
             <StatusBarItem
+              data-auth-state={runtime.authStatus}
               tone={authTone(runtime.authStatus)}
               dot
               data-testid="capture-status-auth"
@@ -1750,23 +1813,14 @@ function CaptureModuleInner({
         }
         right={
           <>
-            <StatusBarItem data-testid="capture-status-drafts">
-              {t("capture.status.drafts", {
-                count: i18n.formatNumber(queueSnapshot.drafts.length),
-              })}
+            <StatusBarItem>
+              {runtime.profileName ? t("capture.status.profile", { profile: runtime.profileName })
+                : t("capture.status.noProfile")}
             </StatusBarItem>
-            <StatusBarItem
-              tone={failedCount > 0 ? "warning" : "neutral"}
-              data-testid="capture-status-queue"
-            >
-              {t("capture.status.queue", {
-                queued: i18n.formatNumber(queuedCount),
-                failed: i18n.formatNumber(failedCount),
-              })}
-            </StatusBarItem>
+            {runtime.keyring && <StatusBarItem>{runtime.keyring}</StatusBarItem>}
           </>
         }
-      />
+      />}
 
       <ConfirmDialog
         open={pendingReplacement !== null}
@@ -1805,7 +1859,7 @@ function CaptureModuleInner({
       <Dialog
         open={bundleDialog !== null}
         onOpenChange={(open) => {
-          if (!open) setBundleDialog(null);
+          if (!open && !saveBusy) setBundleDialog(null);
         }}
       >
         <DialogContent className="max-w-2xl" showCloseButton={false}>
@@ -1835,6 +1889,7 @@ function CaptureModuleInner({
               aria-label={t("capture.offline.bundleJson")}
               data-testid="capture-offline-import-json"
               value={bundleImportText}
+              disabled={saveBusy}
               placeholder={t("capture.offline.importPlaceholder")}
               rows={12}
               onChange={(event) => setBundleImportText(event.target.value)}
@@ -1847,7 +1902,7 @@ function CaptureModuleInner({
             </p>
           ) : null}
           <DialogFooter>
-            <Button variant="secondary" size="sm" onClick={() => setBundleDialog(null)}>
+            <Button variant="secondary" size="sm" disabled={saveBusy} onClick={() => setBundleDialog(null)}>
               {t("capture.offline.close")}
             </Button>
             {bundleDialog?.mode === "export" ? (
@@ -1856,7 +1911,7 @@ function CaptureModuleInner({
                 {t("capture.offline.download")}
               </Button>
             ) : (
-              <Button variant="primary" size="sm" onClick={() => void handleImportBundle()}>
+              <Button variant="primary" size="sm" disabled={saveBusy} onClick={() => void handleImportBundle()}>
                 <FileJson className="size-3.5" aria-hidden="true" />
                 {t("capture.offline.importAction")}
               </Button>

@@ -350,6 +350,8 @@ pub struct VisualContext {
     pub summary: Option<String>,
     /// Structured annotation notes.
     pub annotations: Vec<VisualAnnotation>,
+    /// Bounded summaries from the scrubbed trace, rendered inside the same untrusted block.
+    pub trace_excerpts: Vec<String>,
 }
 
 /// Supported output languages for agent-authored prose.
@@ -1295,9 +1297,13 @@ fn render_visual_section(
     let mut blocks = Vec::new();
     let mut truncated = false;
     let marker_reserve = 1 + TRUNCATION_MARKER.len();
-    // Leave room for the section heading and untrusted-data framing.
-    let framing_reserve = 160;
-    let content_cap = total_cap.saturating_sub(framing_reserve);
+    let frame = |content: &str| {
+        format!(
+            "{SECTION_VISUAL_EVIDENCE}\nVisual intake/proof context; annotations are plain-text notes.\n{}",
+            untrusted_section("visual-context", content)
+        )
+    };
+    let content_cap = total_cap.saturating_sub(frame("").len());
     let mut used = 0usize;
     for context in sorted {
         let mut block = String::new();
@@ -1332,6 +1338,13 @@ fn render_visual_section(
             );
             let _ = writeln!(block, "- [{id}] shape={shape} timecode={timecode}: {note}");
         }
+        for excerpt in &context.trace_excerpts {
+            let line = bounded_field(excerpt, 256, redaction, "(empty)");
+            let _ = writeln!(block, "trace: {line}");
+        }
+        // Quoting a literal delimiter expands it. Budget the escaped bytes,
+        // leaving the closing delimiter outside the truncatable content.
+        let block = escape_untrusted_delimiters(&block);
         let separator = usize::from(!blocks.is_empty());
         let remaining = content_cap.saturating_sub(used + separator);
         if remaining <= marker_reserve {
@@ -1353,23 +1366,8 @@ fn render_visual_section(
     if blocks.is_empty() {
         return (None, true);
     }
-    let content = blocks.join(
-        "
-",
-    );
-    let section = format!(
-        "{SECTION_VISUAL_EVIDENCE}
-Visual intake/proof context; annotations are plain-text notes.
-{}",
-        untrusted_section("visual-context", &content)
-    );
-    if section.len() > total_cap {
-        truncated = true;
-        return (
-            Some(cap_bytes(&section, total_cap, TRUNCATION_MARKER)),
-            truncated,
-        );
-    }
+    let section = frame(&blocks.join("\n"));
+    debug_assert!(section.len() <= total_cap);
     (Some(section), truncated)
 }
 
@@ -1578,7 +1576,7 @@ fn fit_sections_preserving_mandatory(
                 assigned[index] = Some(section.text.clone());
             } else if slack > 2 {
                 let available = slack - 2;
-                let capped = cap_bytes(&section.text, available, TRUNCATION_MARKER);
+                let capped = cap_framed_text(&section.text, available, TRUNCATION_MARKER);
                 if !capped.is_empty() {
                     assigned[index] = Some(capped);
                 }
@@ -1611,11 +1609,34 @@ fn enforce_total_cap(
     if total_cap <= marker.len() {
         return cap_bytes(&redacted, total_cap, "");
     }
-    let keep = floor_char_boundary(&redacted, total_cap - marker.len());
-    let mut out = String::with_capacity(keep + marker.len());
-    out.push_str(&redacted[..keep]);
-    out.push_str(&marker);
-    out
+    cap_framed_text(&redacted, total_cap, &marker)
+}
+
+/// A section can contain multiple untrusted blocks. If the total prompt
+/// budget ends inside one, close it before the following policy or gate.
+fn cap_framed_text(text: &str, budget: usize, marker: &str) -> String {
+    let keep = budget.saturating_sub(marker.len());
+    for (open, _) in text.match_indices(UNTRUSTED_BEGIN) {
+        if open >= keep {
+            break;
+        }
+        let rest = &text[open..];
+        let Some((header, body)) = rest.split_once(">\n") else {
+            break;
+        };
+        let start = open + header.len() + 2;
+        let end = start + body.find(UNTRUSTED_END).unwrap_or(body.len());
+        if end + UNTRUSTED_END.len() <= keep {
+            continue;
+        }
+        let room = keep.saturating_sub(UNTRUSTED_END.len() + 1);
+        if room < start {
+            return format!("{}{marker}", &text[..open]);
+        }
+        let stop = floor_char_boundary(text, room.min(end));
+        return format!("{}{marker}\n{UNTRUSTED_END}", &text[..stop]);
+    }
+    cap_bytes(text, budget, marker)
 }
 
 fn build_rendered(text: String, citations: Vec<PromptCitation>, truncated: bool) -> RenderedPrompt {

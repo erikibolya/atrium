@@ -59,6 +59,169 @@ async function renderLoadedStudy(
 }
 
 describe("Studio studies list, brief editor and render jobs", () => {
+  it.each(["draft", "generating", "variants_ready", "brief_approved", "approved"] as const)(
+    "keeps render history but hides a superseded retry in %s", async (state) => {
+      const user = userEvent.setup();
+      const api = createFakeStudioApi({
+        study: makeStudy({ state, brief: "Edited brief" }),
+        jobs: [makeJob({ state: "failed", retryable: true, failure_class: "infrastructure",
+          failure_code: "timeout", failure_message: "Old attempt failed" })],
+        rounds: [makeRound({ state: "failed", brief_snapshot: "Original brief" })],
+      });
+      await renderLoadedStudy(api);
+      await user.click(screen.getByRole("tab", { name: "Render" }));
+      expect(screen.getByText("Old attempt failed")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Retry job" })).toBeNull();
+      const request = screen.getByRole("button", { name: "Request render" });
+      if (state === "generating" || state === "brief_approved") expect(request).toBeEnabled();
+      else expect(request).toBeDisabled();
+      expect(api.state.jobs[STUDIO_STUDY_ID]?.[0]?.attempt).toBe(1);
+    },
+  );
+  it("reuses the manual request key for a lost reply and changes it for a different source", async () => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({ study: makeStudy({ state: "brief_approved", status: "brief_ready" }),
+      rounds: [makeRound({ state: "brief_ready" })], variants: [] });
+    const post = vi.fn(api.requestRender.bind(api))
+      .mockRejectedValueOnce(new TypeError("Network error"))
+      .mockRejectedValueOnce(new TypeError("Network error"));
+    api.requestRender = post;
+    await renderLoadedStudy(api);
+    await user.click(screen.getByRole("tab", { name: "Render" }));
+    await user.click(screen.getByRole("button", { name: "Request render" }));
+    const dialog = within(screen.getByRole("dialog"));
+    const submit = dialog.getByRole("button", { name: "Queue render" });
+    await user.click(submit);
+    expect(dialog.getByRole("alert")).toBeVisible();
+    await user.click(submit);
+    expect(post).toHaveBeenCalledTimes(2);
+    const branch = dialog.getByLabelText("Source ref");
+    await user.clear(branch);
+    await user.type(branch, "feature");
+    await user.click(submit);
+    await waitFor(() => expect(document.querySelector("[data-render-progress=queued]")).toBeVisible());
+    const keys = post.mock.calls.map(args => args[4]);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).toBeTruthy();
+    expect(keys[2]).not.toBe(keys[0]);
+    expect(api.state.jobs[STUDIO_STUDY_ID]).toHaveLength(1);
+    expect(api.state.jobs[STUDIO_STUDY_ID]?.[0]?.source_ref).toBe("feature");
+  });
+  it("retains a single manual retry action after a lost response", async () => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "brief_approved", status: "brief_ready" }),
+      rounds: [makeRound({ state: "failed" })],
+      jobs: [makeJob({ state: "failed", retryable: true, failure_class: "infrastructure",
+        failure_code: "sandbox_unavailable", infrastructure_attempts: 1 })], variants: [],
+    });
+    const retry = vi.fn(api.retryRender.bind(api)).mockRejectedValueOnce(new TypeError("Network error"));
+    api.retryRender = retry;
+    await renderLoadedStudy(api);
+    await user.click(screen.getByRole("tab", { name: "Render" }));
+    await user.click(screen.getByRole("button", { name: "Retry job" }));
+    expect(api.state.jobs[STUDIO_STUDY_ID]?.[0]?.state).toBe("failed");
+    await user.click(screen.getByRole("button", { name: "Retry job" }));
+    await waitFor(() => expect(document.querySelector("[data-render-progress=queued]")).toBeVisible());
+    expect(retry).toHaveBeenCalledTimes(2);
+    expect(retry.mock.calls[0]?.[4]).toBeTruthy();
+    expect(retry.mock.calls[0]?.[4]).toBe(retry.mock.calls[1]?.[4]);
+    expect(api.state.jobs[STUDIO_STUDY_ID]?.[0]?.attempt).toBe(2);
+  });
+  it.each([
+    ["en", "Render", "The worker could not start its sandbox", "No connected worker can render", "Retry job"],
+    ["cs", "Vykreslení", "Worker nemohl spustit izolované prostředí", "Žádný připojený worker neumí vykreslit", "Zopakovat úlohu"],
+  ] as const)("explains a missing sandbox and checks the requested adapter before retrying in %s", async (locale, tab, reason, missing, retry) => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "brief_approved", status: "brief_ready", selected_variant_id: undefined,
+        render_availability: { adapters: ["static-html"] } }),
+      rounds: [makeRound({ state: "failed" })],
+      jobs: [makeJob({ state: "failed", adapter: "playwright-web", retryable: true, failure_class: "infrastructure",
+        failure_code: "sandbox_unavailable", failure_message: "Renderer sandbox is unavailable.", infrastructure_attempts: 1 })],
+      variants: [],
+    });
+    await renderLoadedStudy(api, {}, { locale });
+    await user.click(screen.getByRole("tab", { name: tab }));
+    const failure = within(document.querySelector("[data-render-failure]") as HTMLElement);
+    expect(failure.getByText(reason, { exact: false })).toBeVisible();
+    expect(failure.getByText(missing, { exact: false })).toHaveTextContent("playwright-web");
+    const disabled = failure.getByRole("button", { name: retry });
+    expect(disabled).toBeDisabled();
+    await user.click(disabled);
+    expect(api.state.jobs[STUDIO_STUDY_ID]?.[0]?.attempt).toBe(1);
+    api.state.studies[STUDIO_STUDY_ID]!.render_availability = { adapters: ["playwright-web"] };
+    await user.click(document.querySelector("[data-study-refresh]") as HTMLElement);
+    await waitFor(() => expect(screen.getByRole("button", { name: retry })).toBeEnabled());
+    expect(screen.queryByText(missing, { exact: false })).toBeNull();
+    await user.click(screen.getByRole("button", { name: retry }));
+    await waitFor(() => expect(document.querySelector("[data-render-progress=queued]")).toBeVisible());
+    expect(api.state.jobs[STUDIO_STUDY_ID]?.[0]).toMatchObject({
+      state: "queued", attempt: 2, infrastructure_attempts: 1, task_attempts: 0, adapter: "playwright-web",
+    });
+    expect(api.calls.filter(c => c.method === "retryRender")).toHaveLength(1);
+  });
+
+  it.each([
+    ["en", "Render", "config_invalid", "Check the render settings", "Task-attributable failure"],
+    ["cs", "Vykreslení", "capture_unavailable", "Zdrojový snímek se změnil nebo vypršela jeho platnost", "Selhání úkolu"],
+  ] as const)("distinguishes a server configuration rejection from a task failure in %s", async (locale, tab, code, step, wrong) => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "brief_approved", status: "brief_ready", selected_variant_id: undefined }),
+      rounds: [makeRound({ state: "failed" })],
+      jobs: [makeJob({ state: "failed", failure_class: "configuration", failure_code: code,
+        retryable: false, task_attempts: 0 })], variants: [],
+    });
+    await renderLoadedStudy(api, {}, { locale });
+    await user.click(screen.getByRole("tab", { name: tab }));
+    const failure = within(document.querySelector("[data-render-failure]") as HTMLElement);
+    expect(failure.getByText(step, { exact: false })).toBeVisible();
+    expect(failure.queryByText(wrong, { exact: false })).toBeNull();
+    expect(document.querySelector("[data-render-retry]")).toBeNull();
+    expect(api.state.jobs[STUDIO_STUDY_ID]?.[0]?.task_attempts).toBe(0);
+  });
+
+  it("explains an unavailable adapter before replacing a generation and shows a paused render queue", async () => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generating", status: "brief_ready", selected_variant_id: undefined,
+        generation_state: "queued", render_availability: { adapters: ["playwright-web"] } }),
+      rounds: [makeRound({ state: "brief_ready" })], variants: [],
+      generationJobs: [makeGenerationJob({ state: "queued" })],
+    });
+    await renderLoadedStudy(api);
+    await user.click(screen.getByRole("tab", { name: "Render" }));
+    await user.click(screen.getByRole("button", { name: "Request render" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const select = dialog.getByLabelText("Renderer adapter");
+    expect(select).toHaveValue("static-html");
+    expect(dialog.getByText(/No connected worker can render/)).toHaveTextContent("static-html");
+    expect(dialog.getByText(/will cancel the current generation/)).toBeVisible();
+    const submit = dialog.getByRole("button", { name: "Queue render" });
+    expect(submit).toBeDisabled();
+    await user.click(submit);
+    expect(api.state.jobs[STUDIO_STUDY_ID]).toHaveLength(0);
+    await user.selectOptions(select, "playwright-web");
+    expect(dialog.queryByText(/No connected worker can render/)).toBeNull();
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+    await waitFor(() => expect(document.querySelector("[data-render-progress=queued]")).toBeVisible());
+    expect(api.state.jobs[STUDIO_STUDY_ID]?.[0]).toMatchObject({ adapter: "playwright-web", state: "queued" });
+    api.state.studies[STUDIO_STUDY_ID]!.render_availability = { adapters: ["playwright-web"], gate: "loop_paused" };
+    await user.click(document.querySelector("[data-study-refresh]") as HTMLElement);
+    const panel = within(document.querySelector("[data-render-panel]") as HTMLElement);
+    await waitFor(() => expect(panel.getByRole("progressbar")).toHaveAttribute("aria-valuetext", expect.stringContaining("project queue is paused")));
+    expect(panel.getByText(/project queue is paused/)).toBeVisible();
+    expect(panel.queryByText("Waiting for a worker")).toBeNull();
+    api.state.studies[STUDIO_STUDY_ID]!.render_availability = { adapters: [] };
+    await user.click(document.querySelector("[data-study-refresh]") as HTMLElement);
+    expect(await panel.findByText(/No connected worker can render/)).toHaveTextContent("playwright-web");
+    expect(api.calls.filter(c => c.method === "requestRender")).toHaveLength(1);
+    expect(api.state.jobs[STUDIO_STUDY_ID]?.[0]?.state).toBe("queued");
+  });
+
   it("retries the same study after a lost response and starts a different request for edited input", async () => {
     const user = userEvent.setup();
     const api = createFakeStudioApi();
@@ -87,6 +250,63 @@ describe("Studio studies list, brief editor and render jobs", () => {
     expect(created[0]?.brief).toBe("Checkout page");
     expect(keys).toEqual([expect.any(String), keys[0], expect.any(String)]);
     expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it("keeps a draft visible and protected while writes are temporarily disabled", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeStudioApi();
+    const session = makeStudioSession();
+    const dirty = vi.fn();
+    const view = (readOnly: boolean) => <StudioModule api={api} runtime={{
+      ...runtimeFor(api), onDraftDirtyChange: dirty,
+      session: { ...session, principal: { ...session.principal, read_only: readOnly } },
+    }} />;
+    const page = render(view(false));
+    await user.click(await screen.findByRole("button", { name: "New study" }));
+    await user.type(screen.getByLabelText("Study title"), "Draft");
+    await user.type(screen.getByLabelText("Brief"), "Pending review");
+    page.rerender(view(true));
+    expect(dirty).toHaveBeenLastCalledWith(true);
+    expect(screen.getByLabelText("Brief")).toHaveValue("Pending review");
+    expect(screen.getByRole("button", {name: "Create study"})).toBeDisabled();
+    expect(api.calls.some(c => c.method === "createStudy")).toBe(false);
+    page.rerender(view(false));
+    await user.click(screen.getByRole("button", {name: "Create study"}));
+    await waitFor(() => expect(document.querySelector('[data-study-detail="loaded"]')).toBeVisible());
+    expect(Object.values(api.state.studies).find(s => s.title === "Draft")?.brief).toBe("Pending review");
+    expect(dirty).toHaveBeenLastCalledWith(false);
+  });
+
+  it("explains a missing project grant to a human owner and never opens the restricted study", async () => {
+    const session = makeStudioSession();
+    session.account.global_role = "owner";
+    session.principal = { ...session.principal, kind: "pat", scopes: ["project:read", "design:read"],
+      project_ids: [] };
+    const api = createFakeStudioApi({session});
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID} runtime={runtimeFor(api)} />);
+    const forbidden = await screen.findByRole("alert");
+    expect(forbidden).toHaveTextContent("You no longer have access to this project.");
+    expect(forbidden).not.toHaveTextContent("Agent and worker tokens");
+    expect(api.calls.some(c => c.method === "getStudy" || c.method === "listStudies")).toBe(false);
+  });
+
+  it("never opens the previous project's study under a replacement project", async () => {
+    const user = userEvent.setup({delay: null});
+    const other = makeStudioProject({ id: "project-b", name: "Other project" });
+    const session = makeStudioSession({ available_projects: [
+      ...makeStudioSession().available_projects, { ...other, role: "member" },
+    ] });
+    const api = createFakeStudioApi({projects: [makeStudioProject(), other], session});
+    api.state.studies.other = makeStudy({ project_id: other.id, id: "other", title: "Shipping" });
+    const page = render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID} runtime={runtimeFor(api)} />);
+    await waitFor(() => expect(document.querySelector('[data-study-detail="loaded"]')).toBeVisible());
+    page.rerender(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ ...runtimeFor(api), projects: [other], session: {...session, available_projects: [{...other,role:"member"}]} }} />);
+    expect(await screen.findByText("Shipping")).toBeVisible();
+    expect(api.calls.filter(c => c.method === "getStudy" && c.args[0] === other.id)).toHaveLength(0);
+    await user.click(screen.getByText("Shipping"));
+    await waitFor(() => expect(document.querySelector('[data-study-detail="loaded"]')).toBeVisible());
+    expect(screen.queryByText("Checkout redesign")).toBeNull();
   });
 
   it("keeps a dismissed draft in its project across study navigation until explicitly cancelled", async () => {
@@ -464,6 +684,11 @@ describe("Studio studies list, brief editor and render jobs", () => {
 
     // Simulated infrastructure failure exposes typed error state and retry.
     const job = api.state.jobs[createdId]![0]!;
+    const renderedStudy = api.state.studies[createdId]!;
+    Object.assign(renderedStudy, { state: "brief_approved", status: "brief_ready", revision: renderedStudy.revision + 1 });
+    Object.assign(api.state.rounds[createdId]!.find(r => r.id === job.round_id)!, {
+      state: "failed", brief_snapshot: renderedStudy.brief,
+    });
     api.state.jobs[createdId] = [
       {
         ...job,

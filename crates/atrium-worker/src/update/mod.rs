@@ -57,6 +57,8 @@ pub use policy::{
     renderer_stale_command_error,
 };
 pub use sync::{
-    CheckoutSyncOutcome, CheckoutSyncPolicy, CheckoutSyncRequest, CheckoutSyncService, SyncError,
+    CheckoutSyncOutcome, CheckoutSyncPolicy, CheckoutSyncRequest, CheckoutSyncService,
+    ProtectedIntegrationSyncOutcome, ProtectedIntegrationSyncRequest,
+    ProtectedIntegrationVerifyOutcome, ProtectedIntegrationVerifyRequest, SyncError,
 };
 pub use sync_bridge::{CheckoutSyncJobOutcome, WorkerCheckoutSyncBridge};

@@ -169,6 +169,31 @@ describe("ActivityRail", () => {
     expect(tooltip).toHaveTextContent("2 failed");
   });
 
+  it("follows the available space until the user chooses labels or icons", async () => {
+    const user = userEvent.setup();
+    const rail = (wide: boolean) => (
+      <ActivityRail items={items} activeId="hub" onSelect={vi.fn()} defaultExpanded={wide} />
+    );
+    const first = render(rail(false));
+    const nav = screen.getByRole("navigation", { name: "Workspace modules" });
+    expect(nav).toHaveAttribute("data-expanded", "false");
+    first.rerender(rail(true));
+    expect(within(nav).getByText("Design")).toBeVisible();
+    expect(window.localStorage.getItem("atrium.activity-rail.expanded")).toBeNull();
+    await user.click(within(nav).getByRole("button", { name: "Collapse activity rail" }));
+    first.rerender(rail(false));
+    first.rerender(rail(true));
+    expect(within(nav).queryByText("Design")).toBeNull();
+    expect(window.localStorage.getItem("atrium.activity-rail.expanded")).toBe("false");
+    first.unmount();
+    const second = render(rail(true));
+    await user.click(screen.getByRole("button", { name: "Expand activity rail" }));
+    second.unmount();
+    render(rail(false));
+    expect(screen.getByRole("button", { name: "Design" })).toHaveTextContent("Design");
+    expect(window.localStorage.getItem("atrium.activity-rail.expanded")).toBe("true");
+  });
+
   it("expands and collapses with persisted state, visible labels and sibling detach actions", async () => {
     const user = userEvent.setup();
     const onDetach = vi.fn();

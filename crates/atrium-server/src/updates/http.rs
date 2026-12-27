@@ -11,12 +11,11 @@
 use atrium_contracts::auth::PrincipalKind;
 use atrium_contracts::common::HEADER_ATRIUM_PROTOCOL;
 use atrium_contracts::updates::{
-    CheckoutSyncJobListResponse, CheckoutSyncStatus, ScheduleUpdateRequest, SemVer,
-    StaleBuildSnapshot, UpdateJobListResponse, WorkerCheckoutSyncClaimRequest,
-    WorkerCheckoutSyncClaimResponse, WorkerCheckoutSyncJobDispatch,
-    WorkerCheckoutSyncResultRequest, WorkerCheckoutSyncResultResponse, WorkerUpdateClaimRequest,
-    WorkerUpdateJobResponse, WorkerUpdateStateReport, WorkerUpdateStateResponse,
-    idempotency_key_issue,
+    CheckoutSyncJobListResponse, CheckoutSyncStatus, ScheduleUpdateRequest, StaleBuildSnapshot,
+    UpdateJobListResponse, WorkerCheckoutSyncClaimRequest, WorkerCheckoutSyncClaimResponse,
+    WorkerCheckoutSyncJobDispatch, WorkerCheckoutSyncResultRequest,
+    WorkerCheckoutSyncResultResponse, WorkerUpdateClaimRequest, WorkerUpdateJobResponse,
+    WorkerUpdateStateReport, WorkerUpdateStateResponse, idempotency_key_issue,
 };
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::WORKER_PROTOCOL_VERSION;
@@ -32,22 +31,24 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::access::{Actor, require_actor};
+use crate::api::access::{Actor, MutationCredential, require_actor};
 use crate::api::http::{
-    forbidden_error, insufficient_scope_error, is_json_content_type, malformed_body_error,
-    parse_path_uuid, parse_query_pairs, parse_query_u32, payload_too_large_error,
-    reject_unknown_query, unsupported_media_type_error, validation_failed_error,
+    database_error, forbidden_error, insufficient_scope_error, is_json_content_type,
+    malformed_body_error, parse_path_uuid, parse_query_pairs, parse_query_u32,
+    payload_too_large_error, reject_unknown_query, unsupported_media_type_error,
+    validation_failed_error,
 };
 use crate::auth::{Principal, RequestContext};
 use crate::authz::AccessPolicy;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::tokens::{principal_has_any_scope, principal_has_scope};
 use crate::updates::error::UpdateError;
-use crate::updates::stale::{StaleBuildService, platform_expectation_from_env};
+use crate::updates::stale::StaleBuildService;
 use crate::updates::sync_jobs::{
     CheckoutSyncService, ClaimCheckoutSyncRequest, parse_job_id as parse_sync_job_id,
 };
 use crate::updates::update_jobs::UpdateJobService;
+use crate::worker_api::http::worker_credential;
 
 const MAX_UPDATE_BODY_BYTES: usize = 256 * 1024;
 const MAX_IDEMPOTENCY_KEY_CHARS: usize = 200;
@@ -69,6 +70,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/ops/updates/checkout-sync",
             get(list_checkout_sync_jobs),
+        )
+        .route(
+            "/api/v1/ops/updates/checkout-sync/reconcile",
+            post(reconcile_checkout_sync_protected),
         )
         .route("/api/v1/ops/updates/{job_id}", get(get_update_job))
         .route(
@@ -98,12 +103,11 @@ fn map_error(error: UpdateError) -> ApiError {
 
 fn require_ops_actor(principal: &Principal, mutation: bool) -> ApiResult<Actor<'_>> {
     let actor = require_actor(principal)?;
+    if !AccessPolicy::is_global_admin(actor.global_role) {
+        return Err(forbidden_error());
+    }
     match principal.kind {
-        PrincipalKind::Session => {
-            if !AccessPolicy::is_global_admin(actor.global_role) {
-                return Err(forbidden_error());
-            }
-        }
+        PrincipalKind::Session => {}
         PrincipalKind::Pat => {
             if mutation && principal.read_only {
                 return Err(insufficient_scope_error("Token is read-only."));
@@ -262,15 +266,6 @@ fn replay_header(mut response: Response, replayed: bool) -> Response {
     response
 }
 
-fn current_expectation(
-    state: &AppState,
-) -> ApiResult<atrium_contracts::updates::PlatformExpectation> {
-    platform_expectation_from_env(state.config()).map_err(|error| {
-        tracing::error!(error = %error, "invalid expected platform configuration");
-        ApiError::internal_error()
-    })
-}
-
 async fn schedule_update(
     State(state): State<AppState>,
     principal: Principal,
@@ -278,73 +273,53 @@ async fn schedule_update(
     request: Request,
 ) -> ApiResult<Response> {
     let actor = require_ops_actor(&principal, true)?;
-    let headers = request.headers().clone();
-    let idempotency_key = idempotency_key_from_headers(&headers)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
+    let idempotency_key = idempotency_key_from_headers(request.headers())?;
     let body: ScheduleUpdateRequest = read_update_json_body(request).await?;
     body.validate().map_err(validation_failed_error)?;
-    let expectation = current_expectation(&state)?;
+    let expectation = state.config().expected_platform();
     let now = state.auth().now();
     let manifest = &body.signed_manifest.manifest;
-    let Some(expected_commit) = expectation.expected_commit.as_deref() else {
-        return Err(validation_failed_error(vec![
-            atrium_contracts::validation::ValidationIssue::body(
-                "/expected_commit",
-                "required",
-                "Server ATRIUM_EXPECTED_COMMIT is not configured.",
-            ),
-        ]));
-    };
-    if !manifest.expected_commit.starts_with(expected_commit)
-        || manifest.expected_commit.len() < expected_commit.len()
-    {
-        return Err(validation_failed_error(vec![
-            atrium_contracts::validation::ValidationIssue::body(
-                "/signed_manifest/manifest/expected_commit",
-                "invalid_value",
-                "Update manifest expected_commit must match the server expected commit.",
-            ),
-        ]));
+    if let Some(issue) = manifest.target_issue(expectation) {
+        return Err(validation_failed_error(vec![issue]));
     }
-    if let Some(expected_version) = expectation.expected_version.as_deref() {
-        let matches = match (
-            SemVer::parse(expected_version),
-            SemVer::parse(&manifest.target_version),
-        ) {
-            (Some(left), Some(right)) => left == right,
-            _ => false,
-        };
-        if !matches {
+    let check_validity = |at: OffsetDateTime| {
+        let millis = at.unix_timestamp_nanos().div_euclid(1_000_000);
+        if millis < i128::from(manifest.issued_at.unix_millis()) {
             return Err(validation_failed_error(vec![
                 atrium_contracts::validation::ValidationIssue::body(
-                    "/signed_manifest/manifest/target_version",
+                    "/signed_manifest/manifest/issued_at",
                     "invalid_value",
-                    "Update target_version must match the configured expected version.",
+                    "Update manifest is not yet valid.",
                 ),
             ]));
         }
-    }
-    let now_ms = now.unix_timestamp_nanos() / 1_000_000;
-    if manifest.expires_at.unix_millis() <= i64::try_from(now_ms).unwrap_or(i64::MAX) {
-        return Err(validation_failed_error(vec![
+        if millis < i128::from(manifest.expires_at.unix_millis()) {
+            return Ok(());
+        }
+        Err(validation_failed_error(vec![
             atrium_contracts::validation::ValidationIssue::body(
                 "/signed_manifest/manifest/expires_at",
                 "invalid_value",
                 "Update manifest is expired.",
             ),
-        ]));
-    }
-    let service = UpdateJobService::new(state.pool().clone());
-    let outcome = service
-        .schedule_with_idempotency(
-            &body,
-            crate::queue::QueueActor::User(actor.account_id),
-            actor.account_id,
-            idempotency_key.as_deref(),
-            now,
-        )
-        .await
-        .map_err(map_error)?;
+        ]))
+    };
+    check_validity(now)?;
+    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
+    let outcome = UpdateJobService::schedule_request_in_tx(
+        &mut tx,
+        &body,
+        crate::queue::QueueActor::User(actor.account_id),
+        actor.account_id,
+        idempotency_key.as_deref(),
+        now,
+    )
+    .await
+    .map_err(map_error)?;
     let response = crate::api::http::json_ok(&outcome.response, None)?;
+    check_validity(credential.check_global(&state, tx.as_mut()).await?)?;
+    tx.commit().await.map_err(|e| database_error(&e))?;
     Ok(replay_header(response, outcome.replayed))
 }
 
@@ -382,7 +357,7 @@ async fn get_stale_builds(
     principal: Principal,
 ) -> ApiResult<Response> {
     require_ops_actor(&principal, false)?;
-    let expectation = current_expectation(&state)?;
+    let expectation = state.config().expected_platform().clone();
     let service = StaleBuildService::new(state.pool().clone(), expectation);
     let snapshot = service
         .snapshot(state.auth().now())
@@ -394,12 +369,18 @@ async fn get_stale_builds(
 async fn refresh_stale_builds(
     State(state): State<AppState>,
     principal: Principal,
+    request: Request,
 ) -> ApiResult<Response> {
     require_ops_actor(&principal, true)?;
-    let expectation = current_expectation(&state)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
+    let expectation = state.config().expected_platform().clone();
     let service = StaleBuildService::new(state.pool().clone(), expectation);
+    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
     let now = state.auth().now();
-    let workers = service.evaluate_all(now).await.map_err(map_error)?;
+    let workers = service
+        .evaluate_all_in_tx(&mut tx, now)
+        .await
+        .map_err(map_error)?;
     let expected = service.expectation().clone();
     let snapshot = StaleBuildSnapshot {
         server_time: crate::api::http::timestamp_from_datetime(now)?,
@@ -408,7 +389,10 @@ async fn refresh_stale_builds(
         expected_renderers: expected.expected_renderers,
         workers,
     };
-    crate::api::http::json_ok(&snapshot, None)
+    let response = crate::api::http::json_ok(&snapshot, None)?;
+    credential.check_global(&state, tx.as_mut()).await?;
+    tx.commit().await.map_err(|e| database_error(&e))?;
+    Ok(response)
 }
 
 async fn list_checkout_sync_jobs(
@@ -419,9 +403,47 @@ async fn list_checkout_sync_jobs(
     require_ops_actor(&principal, false)?;
     let limit = parse_limit(&request)?;
     let service = CheckoutSyncService::new(state.pool().clone());
-    let items = service.list_jobs(limit).await.map_err(map_error)?;
+    let projects = (principal.kind == PrincipalKind::Pat).then(|| {
+        if principal.team_ids.is_empty() {
+            principal
+                .project_ids
+                .iter()
+                .map(|id| id.as_uuid())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }
+    });
+    let items = service
+        .list_jobs_for_projects(limit, projects.as_deref())
+        .await
+        .map_err(map_error)?;
     let response = CheckoutSyncJobListResponse { items };
     crate::api::http::json_ok(&response, None)
+}
+
+async fn reconcile_checkout_sync_protected(
+    State(state): State<AppState>,
+    principal: Principal,
+    request: Request,
+) -> ApiResult<Response> {
+    require_ops_actor(&principal, true)?;
+    if principal.kind != PrincipalKind::Session {
+        return Err(forbidden_error());
+    }
+    reject_unknown_query(&parse_query_pairs(request.uri()), &[])?;
+    let _: atrium_contracts::updates::CheckoutSyncReconcileRequest =
+        read_update_json_body(request).await?;
+    let service = CheckoutSyncService::with_gitea_pull_requests(
+        state.pool().clone(),
+        state.environment_providers().clone(),
+        state.gitea_pull_requests().clone(),
+    );
+    let report = service
+        .reconcile_protected_integrations(state.auth().now())
+        .await
+        .map_err(map_error)?;
+    crate::api::http::json_ok(&report, None)
 }
 
 async fn worker_claim_update_job(
@@ -430,13 +452,14 @@ async fn worker_claim_update_job(
     request: Request,
 ) -> ApiResult<Response> {
     require_protocol_header(request.headers())?;
+    let credential = worker_credential(&state, &principal, request.headers())?;
     let body: WorkerUpdateClaimRequest = read_update_json_body(request).await?;
     body.validate().map_err(validation_failed_error)?;
     let worker_id = require_worker_write(&principal, body.worker_id.as_uuid(), "worker:update")?;
     ensure_worker_not_revoked(&state, worker_id).await?;
     let service = UpdateJobService::new(state.pool().clone());
     let job = service
-        .claim_for_worker(worker_id, state.auth().now())
+        .claim_scoped(worker_id, state.auth().now(), Some(&credential))
         .await
         .map_err(map_error)?;
     match job {
@@ -456,13 +479,20 @@ async fn worker_report_update_state(
 ) -> ApiResult<Response> {
     require_protocol_header(request.headers())?;
     let job_id = parse_path_uuid(&job_id)?;
+    let credential = worker_credential(&state, &principal, request.headers())?;
     let body: WorkerUpdateStateReport = read_update_json_body(request).await?;
     body.validate().map_err(validation_failed_error)?;
     let worker_id = require_worker_write(&principal, body.worker_id.as_uuid(), "worker:update")?;
     ensure_worker_not_revoked(&state, worker_id).await?;
     let service = UpdateJobService::new(state.pool().clone());
     let (job, replayed) = service
-        .report_state(job_id, worker_id, &body, state.auth().now())
+        .report_scoped(
+            job_id,
+            worker_id,
+            &body,
+            state.auth().now(),
+            Some(&credential),
+        )
         .await
         .map_err(map_error)?;
     let response = crate::api::http::json_ok(&WorkerUpdateStateResponse { job }, None)?;
@@ -475,6 +505,7 @@ async fn worker_claim_checkout_sync(
     request: Request,
 ) -> ApiResult<Response> {
     require_protocol_header(request.headers())?;
+    let credential = worker_credential(&state, &principal, request.headers())?;
     let body: WorkerCheckoutSyncClaimRequest = read_update_json_body(request).await?;
     body.validate().map_err(validation_failed_error)?;
     let worker_id = require_worker_write(&principal, body.worker_id.as_uuid(), "worker:execute")?;
@@ -490,12 +521,17 @@ async fn worker_claim_checkout_sync(
         .map(|project_id| project_id.as_uuid())
         .collect();
     let service = CheckoutSyncService::new(state.pool().clone());
+    let issued_at = state.auth().now();
     let claimed = service
-        .claim_next(&ClaimCheckoutSyncRequest {
-            worker_id,
-            allowed_project_ids: allowed_projects,
-            now: state.auth().now(),
-        })
+        .claim_for_worker(
+            &ClaimCheckoutSyncRequest {
+                worker_id,
+                allowed_project_ids: allowed_projects,
+                now: issued_at,
+            },
+            body.protected_integration_v1,
+            Some((&credential, state.config().worker_offline_after())),
+        )
         .await
         .map_err(map_error)?;
     let Some(claimed) = claimed else {
@@ -513,8 +549,18 @@ async fn worker_claim_checkout_sync(
         run_id: job_view.run_id,
         target_branch: job_view.target_branch.clone(),
         target_commit: job_view.target_commit.clone(),
+        repository_url: claimed.repository_url.clone(),
+        sync_mode: job_view.sync_mode,
+        sync_phase: job_view.sync_phase,
+        integration_branch: job_view.integration_branch.clone(),
+        protected_base_branch: job_view.protected_base_branch.clone(),
+        local_merge_commit: job_view.local_merge_commit.clone(),
+        remote_merge_commit: job_view.remote_merge_commit.clone(),
+        reviewed_base_commit: job_view.reviewed_base_commit.clone(),
+        reviewed_head_commit: job_view.reviewed_head_commit.clone(),
         lease_id: claimed.lease_id.to_string(),
         lease_token: claimed.lease_token,
+        lease_issued_at: Some(crate::api::http::timestamp_from_datetime(issued_at)?),
         lease_expires_at: crate::api::http::timestamp_from_datetime(claimed.lease_expires_at)?,
         attempt: job_view.attempt,
     };
@@ -530,6 +576,7 @@ async fn worker_submit_checkout_sync_result(
 ) -> ApiResult<Response> {
     require_protocol_header(request.headers())?;
     let job_id = parse_sync_job_id(&job_id).map_err(map_error)?;
+    let credential = worker_credential(&state, &principal, request.headers())?;
     let body: WorkerCheckoutSyncResultRequest = read_update_json_body(request).await?;
     body.validate().map_err(validation_failed_error)?;
     let worker_id = require_worker_write(&principal, body.worker_id.as_uuid(), "worker:execute")?;
@@ -537,19 +584,27 @@ async fn worker_submit_checkout_sync_result(
     if !principal.team_ids.is_empty() {
         return Err(ApiError::not_found());
     }
-    let service = CheckoutSyncService::with_environment_providers(
+    let service = CheckoutSyncService::with_gitea_pull_requests(
         state.pool().clone(),
         state.environment_providers().clone(),
+        state.gitea_pull_requests().clone(),
     );
     let outcome = service
         .complete_scoped_request(
             job_id,
             &body,
             state.auth().now(),
-            Some(&principal.project_ids),
+            Some((&credential, &principal.project_ids)),
         )
         .await
-        .map_err(map_error)?;
+        .map_err(|error| match error {
+            UpdateError::Database(ref db) if crate::queue::error::lock_unavailable(db) => {
+                ApiError::new(ErrorCode::Conflict, "Checkout evidence is being updated.")
+                    .with_retryable(true)
+                    .with_retry_after_ms(250)
+            }
+            other => map_error(other),
+        })?;
     let status: CheckoutSyncStatus = outcome.job.status;
     let response = WorkerCheckoutSyncResultResponse {
         job_id: outcome.job.job_id.clone(),

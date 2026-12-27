@@ -37,4 +37,17 @@ test("Settings theme choices receive pointer hits above the modal and survive re
   await page.keyboard.press("Escape");
   await expect(menu).toBeHidden();
   await expect(trigger).toBeFocused();
+  await trigger.press("Enter");
+  await page.keyboard.press("Home");
+  await expect(menu.locator('[data-theme-option="system"]')).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.locator('[data-theme-option="atrium-dark"]')).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(menu).toBeHidden();
+  await expect(trigger).toHaveAccessibleName("Theme: Atrium Dark");
+  await expect(page.locator("html")).toHaveAttribute("data-atrium-theme", "atrium-dark");
+  await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
+  await page.reload();
+  await open();
+  await expect(trigger).toHaveAccessibleName("Theme: Atrium Dark");
 });

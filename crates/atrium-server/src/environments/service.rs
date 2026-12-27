@@ -62,10 +62,9 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::api::access::Actor;
+use crate::api::access::{Actor, MutationCredential};
 use crate::api::http::timestamp_from_datetime;
 use crate::audit::{AuditRecord, AuditRepository};
-use crate::auth::Principal;
 use crate::environments::error::EnvironmentError;
 use crate::environments::provider::{
     EnvironmentProviderRegistry, ProviderCandidateCompositionRequest, ProviderCandidateFacts,
@@ -76,6 +75,23 @@ use crate::environments::provider::{
 };
 use crate::queue::tx::{NewEvent, append_event_in_tx, record_audit_in_tx};
 use crate::queue::{QueueActor, QueueError};
+use crate::updates::sync_jobs::{CheckoutAction, checkout_permitted_in_tx};
+
+mod alpha;
+mod delivery;
+mod proof;
+pub(crate) mod push;
+mod selection;
+use delivery::Dispatch;
+
+/// Hash canonical JSON, including array order. JSONB can reorder object keys
+/// and different binaries can enable different serde_json map backends.
+fn json_digest(mut value: Value) -> Result<String, EnvironmentError> {
+    value.sort_all_objects();
+    let bytes = serde_json::to_vec(&value)
+        .map_err(|_| EnvironmentError::CorruptRow("environment_evidence"))?;
+    Ok(crate::artifacts::sha256_hex(&bytes))
+}
 
 const ENV_COLUMNS: &str = concat!(
     "id, project_id, name, slug, kind, sort_order, url, target_branch, target_tag, ",
@@ -253,6 +269,18 @@ pub struct EnvironmentRecord {
 }
 
 impl EnvironmentRecord {
+    fn check_revision(
+        &self,
+        expected: Option<u64>,
+        if_match: Option<u64>,
+    ) -> Result<(), EnvironmentError> {
+        crate::api::http::check_expected_revision(expected, if_match, self.revision).map_err(|_| {
+            EnvironmentError::RevisionConflict {
+                current: self.revision,
+            }
+        })
+    }
+
     fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, EnvironmentError> {
         let kind_raw: String = row.try_get("kind")?;
         let policy_raw: String = row.try_get("deploy_policy")?;
@@ -309,6 +337,9 @@ impl EnvironmentRecord {
             updated_at: ts(self.updated_at)?,
             last_deployment,
             current_deployment,
+            pending_alpha: false,
+            unresolved_dispatch: false,
+            push_observation: None,
         })
     }
 }
@@ -643,19 +674,34 @@ async fn load_environment_row(
     EnvironmentRecord::from_row(&row)
 }
 
+#[derive(Clone, Copy)]
+enum RowLock {
+    Read,
+    Update,
+    Reconcile,
+}
+
+impl RowLock {
+    fn clause(self) -> &'static str {
+        match self {
+            Self::Read => "",
+            Self::Update => " FOR UPDATE",
+            // A background sweep must be able to proceed to other environments.
+            Self::Reconcile => " FOR UPDATE NOWAIT",
+        }
+    }
+}
+
 async fn load_environment_row_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     environment_id: Uuid,
-    lock: bool,
+    lock: RowLock,
 ) -> Result<EnvironmentRecord, EnvironmentError> {
-    let sql = if lock {
-        format!(
-            "SELECT {ENV_COLUMNS} FROM environments WHERE project_id = $1 AND id = $2 FOR UPDATE"
-        )
-    } else {
-        format!("SELECT {ENV_COLUMNS} FROM environments WHERE project_id = $1 AND id = $2")
-    };
+    let sql = format!(
+        "SELECT {ENV_COLUMNS} FROM environments WHERE project_id = $1 AND id = $2{}",
+        lock.clause()
+    );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
         .bind(environment_id)
@@ -670,19 +716,13 @@ async fn load_deployment_row_in_tx(
     project_id: Uuid,
     environment_id: Uuid,
     deployment_id: Uuid,
-    lock: bool,
+    lock: RowLock,
 ) -> Result<DeploymentRecord, EnvironmentError> {
-    let sql = if lock {
-        format!(
-            "SELECT {DEPLOYMENT_COLUMNS} FROM environment_deployments \
-             WHERE project_id = $1 AND environment_id = $2 AND id = $3 FOR UPDATE"
-        )
-    } else {
-        format!(
-            "SELECT {DEPLOYMENT_COLUMNS} FROM environment_deployments \
-             WHERE project_id = $1 AND environment_id = $2 AND id = $3"
-        )
-    };
+    let sql = format!(
+        "SELECT {DEPLOYMENT_COLUMNS} FROM environment_deployments \
+         WHERE project_id = $1 AND environment_id = $2 AND id = $3{}",
+        lock.clause()
+    );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
         .bind(environment_id)
@@ -694,16 +734,17 @@ async fn load_deployment_row_in_tx(
 }
 
 async fn latest_deployment_for_environment(
-    pool: &PgPool,
-    environment_id: Uuid,
+    tx: &mut Transaction<'_, Postgres>,
+    environment: &EnvironmentRecord,
 ) -> Result<Option<EnvironmentDeploymentView>, EnvironmentError> {
     let sql = format!(
         "SELECT {DEPLOYMENT_COLUMNS} FROM environment_deployments \
-         WHERE environment_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1"
+         WHERE environment_id = $1 AND project_id=$2 ORDER BY created_at DESC, id DESC LIMIT 1"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(environment_id)
-        .fetch_optional(pool)
+        .bind(environment.id)
+        .bind(environment.project_id)
+        .fetch_optional(tx.as_mut())
         .await?;
     row.as_ref()
         .map(DeploymentRecord::from_row)
@@ -717,7 +758,8 @@ fn deployment_matches_configured_destination(
     deployment: &DeploymentRecord,
     recorded: Option<&RecordedDispatch>,
 ) -> bool {
-    deployment.status == CoreDeploymentStatus::Succeeded
+    !crate::environments::provider::push::enabled(provider_config)
+        && deployment.status == CoreDeploymentStatus::Succeeded
         && dispatch_identity_error(provider_config, deployment, recorded).is_none()
         && provider_handle_matches_configuration(
             provider_config,
@@ -734,20 +776,15 @@ pub(crate) async fn acceptance_deployments(
     version: Option<Uuid>,
 ) -> Result<Vec<Uuid>, EnvironmentError> {
     let lock = if version.is_some() {
-        "FOR SHARE OF e, d"
+        "FOR SHARE OF e, d NOWAIT"
     } else {
         ""
     };
     let query = format!(
-        "SELECT d.*, e.provider_config, dispatch.payload AS dispatch_payload
+        "SELECT d.*
          FROM environments e
          JOIN environment_deployments d ON d.id=e.current_deployment_id
               AND d.environment_id=e.id AND d.project_id=e.project_id
-         JOIN LATERAL (
-             SELECT payload FROM environment_deployment_events
-             WHERE deployment_id=d.id AND event_type='provider_dispatched'
-             ORDER BY id DESC LIMIT 1
-         ) dispatch ON true
          WHERE e.project_id=$1 AND e.status='active' AND NOT e.protected
            AND e.kind IN ('alpha','custom') AND d.status='succeeded'
            AND d.confirmed_commit_sha=d.commit_sha
@@ -761,13 +798,21 @@ pub(crate) async fn acceptance_deployments(
         .bind(version)
         .fetch_all(tx.as_mut())
         .await?;
+    let projection = selection::Projection::new(project);
     let mut ids = Vec::new();
     for row in rows {
         let deployment = DeploymentRecord::from_row(&row)?;
-        let config: Value = row.try_get("provider_config")?;
-        let event: Value = row.try_get("dispatch_payload")?;
-        let recorded = parse_recorded_dispatch(&event);
-        if deployment_matches_configured_destination(&config, &deployment, Some(&recorded)) {
+        let env = load_environment_row_in_tx(tx, project, deployment.environment_id, RowLock::Read)
+            .await?;
+        let mode = if version.is_some() {
+            if crate::environments::provider::push::enabled(&env.provider_config) {
+                push::lock_history(tx, &deployment).await?;
+            }
+            proof::Mode::Decision
+        } else {
+            proof::Mode::Projection(&projection)
+        };
+        if proof::is_current(tx, mode, &env, &deployment).await? {
             ids.push(deployment.id);
         }
     }
@@ -779,6 +824,9 @@ async fn deployment_dispatch_bound_in_tx(
     environment: &EnvironmentRecord,
     deployment: &DeploymentRecord,
 ) -> Result<bool, EnvironmentError> {
+    if crate::environments::provider::push::enabled(&environment.provider_config) {
+        return push::is_current(tx.as_mut(), environment, deployment).await;
+    }
     let recorded = recorded_dispatch_in_tx(tx, deployment.id).await?;
     Ok(deployment_matches_configured_destination(
         &environment.provider_config,
@@ -787,21 +835,9 @@ async fn deployment_dispatch_bound_in_tx(
     ))
 }
 
-async fn deployment_dispatch_bound_in_pool(
-    pool: &PgPool,
-    environment: &EnvironmentRecord,
-    deployment: &DeploymentRecord,
-) -> Result<bool, EnvironmentError> {
-    let recorded = recorded_dispatch_in_pool(pool, deployment.id).await?;
-    Ok(deployment_matches_configured_destination(
-        &environment.provider_config,
-        deployment,
-        recorded.as_ref(),
-    ))
-}
-
 async fn current_deployment_for_environment(
-    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    projection: &selection::Projection,
     environment: &EnvironmentRecord,
 ) -> Result<Option<EnvironmentDeploymentView>, EnvironmentError> {
     let Some(current_id) = environment.current_deployment_id else {
@@ -815,27 +851,36 @@ async fn current_deployment_for_environment(
         .bind(environment.project_id)
         .bind(environment.id)
         .bind(current_id)
-        .fetch_optional(pool)
+        .fetch_optional(tx.as_mut())
         .await?;
     let Some(record) = row.as_ref().map(DeploymentRecord::from_row).transpose()? else {
         return Ok(None);
     };
-    // Current deployment evidence is bound to the immutable dispatch identity and to the
-    // environment's currently configured provider destination. A confirmed deployment for an
-    // edited/rewritten destination is never projected as currently live.
-    if !deployment_dispatch_bound_in_pool(pool, environment, &record).await? {
-        return Ok(None);
-    }
-    if environment.kind == CoreKind::Production
-        && record
-            .snapshot
-            .get("environment_kind")
-            .and_then(Value::as_str)
-            != Some("production")
+    if !proof::is_current(
+        tx,
+        proof::Mode::Projection(projection),
+        environment,
+        &record,
+    )
+    .await?
     {
         return Ok(None);
     }
     Ok(Some(record.to_view()?))
+}
+
+async fn environment_view(
+    tx: &mut Transaction<'_, Postgres>,
+    projection: &selection::Projection,
+    record: &EnvironmentRecord,
+) -> Result<EnvironmentView, EnvironmentError> {
+    let last = latest_deployment_for_environment(tx, record).await?;
+    let current = current_deployment_for_environment(tx, projection, record).await?;
+    let mut view = record.to_view(last, current)?;
+    let work = delivery::outstanding(tx, record).await?;
+    view.pending_alpha = work.pending_alpha;
+    view.unresolved_dispatch = work.unresolved_dispatch;
+    push::attach(tx.as_mut(), view).await
 }
 
 async fn current_active_deployment_count(
@@ -1023,21 +1068,22 @@ pub async fn list_environments(
     state: &crate::AppState,
     project_id: Uuid,
 ) -> Result<EnvironmentListResponse, EnvironmentError> {
+    let mut tx = selection::read_snapshot(state.pool()).await?;
+    let projection = selection::Projection::new(project_id);
     let sql = format!(
         "SELECT {ENV_COLUMNS} FROM environments WHERE project_id = $1 \
          ORDER BY sort_order ASC, name ASC, id ASC"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
-        .fetch_all(state.pool())
+        .fetch_all(tx.as_mut())
         .await?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let record = EnvironmentRecord::from_row(&row)?;
-        let last = latest_deployment_for_environment(state.pool(), record.id).await?;
-        let current = current_deployment_for_environment(state.pool(), &record).await?;
-        items.push(record.to_view(last, current)?);
+        items.push(environment_view(&mut tx, &projection, &record).await?);
     }
+    tx.commit().await?;
     Ok(EnvironmentListResponse { items })
 }
 
@@ -1051,10 +1097,13 @@ pub async fn get_environment(
     project_id: Uuid,
     environment_id: Uuid,
 ) -> Result<EnvironmentView, EnvironmentError> {
-    let record = load_environment_row(state.pool(), project_id, environment_id).await?;
-    let last = latest_deployment_for_environment(state.pool(), record.id).await?;
-    let current = current_deployment_for_environment(state.pool(), &record).await?;
-    record.to_view(last, current)
+    let mut tx = selection::read_snapshot(state.pool()).await?;
+    let projection = selection::Projection::new(project_id);
+    let record =
+        load_environment_row_in_tx(&mut tx, project_id, environment_id, RowLock::Read).await?;
+    let view = environment_view(&mut tx, &projection, &record).await?;
+    tx.commit().await?;
+    Ok(view)
 }
 
 fn validate_required_approvals_field(value: u32) -> Result<(), EnvironmentError> {
@@ -1080,6 +1129,7 @@ pub async fn create_environment(
     actor: &Actor<'_>,
     project_id: Uuid,
     request: &CreateEnvironmentRequest,
+    credential: &MutationCredential<'_>,
 ) -> Result<EnvironmentView, EnvironmentError> {
     if let Err(issues) = request.validate() {
         return Err(EnvironmentError::Validation(issues));
@@ -1110,6 +1160,7 @@ pub async fn create_environment(
         .map(EnvironmentStatus::to_core)
         .unwrap_or(CoreStatus::Active);
     let provider_config = Value::Object(request.provider_config.clone());
+    push::require_owner(actor, &provider_config)?;
     if let Err(error) = rules::validate_provider_config(&provider_config) {
         return Err(EnvironmentError::Validation(vec![ValidationIssue::body(
             "/provider_config",
@@ -1137,6 +1188,18 @@ pub async fn create_environment(
     }
     let id = Uuid::now_v7();
     let mut tx = state.pool().begin().await?;
+    push::validate_target(
+        &mut tx,
+        project_id,
+        &provider_config,
+        kind,
+        policy,
+        protected,
+        request.url.as_deref(),
+        request.target_branch.as_deref(),
+        request.target_tag.as_deref(),
+    )
+    .await?;
     ensure_provider_secret_bindings_in_tx(&mut tx, project_id, &provider_config).await?;
     let insert = format!(
         "INSERT INTO environments \
@@ -1223,10 +1286,9 @@ pub async fn create_environment(
         json!({"slug": record.slug, "kind": record.kind.as_str(), "deploy_policy": record.deploy_policy.as_str()}),
     )
     .await?;
+    delivery::manage(&mut tx, state, credential, project_id).await?;
     tx.commit().await?;
-    let last = latest_deployment_for_environment(state.pool(), id).await?;
-    let current = current_deployment_for_environment(state.pool(), &record).await?;
-    record.to_view(last, current)
+    record.to_view(None, None)
 }
 
 /// Updates an environment with optimistic concurrency.
@@ -1242,19 +1304,17 @@ pub async fn update_environment(
     environment_id: Uuid,
     request: &UpdateEnvironmentRequest,
     if_match: Option<u64>,
+    credential: &MutationCredential<'_>,
 ) -> Result<EnvironmentView, EnvironmentError> {
     if let Err(issues) = request.validate() {
         return Err(EnvironmentError::Validation(issues));
     }
     let now = state.auth().now();
     let mut tx = state.pool().begin().await?;
-    let current = load_environment_row_in_tx(&mut tx, project_id, environment_id, true).await?;
-    let expected = request.expected_revision.or(if_match);
-    if expected.is_some_and(|value| value != current.revision) {
-        return Err(EnvironmentError::RevisionConflict {
-            current: current.revision,
-        });
-    }
+    let current =
+        load_environment_row_in_tx(&mut tx, project_id, environment_id, RowLock::Update).await?;
+    push::require_owner(actor, &current.provider_config)?;
+    current.check_revision(request.expected_revision, if_match)?;
     let kind = request.kind.map(|k| k.to_core()).unwrap_or(current.kind);
     let policy = request
         .deploy_policy
@@ -1315,6 +1375,7 @@ pub async fn update_environment(
         Some(config) => Value::Object(config.clone()),
         None => current.provider_config.clone(),
     };
+    push::require_owner(actor, &provider_config)?;
     if let Err(error) = rules::validate_provider_config(&provider_config) {
         return Err(EnvironmentError::Validation(vec![ValidationIssue::body(
             "/provider_config",
@@ -1340,15 +1401,59 @@ pub async fn update_environment(
             "Unsupported or unavailable deployment provider.",
         )]));
     }
-    ensure_provider_secret_bindings_in_tx(&mut tx, project_id, &provider_config).await?;
-    let required_approvals = request
-        .required_approvals
-        .unwrap_or(current.required_approvals);
-    validate_required_approvals_field(required_approvals)?;
     let status = request
         .status
         .map(EnvironmentStatus::to_core)
         .unwrap_or(current.status);
+    let watching = crate::environments::provider::push::enabled(&provider_config);
+    if crate::environments::provider::push::enabled(&current.provider_config)
+        && !watching
+        && request.deploy_policy.is_none()
+    {
+        return Err(EnvironmentError::Conflict(
+            "Choose an explicit deployment policy when leaving observation mode.".into(),
+        ));
+    }
+    // Revoked credentials must never keep the owner from disabling the observer.
+    let disabling = watching
+        && status == CoreStatus::Disabled
+        && provider_config == current.provider_config
+        && kind == current.kind
+        && policy == current.deploy_policy
+        && protected == current.protected
+        && url == current.url
+        && target_branch == current.target_branch
+        && target_tag == current.target_tag;
+    if !disabling {
+        push::validate_target(
+            &mut tx,
+            project_id,
+            &provider_config,
+            kind,
+            policy,
+            protected,
+            url.as_deref(),
+            target_branch.as_deref(),
+            target_tag.as_deref(),
+        )
+        .await?;
+        ensure_provider_secret_bindings_in_tx(&mut tx, project_id, &provider_config).await?;
+    }
+    if watching && !disabling {
+        let work = delivery::outstanding(&mut tx, &current).await?;
+        if work.pending_alpha
+            || work.unresolved_dispatch
+            || current_active_deployment_count(&mut tx, environment_id, None).await?
+        {
+            return Err(EnvironmentError::Conflict(
+                "Finish existing deployment requests before enabling observation.".into(),
+            ));
+        }
+    }
+    let required_approvals = request
+        .required_approvals
+        .unwrap_or(current.required_approvals);
+    validate_required_approvals_field(required_approvals)?;
     let update = format!(
         "UPDATE environments SET name = $2, kind = $3, sort_order = $4, url = $5, \
             target_branch = $6, target_tag = $7, deploy_policy = $8, provider_config = $9, \
@@ -1474,7 +1579,9 @@ pub async fn update_environment(
     // confirmed deployment dispatched to the previous destination must not remain the environment's
     // current live deployment after the destination is changed or the provider is replaced.
     let mut invalidated_current_deployment_id = None;
-    if record.provider_config != current.provider_config
+    if (record.provider_config != current.provider_config
+        || (crate::environments::provider::push::enabled(&record.provider_config)
+            && record.url != current.url))
         && let Some(current_deployment_id) = record.current_deployment_id
     {
         let deployment_sql = format!(
@@ -1499,6 +1606,7 @@ pub async fn update_environment(
             }
         }
     }
+    push::supersede_changed_destination(&mut tx, &current, now).await?;
     let actor_queue = QueueActor::User(actor.account_id);
     append_environment_event_in_tx(
         &mut tx,
@@ -1534,10 +1642,9 @@ pub async fn update_environment(
         }),
     )
     .await?;
-    // Re-enabling or reconfiguring an alpha auto environment must not strand reviewed commits
-    // that were retained durably while a previous deployment was active (or the environment was
-    // disabled). Drain them in FIFO order inside the same transaction.
-    if record.kind == CoreKind::Alpha
+    let permit = delivery::manage(&mut tx, state, credential, project_id).await?;
+    // The provider must never see a configuration that failed to commit.
+    let resume_alpha = record.kind == CoreKind::Alpha
         && record.deploy_policy == CorePolicy::Auto
         && record.status == CoreStatus::Active
         && !record.protected
@@ -1546,57 +1653,65 @@ pub async fn update_environment(
             || current.deploy_policy != record.deploy_policy
             || current.status != record.status
             || current.target_branch != record.target_branch
-            || current.provider_config != record.provider_config)
-    {
-        let _ = drain_pending_alpha_deployments_in_tx(
-            &mut tx,
+            || current.provider_config != record.provider_config);
+    // The response belongs to this edit. A second editor can acquire the row
+    // as soon as we commit, before a separate GET would even get a connection.
+    let projection = selection::Projection::new(project_id);
+    let view = environment_view(&mut tx, &projection, &record).await?;
+    permit.current()?;
+    tx.commit().await?;
+    if resume_alpha {
+        resume_pending_alpha(
             state.pool(),
             state.environment_providers(),
             project_id,
             environment_id,
             now,
         )
-        .await?;
+        .await;
     }
-    tx.commit().await?;
-    let last = latest_deployment_for_environment(state.pool(), environment_id).await?;
-    let current = current_deployment_for_environment(state.pool(), &record).await?;
-    record.to_view(last, current)
+    Ok(view)
 }
 
-/// Deletes an environment when no deployment is currently active.
+/// Deletes an unused environment without deployment history or pending work.
 ///
 /// # Errors
 ///
-/// Returns conflict when a deployment is active or revision mismatches.
+/// Returns conflict for existing delivery work or a revision mismatch.
 pub async fn delete_environment(
     state: &crate::AppState,
     actor: &Actor<'_>,
     project_id: Uuid,
     environment_id: Uuid,
     expected_revision: Option<u64>,
+    if_match: Option<u64>,
+    credential: &MutationCredential<'_>,
 ) -> Result<(), EnvironmentError> {
     let now = state.auth().now();
     let mut tx = state.pool().begin().await?;
-    let current = load_environment_row_in_tx(&mut tx, project_id, environment_id, true).await?;
-    if expected_revision.is_some_and(|value| value != current.revision) {
-        return Err(EnvironmentError::RevisionConflict {
-            current: current.revision,
-        });
-    }
+    let current =
+        load_environment_row_in_tx(&mut tx, project_id, environment_id, RowLock::Update).await?;
+    push::require_owner(actor, &current.provider_config)?;
+    current.check_revision(expected_revision, if_match)?;
     if current_active_deployment_count(&mut tx, environment_id, None).await? {
         return Err(EnvironmentError::Rule(
             rules::EnvironmentRuleError::ConcurrentDeploymentActive,
         ));
     }
-    let deployment_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM environment_deployments WHERE project_id = $1 AND environment_id = $2",
+    let work = delivery::outstanding(&mut tx, &current).await?;
+    if work.pending_alpha || work.unresolved_dispatch {
+        return Err(EnvironmentError::Conflict(
+            "Environment has pending deployment work and cannot be deleted.".into(),
+        ));
+    }
+    let has_history: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM environment_deployments WHERE project_id = $1 AND environment_id = $2)",
     )
     .bind(project_id)
     .bind(environment_id)
     .fetch_one(tx.as_mut())
     .await?;
-    if deployment_count > 0 {
+    if has_history {
         return Err(EnvironmentError::Conflict(
             "Environment has deployment history and cannot be deleted; disable it instead."
                 .to_owned(),
@@ -1617,7 +1732,9 @@ pub async fn delete_environment(
         project_id,
         ENVIRONMENT_DELETED_EVENT,
         environment_id,
-        current.revision + 1,
+        // A deletion has no successor row. At BIGINT_MAX the final event
+        // must still fit in events.resource_revision.
+        (current.revision + 1).min(i64::MAX as u64),
         actor_queue,
         serde_json::to_value(EnvironmentEventPayload {
             environment_id: EnvironmentId::from_uuid(environment_id),
@@ -1641,6 +1758,7 @@ pub async fn delete_environment(
         json!({"slug": current.slug}),
     )
     .await?;
+    delivery::manage(&mut tx, state, credential, project_id).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1717,38 +1835,6 @@ fn provider_request_for(
     }
 }
 
-/// Loads active owner/admin-authorized provider secret bindings for a project.
-///
-/// A binding only authorizes its exact `(project, provider, secret_ref, destination)` tuple and
-/// stops authorizing if the account that granted it is no longer an active global owner/admin.
-async fn load_provider_secret_bindings_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-) -> Result<Vec<ProviderSecretBinding>, EnvironmentError> {
-    let rows = sqlx::query(
-        "SELECT b.project_id, b.provider, b.secret_ref, b.destination, b.authorized_by \
-         FROM environment_secret_bindings b \
-         JOIN accounts a ON a.id = b.authorized_by \
-         WHERE b.project_id = $1 AND a.status = 'active' \
-           AND a.global_role IN ('owner', 'admin') \
-         ORDER BY b.provider, b.secret_ref, b.destination",
-    )
-    .bind(project_id)
-    .fetch_all(tx.as_mut())
-    .await?;
-    let mut bindings = Vec::with_capacity(rows.len());
-    for row in rows {
-        bindings.push(ProviderSecretBinding {
-            project_id: row.try_get("project_id")?,
-            provider: row.try_get("provider")?,
-            secret_ref: row.try_get("secret_ref")?,
-            destination: row.try_get("destination")?,
-            authorized_by: row.try_get("authorized_by")?,
-        });
-    }
-    Ok(bindings)
-}
-
 /// Ensures every provider secret requirement for a project config has a matching owner-authorized
 /// binding; returns a validation error suitable for environment create/update responses.
 async fn ensure_provider_secret_bindings_in_tx(
@@ -1766,21 +1852,15 @@ async fn ensure_provider_secret_bindings_in_tx(
     if requirements.is_empty() {
         return Ok(());
     }
-    let bindings = load_provider_secret_bindings_in_tx(tx, project_id).await?;
-    for requirement in requirements {
-        let covered = bindings.iter().any(|binding| {
-            binding.project_id == project_id
-                && canonical_provider_name(&binding.provider) == Some(requirement.provider.as_str())
-                && binding.secret_ref == requirement.secret_ref
-                && binding.destination == requirement.destination
-        });
-        if !covered {
-            return Err(EnvironmentError::Validation(vec![ValidationIssue::body(
-                "/provider_config",
-                "secret_binding_required",
-                "Provider secret reference must be authorized by an owner for this project and destination.",
-            )]));
-        }
+    if selection::grants(tx, project_id, provider_config)
+        .await?
+        .is_none()
+    {
+        return Err(EnvironmentError::Validation(vec![ValidationIssue::body(
+            "/provider_config",
+            "secret_binding_required",
+            "Provider secret reference must be authorized by an owner for this project and destination.",
+        )]));
     }
     Ok(())
 }
@@ -1840,6 +1920,7 @@ pub async fn create_secret_binding(
     actor: &Actor<'_>,
     project_id: Uuid,
     request: &CreateEnvironmentSecretBindingRequest,
+    credential: &MutationCredential<'_>,
 ) -> Result<EnvironmentSecretBindingView, EnvironmentError> {
     if !crate::authz::AccessPolicy::is_global_admin(actor.global_role) {
         return Err(EnvironmentError::Forbidden);
@@ -1848,14 +1929,22 @@ pub async fn create_secret_binding(
         return Err(EnvironmentError::Validation(issues));
     }
     let provider = canonical_provider_name(&request.provider)
-        .filter(|provider| matches!(*provider, "gitea_actions" | "generic_webhook"))
+        .filter(|provider| {
+            matches!(
+                *provider,
+                "gitea_actions" | "generic_webhook" | "push_evidence"
+            )
+        })
         .ok_or_else(|| {
             EnvironmentError::Validation(vec![ValidationIssue::body(
                 "/provider",
                 "invalid_value",
-                "Provider must be gitea_actions or generic_webhook.",
+                "Provider must be gitea_actions, generic_webhook or push_evidence.",
             )])
         })?;
+    if provider == "push_evidence" {
+        push::owner_session(actor)?;
+    }
     let secret_ref = request.secret_ref.trim();
     if !rules::is_allowed_secret_reference(secret_ref) || rules::looks_like_raw_secret(secret_ref) {
         return Err(EnvironmentError::Validation(vec![ValidationIssue::body(
@@ -1924,6 +2013,7 @@ pub async fn create_secret_binding(
         }),
     )
     .await?;
+    delivery::manage(&mut tx, state, credential, project_id).await?;
     tx.commit().await?;
     secret_binding_view_from_row(&row)
 }
@@ -1938,6 +2028,7 @@ pub async fn delete_secret_binding(
     actor: &Actor<'_>,
     project_id: Uuid,
     binding_id: Uuid,
+    credential: &MutationCredential<'_>,
 ) -> Result<(), EnvironmentError> {
     if !crate::authz::AccessPolicy::is_global_admin(actor.global_role) {
         return Err(EnvironmentError::Forbidden);
@@ -1953,6 +2044,9 @@ pub async fn delete_secret_binding(
     .await?
     .ok_or(EnvironmentError::NotFound)?;
     let provider: String = row.try_get("provider")?;
+    if provider == "push_evidence" {
+        push::owner_session(actor)?;
+    }
     let secret_ref: String = row.try_get("secret_ref")?;
     let destination: String = row.try_get("destination")?;
     sqlx::query("DELETE FROM environment_secret_bindings WHERE project_id = $1 AND id = $2")
@@ -1974,19 +2068,9 @@ pub async fn delete_secret_binding(
         }),
     )
     .await?;
+    delivery::manage(&mut tx, state, credential, project_id).await?;
     tx.commit().await?;
     Ok(())
-}
-
-async fn project_slug(
-    state: &crate::AppState,
-    project_id: Uuid,
-) -> Result<String, EnvironmentError> {
-    let slug: Option<String> = sqlx::query_scalar("SELECT slug FROM projects WHERE id = $1")
-        .bind(project_id)
-        .fetch_optional(state.pool())
-        .await?;
-    Ok(slug.ok_or(EnvironmentError::NotFound)?)
 }
 
 /// Binds the deployment snapshot to the environment kind that actually requested it. Production
@@ -2041,11 +2125,15 @@ async fn insert_deployment_request_in_tx(
         .await?
     {
         let existing = DeploymentRecord::from_row(&row)?;
-        if existing.commit_sha.eq_ignore_ascii_case(commit_sha)
+        if existing.project_id == environment.project_id
+            && existing.commit_sha.eq_ignore_ascii_case(commit_sha)
             && existing.source_type == source_type
+            && existing.source_ref.as_deref() == source_ref
             && existing.task_id == task_id
             && existing.candidate_id == candidate_id
             && existing.version_tag.as_deref() == version_tag
+            && existing.snapshot.get("rollback_of_deployment_id")
+                == snapshot.get("rollback_of_deployment_id")
         {
             return Ok((existing, true));
         }
@@ -2144,6 +2232,8 @@ async fn insert_deployment_request_in_tx(
             "commit_sha": deployment.commit_sha,
             "version_tag": deployment.version_tag,
             "idempotency_key": deployment.idempotency_key,
+            "task_id": deployment.task_id,
+            "request_sha256": proof::request_digest(&deployment)?,
         }),
     )
     .await?;
@@ -2175,7 +2265,9 @@ fn dispatch_handle_binding_error(
     version_tag: Option<&str>,
     handle: &Value,
 ) -> Option<&'static str> {
-    let object = handle.as_object()?;
+    let Some(object) = handle.as_object() else {
+        return Some("dispatch_handle_mismatch");
+    };
     if object.get("dispatched").and_then(Value::as_bool) != Some(true) {
         return Some("dispatch_handle_mismatch");
     }
@@ -2302,30 +2394,19 @@ async fn recorded_dispatch_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     deployment_id: Uuid,
 ) -> Result<Option<RecordedDispatch>, EnvironmentError> {
-    let recorded: Option<Json<Value>> = sqlx::query_scalar(
-        "SELECT payload FROM environment_deployment_events \
-         WHERE deployment_id = $1 AND event_type = 'provider_dispatched' \
-         ORDER BY id DESC LIMIT 1",
+    let recorded: Vec<Json<Value>> = sqlx::query_scalar(
+        "SELECT e.payload FROM environment_deployment_events e
+         JOIN environment_deployments d ON d.id=e.deployment_id AND d.project_id=e.project_id
+           AND d.environment_id=e.environment_id
+         WHERE d.id=$1 AND e.event_type='provider_dispatched' LIMIT 2",
     )
     .bind(deployment_id)
-    .fetch_optional(tx.as_mut())
+    .fetch_all(tx.as_mut())
     .await?;
-    Ok(recorded.map(|Json(payload)| parse_recorded_dispatch(&payload)))
-}
-
-async fn recorded_dispatch_in_pool(
-    pool: &PgPool,
-    deployment_id: Uuid,
-) -> Result<Option<RecordedDispatch>, EnvironmentError> {
-    let recorded: Option<Json<Value>> = sqlx::query_scalar(
-        "SELECT payload FROM environment_deployment_events \
-         WHERE deployment_id = $1 AND event_type = 'provider_dispatched' \
-         ORDER BY id DESC LIMIT 1",
-    )
-    .bind(deployment_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(recorded.map(|Json(payload)| parse_recorded_dispatch(&payload)))
+    Ok(match recorded.as_slice() {
+        [Json(payload)] => Some(parse_recorded_dispatch(payload)),
+        _ => None,
+    })
 }
 
 fn dispatch_identity_error(
@@ -2336,6 +2417,15 @@ fn dispatch_identity_error(
     if let Some(code) = deployment_handle_binding_error(provider_config, deployment) {
         return Some(code);
     }
+    recorded_identity_error(deployment, recorded)
+}
+
+// A historical source must still match its original run, even after another
+// deployment became current. No access to today's destination is implied.
+fn recorded_identity_error(
+    deployment: &DeploymentRecord,
+    recorded: Option<&RecordedDispatch>,
+) -> Option<&'static str> {
     let Some(recorded) = recorded else {
         return Some("dispatch_run_mismatch");
     };
@@ -2470,10 +2560,12 @@ async fn claim_provider_dispatch_in_pool(
     pool: &PgPool,
     environment: &EnvironmentRecord,
     deployment: &DeploymentRecord,
+    permit: &delivery::Permit<'_>,
     now: OffsetDateTime,
 ) -> Result<DispatchClaim, EnvironmentError> {
     let commit = deployment.commit_sha.trim().to_ascii_lowercase();
     let provider = normalized_provider_name(&environment.provider_config);
+    let mut claim = pool.begin().await?;
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO environment_dispatch_claims \
             (environment_id, idempotency_key, deployment_id, source_type, commit_sha, \
@@ -2490,8 +2582,10 @@ async fn claim_provider_dispatch_in_pool(
     .bind(deployment.version_tag.as_deref())
     .bind(provider.as_deref())
     .bind(now)
-    .fetch_optional(pool)
+    .fetch_optional(claim.as_mut())
     .await?;
+    permit.current()?;
+    claim.commit().await?;
     if inserted.is_some() {
         return Ok(DispatchClaim::Acquired);
     }
@@ -2574,14 +2668,16 @@ async fn dispatch_queued_deployment_in_tx(
     environment: &EnvironmentRecord,
     project_slug: &str,
     deployment: &DeploymentRecord,
-    actor: QueueActor,
+    dispatch: &Dispatch<'_>,
     now: OffsetDateTime,
 ) -> Result<DeploymentRecord, EnvironmentError> {
+    let actor = dispatch.actor();
     let mut deployment = deployment.clone();
     let provider = provider_registry
         .for_config(&environment.provider_config)
         .map_err(|error| EnvironmentError::Provider(error.to_string()))?;
-    let secret_bindings = load_provider_secret_bindings_in_tx(tx, environment.project_id).await?;
+    let secret_bindings = selection::provider_bindings(tx, environment).await?;
+    let permit = dispatch.check(tx, environment).await?;
     if !provider_secret_bindings_cover(
         environment.project_id,
         &environment.provider_config,
@@ -2601,7 +2697,7 @@ async fn dispatch_queued_deployment_in_tx(
     }
     let provider_request =
         provider_request_for(environment, project_slug, &deployment, secret_bindings);
-    match claim_provider_dispatch_in_pool(pool, environment, &deployment, now).await? {
+    match claim_provider_dispatch_in_pool(pool, environment, &deployment, &permit, now).await? {
         DispatchClaim::Acquired => {}
         DispatchClaim::Duplicate => {
             return mark_dispatch_failed_in_tx(
@@ -2728,7 +2824,7 @@ async fn insert_and_dispatch_deployment_in_tx(
     reason: Option<&str>,
     idempotency_key: &str,
     snapshot: Value,
-    actor: QueueActor,
+    dispatch: &Dispatch<'_>,
     now: OffsetDateTime,
 ) -> Result<(DeploymentRecord, bool), EnvironmentError> {
     let (deployment, replayed) = insert_deployment_request_in_tx(
@@ -2746,11 +2842,14 @@ async fn insert_and_dispatch_deployment_in_tx(
         reason,
         idempotency_key,
         snapshot,
-        actor,
+        dispatch.actor(),
         now,
     )
     .await?;
     if replayed {
+        proof::evidence(tx, environment, &deployment, proof::Mode::Decision).await?;
+        proof::replay(tx, &deployment).await?;
+        dispatch.check(tx, environment).await?;
         return Ok((deployment, true));
     }
     let deployment = dispatch_queued_deployment_in_tx(
@@ -2760,7 +2859,7 @@ async fn insert_and_dispatch_deployment_in_tx(
         environment,
         project_slug,
         &deployment,
-        actor,
+        dispatch,
         now,
     )
     .await?;
@@ -2805,8 +2904,11 @@ pub async fn trigger_deployment(
     }
     let now = state.auth().now();
     let mut tx = state.pool().begin().await?;
-    let environment = load_environment_row_in_tx(&mut tx, project_id, environment_id, true).await?;
-    if expected_revision_mismatch(request.expected_revision, environment.revision) {
+    let environment =
+        load_environment_row_in_tx(&mut tx, project_id, environment_id, RowLock::Update).await?;
+    push::require_dispatch(&environment)?;
+    let stale = expected_revision_mismatch(request.expected_revision, environment.revision);
+    if stale && environment.kind != CoreKind::Beta {
         return Err(EnvironmentError::RevisionConflict {
             current: environment.revision,
         });
@@ -2821,7 +2923,17 @@ pub async fn trigger_deployment(
             rules::EnvironmentRuleError::EnvironmentDisabled,
         ));
     }
+    let dispatch = Dispatch::manual(state, actor, headers, &environment)?;
     let source_type = request.source_type.to_core();
+    if environment.kind != CoreKind::Beta
+        && (source_type == CoreSourceType::Candidate || request.candidate_id.is_some())
+    {
+        return Err(EnvironmentError::Validation(vec![ValidationIssue::body(
+            "/candidate_id",
+            "invalid_value",
+            "A candidate requires its original beta environment.",
+        )]));
+    }
     let commit_sha = request.commit_sha.trim().to_ascii_lowercase();
     let mut candidate_id = None;
     let task_id = request.task_id.map(TaskId::as_uuid);
@@ -2861,7 +2973,7 @@ pub async fn trigger_deployment(
                 "Beta deployments must use a candidate manifest source.",
             )]));
         }
-        let identity = verify_frozen_candidate_in_tx(&mut tx, project_id, &candidate).await?;
+        let identity = selection::verify_dispatch(&mut tx, &environment, &candidate).await?;
         if identity.head_commit != commit_sha {
             return Err(EnvironmentError::Validation(vec![ValidationIssue::body(
                 "/commit_sha",
@@ -2870,6 +2982,7 @@ pub async fn trigger_deployment(
             )]));
         }
         candidate_id = Some(candidate_uuid);
+        snapshot_extra.insert("candidate_id".to_owned(), json!(candidate_uuid));
         source_ref = Some(format!("candidate:{candidate_uuid}"));
         snapshot_extra.insert(
             "candidate_digest".to_owned(),
@@ -2964,7 +3077,7 @@ pub async fn trigger_deployment(
     // Idempotent replay must not be blocked by the deployment created by the first request.
     let existing_sql = format!(
         "SELECT {DEPLOYMENT_COLUMNS} FROM environment_deployments \
-         WHERE environment_id = $1 AND idempotency_key = $2"
+         WHERE environment_id = $1 AND idempotency_key = $2 FOR SHARE NOWAIT"
     );
     if let Some(existing_row) = sqlx::query(sqlx::AssertSqlSafe(existing_sql))
         .bind(environment.id)
@@ -2974,21 +3087,43 @@ pub async fn trigger_deployment(
     {
         let existing = DeploymentRecord::from_row(&existing_row)?;
         if existing.commit_sha.eq_ignore_ascii_case(&commit_sha)
+            && existing.project_id == project_id
             && existing.source_type == source_type
+            && existing.source_ref == source_ref
+            && existing.rollback_of_deployment_id.is_none()
             && existing.task_id == task_id
             && existing.candidate_id == candidate_id
             && existing.version_tag.as_deref() == version_tag.as_deref()
         {
-            tx.commit().await?;
+            if let Some(candidate) = candidate_id {
+                verify_beta_replay(
+                    &existing,
+                    candidate,
+                    version_tag.as_deref(),
+                    &snapshot_extra["manifest"],
+                )?;
+                if stale
+                    && existing.snapshot["environment_revision"].as_u64()
+                        != request.expected_revision
+                {
+                    return Err(EnvironmentError::RevisionConflict {
+                        current: environment.revision,
+                    });
+                }
+            }
+            proof::evidence(&mut tx, &environment, &existing, proof::Mode::Decision).await?;
+            proof::replay(&mut tx, &existing).await?;
+            dispatch.commit(tx, &environment).await?;
             return Ok((existing.to_view()?, true));
         }
         return Err(EnvironmentError::IdempotencyConflict);
     }
-    if current_active_deployment_count(&mut tx, environment.id, None).await? {
-        return Err(EnvironmentError::Rule(
-            rules::EnvironmentRuleError::ConcurrentDeploymentActive,
-        ));
+    if stale {
+        return Err(EnvironmentError::RevisionConflict {
+            current: environment.revision,
+        });
     }
+    delivery::require_manual_slot(&mut tx, &environment).await?;
     let reason = normalize_reason(request.reason.as_deref());
     let mut snapshot = serde_json::Map::new();
     snapshot.insert(
@@ -3015,7 +3150,7 @@ pub async fn trigger_deployment(
     for (key, value) in snapshot_extra {
         snapshot.insert(key, value);
     }
-    let project_slug = project_slug(state, project_id).await?;
+    let project_slug = selection::project_slug(&mut tx, project_id).await?;
     let deployment_id = Uuid::now_v7();
     let (deployment, replayed) = insert_and_dispatch_deployment_in_tx(
         &mut tx,
@@ -3035,7 +3170,7 @@ pub async fn trigger_deployment(
         reason.as_deref(),
         &idempotency_key,
         Value::Object(snapshot),
-        QueueActor::User(actor.account_id),
+        &dispatch,
         now,
     )
     .await?;
@@ -3067,7 +3202,8 @@ pub async fn promote_candidate(
     }
     let now = state.auth().now();
     let mut tx = state.pool().begin().await?;
-    let environment = load_environment_row_in_tx(&mut tx, project_id, environment_id, true).await?;
+    let environment =
+        load_environment_row_in_tx(&mut tx, project_id, environment_id, RowLock::Update).await?;
     if environment.kind != CoreKind::Beta {
         return Err(EnvironmentError::Validation(vec![ValidationIssue::body(
             "/environment_id",
@@ -3075,12 +3211,14 @@ pub async fn promote_candidate(
             "Candidates can only be promoted to beta environments.",
         )]));
     }
+    let dispatch = Dispatch::manual(state, actor, headers, &environment)?;
     let candidate = load_candidate_in_tx(&mut tx, project_id, candidate_id).await?;
     if let Some(scoped) = candidate.environment_id
         && scoped != environment_id
     {
         return Err(EnvironmentError::NotFound);
     }
+    let identity = selection::verify_dispatch(&mut tx, &environment, &candidate).await?;
     let version_tag = request
         .version_tag
         .as_deref()
@@ -3114,20 +3252,24 @@ pub async fn promote_candidate(
     )
     .await?
     {
-        if !beta_promotion_replay_matches(&existing, candidate_id, version_tag.as_deref()) {
-            return Err(EnvironmentError::IdempotencyConflict);
-        }
-        let retryable_terminal = explicit_idempotency_key.is_none()
-            && matches!(
-                existing.status,
-                CoreDeploymentStatus::Failed
-                    | CoreDeploymentStatus::Cancelled
-                    | CoreDeploymentStatus::RolledBack
-            );
-        if retryable_terminal {
-            idempotency_key = format!("{base_idempotency_key}:fresh:{}", Uuid::now_v7());
+        verify_beta_replay(
+            &existing,
+            candidate_id,
+            version_tag.as_deref(),
+            &candidate.manifest,
+        )?;
+        proof::request(&mut tx, &existing).await?;
+        if let Some(key) = proof::retry_key(
+            &mut tx,
+            &existing,
+            &base_idempotency_key,
+            explicit_idempotency_key.is_some(),
+        )
+        .await?
+        {
+            idempotency_key = key;
         } else {
-            tx.commit().await?;
+            dispatch.commit(tx, &environment).await?;
             return Ok((existing.to_view()?, true));
         }
     }
@@ -3141,22 +3283,11 @@ pub async fn promote_candidate(
             rules::EnvironmentRuleError::EnvironmentDisabled,
         ));
     }
-    if candidate.status == atrium_core::environments::CandidateStatus::Superseded {
-        return Err(EnvironmentError::Rule(
-            rules::EnvironmentRuleError::CandidateImmutable,
-        ));
-    }
-    if !candidate.status.is_immutable() {
-        return Err(EnvironmentError::Rule(
-            rules::EnvironmentRuleError::CandidateImmutable,
-        ));
-    }
     if current_active_deployment_count(&mut tx, environment.id, None).await? {
         return Err(EnvironmentError::Rule(
             rules::EnvironmentRuleError::ConcurrentDeploymentActive,
         ));
     }
-    let identity = verify_frozen_candidate_in_tx(&mut tx, project_id, &candidate).await?;
     let head_commit = identity.head_commit.clone();
     let snapshot = json!({
         "environment_id": environment.id.to_string(),
@@ -3179,7 +3310,7 @@ pub async fn promote_candidate(
         "artifact_digest": &identity.artifact_digest,
         "composition_tree_sha": &identity.tree_sha,
     });
-    let project_slug = project_slug(state, project_id).await?;
+    let project_slug = selection::project_slug(&mut tx, project_id).await?;
     let (deployment, replayed) = insert_and_dispatch_deployment_in_tx(
         &mut tx,
         state.pool(),
@@ -3198,7 +3329,7 @@ pub async fn promote_candidate(
         normalize_reason(request.reason.as_deref()).as_deref(),
         &idempotency_key,
         snapshot,
-        QueueActor::User(actor.account_id),
+        &dispatch,
         now,
     )
     .await?;
@@ -3223,7 +3354,8 @@ async fn load_candidate_in_tx(
     candidate_id: Uuid,
 ) -> Result<CandidateRecord, EnvironmentError> {
     let sql = format!(
-        "SELECT {CANDIDATE_COLUMNS} FROM environment_candidates WHERE project_id = $1 AND id = $2"
+        "SELECT {CANDIDATE_COLUMNS} FROM environment_candidates WHERE project_id = $1 AND id = $2
+         FOR UPDATE NOWAIT"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
@@ -3364,8 +3496,8 @@ async fn persisted_task_merge_commit_in_tx(
 /// succeeded with passing verification, whose latest review decision for that run is `approve`,
 /// and whose recorded merge commit equals `commit`.
 ///
-/// Alpha automatic deployments (immediate and deferred) fail closed unless this evidence exists.
-async fn verified_reviewed_merge_in_tx(
+/// A protected checkout must hold the proof through the authorized operation.
+pub(crate) async fn verified_reviewed_merge_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     task_id: Option<Uuid>,
@@ -3375,10 +3507,24 @@ async fn verified_reviewed_merge_in_tx(
     let (Some(task_id), Some(run_id)) = (task_id, run_id) else {
         return Ok(false);
     };
+    alpha::lock_review(tx, project_id, task_id, run_id).await?;
+    Ok(merge_approval(tx, project_id, task_id, run_id, commit)
+        .await?
+        .is_some())
+}
+
+async fn merge_approval(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    task_id: Uuid,
+    run_id: Uuid,
+    commit: &str,
+) -> Result<Option<Uuid>, EnvironmentError> {
     let row = sqlx::query(
-        "SELECT r.status AS run_status, r.merge_commit, r.verify_exit_code, \
+        "SELECT r.status AS run_status, r.merge_commit, r.verify_exit_code, t.kind, \
                 t.status AS task_status, EXISTS(SELECT FROM goal_acceptance_plans a WHERE a.task_id=t.id \
-                    AND a.accepted_at IS NULL AND a.build_commit=r.merge_commit AND a.requested_at IS NOT NULL) AS awaiting \
+                    AND a.project_id=t.project_id AND a.accepted_at IS NULL AND a.build_commit=r.merge_commit \
+                    AND a.requested_at IS NOT NULL) AS awaiting \
          FROM runs r JOIN tasks t ON t.id = r.task_id \
          WHERE r.id = $1 AND r.task_id = $2 AND t.project_id = $3 AND t.deleted_at IS NULL",
     )
@@ -3388,13 +3534,15 @@ async fn verified_reviewed_merge_in_tx(
     .fetch_optional(tx.as_mut())
     .await?;
     let Some(row) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     let run_status: String = row.try_get("run_status")?;
     let task_status: String = row.try_get("task_status")?;
     let merge_commit: Option<String> = row.try_get("merge_commit")?;
     let verify_exit_code: Option<i32> = row.try_get("verify_exit_code")?;
-    if run_status != "succeeded"
+    if !crate::queue::parse_task_kind(row.try_get("kind")?)
+        .is_some_and(|kind| kind.automerge_permitted())
+        || run_status != "succeeded"
         || !(task_status == "done"
             || (task_status == "blocked" && row.try_get::<bool, _>("awaiting")?))
         || verify_exit_code != Some(0)
@@ -3402,33 +3550,33 @@ async fn verified_reviewed_merge_in_tx(
             .as_deref()
             .is_some_and(|value| value.trim().eq_ignore_ascii_case(commit))
     {
-        return Ok(false);
+        return Ok(None);
     }
     let review = latest_review_decision_in_tx(tx, task_id, run_id).await?;
-    Ok(review.is_some_and(|(_, verdict)| verdict == "approve"))
+    Ok(review.and_then(|(id, verdict)| (verdict == "approve").then_some(id)))
 }
 
-async fn verify_task_candidate_evidence_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
+fn candidate_evidence(
+    selected: &selection::Evidence,
     history: &BTreeMap<Uuid, MergedTaskHistoryEntry>,
     task_id: Uuid,
-) -> Result<(bool, bool, Value), EnvironmentError> {
+    revision: u64,
+) -> (bool, bool, Value) {
     let Some(entry) = history.get(&task_id) else {
-        return Ok((false, false, Value::Null));
+        return (false, false, Value::Null);
     };
     let verified = entry.run_status == "succeeded" && entry.verify_exit_code == Some(0);
-    let review = latest_review_decision_in_tx(tx, task_id, entry.run_id).await?;
-    let review_approved = review
-        .as_ref()
-        .is_some_and(|(_, verdict)| verdict == "approve");
+    let review = selected.reviews.get(&(task_id, entry.run_id));
+    let review_approved = review.is_some_and(|(_, verdict)| verdict == "approve");
     let evidence = json!({
         "task_id": task_id.to_string(),
+        "task_revision": revision,
         "merge_commit": entry.merge_commit,
         "run_id": entry.run_id,
         "verify_exit_code": entry.verify_exit_code,
-        "review_decision_id": review.as_ref().map(|(id, _)| *id),
+        "review_decision_id": review.map(|(id, _)| *id),
     });
-    Ok((verified, review_approved, evidence))
+    (verified, review_approved, evidence)
 }
 
 fn commit_set_from_json(value: Option<&Value>) -> Result<Vec<String>, EnvironmentError> {
@@ -3686,56 +3834,11 @@ fn candidate_identity_from_snapshot(
     })
 }
 
-async fn verify_beta_deployment_candidate_identity_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-    beta: &DeploymentRecord,
-) -> Result<VerifiedCandidateIdentity, EnvironmentError> {
-    let identity = candidate_identity_from_snapshot(beta)?;
-    let candidate_id = beta.candidate_id.ok_or(EnvironmentError::Rule(
-        rules::EnvironmentRuleError::CandidateCompositionInvalid,
-    ))?;
-    let candidate = load_candidate_in_tx(tx, project_id, candidate_id).await?;
-    let snapshot_digest = beta
-        .snapshot
-        .get("manifest")
-        .and_then(|manifest| manifest.get("digest"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let candidate_manifest_digest = candidate
-        .manifest
-        .get("digest")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let (candidate_base, candidate_ancestors) =
-        verified_ancestors_from_manifest(&candidate.manifest)?;
-    verify_manifest_verification_consistency(&candidate.manifest)?;
-    let candidate_sources = verification_source_commits(&candidate.manifest)?;
-    let identity_sources: BTreeSet<String> = identity.source_commits.iter().cloned().collect();
-    if candidate.digest != snapshot_digest
-        || candidate.digest != candidate_manifest_digest
-        || candidate.composed_commit_sha.as_deref() != Some(identity.head_commit.as_str())
-        || candidate.composition_tree_sha.as_deref() != Some(identity.tree_sha.as_str())
-        || candidate.artifact_digest.as_deref() != Some(identity.artifact_digest.as_str())
-        || candidate.request_digest.as_deref() != Some(identity.request_digest.as_str())
-        || candidate_base != identity.base_commit
-        || candidate_ancestors != identity.verified_ancestors
-        || identity_sources != candidate_sources
-    {
-        return Err(EnvironmentError::Rule(
-            rules::EnvironmentRuleError::CandidateCompositionInvalid,
-        ));
-    }
-    Ok(identity)
-}
-
-/// Re-validates a frozen candidate against server-authoritative verification/review evidence and
-/// contiguous merge history before any beta deployment is dispatched. Returns the verified head
-/// commit. Candidates without server verification metadata are rejected.
-async fn verify_frozen_candidate_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
+/// Check the stored provider result against the same locked sources used
+/// to compute the request digest. Both activation routes share this check.
+fn verify_frozen_candidate(
     candidate: &CandidateRecord,
+    composition: &CandidateCompositionRequest,
 ) -> Result<VerifiedCandidateIdentity, EnvironmentError> {
     let verification = candidate.manifest.get("verification");
     let authority_server = verification
@@ -3849,106 +3952,13 @@ async fn verify_frozen_candidate_in_tx(
         ));
     }
     let (base_commit, verified_ancestors) = verified_ancestors_from_manifest(&candidate.manifest)?;
-    let tasks = candidate
-        .manifest
-        .get("tasks")
-        .and_then(Value::as_array)
-        .ok_or(EnvironmentError::CorruptRow("candidate_tasks"))?;
-    if tasks.is_empty() {
-        return Err(EnvironmentError::Rule(
-            rules::EnvironmentRuleError::CandidateEmpty,
-        ));
-    }
-    let (history, ordered_ids) = load_merged_task_history_in_tx(tx, project_id).await?;
-    let history_entries = candidate_history_entries(&history, &ordered_ids);
-    let mut selected_ids = Vec::with_capacity(tasks.len());
-    let mut expected_commits = BTreeMap::new();
-    for item in tasks {
-        let task_id = item
-            .get("task_id")
-            .and_then(Value::as_str)
-            .and_then(|raw| Uuid::parse_str(raw).ok())
-            .ok_or(EnvironmentError::CorruptRow("candidate_task_id"))?;
-        let merge_commit = item
-            .get("merge_commit")
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase)
-            .filter(|value| rules::is_full_commit_sha(value))
-            .ok_or(EnvironmentError::CorruptRow("candidate_merge_commit"))?;
-        let base_commit = item
-            .get("base_commit")
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase)
-            .filter(|value| rules::is_full_commit_sha(value))
-            .ok_or(EnvironmentError::Rule(
-                rules::EnvironmentRuleError::CandidateCompositionMissingEvidence,
-            ))?;
-        let head_commit_entry = item
-            .get("head_commit")
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase)
-            .filter(|value| rules::is_full_commit_sha(value))
-            .ok_or(EnvironmentError::Rule(
-                rules::EnvironmentRuleError::CandidateCompositionMissingEvidence,
-            ))?;
-        selected_ids.push(task_id.to_string());
-        if expected_commits
-            .insert(task_id, (merge_commit, base_commit, head_commit_entry))
-            .is_some()
-        {
-            return Err(EnvironmentError::Rule(
-                rules::EnvironmentRuleError::CandidateDuplicateTask,
-            ));
-        }
-    }
-    let expected_baseline = resolve_candidate_composition_baseline(&selected_ids, &history_entries)
-        .map_err(EnvironmentError::Rule)?;
-    if expected_baseline != base_commit {
-        return Err(EnvironmentError::Rule(
-            rules::EnvironmentRuleError::CandidateBaselineUnverified,
-        ));
-    }
-    let mut selected_heads = BTreeMap::new();
-    for (task_id, (expected_merge, expected_base, expected_head)) in &expected_commits {
-        let Some(entry) = history.get(task_id) else {
-            return Err(EnvironmentError::Rule(
-                rules::EnvironmentRuleError::CandidateTaskUnverified,
-            ));
-        };
-        if entry.merge_commit != *expected_merge
-            || entry.base_commit.as_deref() != Some(expected_base.as_str())
-            || entry.head_commit.as_deref() != Some(expected_head.as_str())
-        {
-            return Err(EnvironmentError::Rule(
-                rules::EnvironmentRuleError::CandidateTaskUnverified,
-            ));
-        }
-        if selected_heads
-            .insert(expected_head.clone(), task_id.to_string())
-            .is_some()
-        {
-            return Err(EnvironmentError::Rule(
-                rules::EnvironmentRuleError::CandidateCompositionMissingEvidence,
-            ));
-        }
-        if entry.run_status != "succeeded" || entry.verify_exit_code != Some(0) {
-            return Err(EnvironmentError::Rule(
-                rules::EnvironmentRuleError::CandidateTaskUnverified,
-            ));
-        }
-        let review = latest_review_decision_in_tx(tx, *task_id, entry.run_id).await?;
-        if review
-            .as_ref()
-            .is_none_or(|(_, verdict)| verdict != "approve")
-        {
-            return Err(EnvironmentError::Rule(
-                rules::EnvironmentRuleError::CandidateReviewNotApproved,
-            ));
-        }
-    }
     let reported_sources = verification_source_commits(&candidate.manifest)?;
-    let expected_sources: BTreeSet<String> = selected_heads.keys().cloned().collect();
-    if reported_sources != expected_sources {
+    let expected_sources: BTreeSet<String> = composition
+        .tasks
+        .iter()
+        .map(|task| task.head_commit.clone())
+        .collect();
+    if expected_sources.len() != composition.tasks.len() || reported_sources != expected_sources {
         return Err(EnvironmentError::Rule(
             rules::EnvironmentRuleError::CandidateCompositionMismatch,
         ));
@@ -3967,7 +3977,7 @@ async fn verify_frozen_candidate_in_tx(
         tree_sha,
         artifact_digest,
         request_digest,
-        source_commits: selected_heads.into_keys().collect(),
+        source_commits: expected_sources.into_iter().collect(),
         base_commit,
         verified_ancestors,
     })
@@ -3982,26 +3992,19 @@ pub async fn list_candidates(
     state: &crate::AppState,
     project_id: Uuid,
 ) -> Result<EnvironmentCandidateListResponse, EnvironmentError> {
-    let sql = format!(
-        "SELECT {CANDIDATE_COLUMNS} FROM environment_candidates WHERE project_id = $1 \
-         ORDER BY created_at DESC, id DESC"
-    );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(project_id)
-        .fetch_all(state.pool())
-        .await?;
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        items.push(CandidateRecord::from_row(&row)?.to_view()?);
-    }
+    let mut tx = selection::read_snapshot(state.pool()).await?;
+    let items = selection::list(&mut tx, project_id).await?;
+    tx.commit().await?;
     Ok(EnvironmentCandidateListResponse { items })
 }
 
 struct CandidatePreparation {
+    project_slug: String,
     environment: EnvironmentRecord,
     composition: CandidateCompositionRequest,
     request_digest: String,
     task_inputs: Vec<CandidateTaskInput>,
+    task_revisions: Vec<u64>,
     evidence_by_task: BTreeMap<String, Value>,
     composition_by_task: BTreeMap<String, CandidateCompositionTask>,
 }
@@ -4014,7 +4017,7 @@ async fn load_candidate_by_request_digest_in_tx(
 ) -> Result<Option<CandidateRecord>, EnvironmentError> {
     let sql = format!(
         "SELECT {CANDIDATE_COLUMNS} FROM environment_candidates \
-         WHERE project_id = $1 AND environment_id = $2 AND request_digest = $3"
+         WHERE project_id = $1 AND environment_id = $2 AND request_digest = $3 FOR UPDATE NOWAIT"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
@@ -4022,70 +4025,76 @@ async fn load_candidate_by_request_digest_in_tx(
         .bind(request_digest)
         .fetch_optional(tx.as_mut())
         .await?;
-    row.as_ref().map(CandidateRecord::from_row).transpose()
+    let stored = row.as_ref().map(CandidateRecord::from_row).transpose()?;
+    if selection::receipt(tx, project_id, request_digest).await?
+        != stored.as_ref().map(|row| row.id)
+    {
+        return Err(EnvironmentError::Rule(
+            rules::EnvironmentRuleError::CandidateCompositionInvalid,
+        ));
+    }
+    Ok(stored)
 }
 
-#[allow(clippy::too_many_lines)]
 async fn prepare_candidate_composition_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     request: &CreateCandidateRequest,
 ) -> Result<CandidatePreparation, EnvironmentError> {
-    let environment = if let Some(env_id) = request.environment_id.map(EnvironmentId::as_uuid) {
-        let env = load_environment_row_in_tx(tx, project_id, env_id, false).await?;
-        if env.kind != CoreKind::Beta {
-            return Err(EnvironmentError::Validation(vec![ValidationIssue::body(
-                "/environment_id",
-                "invalid_value",
-                "Candidate environment must be a beta environment.",
-            )]));
-        }
-        env
-    } else {
-        let env_id: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM environments WHERE project_id = $1 AND kind = 'beta' \
-             ORDER BY sort_order ASC, id ASC LIMIT 1",
-        )
-        .bind(project_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
-        let Some(env_id) = env_id else {
-            return Err(EnvironmentError::Validation(vec![ValidationIssue::body(
-                "/environment_id",
-                "required",
-                "Candidate composition requires a beta environment with a provider.",
-            )]));
-        };
-        load_environment_row_in_tx(tx, project_id, env_id, false).await?
-    };
-    if environment.status != CoreStatus::Active {
-        return Err(EnvironmentError::Rule(
-            rules::EnvironmentRuleError::EnvironmentDisabled,
-        ));
-    }
-    let (history, ordered_history) = load_merged_task_history_in_tx(tx, project_id).await?;
-    let mut candidate_tasks = Vec::with_capacity(request.task_ids.len());
+    let (project_slug, environment) = selection::target(tx, project_id, request).await?;
+    prepare_candidate_sources_in_tx(
+        tx,
+        project_slug,
+        environment,
+        &request.name,
+        &request.task_ids,
+        request.expected_task_revisions.as_deref(),
+    )
+    .await
+}
+
+async fn prepare_candidate_sources_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_slug: String,
+    environment: EnvironmentRecord,
+    name: &str,
+    task_ids: &[TaskId],
+    expected_revisions: Option<&[u64]>,
+) -> Result<CandidatePreparation, EnvironmentError> {
+    let project_id = environment.project_id;
+    let selected = selection::evidence(tx, project_id, task_ids, expected_revisions).await?;
+    let history = selection::History::load(tx, project_id).await?;
+    prepare_candidate_sources(
+        project_slug,
+        environment,
+        name,
+        task_ids,
+        &selected,
+        &history,
+    )
+}
+
+fn prepare_candidate_sources(
+    project_slug: String,
+    environment: EnvironmentRecord,
+    name: &str,
+    task_ids: &[TaskId],
+    selected: &selection::Evidence,
+    merged: &selection::History,
+) -> Result<CandidatePreparation, EnvironmentError> {
+    let project_id = environment.project_id;
+    let history = &merged.tasks;
+    let mut candidate_tasks = Vec::with_capacity(task_ids.len());
+    let mut task_revisions = Vec::with_capacity(task_ids.len());
     let mut evidence_by_task = BTreeMap::new();
     let mut issues = Vec::new();
-    for (index, task_id) in request.task_ids.iter().enumerate() {
+    for (index, task_id) in task_ids.iter().enumerate() {
         let task_uuid = task_id.as_uuid();
-        let row = sqlx::query(
-            "SELECT status FROM tasks \
-             WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
-        )
-        .bind(task_uuid)
-        .bind(project_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
-        let Some(row) = row else {
-            issues.push(ValidationIssue::body(
-                format!("/task_ids/{index}"),
-                "not_found",
-                "Task does not exist in this project.",
-            ));
-            continue;
-        };
-        let status: String = row.try_get("status")?;
+        let (status, revision) = selected
+            .tasks
+            .get(&task_uuid)
+            .ok_or(EnvironmentError::NotFound)?;
+        task_revisions.push(*revision);
         let merge_commit = history
             .get(&task_uuid)
             .map(|entry| entry.merge_commit.clone());
@@ -4104,7 +4113,7 @@ async fn prepare_candidate_composition_in_tx(
             ));
         }
         let (verified, review_approved, evidence) =
-            verify_task_candidate_evidence_in_tx(tx, &history, task_uuid).await?;
+            candidate_evidence(selected, history, task_uuid, *revision);
         let candidate_task = CandidateTaskInput {
             task_id: task_uuid.to_string(),
             status_is_done: status == "done",
@@ -4129,12 +4138,11 @@ async fn prepare_candidate_composition_in_tx(
             rules::EnvironmentRuleError::CandidateReviewNotApproved,
         ));
     }
-    let selected_ids: Vec<String> = request.task_ids.iter().map(ToString::to_string).collect();
-    let history_entries = candidate_history_entries(&history, &ordered_history);
+    let selected_ids: Vec<String> = task_ids.iter().map(ToString::to_string).collect();
     // The composition baseline is proven from persisted merge evidence: the project baseline
     // shared by task branches or a selected predecessor's commit. Arbitrary/unlinked bases fail
     // closed before any provider dispatch.
-    let base_commit = resolve_candidate_composition_baseline(&selected_ids, &history_entries)
+    let base_commit = resolve_candidate_composition_baseline(&selected_ids, &merged.entries)
         .map_err(EnvironmentError::Rule)?;
     // Build the composition plan in persisted merge-history order. Each selected task contributes
     // its exact branch base/head change; the composed candidate is based on the proven project
@@ -4142,7 +4150,7 @@ async fn prepare_candidate_composition_in_tx(
     let selected_set: BTreeSet<String> = selected_ids.iter().cloned().collect();
     let mut composition_tasks = Vec::with_capacity(selected_ids.len());
     let mut composition_by_task = BTreeMap::new();
-    for task_id_str in &ordered_history {
+    for task_id_str in &merged.order {
         let Some(entry) = history.get(task_id_str) else {
             continue;
         };
@@ -4182,16 +4190,18 @@ async fn prepare_candidate_composition_in_tx(
     let composition = CandidateCompositionRequest {
         project_id: project_id.to_string(),
         environment_id: environment.id.to_string(),
-        name: request.name.trim().to_owned(),
+        name: name.trim().to_owned(),
         base_commit,
         tasks: composition_tasks,
     };
     let request_digest = candidate_composition_request_digest(&composition);
     Ok(CandidatePreparation {
+        project_slug,
         environment,
         composition,
         request_digest,
         task_inputs: candidate_tasks,
+        task_revisions,
         evidence_by_task,
         composition_by_task,
     })
@@ -4216,13 +4226,13 @@ pub async fn create_candidate(
     actor: &Actor<'_>,
     project_id: Uuid,
     request: &CreateCandidateRequest,
+    credential: &MutationCredential<'_>,
 ) -> Result<(EnvironmentCandidateView, bool), EnvironmentError> {
     if let Err(issues) = request.validate() {
         return Err(EnvironmentError::Validation(issues));
     }
-    let now = state.auth().now();
     let mut tx = state.pool().begin().await?;
-    let preparation = prepare_candidate_composition_in_tx(&mut tx, project_id, request).await?;
+    let mut preparation = prepare_candidate_composition_in_tx(&mut tx, project_id, request).await?;
     if let Some(existing) = load_candidate_by_request_digest_in_tx(
         &mut tx,
         project_id,
@@ -4231,32 +4241,27 @@ pub async fn create_candidate(
     )
     .await?
     {
-        tx.commit().await?;
+        selection::verify_replay(&mut tx, &preparation, &existing).await?;
+        selection::commit(tx, state, credential, project_id).await?;
         return Ok((existing.to_view()?, true));
     }
-    let secret_bindings = load_provider_secret_bindings_in_tx(&mut tx, project_id).await?;
-    let environment = preparation.environment.clone();
-    tx.commit().await?;
+    let environment = &preparation.environment;
+    let bindings = selection::bindings(&mut tx, environment).await?;
+    selection::commit(tx, state, credential, project_id).await?;
 
-    if !provider_secret_bindings_cover(project_id, &environment.provider_config, &secret_bindings) {
-        return Err(EnvironmentError::Conflict(
-            "secret_binding_denied".to_owned(),
-        ));
-    }
     let provider = state
         .environment_providers()
         .for_config(&environment.provider_config)
         .map_err(|error| EnvironmentError::Provider(error.to_string()))?;
     let provider_name = provider.name().to_owned();
-    let project_slug = project_slug(state, project_id).await?;
     let provider_request = ProviderCandidateCompositionRequest::new(
         project_id,
-        project_slug,
+        preparation.project_slug.clone(),
         environment.id,
         environment.slug.clone(),
         preparation.composition.clone(),
         environment.provider_config.clone(),
-        secret_bindings,
+        bindings.iter().map(|(_, grant)| grant.clone()).collect(),
     );
     let report = provider
         .compose_candidate(&provider_request)
@@ -4273,14 +4278,35 @@ pub async fn create_candidate(
     // Re-open a transaction and re-verify persisted evidence/identity before freezing so a
     // concurrent review rejection or evidence change cannot freeze stale composition output.
     let mut tx = state.pool().begin().await?;
-    let fresh = prepare_candidate_composition_in_tx(&mut tx, project_id, request).await?;
+    crate::api::access::authorize_project_conn(
+        tx.as_mut(),
+        actor,
+        project_id,
+        crate::authz::Capability::EnvironmentDeploy,
+        &["environment:deploy"],
+    )
+    .await
+    .map_err(EnvironmentError::Authorization)?;
+    // Older clients omit the revision preconditions. Pin the snapshot that
+    // authorized the build for them as well.
+    let mut confirmed = request.clone();
+    confirmed.expected_revision = Some(environment.revision);
+    confirmed.expected_task_revisions = Some(std::mem::take(&mut preparation.task_revisions));
+    let fresh = prepare_candidate_composition_in_tx(&mut tx, project_id, &confirmed).await?;
     if fresh.environment.id != environment.id
+        || fresh.project_slug != preparation.project_slug
+        || fresh.environment.slug != environment.slug
+        || fresh.environment.provider_config != environment.provider_config
+        || fresh.evidence_by_task != preparation.evidence_by_task
         || fresh.request_digest != preparation.request_digest
         || fresh.composition.base_commit != validated.base_commit
     {
         return Err(EnvironmentError::Conflict(
             "Candidate composition request changed concurrently; retry.".to_owned(),
         ));
+    }
+    if selection::bindings(&mut tx, &fresh.environment).await? != bindings {
+        return Err(EnvironmentError::Conflict("secret_binding_denied".into()));
     }
     if let Some(existing) = load_candidate_by_request_digest_in_tx(
         &mut tx,
@@ -4290,7 +4316,8 @@ pub async fn create_candidate(
     )
     .await?
     {
-        tx.commit().await?;
+        selection::verify_replay(&mut tx, &fresh, &existing).await?;
+        selection::commit(tx, state, credential, project_id).await?;
         return Ok((existing.to_view()?, true));
     }
     // Provider/CI summaries are untrusted free-form text: redact credentials/secrets and bound
@@ -4336,6 +4363,7 @@ pub async fn create_candidate(
         "digest": manifest.digest,
         "verification": {
             "authority": "server",
+            "environment_revision": fresh.environment.revision,
             "verified": true,
             "selection_contiguous": true,
             "composition_verified": true,
@@ -4350,6 +4378,7 @@ pub async fn create_candidate(
             "tasks": verification_tasks,
         },
     });
+    let now = state.auth().now();
     let insert = format!(
         "INSERT INTO environment_candidates \
             (id, project_id, environment_id, name, status, digest, manifest, created_by, revision, \
@@ -4421,19 +4450,10 @@ pub async fn create_candidate(
         "environment_candidate",
         candidate_id,
         actor_queue,
-        json!({
-            "digest": candidate.digest,
-            "environment_id": fresh.environment.id,
-            "task_count": manifest.tasks.len(),
-            "request_digest": fresh.request_digest,
-            "composed_commit_sha": validated.composed_commit_sha,
-            "tree_sha": validated.tree_sha,
-            "artifact_digest": validated.artifact_digest,
-            "provider": provider_name,
-        }),
+        selection::creation_metadata(&candidate, &fresh)?,
     )
     .await?;
-    tx.commit().await?;
+    selection::commit(tx, state, credential, project_id).await?;
     let view = candidate.to_view()?;
     Ok((view, false))
 }
@@ -4724,8 +4744,8 @@ async fn observe_provider_status_in_tx(
     actor: QueueActor,
     now: OffsetDateTime,
 ) -> Result<ProviderObservationOutcome, EnvironmentError> {
-    let slug = project_slug(state, environment.project_id).await?;
-    let secret_bindings = load_provider_secret_bindings_in_tx(tx, environment.project_id).await?;
+    let slug = selection::project_slug(tx, environment.project_id).await?;
+    let secret_bindings = selection::provider_bindings(tx, environment).await?;
     let secret_binding_denied = !provider_secret_bindings_cover(
         environment.project_id,
         &environment.provider_config,
@@ -4824,13 +4844,40 @@ pub async fn refresh_deployment(
     project_id: Uuid,
     environment_id: Uuid,
     deployment_id: Uuid,
+    headers: &HeaderMap,
 ) -> Result<EnvironmentDeploymentView, EnvironmentError> {
     let now = state.auth().now();
     let mut tx = state.pool().begin().await?;
-    let environment = load_environment_row_in_tx(&mut tx, project_id, environment_id, true).await?;
-    let mut deployment =
-        load_deployment_row_in_tx(&mut tx, project_id, environment_id, deployment_id, true).await?;
+    let environment =
+        load_environment_row_in_tx(&mut tx, project_id, environment_id, RowLock::Update).await?;
+    let mut deployment = load_deployment_row_in_tx(
+        &mut tx,
+        project_id,
+        environment_id,
+        deployment_id,
+        RowLock::Update,
+    )
+    .await?;
+    let dispatch = Dispatch::manual(state, actor, headers, &environment)?;
+    let permit = dispatch.check(&mut tx, &environment).await?;
     if !deployment.status.is_active() && deployment.status != CoreDeploymentStatus::Queued {
+        if crate::environments::provider::push::enabled(&environment.provider_config) {
+            if !proof::is_current(&mut tx, proof::Mode::Decision, &environment, &deployment).await?
+            {
+                return Err(EnvironmentError::EvidenceMismatch);
+            }
+        } else {
+            proof::replay(&mut tx, &deployment).await?;
+            if matches!(
+                deployment.status,
+                CoreDeploymentStatus::Succeeded | CoreDeploymentStatus::RolledBack
+            ) {
+                proof::evidence(&mut tx, &environment, &deployment, proof::Mode::Decision).await?;
+            } else {
+                proof::request(&mut tx, &deployment).await?;
+            }
+        }
+        permit.current()?;
         tx.commit().await?;
         return deployment.to_view();
     }
@@ -4844,6 +4891,7 @@ pub async fn refresh_deployment(
             "Deployment is awaiting required production approvals.".to_owned(),
         ));
     }
+    permit.current()?;
     let outcome = observe_provider_status_in_tx(
         state,
         &mut tx,
@@ -4856,22 +4904,23 @@ pub async fn refresh_deployment(
     let current = match outcome {
         ProviderObservationOutcome::Applied { deployment, .. } => deployment,
         ProviderObservationOutcome::TransientFailure { deployment } => {
+            permit.current()?;
             tx.commit().await?;
             return deployment.to_view();
         }
     };
-    if !current.status.is_active() {
-        let _ = drain_pending_alpha_deployments_in_tx(
-            &mut tx,
+    permit.current()?;
+    tx.commit().await?;
+    if !current.status.is_active() && environment.kind == CoreKind::Alpha {
+        resume_pending_alpha(
             state.pool(),
             state.environment_providers(),
             project_id,
             environment_id,
             now,
         )
-        .await?;
+        .await;
     }
-    tx.commit().await?;
     Ok(current.to_view()?)
 }
 
@@ -4890,7 +4939,7 @@ pub struct EnvironmentReconciliationReport {
     pub transient_failures: usize,
     /// Automatic alpha environments drained of pending commits.
     pub alpha_environments_drained: usize,
-    /// Deferred alpha deployments dispatched by the sweep.
+    /// New alpha deployments with a recorded provider dispatch in this sweep.
     pub alpha_deployments_dispatched: usize,
     /// Per-environment failures isolated so other environments could still progress.
     pub failed_environments: usize,
@@ -4904,7 +4953,6 @@ struct ReconcileDeploymentOutcome {
     confirmed: bool,
     terminal: bool,
     transient: bool,
-    alpha_dispatched: usize,
 }
 
 async fn reconcile_one_active_deployment(
@@ -4917,7 +4965,9 @@ async fn reconcile_one_active_deployment(
     let mut outcome = ReconcileDeploymentOutcome::default();
     let mut tx = state.pool().begin().await?;
     let environment =
-        match load_environment_row_in_tx(&mut tx, project_id, environment_id, true).await {
+        match load_environment_row_in_tx(&mut tx, project_id, environment_id, RowLock::Reconcile)
+            .await
+        {
             Ok(environment) => environment,
             Err(EnvironmentError::NotFound) => {
                 tx.rollback().await?;
@@ -4925,22 +4975,31 @@ async fn reconcile_one_active_deployment(
             }
             Err(error) => return Err(error),
         };
-    let mut deployment =
-        match load_deployment_row_in_tx(&mut tx, project_id, environment_id, deployment_id, true)
-            .await
-        {
-            Ok(deployment) => deployment,
-            Err(EnvironmentError::NotFound) => {
-                tx.rollback().await?;
-                return Ok(outcome);
-            }
-            Err(error) => return Err(error),
-        };
+    let mut deployment = match load_deployment_row_in_tx(
+        &mut tx,
+        project_id,
+        environment_id,
+        deployment_id,
+        RowLock::Reconcile,
+    )
+    .await
+    {
+        Ok(deployment) => deployment,
+        Err(EnvironmentError::NotFound) => {
+            tx.rollback().await?;
+            return Ok(outcome);
+        }
+        Err(error) => return Err(error),
+    };
     if !deployment.status.is_active() || deployment.status == CoreDeploymentStatus::Queued {
         tx.rollback().await?;
         return Ok(outcome);
     }
     if deployment_awaiting_approval_in_tx(&mut tx, &environment, &deployment).await? {
+        tx.rollback().await?;
+        return Ok(outcome);
+    }
+    if !checkout_permitted_in_tx(&mut tx, project_id, CheckoutAction::Provider).await? {
         tx.rollback().await?;
         return Ok(outcome);
     }
@@ -4969,18 +5028,7 @@ async fn reconcile_one_active_deployment(
                 updated.status != before_status || updated.revision != before_revision;
             outcome.confirmed = confirmed;
             outcome.terminal = !updated.status.is_active();
-            if outcome.terminal {
-                let created = drain_pending_alpha_deployments_in_tx(
-                    &mut tx,
-                    state.pool(),
-                    state.environment_providers(),
-                    project_id,
-                    environment_id,
-                    now,
-                )
-                .await?;
-                outcome.alpha_dispatched = created.len();
-            }
+            // The pending pass below only observes committed terminal states.
             tx.commit().await?;
         }
     }
@@ -4988,23 +5036,52 @@ async fn reconcile_one_active_deployment(
 }
 
 async fn drain_pending_alpha_environment(
-    state: &crate::AppState,
+    pool: &PgPool,
+    registry: &EnvironmentProviderRegistry,
     project_id: Uuid,
     environment_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<Vec<Uuid>, EnvironmentError> {
-    let mut tx = state.pool().begin().await?;
-    let created = drain_pending_alpha_deployments_in_tx(
+    let mut tx = pool.begin().await?;
+    let result = drain_pending_alpha_deployments_in_tx(
         &mut tx,
-        state.pool(),
-        state.environment_providers(),
+        pool,
+        registry,
         project_id,
         environment_id,
         now,
     )
-    .await?;
-    tx.commit().await?;
-    Ok(created)
+    .await;
+    match result {
+        Err(error) if error.is_busy() || matches!(error, EnvironmentError::NotFound) => {
+            tx.rollback().await?;
+            Ok(Vec::new())
+        }
+        other => {
+            let created = other?;
+            tx.commit().await?;
+            Ok(created)
+        }
+    }
+}
+
+/// Run only after the transaction that made the next checkout eligible commits.
+/// A lost wakeup or a busy input leaves the FIFO for the normal reconciliation pass.
+pub(crate) async fn resume_pending_alpha(
+    pool: &PgPool,
+    registry: &EnvironmentProviderRegistry,
+    project_id: Uuid,
+    environment_id: Uuid,
+    now: OffsetDateTime,
+) {
+    if let Err(error) =
+        drain_pending_alpha_environment(pool, registry, project_id, environment_id, now).await
+    {
+        tracing::warn!(
+            %environment_id, error = %safe_error_text(&error.to_string()),
+            "automatic alpha delivery postponed until reconciliation"
+        );
+    }
 }
 
 /// Runs one automatic server-side reconciliation sweep.
@@ -5044,8 +5121,8 @@ pub async fn reconcile_environment_deployments_once(
                 report.confirmed_deployments += usize::from(outcome.confirmed);
                 report.terminal_deployments += usize::from(outcome.terminal);
                 report.transient_failures += usize::from(outcome.transient);
-                report.alpha_deployments_dispatched += outcome.alpha_dispatched;
             }
+            Err(error) if error.is_busy() => {}
             Err(error) => {
                 report.failed_environments += 1;
                 tracing::warn!(
@@ -5067,6 +5144,7 @@ pub async fn reconcile_environment_deployments_once(
          JOIN environment_pending_alpha_deployments p \
            ON p.project_id = e.project_id AND p.environment_id = e.id \
          WHERE e.kind = 'alpha' AND e.deploy_policy = 'auto' AND e.status = 'active' AND NOT e.protected \
+           AND NOT (e.provider_config ? 'observe_push') \
          ORDER BY e.project_id, e.id",
     )
     .fetch_all(state.pool())
@@ -5074,7 +5152,15 @@ pub async fn reconcile_environment_deployments_once(
     for row in pending_rows {
         let project_id: Uuid = row.try_get("project_id")?;
         let environment_id: Uuid = row.try_get("id")?;
-        match drain_pending_alpha_environment(state, project_id, environment_id, now).await {
+        match drain_pending_alpha_environment(
+            state.pool(),
+            state.environment_providers(),
+            project_id,
+            environment_id,
+            now,
+        )
+        .await
+        {
             Ok(created) => {
                 if !created.is_empty() {
                     report.alpha_environments_drained += 1;
@@ -5092,6 +5178,7 @@ pub async fn reconcile_environment_deployments_once(
             }
         }
     }
+    push::reconcile(state, &mut report).await?;
     Ok(report)
 }
 
@@ -5414,7 +5501,17 @@ async fn apply_provider_report_in_tx(
                 recorded.as_ref(),
                 report,
             ) {
-                Ok(values) => validated_success = Some(values),
+                Ok(values) => {
+                    if proof::checked(
+                        proof::evidence(tx, environment, deployment, proof::Mode::Decision).await,
+                    )?
+                    .is_none()
+                    {
+                        pending_failure = Some("deployment_evidence_mismatch");
+                    } else {
+                        validated_success = Some(values);
+                    }
+                }
                 Err(error_code) => pending_failure = Some(error_code),
             }
         }
@@ -5613,15 +5710,24 @@ pub async fn cancel_deployment(
     environment_id: Uuid,
     deployment_id: Uuid,
     request: &CancelDeploymentRequest,
+    headers: &HeaderMap,
 ) -> Result<EnvironmentDeploymentView, EnvironmentError> {
     if let Err(issues) = request.validate() {
         return Err(EnvironmentError::Validation(issues));
     }
     let now = state.auth().now();
     let mut tx = state.pool().begin().await?;
-    let environment = load_environment_row_in_tx(&mut tx, project_id, environment_id, true).await?;
-    let mut deployment =
-        load_deployment_row_in_tx(&mut tx, project_id, environment_id, deployment_id, true).await?;
+    let environment =
+        load_environment_row_in_tx(&mut tx, project_id, environment_id, RowLock::Update).await?;
+    let mut deployment = load_deployment_row_in_tx(
+        &mut tx,
+        project_id,
+        environment_id,
+        deployment_id,
+        RowLock::Update,
+    )
+    .await?;
+    let dispatch = Dispatch::manual(state, actor, headers, &environment)?;
     let from = deployment.status;
     if !from.is_active() && from != CoreDeploymentStatus::Queued {
         return Err(EnvironmentError::Rule(
@@ -5633,9 +5739,11 @@ pub async fn cancel_deployment(
     }
     let approval_pending =
         deployment_awaiting_approval_in_tx(&mut tx, &environment, &deployment).await?;
-    if !approval_pending {
-        let slug = project_slug(state, project_id).await?;
-        let secret_bindings = load_provider_secret_bindings_in_tx(&mut tx, project_id).await?;
+    if approval_pending {
+        proof::undispatched(&mut tx, &deployment).await?;
+    } else {
+        let slug = selection::project_slug(&mut tx, project_id).await?;
+        let secret_bindings = selection::provider_bindings(&mut tx, &environment).await?;
         if !provider_secret_bindings_cover(
             environment.project_id,
             &environment.provider_config,
@@ -5660,6 +5768,7 @@ pub async fn cancel_deployment(
             .environment_providers()
             .for_config(&environment.provider_config)
             .map_err(|error| EnvironmentError::Provider(error.to_string()))?;
+        dispatch.check(&mut tx, &environment).await?;
         let report = provider
             .cancel(&provider_request, &deployment.provider_handle)
             .await
@@ -5740,16 +5849,20 @@ pub async fn cancel_deployment(
         now,
     )
     .await?;
-    let _ = drain_pending_alpha_deployments_in_tx(
-        &mut tx,
-        state.pool(),
-        state.environment_providers(),
-        project_id,
-        environment_id,
-        now,
-    )
-    .await?;
+    if approval_pending {
+        dispatch.check(&mut tx, &environment).await?;
+    }
     tx.commit().await?;
+    if environment.kind == CoreKind::Alpha {
+        resume_pending_alpha(
+            state.pool(),
+            state.environment_providers(),
+            project_id,
+            environment_id,
+            now,
+        )
+        .await;
+    }
     Ok(deployment.to_view()?)
 }
 
@@ -5774,41 +5887,24 @@ pub async fn rollback_deployment(
     let now = state.auth().now();
     let target_id = request.target_deployment_id.as_uuid();
     let mut tx = state.pool().begin().await?;
-    let environment = load_environment_row_in_tx(&mut tx, project_id, environment_id, true).await?;
-    // Re-authorize inside the lock-holding transaction: a concurrent environment update may have
-    // reclassified this environment to production after the HTTP layer's pre-check read the old
-    // kind. Production rollbacks require approve rights and a human session; non-production
-    // rollbacks require deploy rights. PAT scope/read-only/allowlist checks run against the same
-    // locked environment state.
-    let capability = if environment.kind == CoreKind::Production {
-        crate::authz::Capability::EnvironmentApprove
-    } else {
-        crate::authz::Capability::EnvironmentDeploy
-    };
-    let required_scopes: &[&str] = if capability == crate::authz::Capability::EnvironmentApprove {
-        &["environment:approve"]
-    } else {
-        &["environment:deploy"]
-    };
-    crate::api::access::authorize_project_conn(
-        tx.as_mut(),
-        actor,
+    let environment =
+        load_environment_row_in_tx(&mut tx, project_id, environment_id, RowLock::Update).await?;
+    push::require_dispatch(&environment)?;
+    let dispatch = Dispatch::manual(state, actor, headers, &environment)?;
+    let target = load_deployment_row_in_tx(
+        &mut tx,
         project_id,
-        capability,
-        required_scopes,
+        environment_id,
+        target_id,
+        RowLock::Update,
     )
     .await
-    .map_err(EnvironmentError::Authorization)?;
-    if capability == crate::authz::Capability::EnvironmentApprove
-        && actor.principal.kind != atrium_contracts::auth::PrincipalKind::Session
-    {
-        return Err(EnvironmentError::Authorization(
-            crate::api::http::forbidden_error(),
-        ));
-    }
-    let target = load_deployment_row_in_tx(&mut tx, project_id, environment_id, target_id, false)
-        .await
-        .map_err(|_| EnvironmentError::Rule(rules::EnvironmentRuleError::RollbackTargetMismatch))?;
+    .map_err(|error| match error {
+        EnvironmentError::NotFound => {
+            EnvironmentError::Rule(rules::EnvironmentRuleError::RollbackTargetMismatch)
+        }
+        other => other,
+    })?;
     if environment.kind == CoreKind::Production
         && target
             .snapshot
@@ -5820,6 +5916,8 @@ pub async fn rollback_deployment(
             rules::EnvironmentRuleError::RollbackTargetMismatch,
         ));
     }
+    proof::success(&mut tx, &target).await?;
+    proof::evidence(&mut tx, &environment, &target, proof::Mode::Decision).await?;
     let current_id = environment.current_deployment_id;
     let explicit_idempotency_key = header_idempotency_key(headers);
     let base_idempotency_key = rollback_replay_base_key(
@@ -5884,20 +5982,22 @@ pub async fn rollback_deployment(
             && existing.source_type == target.source_type
             && same_rollback_target
         {
-            let retryable_terminal = explicit_idempotency_key.is_none()
-                && matches!(
-                    existing.status,
-                    CoreDeploymentStatus::Failed
-                        | CoreDeploymentStatus::Cancelled
-                        | CoreDeploymentStatus::RolledBack
-                );
-            if retryable_terminal {
+            proof::request(&mut tx, &existing).await?;
+            proof::check_rollback(&existing, &target)?;
+            if let Some(key) = proof::retry_key(
+                &mut tx,
+                &existing,
+                &base_idempotency_key,
+                explicit_idempotency_key.is_some(),
+            )
+            .await?
+            {
                 // A failed/cancelled rollback did not supersede the live deployment, so the same
                 // rollback target must be retryable with a fresh idempotency key instead of
                 // replaying the failed attempt forever.
-                idempotency_key = format!("{base_idempotency_key}:fresh:{}", Uuid::now_v7());
+                idempotency_key = key;
             } else {
-                tx.commit().await?;
+                dispatch.commit(tx, &environment).await?;
                 return Ok((existing.to_view()?, true));
             }
         } else {
@@ -5927,11 +6027,7 @@ pub async fn rollback_deployment(
             rules::EnvironmentRuleError::RollbackTargetMismatch,
         ));
     }
-    if current_active_deployment_count(&mut tx, environment.id, None).await? {
-        return Err(EnvironmentError::Rule(
-            rules::EnvironmentRuleError::ConcurrentDeploymentActive,
-        ));
-    }
+    delivery::require_manual_slot(&mut tx, &environment).await?;
     validate_rollback(
         &environment.id.to_string(),
         current_id.map(|id| id.to_string()).as_deref(),
@@ -5946,9 +6042,14 @@ pub async fn rollback_deployment(
     // confirms the exact restored commit, so a failed or cancelled rollback never takes the live
     // environment down or marks the previous deployment `rolled_back`.
     if let Some(current_id) = current_id {
-        let current =
-            load_deployment_row_in_tx(&mut tx, project_id, environment_id, current_id, true)
-                .await?;
+        let current = load_deployment_row_in_tx(
+            &mut tx,
+            project_id,
+            environment_id,
+            current_id,
+            RowLock::Update,
+        )
+        .await?;
         rules::rollback_marks_current(Some(current.status)).map_err(EnvironmentError::Rule)?;
     }
     let version_tag = target.version_tag.clone();
@@ -5972,24 +6073,12 @@ pub async fn rollback_deployment(
         "environment_revision": environment.revision,
         "environment_kind": provenance_kind,
     });
-    for key in [
-        "manifest",
-        "candidate_digest",
-        "candidate_identity",
-        "artifact_digest",
-        "composition_tree_sha",
-        "beta_deployment_id",
-        "beta_environment_id",
-        "beta_commit_sha",
-        "beta_version_tag",
-        "beta_confirmed_commit_sha",
-        "beta_status",
-    ] {
+    for key in proof::ROLLBACK_FIELDS {
         if let Some(value) = target.snapshot.get(key) {
             snapshot[key] = value.clone();
         }
     }
-    let slug = project_slug(state, project_id).await?;
+    let slug = selection::project_slug(&mut tx, project_id).await?;
     let (deployment, replayed) = insert_and_dispatch_deployment_in_tx(
         &mut tx,
         state.pool(),
@@ -6008,7 +6097,7 @@ pub async fn rollback_deployment(
         normalize_reason(request.reason.as_deref()).as_deref(),
         &idempotency_key,
         snapshot,
-        QueueActor::User(actor.account_id),
+        &dispatch,
         now,
     )
     .await?;
@@ -6108,21 +6197,44 @@ async fn beta_promotion_replay_in_tx(
 /// Verifies a persisted beta promotion is the exact replay of the requested candidate/tag
 /// promotion. Conflicting candidate or version-tag reuse of an explicit idempotency key fails
 /// closed instead of returning an unrelated deployment.
-fn beta_promotion_replay_matches(
+fn verify_beta_replay(
     existing: &DeploymentRecord,
     candidate_id: Uuid,
     version_tag: Option<&str>,
-) -> bool {
+    manifest: &Value,
+) -> Result<(), EnvironmentError> {
     let expected_ref = format!("candidate:{candidate_id}");
-    existing.source_type == CoreSourceType::Candidate
-        && existing.candidate_id == Some(candidate_id)
-        && existing.source_ref.as_deref() == Some(expected_ref.as_str())
-        && existing.version_tag.as_deref() == version_tag
-        && existing
-            .snapshot
-            .get("environment_kind")
-            .and_then(Value::as_str)
-            == Some("beta")
+    let snapshot = &existing.snapshot;
+    if existing.source_type != CoreSourceType::Candidate
+        || existing.candidate_id != Some(candidate_id)
+        || existing.source_ref.as_deref() != Some(expected_ref.as_str())
+        || existing.version_tag.as_deref() != version_tag
+        || existing.rollback_of_deployment_id.is_some()
+        || snapshot.get("rollback_of_deployment_id").is_some()
+        || snapshot["environment_kind"] != "beta"
+    {
+        return Err(EnvironmentError::IdempotencyConflict);
+    }
+    // Older direct requests stored the candidate only on the deployment row.
+    if snapshot
+        .get("candidate_id")
+        .is_some_and(|id| *id != candidate_id.to_string())
+        || snapshot
+            .get("source_ref")
+            .is_some_and(|source| *source != expected_ref)
+        || snapshot["environment_id"] != existing.environment_id.to_string()
+        || snapshot["source_type"] != "candidate"
+        || snapshot["commit_sha"] != existing.commit_sha
+        || !snapshot_nullable_str_matches(snapshot, "version_tag", version_tag)
+        || snapshot.get("manifest") != Some(manifest)
+        || snapshot["candidate_digest"] != manifest["digest"]
+    {
+        return Err(EnvironmentError::Rule(
+            rules::EnvironmentRuleError::CandidateCompositionInvalid,
+        ));
+    }
+    candidate_identity_from_snapshot(existing)?;
+    Ok(())
 }
 
 async fn production_deployment_replay_in_tx(
@@ -6215,29 +6327,14 @@ async fn production_approval_count_in_tx(
     deployment_id: Uuid,
 ) -> Result<u32, EnvironmentError> {
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(DISTINCT approver_id) FROM environment_production_approvals \
-         WHERE deployment_id = $1",
+        "SELECT count(DISTINCT p.approver_id) FROM environment_production_approvals p
+         JOIN environment_deployments d ON d.id=p.deployment_id AND d.project_id=p.project_id
+           AND d.environment_id=p.environment_id WHERE d.id=$1",
     )
     .bind(deployment_id)
     .fetch_one(tx.as_mut())
     .await?;
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
-}
-
-async fn production_approver_recorded_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    deployment_id: Uuid,
-    approver_id: Uuid,
-) -> Result<bool, EnvironmentError> {
-    let recorded: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM environment_production_approvals \
-         WHERE deployment_id = $1 AND approver_id = $2)",
-    )
-    .bind(deployment_id)
-    .bind(approver_id)
-    .fetch_one(tx.as_mut())
-    .await?;
-    Ok(recorded)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6392,7 +6489,6 @@ fn frozen_production_target_matches(pending: &DeploymentRecord, beta: &Deploymen
 pub async fn deploy_production(
     state: &crate::AppState,
     actor: &Actor<'_>,
-    principal: &Principal,
     project_id: Uuid,
     environment_id: Uuid,
     request: &ProductionDeployRequest,
@@ -6404,45 +6500,24 @@ pub async fn deploy_production(
     let now = state.auth().now();
     let beta_deployment_id = request.beta_deployment_id.as_uuid();
     let mut tx = state.pool().begin().await?;
-    let environment = load_environment_row_in_tx(&mut tx, project_id, environment_id, true).await?;
-    let beta_sql = format!(
-        "SELECT {DEPLOYMENT_COLUMNS} FROM environment_deployments WHERE project_id = $1 AND id = $2"
-    );
-    let beta_row = sqlx::query(sqlx::AssertSqlSafe(beta_sql))
-        .bind(project_id)
-        .bind(beta_deployment_id)
-        .fetch_optional(tx.as_mut())
-        .await?
-        .ok_or(EnvironmentError::NotFound)?;
-    let beta = DeploymentRecord::from_row(&beta_row)?;
-    let beta_identity =
-        verify_beta_deployment_candidate_identity_in_tx(&mut tx, project_id, &beta).await?;
-    let beta_env =
-        load_environment_row_in_tx(&mut tx, project_id, beta.environment_id, false).await?;
-    let beta_destination_bound = deployment_dispatch_bound_in_tx(&mut tx, &beta_env, &beta).await?;
-    // Latest stable beta snapshot across the project: a succeeded deployment that was requested
-    // while the environment was actually beta (not a reclassified custom environment), is still
-    // that beta environment's confirmed current snapshot and targets its currently configured
-    // provider destination.
-    let latest_beta_sql = "SELECT d.id FROM environment_deployments d JOIN environments e ON e.id = d.environment_id \
-         WHERE d.project_id = $1 AND e.kind = 'beta' AND d.status = 'succeeded' \
-           AND d.snapshot->>'environment_kind' = 'beta' \
-           AND e.current_deployment_id = d.id \
-         ORDER BY COALESCE((SELECT max(ev.id) FROM environment_deployment_events ev \
-                            WHERE ev.deployment_id = d.id AND ev.event_type = 'status_changed' \
-                              AND ev.to_status = 'succeeded'), 0) DESC, \
-                  COALESCE(d.finished_at, d.updated_at, d.created_at) DESC, d.id DESC LIMIT 1";
-    let latest_beta_id: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(latest_beta_sql))
-        .bind(project_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
-    let is_latest = latest_beta_id == Some(beta.id)
-        && beta_env.kind == CoreKind::Beta
-        && beta_destination_bound;
+    let environment =
+        load_environment_row_in_tx(&mut tx, project_id, environment_id, RowLock::Update).await?;
+    let dispatch = Dispatch::manual(state, actor, headers, &environment)?;
+    let latest_beta_id = proof::latest(&mut tx, project_id, proof::Mode::Decision).await?;
+    let source = proof::beta(
+        &mut tx,
+        project_id,
+        beta_deployment_id,
+        proof::Mode::Decision,
+    )
+    .await?;
+    let beta = source.deployment;
+    let beta_identity = source.identity;
+    let is_latest = latest_beta_id == Some(beta.id) && source.eligible;
     // Production approval is human-session-only: PATs, worker/agent tokens and any automated
     // actor can never satisfy the approval guard even when holding `environment:approve`.
     let approver_is_human = matches!(
-        principal.kind,
+        actor.principal.kind,
         atrium_contracts::auth::PrincipalKind::Session
     );
     let approver_role_is_manager = if crate::authz::AccessPolicy::is_global_admin(actor.global_role)
@@ -6513,6 +6588,20 @@ pub async fn deploy_production(
             if !production_replay_matches(&existing, &beta, version_tag.as_deref()) {
                 return Err(EnvironmentError::IdempotencyConflict);
             }
+            proof::production(
+                &mut tx,
+                &existing,
+                &beta,
+                existing.status == CoreDeploymentStatus::Queued,
+            )
+            .await?;
+            let retry_key = proof::retry_key(
+                &mut tx,
+                &existing,
+                &base_idempotency_key,
+                explicit_idempotency_key.is_some(),
+            )
+            .await?;
             let pending_approval_request = existing.status == CoreDeploymentStatus::Queued
                 && existing
                     .snapshot
@@ -6525,7 +6614,7 @@ pub async fn deploy_production(
                         if existing.requested_by == Some(actor.account_id)
                             || existing.approved_by == Some(actor.account_id) =>
                     {
-                        tx.commit().await?;
+                        dispatch.commit(tx, &environment).await?;
                         return Ok((existing.to_view()?, true));
                     }
                     Some(_) => return Err(EnvironmentError::IdempotencyConflict),
@@ -6533,23 +6622,11 @@ pub async fn deploy_production(
                     // the pending request, or a duplicate approval attempt that must be rejected.
                     None => {}
                 }
+            } else if let Some(key) = retry_key {
+                idempotency_key = key;
             } else {
-                let retryable_terminal = explicit_idempotency_key.is_none()
-                    && matches!(
-                        existing.status,
-                        CoreDeploymentStatus::Cancelled
-                            | CoreDeploymentStatus::Failed
-                            | CoreDeploymentStatus::RolledBack
-                    );
-                if retryable_terminal {
-                    // A cancelled/failed/rolled-back approval request must not block a fresh
-                    // approval for the same stable beta snapshot. Explicit Idempotency-Key callers
-                    // keep strict replay semantics.
-                    idempotency_key = format!("{base_idempotency_key}:fresh:{}", Uuid::now_v7());
-                } else {
-                    tx.commit().await?;
-                    return Ok((existing.to_view()?, true));
-                }
+                dispatch.commit(tx, &environment).await?;
+                return Ok((existing.to_view()?, true));
             }
         }
         // A second distinct approver's explicit retry key lives on their durable approval row
@@ -6570,13 +6647,21 @@ pub async fn deploy_production(
                 project_id,
                 environment.id,
                 replay_deployment_id,
-                true,
+                RowLock::Update,
             )
             .await?;
             if !production_replay_matches(&existing, &beta, version_tag.as_deref()) {
                 return Err(EnvironmentError::IdempotencyConflict);
             }
-            tx.commit().await?;
+            proof::production(
+                &mut tx,
+                &existing,
+                &beta,
+                existing.status == CoreDeploymentStatus::Queued,
+            )
+            .await?;
+            proof::replay(&mut tx, &existing).await?;
+            dispatch.commit(tx, &environment).await?;
             return Ok((existing.to_view()?, true));
         }
     }
@@ -6608,12 +6693,8 @@ pub async fn deploy_production(
     if let Some(pending_row) = pending_row {
         evaluate_production_deploy(&approval_input).map_err(EnvironmentError::Rule)?;
         let mut deployment = DeploymentRecord::from_row(&pending_row)?;
-        if !frozen_production_target_matches(&deployment, &beta) {
-            tx.rollback().await?;
-            return Err(EnvironmentError::Conflict(
-                "Pending production approval target no longer matches its frozen beta snapshot; cancel the pending request and start a new approval.".to_owned(),
-            ));
-        }
+        let voters = proof::production(&mut tx, &deployment, &beta, true).await?;
+        proof::replay(&mut tx, &deployment).await?;
         let pending_revision = deployment
             .snapshot
             .get("environment_revision")
@@ -6630,10 +6711,9 @@ pub async fn deploy_production(
                 "Environment configuration changed while production approval was pending; cancel the pending request and start a new approval.".to_owned(),
             ));
         }
-        let already_approved =
-            production_approver_recorded_in_tx(&mut tx, deployment.id, actor.account_id).await?;
-        let existing_count = production_approval_count_in_tx(&mut tx, deployment.id).await?;
-        let next_count = existing_count.saturating_add(1);
+        let already_approved = voters.contains(&actor.account_id);
+        let next_count =
+            u32::try_from(voters.len() + 1).map_err(|_| EnvironmentError::EvidenceMismatch)?;
         let progress = evaluate_production_approval_threshold(
             required_approvals,
             next_count,
@@ -6696,7 +6776,7 @@ pub async fn deploy_production(
                     now,
                 )
                 .await?;
-                tx.commit().await?;
+                dispatch.commit(tx, &environment).await?;
                 return Ok((deployment.to_view()?, false));
             }
             ProductionApprovalProgress::ThresholdReached => {
@@ -6729,7 +6809,8 @@ pub async fn deploy_production(
                     }),
                 )
                 .await?;
-                let slug = project_slug(state, project_id).await?;
+                proof::ready_to_dispatch(&mut tx, &deployment, beta.id).await?;
+                let slug = selection::project_slug(&mut tx, project_id).await?;
                 let dispatched = dispatch_queued_deployment_in_tx(
                     &mut tx,
                     state.pool(),
@@ -6737,7 +6818,7 @@ pub async fn deploy_production(
                     &environment,
                     &slug,
                     &deployment,
-                    QueueActor::User(actor.account_id),
+                    &dispatch,
                     now,
                 )
                 .await?;
@@ -6792,7 +6873,7 @@ pub async fn deploy_production(
         },
         "environment_revision": environment.revision,
     });
-    let slug = project_slug(state, project_id).await?;
+    let slug = selection::project_slug(&mut tx, project_id).await?;
     let (mut deployment, replayed) = insert_deployment_request_in_tx(
         &mut tx,
         &environment,
@@ -6813,7 +6894,15 @@ pub async fn deploy_production(
     )
     .await?;
     if replayed {
-        tx.commit().await?;
+        proof::production(
+            &mut tx,
+            &deployment,
+            &beta,
+            deployment.status == CoreDeploymentStatus::Queued,
+        )
+        .await?;
+        proof::replay(&mut tx, &deployment).await?;
+        dispatch.commit(tx, &environment).await?;
         return Ok((deployment.to_view()?, true));
     }
     record_production_approval_in_tx(
@@ -6864,7 +6953,7 @@ pub async fn deploy_production(
         .map_err(EnvironmentError::Rule)?
     {
         ProductionApprovalProgress::AwaitingApproval { .. } => {
-            tx.commit().await?;
+            dispatch.commit(tx, &environment).await?;
             return Ok((deployment.to_view()?, false));
         }
         ProductionApprovalProgress::ThresholdReached => {}
@@ -6888,6 +6977,7 @@ pub async fn deploy_production(
         }),
     )
     .await?;
+    proof::ready_to_dispatch(&mut tx, &deployment, beta.id).await?;
     deployment = dispatch_queued_deployment_in_tx(
         &mut tx,
         state.pool(),
@@ -6895,7 +6985,7 @@ pub async fn deploy_production(
         &environment,
         &slug,
         &deployment,
-        QueueActor::User(actor.account_id),
+        &dispatch,
         now,
     )
     .await?;
@@ -6915,73 +7005,20 @@ pub async fn production_target(
     project_id: Uuid,
     environment_id: Uuid,
 ) -> Result<ProductionTargetView, EnvironmentError> {
-    let environment = load_environment_row(state.pool(), project_id, environment_id).await?;
-    let latest_beta_sql = format!(
-        "SELECT {} FROM environment_deployments d JOIN environments e ON e.id = d.environment_id \
-         WHERE d.project_id = $1 AND e.kind = 'beta' AND d.status = 'succeeded' \
-           AND d.snapshot->>'environment_kind' = 'beta' \
-           AND e.current_deployment_id = d.id \
-         ORDER BY COALESCE((SELECT max(ev.id) FROM environment_deployment_events ev \
-                            WHERE ev.deployment_id = d.id AND ev.event_type = 'status_changed' \
-                              AND ev.to_status = 'succeeded'), 0) DESC, \
-                  COALESCE(d.finished_at, d.updated_at, d.created_at) DESC, d.id DESC LIMIT 1",
-        DEPLOYMENT_COLUMNS
-            .split(", ")
-            .map(|column| format!("d.{column}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let latest_beta_record = sqlx::query(sqlx::AssertSqlSafe(latest_beta_sql))
-        .bind(project_id)
-        .fetch_optional(state.pool())
-        .await?
-        .as_ref()
-        .map(DeploymentRecord::from_row)
-        .transpose()?;
-    let latest_beta = match latest_beta_record {
-        Some(record) => {
-            let beta_env =
-                load_environment_row(state.pool(), project_id, record.environment_id).await?;
-            if deployment_dispatch_bound_in_pool(state.pool(), &beta_env, &record).await? {
-                Some(record.to_view()?)
-            } else {
-                None
-            }
-        }
-        None => None,
+    let mut tx = selection::read_snapshot(state.pool()).await?;
+    let environment =
+        load_environment_row_in_tx(&mut tx, project_id, environment_id, RowLock::Read).await?;
+    let projection = selection::Projection::new(project_id);
+    let mode = proof::Mode::Projection(&projection);
+    let latest_beta = if let Some(id) = proof::latest(&mut tx, project_id, mode).await? {
+        proof::checked(proof::beta(&mut tx, project_id, id, mode).await)?
+            .filter(|source| source.eligible)
+            .map(|source| source.deployment.to_view())
+            .transpose()?
+    } else {
+        None
     };
-    let current = match environment.current_deployment_id {
-        Some(id) => {
-            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT {DEPLOYMENT_COLUMNS} FROM environment_deployments WHERE project_id = $1 AND id = $2"
-            )))
-            .bind(project_id)
-            .bind(id)
-            .fetch_optional(state.pool())
-            .await?;
-            let record = row.as_ref().map(DeploymentRecord::from_row).transpose()?;
-            match record {
-                Some(record)
-                    if (environment.kind != CoreKind::Production
-                        || record
-                            .snapshot
-                            .get("environment_kind")
-                            .and_then(Value::as_str)
-                            == Some("production"))
-                        && deployment_dispatch_bound_in_pool(
-                            state.pool(),
-                            &environment,
-                            &record,
-                        )
-                        .await? =>
-                {
-                    Some(record.to_view()?)
-                }
-                _ => None,
-            }
-        }
-        None => None,
-    };
+    let current = current_deployment_for_environment(&mut tx, &projection, &environment).await?;
     // Production rollback history may only offer deployments that were originally created for
     // production (not beta/custom snapshots laundered through a kind change).
     let production_provenance = if environment.kind == CoreKind::Production {
@@ -6999,18 +7036,19 @@ pub async fn production_target(
         .bind(project_id)
         .bind(environment_id)
         .bind(environment.current_deployment_id)
-        .fetch_all(state.pool())
+        .fetch_all(tx.as_mut())
         .await?;
     // Rollback choices are bound to the currently configured provider destination: succeeded
     // deployments confirmed for a previous destination are excluded from the rollback history.
     let mut previous = None;
     for row in previous_rows {
         let record = DeploymentRecord::from_row(&row)?;
-        if deployment_dispatch_bound_in_pool(state.pool(), &environment, &record).await? {
+        if proof::confirmed(&mut tx, mode, &environment, &record).await? {
             previous = Some(record.to_view()?);
             break;
         }
     }
+    tx.commit().await?;
     Ok(ProductionTargetView {
         environment_id: EnvironmentId::from_uuid(environment_id),
         project_id: ProjectId::from_uuid(project_id),
@@ -7022,7 +7060,7 @@ pub async fn production_target(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VerifiedCandidateIdentity {
     head_commit: String,
     tree_sha: String,
@@ -7031,23 +7069,6 @@ struct VerifiedCandidateIdentity {
     source_commits: Vec<String>,
     base_commit: String,
     verified_ancestors: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct CandidateTaskAttribution {
-    merge_commit: String,
-    head_commit: String,
-}
-
-#[derive(Debug, Clone)]
-struct CandidateAttribution {
-    digest: String,
-    head_commit: String,
-    tree_sha: String,
-    artifact_digest: String,
-    base_commit: String,
-    verified_ancestors: BTreeSet<String>,
-    tasks: BTreeMap<Uuid, CandidateTaskAttribution>,
 }
 
 fn manifest_verified_ancestry(manifest: &Value) -> Option<(String, BTreeSet<String>)> {
@@ -7146,128 +7167,21 @@ fn snapshot_manifest_includes_task(
         })
 }
 
-fn candidate_deployment_attributes_task(
-    deployment: &DeploymentRecord,
-    candidates: &BTreeMap<Uuid, CandidateAttribution>,
-    task_id: Uuid,
-    merged_commits: &BTreeSet<String>,
-) -> bool {
-    let Some(candidate_id) = deployment.candidate_id else {
-        return false;
-    };
-    let Some(candidate) = candidates.get(&candidate_id) else {
-        return false;
-    };
-    let Some(task) = candidate.tasks.get(&task_id) else {
-        return false;
-    };
-    if !merged_commits.contains(&task.merge_commit)
-        || !candidate.verified_ancestors.contains(&task.head_commit)
-    {
-        return false;
-    }
-    // The deployment's actual confirmed commit must be the frozen candidate's head commit, and
-    // its immutable snapshot manifest must match that candidate (digest/head/verified ancestry).
-    if !deployment
-        .commit_sha
-        .trim()
-        .eq_ignore_ascii_case(&candidate.head_commit)
-    {
-        return false;
-    }
-    let Some(manifest) = deployment.snapshot.get("manifest") else {
-        return false;
-    };
-    let Some((manifest_base, manifest_ancestors)) = manifest_verified_ancestry(manifest) else {
-        return false;
-    };
-    let head_matches = manifest
-        .get("head_commit")
-        .and_then(Value::as_str)
-        .is_some_and(|head| head.trim().eq_ignore_ascii_case(&deployment.commit_sha));
-    let digest_matches = manifest
-        .get("digest")
-        .and_then(Value::as_str)
-        .is_some_and(|digest| digest == candidate.digest);
-    let tree_matches = manifest
-        .get("tree_sha")
-        .and_then(Value::as_str)
-        .is_some_and(|tree| tree.eq_ignore_ascii_case(&candidate.tree_sha));
-    let artifact_matches = manifest
-        .get("artifact_digest")
-        .and_then(Value::as_str)
-        .is_some_and(|digest| digest == candidate.artifact_digest);
-    let needle = task_id.to_string();
-    let task_matches = manifest
-        .get("tasks")
-        .and_then(Value::as_array)
-        .is_some_and(|tasks| {
-            tasks.iter().any(|entry| {
-                entry.get("task_id").and_then(Value::as_str) == Some(needle.as_str())
-                    && entry
-                        .get("merge_commit")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| value.trim().eq_ignore_ascii_case(&task.merge_commit))
-                    && entry
-                        .get("head_commit")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| value.trim().eq_ignore_ascii_case(&task.head_commit))
-            })
-        });
-    head_matches
-        && digest_matches
-        && tree_matches
-        && artifact_matches
-        && task_matches
-        && manifest_base == candidate.base_commit
-        && manifest_ancestors == candidate.verified_ancestors
-}
-
+// A production release or rollback copies the original frozen manifest.
+// Check the selected task on this exact build, never on a related deployment
+// reached through an unchecked snapshot reference. The caller separately
+// verifies the complete request, dispatch and manifest before claiming it live.
 fn deployment_includes_task(
-    deployment_id: Uuid,
-    deployments: &BTreeMap<Uuid, DeploymentRecord>,
-    candidates: &BTreeMap<Uuid, CandidateAttribution>,
+    deployment: &DeploymentRecord,
     task_id: Uuid,
     merged_commits: &BTreeSet<String>,
     history: &[rules::CandidateHistoryEntry],
-    visited: &mut BTreeSet<Uuid>,
 ) -> bool {
-    if !visited.insert(deployment_id) {
-        return false;
+    if deployment.candidate_id.is_some() {
+        snapshot_manifest_includes_task(deployment, task_id, merged_commits)
+    } else {
+        direct_deployment_attributes_task(deployment, merged_commits, history)
     }
-    let Some(deployment) = deployments.get(&deployment_id) else {
-        return false;
-    };
-    if direct_deployment_attributes_task(deployment, merged_commits, history)
-        || snapshot_manifest_includes_task(deployment, task_id, merged_commits)
-        || candidate_deployment_attributes_task(deployment, candidates, task_id, merged_commits)
-    {
-        return true;
-    }
-    let snapshot_links = [
-        deployment
-            .snapshot
-            .get("beta_deployment_id")
-            .and_then(Value::as_str)
-            .and_then(|raw| Uuid::parse_str(raw).ok()),
-        deployment
-            .snapshot
-            .get("rollback_of_deployment_id")
-            .and_then(Value::as_str)
-            .and_then(|raw| Uuid::parse_str(raw).ok()),
-        deployment.rollback_of_deployment_id,
-    ];
-    snapshot_links.into_iter().flatten().any(|linked_id| {
-        deployment_includes_task(
-            linked_id,
-            deployments,
-            candidates,
-            task_id,
-            merged_commits,
-            history,
-            visited,
-        )
-    })
 }
 
 fn task_deployment_entry(
@@ -7293,48 +7207,6 @@ fn task_deployment_entry(
     })
 }
 
-async fn load_project_merged_history_entries(
-    pool: &PgPool,
-    project_id: Uuid,
-) -> Result<Vec<rules::CandidateHistoryEntry>, EnvironmentError> {
-    let rows = sqlx::query(
-        "SELECT DISTINCT ON (r.task_id) r.task_id, r.id AS run_id, r.merge_commit, \
-                r.base_commit, r.head_commit, \
-                COALESCE(r.finished_at, r.updated_at, r.created_at) AS merged_at \
-         FROM runs r JOIN tasks t ON t.id = r.task_id \
-         WHERE t.project_id = $1 AND t.deleted_at IS NULL AND t.status = 'done' \
-           AND r.merge_commit IS NOT NULL \
-         ORDER BY r.task_id, r.created_at DESC, r.id DESC",
-    )
-    .bind(project_id)
-    .fetch_all(pool)
-    .await?;
-    let mut ordered = Vec::with_capacity(rows.len());
-    for row in rows {
-        let merge_commit = row
-            .try_get::<String, _>("merge_commit")?
-            .trim()
-            .to_ascii_lowercase();
-        if !rules::is_full_commit_sha(&merge_commit) {
-            continue;
-        }
-        let task_id: Uuid = row.try_get("task_id")?;
-        let run_id: Uuid = row.try_get("run_id")?;
-        let merged_at: OffsetDateTime = row.try_get("merged_at")?;
-        let entry = rules::CandidateHistoryEntry {
-            task_id: task_id.to_string(),
-            merge_commit,
-            base_commit: normalized_commit_value(row.try_get("base_commit")?)
-                .filter(|value| rules::is_full_commit_sha(value)),
-            head_commit: normalized_commit_value(row.try_get("head_commit")?)
-                .filter(|value| rules::is_full_commit_sha(value)),
-        };
-        ordered.push((merged_at, run_id, entry));
-    }
-    ordered.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    Ok(ordered.into_iter().map(|(_, _, entry)| entry).collect())
-}
-
 /// Task deployment projection: which environments' **current snapshot** actually confirmed a
 /// deployment including this task, plus checkout-sync needs-attention status. Superseded or
 /// rolled-back deployments never report `deployed = true`; a checkout-sync needs-attention failure
@@ -7347,16 +7219,19 @@ async fn load_project_merged_history_entries(
 #[allow(clippy::too_many_lines)]
 pub async fn task_deployment_summary(
     state: &crate::AppState,
+    project_id: Uuid,
     task_id: Uuid,
 ) -> Result<TaskDeploymentSummaryView, EnvironmentError> {
+    let mut tx = selection::read_snapshot(state.pool()).await?;
+    let projection = selection::Projection::new(project_id);
     let task_row = sqlx::query(
-        "SELECT id, project_id, status FROM tasks WHERE id = $1 AND deleted_at IS NULL",
+        "SELECT status FROM tasks WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL",
     )
     .bind(task_id)
-    .fetch_optional(state.pool())
+    .bind(project_id)
+    .fetch_optional(tx.as_mut())
     .await?
     .ok_or(EnvironmentError::NotFound)?;
-    let project_id: Uuid = task_row.try_get("project_id")?;
     let status_raw: String = task_row.try_get("status")?;
     let task_status = match status_raw.as_str() {
         "backlog" => atrium_contracts::domain::TaskStatus::Backlog,
@@ -7370,10 +7245,11 @@ pub async fn task_deployment_summary(
     };
     let sync_row = sqlx::query(
         "SELECT status, last_error_message FROM checkout_sync_jobs \
-         WHERE task_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
+         WHERE task_id = $1 AND project_id=$2 ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(task_id)
-    .fetch_optional(state.pool())
+    .bind(project_id)
+    .fetch_optional(tx.as_mut())
     .await?;
     let (checkout_sync_status, checkout_sync_message) = match sync_row {
         Some(row) => {
@@ -7387,13 +7263,13 @@ pub async fn task_deployment_summary(
     // Task attribution is bound to persisted merge evidence and verified commit ancestry: only
     // commits recorded on this task's runs and either matching or reachable as a verified ancestor
     // of the actual confirmed deployment commit may be presented as deployed for the task.
-    let ancestry_history = load_project_merged_history_entries(state.pool(), project_id).await?;
+    let history = &projection.inputs(&mut tx).await?.history;
     let task_merged_commits: BTreeSet<String> = if status_raw == "done" {
-        ancestry_history
-            .iter()
-            .filter(|entry| entry.task_id == task_id.to_string())
-            .map(|entry| entry.merge_commit.trim().to_ascii_lowercase())
-            .filter(|value| rules::is_full_commit_sha(value))
+        history
+            .tasks
+            .get(&task_id)
+            .into_iter()
+            .map(|entry| entry.merge_commit.clone())
             .collect()
     } else if status_raw == "blocked" {
         // A reviewed merge may be on alpha for testing before acceptance. Keep it
@@ -7408,7 +7284,7 @@ pub async fn task_deployment_summary(
         )
         .bind(task_id)
         .bind(project_id)
-        .fetch_all(state.pool())
+        .fetch_all(tx.as_mut())
         .await?
         .into_iter()
         .filter(|value| rules::is_full_commit_sha(value))
@@ -7418,113 +7294,24 @@ pub async fn task_deployment_summary(
         BTreeSet::new()
     };
     let deployment_sql = format!(
-        "SELECT {DEPLOYMENT_COLUMNS} FROM environment_deployments \
-         WHERE project_id = $1 ORDER BY created_at DESC, id DESC"
+        "SELECT {DEPLOYMENT_COLUMNS} FROM environment_deployments d
+         WHERE project_id=$1 AND (status<>'succeeded' OR EXISTS (
+           SELECT FROM environments e WHERE e.project_id=d.project_id
+           AND e.id=d.environment_id AND e.current_deployment_id=d.id))
+         AND (d.candidate_id IS NULL OR EXISTS (
+           SELECT FROM environment_candidate_tasks ct WHERE ct.candidate_id=d.candidate_id
+           AND ct.task_id=$2))
+         ORDER BY created_at DESC, id DESC"
     );
     let deployment_rows = sqlx::query(sqlx::AssertSqlSafe(deployment_sql))
         .bind(project_id)
-        .fetch_all(state.pool())
+        .bind(task_id)
+        .fetch_all(tx.as_mut())
         .await?;
     let mut deployments_by_id = BTreeMap::new();
     for row in deployment_rows {
         let record = DeploymentRecord::from_row(&row)?;
         deployments_by_id.insert(record.id, record);
-    }
-    let candidate_rows = sqlx::query(
-        "SELECT id, digest, composed_commit_sha, composition_tree_sha, artifact_digest, \
-                manifest FROM environment_candidates WHERE project_id = $1",
-    )
-    .bind(project_id)
-    .fetch_all(state.pool())
-    .await?;
-    let mut candidates_by_id: BTreeMap<Uuid, CandidateAttribution> = BTreeMap::new();
-    for row in candidate_rows {
-        let candidate_id: Uuid = row.try_get("id")?;
-        let digest: String = row.try_get("digest")?;
-        let manifest: Json<Value> = row.try_get("manifest")?;
-        let head_commit: String = row
-            .try_get::<Option<String>, _>("composed_commit_sha")?
-            .or_else(|| {
-                manifest
-                    .0
-                    .get("head_commit")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .map(|value| value.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        let tree_sha = row
-            .try_get::<Option<String>, _>("composition_tree_sha")?
-            .or_else(|| {
-                manifest
-                    .0
-                    .get("tree_sha")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .map(|value| value.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        let artifact_digest = row
-            .try_get::<Option<String>, _>("artifact_digest")?
-            .or_else(|| {
-                manifest
-                    .0
-                    .get("artifact_digest")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
-        let Some((base_commit, verified_ancestors)) = manifest_verified_ancestry(&manifest.0)
-        else {
-            continue;
-        };
-        let mut tasks = BTreeMap::new();
-        if let Some(entries) = manifest.0.get("tasks").and_then(Value::as_array) {
-            for entry in entries {
-                let Some(task_id) = entry
-                    .get("task_id")
-                    .and_then(Value::as_str)
-                    .and_then(|value| Uuid::parse_str(value).ok())
-                else {
-                    continue;
-                };
-                let Some(merge_commit) = entry
-                    .get("merge_commit")
-                    .and_then(Value::as_str)
-                    .map(|value| value.trim().to_ascii_lowercase())
-                    .filter(|value| rules::is_full_commit_sha(value))
-                else {
-                    continue;
-                };
-                let Some(task_head_commit) = entry
-                    .get("head_commit")
-                    .and_then(Value::as_str)
-                    .map(|value| value.trim().to_ascii_lowercase())
-                    .filter(|value| rules::is_full_commit_sha(value))
-                else {
-                    continue;
-                };
-                tasks.insert(
-                    task_id,
-                    CandidateTaskAttribution {
-                        merge_commit,
-                        head_commit: task_head_commit,
-                    },
-                );
-            }
-        }
-        candidates_by_id.insert(
-            candidate_id,
-            CandidateAttribution {
-                digest,
-                head_commit,
-                tree_sha,
-                artifact_digest,
-                base_commit,
-                verified_ancestors,
-                tasks,
-            },
-        );
     }
     let env_sql = format!(
         "SELECT {ENV_COLUMNS} FROM environments \
@@ -7532,7 +7319,7 @@ pub async fn task_deployment_summary(
     );
     let env_rows = sqlx::query(sqlx::AssertSqlSafe(env_sql))
         .bind(project_id)
-        .fetch_all(state.pool())
+        .fetch_all(tx.as_mut())
         .await?;
     let mut deployments = Vec::with_capacity(env_rows.len());
     for row in env_rows {
@@ -7544,6 +7331,35 @@ pub async fn task_deployment_summary(
             continue;
         }
         let current_id = environment.current_deployment_id;
+        if crate::environments::provider::push::enabled(&environment.provider_config) {
+            if let Some(current) = current_id.and_then(|id| deployments_by_id.get(&id))
+                && !task_merged_commits.is_empty()
+                && proof::is_current(
+                    &mut tx,
+                    proof::Mode::Projection(&projection),
+                    &environment,
+                    current,
+                )
+                .await?
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM push_included_commits($1)
+                        WHERE task_id=$2 AND local_commit=ANY($3))",
+                )
+                .bind(current.id)
+                .bind(task_id)
+                .bind(task_merged_commits.iter().collect::<Vec<_>>())
+                .fetch_one(tx.as_mut())
+                .await?
+            {
+                deployments.push(task_deployment_entry(
+                    &environment,
+                    current,
+                    !checkout_sync_needs_attention,
+                    true,
+                )?);
+            }
+            continue;
+        }
         if let Some(current_id) = current_id
             && let Some(current) = deployments_by_id.get(&current_id)
             && current.status == CoreDeploymentStatus::Succeeded
@@ -7552,22 +7368,8 @@ pub async fn task_deployment_summary(
                     .confirmed_commit_sha
                     .as_deref()
                     .is_some_and(|sha| task_merged_commits.contains(&sha.to_ascii_lowercase())))
-            && (environment.kind != CoreKind::Production
-                || current
-                    .snapshot
-                    .get("environment_kind")
-                    .and_then(Value::as_str)
-                    == Some("production"))
-            && deployment_dispatch_bound_in_pool(state.pool(), &environment, current).await?
-            && deployment_includes_task(
-                current_id,
-                &deployments_by_id,
-                &candidates_by_id,
-                task_id,
-                &task_merged_commits,
-                &ancestry_history,
-                &mut BTreeSet::new(),
-            )
+            && deployment_includes_task(current, task_id, &task_merged_commits, &history.entries)
+            && proof::attributed(&mut tx, &projection, &environment, current).await?
         {
             deployments.push(task_deployment_entry(
                 &environment,
@@ -7583,14 +7385,12 @@ pub async fn task_deployment_summary(
             .values()
             .filter(|deployment| {
                 deployment.environment_id == environment.id
+                    && deployment.status != CoreDeploymentStatus::Succeeded
                     && deployment_includes_task(
-                        deployment.id,
-                        &deployments_by_id,
-                        &candidates_by_id,
+                        deployment,
                         task_id,
                         &task_merged_commits,
-                        &ancestry_history,
-                        &mut BTreeSet::new(),
+                        &history.entries,
                     )
             })
             .collect();
@@ -7600,10 +7400,7 @@ pub async fn task_deployment_summary(
                 .cmp(&left.created_at)
                 .then_with(|| right.id.cmp(&left.id))
         });
-        if let Some(deployment) = related
-            .into_iter()
-            .find(|deployment| deployment.status != CoreDeploymentStatus::Succeeded)
-        {
+        if let Some(deployment) = related.first() {
             deployments.push(task_deployment_entry(
                 &environment,
                 deployment,
@@ -7613,7 +7410,10 @@ pub async fn task_deployment_summary(
         }
     }
     let deployed = deployments.iter().any(|item| item.deployed);
+    let push_observations = push::for_task(tx.as_mut(), project_id, task_id).await?;
+    tx.commit().await?;
     Ok(TaskDeploymentSummaryView {
+        push_observations,
         task_id: TaskId::from_uuid(task_id),
         project_id: ProjectId::from_uuid(project_id),
         task_status,
@@ -7633,9 +7433,9 @@ async fn insert_pending_alpha_deployment_in_tx(
     source_ref: &str,
     commit: &str,
     idempotency_key: &str,
-    snapshot: Value,
+    snapshot: &Value,
     now: OffsetDateTime,
-) -> Result<bool, EnvironmentError> {
+) -> Result<Option<Uuid>, EnvironmentError> {
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO environment_pending_alpha_deployments \
             (id, project_id, environment_id, task_id, source_ref, commit_sha, idempotency_key, \
@@ -7655,7 +7455,7 @@ async fn insert_pending_alpha_deployment_in_tx(
     .bind(now)
     .fetch_optional(tx.as_mut())
     .await?;
-    Ok(inserted.is_some())
+    Ok(inserted)
 }
 
 /// Returns true when an alpha automatic deployment may target `branch`: the branch must be the
@@ -7732,22 +7532,26 @@ async fn drain_pending_alpha_deployments_in_tx(
 ) -> Result<Vec<Uuid>, EnvironmentError> {
     let mut created = Vec::new();
     loop {
-        let environment = load_environment_row_in_tx(tx, project_id, environment_id, true).await?;
+        let environment =
+            load_environment_row_in_tx(tx, project_id, environment_id, RowLock::Reconcile).await?;
         if environment.kind != CoreKind::Alpha
+            || crate::environments::provider::push::enabled(&environment.provider_config)
             || environment.protected
             || environment.deploy_policy != CorePolicy::Auto
             || environment.status != CoreStatus::Active
         {
             return Ok(created);
         }
-        if current_active_deployment_count(tx, environment.id, None).await? {
+        if current_active_deployment_count(tx, environment.id, None).await?
+            || !checkout_permitted_in_tx(tx, project_id, CheckoutAction::Provider).await?
+        {
             return Ok(created);
         }
         let pending = sqlx::query(
             "SELECT id, task_id, source_ref, commit_sha, idempotency_key, snapshot \
              FROM environment_pending_alpha_deployments \
              WHERE project_id = $1 AND environment_id = $2 \
-             ORDER BY queue_seq ASC, created_at ASC, id ASC LIMIT 1 FOR UPDATE",
+             ORDER BY queue_seq ASC, created_at ASC, id ASC LIMIT 1 FOR UPDATE NOWAIT",
         )
         .bind(project_id)
         .bind(environment_id)
@@ -7762,6 +7566,7 @@ async fn drain_pending_alpha_deployments_in_tx(
         let commit: String = row.try_get("commit_sha")?;
         let idempotency_key: String = row.try_get("idempotency_key")?;
         let snapshot: Json<Value> = row.try_get("snapshot")?;
+        let deferred = snapshot["deferred"].as_bool().unwrap_or(true);
         let snapshot_branch = snapshot
             .0
             .get("source_ref")
@@ -7769,10 +7574,8 @@ async fn drain_pending_alpha_deployments_in_tx(
             .map(str::trim)
             .unwrap_or_default()
             .to_owned();
-        // Isolate each deferred commit in a savepoint. A conflicting dispatch claim or a
-        // recoverable SQL error for one pending commit must never roll back the caller's
-        // confirmed terminal deployment state, provider handles, timeline or audit history, and
-        // must not block older/newer pending commits from making progress.
+        // Isolate each checkout. A busy proof keeps its position; a rejected
+        // proof or conflicting provider claim must let later work progress.
         sqlx::query("SAVEPOINT atrium_alpha_pending")
             .execute(tx.as_mut())
             .await?;
@@ -7806,6 +7609,12 @@ async fn drain_pending_alpha_deployments_in_tx(
                 created.extend(created_id);
                 return Ok(created);
             }
+            Err(error) if error.is_busy() || matches!(error, EnvironmentError::Conflict(_)) => {
+                sqlx::query("ROLLBACK TO SAVEPOINT atrium_alpha_pending")
+                    .execute(tx.as_mut())
+                    .await?;
+                return Ok(created);
+            }
             Err(error) => {
                 tracing::warn!(
                     environment_id = %environment.id,
@@ -7829,7 +7638,7 @@ async fn drain_pending_alpha_deployments_in_tx(
                     &idempotency_key,
                     snapshot.0,
                     &error,
-                    true,
+                    deferred,
                     now,
                 )
                 .await
@@ -7871,83 +7680,71 @@ async fn process_pending_alpha_deployment_in_tx(
     snapshot: &Json<Value>,
     now: OffsetDateTime,
 ) -> Result<PendingAlphaOutcome, EnvironmentError> {
-    let project_branch_row = sqlx::query(
-        "SELECT default_branch, slug FROM projects WHERE id = $1 AND deleted_at IS NULL",
+    let Some(project_branch_row) = sqlx::query(
+        "SELECT default_branch, slug, settings, repository_url FROM projects
+         WHERE id = $1 AND deleted_at IS NULL AND status='active' FOR SHARE NOWAIT",
     )
     .bind(project_id)
     .fetch_optional(tx.as_mut())
     .await?
-    .ok_or(EnvironmentError::NotFound)?;
+    else {
+        return Ok(PendingAlphaOutcome::Stop(None));
+    };
     let default_branch: String = project_branch_row.try_get("default_branch")?;
     let project_slug: String = project_branch_row.try_get("slug")?;
-    let column_branch = source_ref.map(str::trim).unwrap_or_default();
+    let column_branch = source_ref.unwrap_or_default();
     let branch_matches = !snapshot_branch.is_empty()
         && column_branch == snapshot_branch
         && alpha_auto_deploy_branch_matches(&default_branch, environment, snapshot_branch);
-    let provider_ref_matches =
-        branch_matches && alpha_provider_ref_matches(environment, snapshot_branch);
-    if !branch_matches || !provider_ref_matches {
-        sqlx::query("DELETE FROM environment_pending_alpha_deployments WHERE id = $1")
-            .bind(pending_id)
-            .execute(tx.as_mut())
-            .await?;
-        record_environment_audit_in_tx(
-            tx,
-            project_id,
-            "environment.alpha_auto_deploy_discarded",
-            "environment",
-            environment.id,
-            QueueActor::System,
-            json!({
-                "environment_id": environment.id,
-                "commit_sha": commit,
-                "task_id": task_id,
-                "pending_branch": snapshot_branch,
-                "default_branch": default_branch,
-                "reason": if branch_matches {
-                    "provider_ref_mismatch"
-                } else {
-                    "branch_mismatch"
-                },
-            }),
-        )
-        .await?;
-        return Ok(PendingAlphaOutcome::Continue(None));
-    }
-    let snapshot_run_id = snapshot
-        .0
-        .get("run_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .and_then(|value| Uuid::parse_str(value).ok());
-    if !verified_reviewed_merge_in_tx(tx, project_id, task_id, snapshot_run_id, commit).await? {
-        sqlx::query("DELETE FROM environment_pending_alpha_deployments WHERE id = $1")
-            .bind(pending_id)
-            .execute(tx.as_mut())
-            .await?;
-        record_environment_audit_in_tx(
-            tx,
-            project_id,
-            "environment.alpha_auto_deploy_discarded",
-            "environment",
-            environment.id,
-            QueueActor::System,
-            json!({
-                "environment_id": environment.id,
-                "commit_sha": commit,
-                "task_id": task_id,
-                "pending_branch": snapshot_branch,
-                "default_branch": default_branch,
-                "reason": "review_evidence_missing",
-            }),
-        )
-        .await?;
-        return Ok(PendingAlphaOutcome::Continue(None));
-    }
+    let reason = if !branch_matches {
+        Some("branch_mismatch")
+    } else if !alpha_provider_ref_matches(environment, snapshot_branch) {
+        Some("provider_ref_mismatch")
+    } else {
+        let source = alpha::Source {
+            env: environment,
+            task: task_id,
+            branch: column_branch,
+            commit,
+            key: idempotency_key,
+            snapshot: &snapshot.0,
+        };
+        let settings: Value = project_branch_row.try_get("settings")?;
+        let repository: Option<String> = project_branch_row.try_get("repository_url")?;
+        source
+            .pending_error(
+                tx,
+                pending_id,
+                &project_slug,
+                &settings,
+                repository.as_deref(),
+            )
+            .await?
+    };
     sqlx::query("DELETE FROM environment_pending_alpha_deployments WHERE id = $1")
         .bind(pending_id)
         .execute(tx.as_mut())
         .await?;
+    if let Some(reason) = reason {
+        record_environment_audit_in_tx(
+            tx,
+            project_id,
+            "environment.alpha_auto_deploy_discarded",
+            "environment",
+            environment.id,
+            QueueActor::System,
+            json!({
+                "environment_id": environment.id,
+                "commit_sha": commit,
+                "task_id": task_id,
+                "pending_branch": snapshot_branch,
+                "default_branch": default_branch,
+                "reason": reason,
+            }),
+        )
+        .await?;
+        return Ok(PendingAlphaOutcome::Continue(None));
+    }
     let existing: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM environment_deployments \
          WHERE environment_id = $1 \
@@ -7979,55 +7776,32 @@ async fn process_pending_alpha_deployment_in_tx(
         Some("Automatic alpha deployment after confirmed checkout sync."),
         idempotency_key,
         snapshot.0.clone(),
-        QueueActor::System,
+        &Dispatch::AutoAlpha,
         now,
     )
     .await?;
-    let created_id = if replayed {
+    // A replay of an autonomous claim after a lost commit creates a *failed*
+    // row. Only a new, recorded provider dispatch counts towards this sweep.
+    let dispatched = if replayed {
         None
     } else {
-        record_environment_audit_in_tx(
-            tx,
-            project_id,
-            "environment.alpha_auto_deploy_triggered",
-            "environment_deployment",
-            deployment.id,
-            QueueActor::System,
-            json!({
-                "environment_id": environment.id,
-                "commit_sha": commit,
-                "task_id": task_id,
-                "synchronized_branch": snapshot_branch,
-                "checkout_sync_confirmed": true,
-                "reviewed_commit": true,
-                "deferred": true,
-            }),
-        )
-        .await?;
-        Some(deployment.id)
+        alpha::record_dispatch(tx, &deployment).await?
     };
     if deployment.status.is_active() {
-        Ok(PendingAlphaOutcome::Stop(created_id))
+        Ok(PendingAlphaOutcome::Stop(dispatched))
     } else {
-        Ok(PendingAlphaOutcome::Continue(created_id))
+        Ok(PendingAlphaOutcome::Continue(dispatched))
     }
 }
 
-/// Auto-deploys alpha environments after a confirmed checkout sync for a reviewed merge commit.
-///
-/// Runs inside the sync completion transaction. Idempotent per environment/exact commit; never
-/// creates duplicates and never touches production/beta environments. Distinct commits received
-/// while another deployment is active are retained durably and dispatched after it finishes.
-///
-/// # Errors
-///
-/// Returns an error on persistence failure; callers may log and keep the sync completion.
+/// Store every eligible direct checkout in the same FIFO, including a first
+/// checkout on an idle environment. Return the environments to wake *after*
+/// the sync completion, its audit and the pending work have committed.
 #[allow(clippy::too_many_lines)]
-pub async fn auto_deploy_alpha_after_checkout_sync_in_tx(
+pub(crate) async fn queue_alpha_after_checkout_sync_in_tx(
     tx: &mut Transaction<'_, Postgres>,
-    pool: &PgPool,
-    registry: &EnvironmentProviderRegistry,
     project_id: Uuid,
+    job_id: Uuid,
     task_id: Option<Uuid>,
     run_id: Option<Uuid>,
     merge_commit: &str,
@@ -8050,20 +7824,14 @@ pub async fn auto_deploy_alpha_after_checkout_sync_in_tx(
     let (Some(reviewed_task_id), Some(reviewed_run_id)) = (task_id, run_id) else {
         return Ok(Vec::new());
     };
-    if !verified_reviewed_merge_in_tx(
-        tx,
-        project_id,
-        Some(reviewed_task_id),
-        Some(reviewed_run_id),
-        &commit,
-    )
-    .await?
-    {
+    let Some(approval) =
+        merge_approval(tx, project_id, reviewed_task_id, reviewed_run_id, &commit).await?
+    else {
         return Ok(Vec::new());
-    }
+    };
     let attributed_task_id = Some(reviewed_task_id);
     let project_row = sqlx::query(
-        "SELECT default_branch, slug FROM projects WHERE id = $1 AND deleted_at IS NULL",
+        "SELECT default_branch, slug FROM projects WHERE id = $1 AND deleted_at IS NULL AND status='active'",
     )
     .bind(project_id)
     .fetch_optional(tx.as_mut())
@@ -8084,16 +7852,22 @@ pub async fn auto_deploy_alpha_after_checkout_sync_in_tx(
     }
     let env_sql = format!(
         "SELECT {ENV_COLUMNS} FROM environments \
-         WHERE project_id = $1 AND kind = 'alpha' AND status = 'active' AND NOT protected \
+         WHERE project_id = $1 AND kind = 'alpha' AND deploy_policy='auto' AND status = 'active' AND NOT protected \
+           AND NOT (provider_config ? 'observe_push') \
          ORDER BY sort_order ASC, id ASC FOR UPDATE"
     );
     let env_rows = sqlx::query(sqlx::AssertSqlSafe(env_sql))
         .bind(project_id)
         .fetch_all(tx.as_mut())
         .await?;
-    let mut created = Vec::new();
+    let mut pending = Vec::new();
     for row in env_rows {
         let environment = EnvironmentRecord::from_row(&row)?;
+        if !alpha_auto_deploy_branch_matches(&default_branch, &environment, sync_branch)
+            || !alpha_provider_ref_matches(&environment, sync_branch)
+        {
+            continue;
+        }
         let idempotency_key = deployment_idempotency_key(
             &environment.id.to_string(),
             CoreSourceType::Commit,
@@ -8107,25 +7881,21 @@ pub async fn auto_deploy_alpha_after_checkout_sync_in_tx(
             "source_ref": sync_branch,
             "task_id": attributed_task_id.map(|id| id.to_string()),
             "run_id": reviewed_run_id.to_string(),
+            "checkout_sync_job_id": job_id,
+            "review_decision_id": approval,
             "reviewed": true,
             "on_default_branch": true,
             "synchronized_branch": sync_branch,
             "synchronized_ref": expected_sync_ref.as_str(),
             "checkout_sync_confirmed": true,
         });
-        // Isolate each environment's auto-deploy work in a savepoint so a failure on a later
-        // environment (for example an idempotency conflict) never rolls back deployments,
-        // provider handles or audit history already persisted for earlier environments.
+        // A failure storing one environment must not lose the others' work.
         sqlx::query("SAVEPOINT atrium_alpha_auto_env")
             .execute(tx.as_mut())
             .await?;
-        let outcome = process_alpha_auto_deploy_for_environment_in_tx(
+        let outcome = queue_alpha_for_environment(
             tx,
-            pool,
-            registry,
-            project_id,
             &environment,
-            &default_branch,
             sync_branch,
             &commit,
             attributed_task_id,
@@ -8136,11 +7906,13 @@ pub async fn auto_deploy_alpha_after_checkout_sync_in_tx(
         )
         .await;
         match outcome {
-            Ok(environment_created) => {
+            Ok(inserted) => {
                 sqlx::query("RELEASE SAVEPOINT atrium_alpha_auto_env")
                     .execute(tx.as_mut())
                     .await?;
-                created.extend(environment_created);
+                if inserted {
+                    pending.push(environment.id);
+                }
             }
             Err(error) => {
                 tracing::warn!(
@@ -8183,62 +7955,35 @@ pub async fn auto_deploy_alpha_after_checkout_sync_in_tx(
             }
         }
     }
-    Ok(created)
+    Ok(pending)
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn process_alpha_auto_deploy_for_environment_in_tx(
+async fn queue_alpha_for_environment(
     tx: &mut Transaction<'_, Postgres>,
-    pool: &PgPool,
-    registry: &EnvironmentProviderRegistry,
-    project_id: Uuid,
     environment: &EnvironmentRecord,
-    default_branch: &str,
     sync_branch: &str,
     commit: &str,
     attributed_task_id: Option<Uuid>,
     project_slug: &str,
     idempotency_key: &str,
-    snapshot: Value,
+    mut snapshot: Value,
     now: OffsetDateTime,
-) -> Result<Vec<Uuid>, EnvironmentError> {
-    let mut created = Vec::new();
-    // An alpha environment explicitly targeting another branch, or whose provider config
-    // pins another workflow ref, is never updated by a sync of the default branch (and
-    // pending commits are still validated while draining below).
-    if !alpha_auto_deploy_branch_matches(default_branch, environment, sync_branch)
-        || !alpha_provider_ref_matches(environment, sync_branch)
-    {
-        let _ = drain_pending_alpha_deployments_in_tx(
-            tx,
-            pool,
-            registry,
-            project_id,
-            environment.id,
-            now,
-        )
-        .await?;
-        return Ok(created);
+) -> Result<bool, EnvironmentError> {
+    let (existing, pending): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT FROM environment_deployments
+                       WHERE environment_id=$1 AND (idempotency_key=$2 OR lower(commit_sha)=$3)),
+                EXISTS(SELECT FROM environment_pending_alpha_deployments WHERE environment_id=$1)",
+    )
+    .bind(environment.id)
+    .bind(idempotency_key)
+    .bind(commit)
+    .fetch_one(tx.as_mut())
+    .await?;
+    if existing {
+        return Ok(false);
     }
-    // Older deferred commits must dispatch before a newly confirmed sync so FIFO history is
-    // never inverted (a later sync cannot jump ahead of pending earlier commits). If draining
-    // leaves an active deployment, the new commit is deferred below until it finishes.
-    let drained =
-        drain_pending_alpha_deployments_in_tx(tx, pool, registry, project_id, environment.id, now)
-            .await?;
-    created.extend(drained);
-    let environment = load_environment_row_in_tx(tx, project_id, environment.id, false).await?;
-    let current_commit: Option<String> = match environment.current_deployment_id {
-        Some(id) => {
-            sqlx::query_scalar("SELECT commit_sha FROM environment_deployments WHERE id = $1")
-                .bind(id)
-                .fetch_optional(tx.as_mut())
-                .await?
-        }
-        None => None,
-    };
     let active = current_active_deployment_count(tx, environment.id, None).await?;
-    let decision = match evaluate_alpha_auto_deploy(&rules::AlphaAutoDeployInput {
+    let deferred = match evaluate_alpha_auto_deploy(&rules::AlphaAutoDeployInput {
         kind: environment.kind,
         policy: environment.deploy_policy,
         status: environment.status,
@@ -8247,116 +7992,56 @@ async fn process_alpha_auto_deploy_for_environment_in_tx(
         on_default_branch: true,
         checkout_sync_confirmed: true,
         commit_sha: commit,
-        current_commit: current_commit.as_deref(),
+        current_commit: None,
         active_deployment: active,
     }) {
-        Ok(decision) => decision,
-        Err(rules::EnvironmentRuleError::ConcurrentDeploymentActive) => {
-            // Retain the distinct reviewed commit while the current deployment is active.
-            let existing: Option<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM environment_deployments \
-                 WHERE environment_id = $1 \
-                   AND (idempotency_key = $2 OR lower(commit_sha) = lower($3))",
-            )
-            .bind(environment.id)
-            .bind(idempotency_key)
-            .bind(commit)
-            .fetch_optional(tx.as_mut())
-            .await?;
-            if existing.is_none() {
-                let inserted = insert_pending_alpha_deployment_in_tx(
-                    tx,
-                    &environment,
-                    attributed_task_id,
-                    sync_branch,
-                    commit,
-                    idempotency_key,
-                    snapshot,
-                    now,
-                )
-                .await?;
-                if inserted {
-                    record_environment_audit_in_tx(
-                        tx,
-                        project_id,
-                        "environment.alpha_auto_deploy_deferred",
-                        "environment",
-                        environment.id,
-                        QueueActor::System,
-                        json!({
-                            "environment_id": environment.id,
-                            "commit_sha": commit,
-                            "task_id": attributed_task_id,
-                            "synchronized_branch": sync_branch,
-                            "checkout_sync_confirmed": true,
-                            "reviewed_commit": true,
-                        }),
-                    )
-                    .await?;
-                }
-            }
-            return Ok(created);
-        }
-        Err(error) => {
-            tracing::debug!(
-                environment_id = %environment.id,
-                error = %error,
-                "alpha auto deploy skipped"
-            );
-            return Ok(created);
-        }
+        Ok(AutoDeployDecision::Trigger) => pending,
+        Err(rules::EnvironmentRuleError::ConcurrentDeploymentActive) => true,
+        Ok(AutoDeployDecision::Duplicate) | Err(_) => return Ok(false),
     };
-    if decision == AutoDeployDecision::Duplicate {
-        return Ok(created);
-    }
-    let (deployment, replayed) = insert_and_dispatch_deployment_in_tx(
+    snapshot["deferred"] = json!(deferred);
+    let Some(id) = insert_pending_alpha_deployment_in_tx(
         tx,
-        pool,
-        registry,
-        &environment,
-        project_slug,
-        Uuid::now_v7(),
-        None,
+        environment,
         attributed_task_id,
-        CoreSourceType::Commit,
-        Some(sync_branch),
+        sync_branch,
         commit,
-        None,
-        None,
-        None,
-        Some("Automatic alpha deployment after confirmed checkout sync."),
         idempotency_key,
-        snapshot,
-        QueueActor::System,
+        &snapshot,
         now,
     )
+    .await?
+    else {
+        return Ok(false);
+    };
+    let action = if deferred {
+        "environment.alpha_auto_deploy_deferred"
+    } else {
+        "environment.alpha_auto_deploy_queued"
+    };
+    record_environment_audit_in_tx(
+        tx,
+        environment.project_id,
+        action,
+        "environment",
+        environment.id,
+        QueueActor::System,
+        json!({
+            "environment_id":environment.id, "pending_id":id, "commit_sha":commit,
+            "task_id":attributed_task_id, "synchronized_branch":sync_branch,
+            "checkout_sync_confirmed":true, "reviewed_commit":true,
+            "snapshot_sha256":json_digest(snapshot)?,
+            "destination_sha256":selection::destination_sha256(environment,project_slug)?,
+        }),
+    )
     .await?;
-    if !replayed {
-        created.push(deployment.id);
-        record_environment_audit_in_tx(
-            tx,
-            project_id,
-            "environment.alpha_auto_deploy_triggered",
-            "environment_deployment",
-            deployment.id,
-            QueueActor::System,
-            json!({
-                "environment_id": environment.id,
-                "commit_sha": commit,
-                "task_id": attributed_task_id,
-                "synchronized_branch": sync_branch,
-                "checkout_sync_confirmed": true,
-                "reviewed_commit": true,
-            }),
-        )
-        .await?;
-    }
-    Ok(created)
+    Ok(true)
 }
 
 fn alpha_auto_deploy_failure_code(error: &EnvironmentError) -> &'static str {
     match error {
         EnvironmentError::IdempotencyConflict => "provider_dispatch_idempotency_conflict",
+        EnvironmentError::EvidenceMismatch => "deployment_evidence_mismatch",
         EnvironmentError::Conflict(_) => "alpha_auto_deploy_conflict",
         EnvironmentError::Provider(_) => "provider_error",
         EnvironmentError::Rule(_) => "environment_rule_violation",

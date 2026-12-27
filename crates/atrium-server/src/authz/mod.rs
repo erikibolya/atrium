@@ -134,6 +134,8 @@ pub enum Capability {
     DesignWrite,
     /// Submit human Design Studio decisions.
     DesignDecide,
+    /// Rebuild published previews or run a project recovery scan.
+    DesignRebuild,
     /// Read project/role knowledge documents.
     KnowledgeRead,
     /// Propose knowledge documents (proposals never activate automatically).
@@ -179,6 +181,7 @@ impl Capability {
         Self::DesignRead,
         Self::DesignWrite,
         Self::DesignDecide,
+        Self::DesignRebuild,
         Self::KnowledgeRead,
         Self::KnowledgePropose,
         Self::KnowledgeApprove,
@@ -218,6 +221,7 @@ impl Capability {
             Self::DesignRead => "design_read",
             Self::DesignWrite => "design_write",
             Self::DesignDecide => "design_decide",
+            Self::DesignRebuild => "design_rebuild",
             Self::KnowledgeRead => "knowledge_read",
             Self::KnowledgePropose => "knowledge_propose",
             Self::KnowledgeApprove => "knowledge_approve",
@@ -394,6 +398,7 @@ impl AccessPolicy {
                 | Capability::MembershipManage
                 | Capability::RoleManage
                 | Capability::AgentManage
+                | Capability::DesignRebuild
                 | Capability::KnowledgeApprove
                 | Capability::EnvironmentApprove
                 | Capability::EnvironmentManage

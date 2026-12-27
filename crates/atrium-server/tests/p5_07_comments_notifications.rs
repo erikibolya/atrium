@@ -58,6 +58,285 @@ async fn task_comment(
 }
 
 #[tokio::test]
+async fn notifications_follow_current_membership_and_token_grants_including_bulk_read() {
+    const BASE: &str = "/api/v1/me/notifications";
+    let Some(db) = migrated_test_db_or_skip("notification_grants").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let reader = seed_account(&app.pool, "reader@example.test", "member").await;
+    let project = seed_project(&app.pool, "included", owner).await;
+    let other = seed_project(&app.pool, "excluded", owner).await;
+    let left = seed_project(&app.pool, "former", owner).await;
+    let deleted = seed_project(&app.pool, "removed", owner).await;
+    let mut ids = Vec::new();
+    for (name, id) in [
+        ("Allowed", Some(project)),
+        ("Other", Some(other)),
+        ("Former", Some(left)),
+        ("Removed", Some(deleted)),
+        ("Personal", None),
+    ] {
+        if let Some(id) = id {
+            add_membership(&app.pool, id, reader, "viewer", owner).await;
+        }
+        let mut tx = app.pool.begin().await.unwrap();
+        let item = create_notification_in_tx(
+            &mut tx,
+            &NewNotification {
+                account_id: reader,
+                project_id: id,
+                task_id: None,
+                run_id: None,
+                round_id: None,
+                capture_id: None,
+                kind: NotificationKind::NeedsAttention,
+                title: name.into(),
+                summary: String::new(),
+                dedupe_key: None,
+                now: OffsetDateTime::now_utc(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.commit().await.unwrap();
+        ids.push(item.id.as_uuid());
+    }
+    let pat = create_pat(
+        &app.pool,
+        reader,
+        &[project, left, deleted],
+        &["task:read"],
+        false,
+        "scoped",
+    )
+    .await;
+    let cookie = login(&app, "reader@example.test").await;
+    sqlx::query("DELETE FROM project_memberships WHERE project_id=$1 AND account_id=$2")
+        .bind(left)
+        .bind(reader)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE projects SET deleted_at=now() WHERE id=$1")
+        .bind(deleted)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    for (headers, allowed) in [
+        (cookie.read_headers(), vec!["Personal", "Other", "Allowed"]),
+        (bearer_headers(&pat), vec!["Personal", "Allowed"]),
+    ] {
+        let list = send_json(&app, Method::GET, BASE, headers.clone(), None).await;
+        assert_eq!(list.status, StatusCode::OK);
+        assert_eq!(
+            list.body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["title"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            allowed
+        );
+        let count = send_json(
+            &app,
+            Method::GET,
+            &format!("{BASE}/unread-count"),
+            headers,
+            None,
+        )
+        .await;
+        assert_eq!(count.body["unread_count"], allowed.len());
+    }
+    for id in &ids[1..4] {
+        send_json(
+            &app,
+            Method::POST,
+            &format!("{BASE}/{id}/read"),
+            bearer_headers(&pat),
+            None,
+        )
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "not_found");
+    }
+    let marked = send_json(
+        &app,
+        Method::POST,
+        &format!("{BASE}/read-all"),
+        bearer_headers(&pat),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(marked.body["marked_count"], 2, "{}", marked.text);
+    let remaining: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM notifications WHERE read_at IS NULL ORDER BY created_at,id",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, ids[1..4]);
+    let rest = send_json(
+        &app,
+        Method::POST,
+        &format!("{BASE}/read-all"),
+        cookie.mutation_headers(),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(rest.body["marked_count"], 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn notification_read_cannot_commit_after_session_or_membership_loss_while_waiting() {
+    let Some(db) = migrated_test_db_or_skip("notification_read_race").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let reader = seed_account(&app.pool, "reader@example.test", "member").await;
+    let project = seed_project(&app.pool, "included", owner).await;
+    add_membership(&app.pool, project, reader, "member", owner).await;
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO notifications(id,account_id,project_id,kind,title) VALUES ($1,$2,$3,'system','private')")
+        .bind(id).bind(reader).bind(project).execute(&app.pool).await.unwrap();
+    for revoke in [true, false] {
+        let headers = login(&app, "reader@example.test").await.mutation_headers();
+        let path = format!("/api/v1/me/notifications/{id}/read");
+        let result = support::db::during_write(&app.pool, "notifications",
+            send_json(&app,Method::POST,&path,headers,None), async {
+                if revoke {
+                    sqlx::query("UPDATE sessions SET revoked_at=now() WHERE account_id=$1 AND revoked_at IS NULL")
+                        .bind(reader).execute(&app.pool).await.unwrap();
+                } else {
+                    sqlx::query("DELETE FROM project_memberships WHERE project_id=$1 AND account_id=$2")
+                        .bind(project).bind(reader).execute(&app.pool).await.unwrap();
+                }
+            }).await;
+        if revoke {
+            result.assert_error(StatusCode::UNAUTHORIZED, "session_expired");
+        } else {
+            result.assert_error(StatusCode::NOT_FOUND, "not_found");
+        }
+        let untouched: bool =
+            sqlx::query_scalar("SELECT read_at IS NULL FROM notifications WHERE id=$1")
+                .bind(id)
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+        assert!(untouched);
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_round_and_comment_cursors_do_not_skip_submillisecond_records() {
+    let Some(db) = migrated_test_db_or_skip("visual_cursor").await else {
+        return;
+    };
+    init_default_visual_config();
+    let start = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let clock = std::sync::Arc::new(atrium_server::auth::ManualClock::new(start));
+    let app = P5App {
+        inner: p2_07_support::TestApp::with_clock(&db, 1_000_000, clock.clone()),
+    };
+    let reader = seed_account(&app.pool, "reader@example.test", "owner").await;
+    let project = seed_project(&app.pool, "paging", reader).await;
+    let task = create_task(
+        &app.pool,
+        project,
+        reader,
+        atrium_core::TaskKind::VisualTask,
+        "Round history",
+    )
+    .await;
+    let cookie = login(&app, "reader@example.test").await;
+    let mut ids = Vec::new();
+    for micros in [125, 625] {
+        clock.set(start + time::Duration::microseconds(micros));
+        let mut metadata = screenshot_metadata(40, 40, vec![]);
+        metadata["task_id"] = json!(task);
+        let capture = upload_capture(
+            &app,
+            project,
+            &cookie.mutation_headers(),
+            &metadata,
+            Some(&png_bytes(40, 40, 0)),
+            None,
+            None,
+            "screen.png",
+            Some("image/png"),
+        )
+        .await;
+        assert_eq!(capture.status, StatusCode::OK, "{}", capture.text);
+        let comment = task_comment(&app, task, &cookie.mutation_headers(), "A note", None).await;
+        assert_eq!(comment.status, StatusCode::OK, "{}", comment.text);
+        ids.push([
+            capture.body["capture"]["id"].clone(),
+            capture.body["round"]["id"].clone(),
+            comment.body["id"].clone(),
+        ]);
+    }
+    let mut missing = Vec::new();
+    for (i, base) in [
+        format!("/api/v1/projects/{project}/captures"),
+        format!("/api/v1/tasks/{task}/rounds"),
+        format!("/api/v1/tasks/{task}/comments"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut path = format!("{base}?limit=1");
+        for expected in ids.iter().rev() {
+            let page = send_json(&app, Method::GET, &path, cookie.read_headers(), None).await;
+            assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+            let id = &page.body["items"][0]["id"];
+            if id != &expected[i] || id.is_null() {
+                missing.push(base);
+                break;
+            }
+            if let Some(cursor) = page.body["next_cursor"].as_str() {
+                path = format!("{base}?limit=1&cursor={cursor}");
+            }
+        }
+    }
+    assert!(missing.is_empty(), "missing history at {missing:?}");
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn notification_cursor_preserves_microseconds_within_one_display_millisecond() {
+    let Some(db) = migrated_test_db_or_skip("notification_cursor").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let reader = seed_account(&app.pool, "reader@example.test", "member").await;
+    let cookie = login(&app, "reader@example.test").await;
+    for (title, micros) in [("first", 799), ("second", 601), ("third", 300)] {
+        sqlx::query("INSERT INTO notifications(id,account_id,kind,title,created_at)
+            VALUES ($1,$2,'system',$3,timestamptz '2026-12-16 12:00:00+00' + $4 * interval '1 microsecond')")
+            .bind(Uuid::now_v7()).bind(reader).bind(title).bind(f64::from(micros)).execute(&app.pool).await.unwrap();
+    }
+    let mut path = "/api/v1/me/notifications?limit=1".to_string();
+    for title in ["first", "second", "third"] {
+        let page = send_json(&app, Method::GET, &path, cookie.read_headers(), None).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+        assert_eq!(page.body["items"][0]["title"], title);
+        if title == "third" {
+            assert_eq!(page.body["has_more"], false);
+        } else {
+            path = format!(
+                "/api/v1/me/notifications?limit=1&cursor={}",
+                page.body["next_cursor"].as_str().unwrap()
+            );
+        }
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn comments_threads_edit_delete_and_notifications() {
     let Some(db) = migrated_test_db_or_skip("comments_threads_edit_delete_and_notifications").await
     else {

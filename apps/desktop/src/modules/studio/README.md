@@ -97,17 +97,23 @@ Covers the P4-06 Design routes under `/api/v1/projects/{project_id}/design/studi
   screenshotPath, rebuildPath, enableRebuild, requestRebuild } })`; a dedicated `http`/`https`
   preview origin (P4-07 `ATRIUM_PREVIEW_ORIGIN` / descriptor delivery mode) is supported, and
   invalid origins fail closed (`null`).
-- `requestRebuild(projectId, studyId, variantId, expectedRevision?)` posts to the P4-07 manual
+- `requestRebuild(projectId, studyId, variantId, expectedRevision?, idempotencyKey?)` posts to the P4-07 manual
   rebuild endpoint `/api/v1/projects/{project_id}/design/variants/{variant_id}/rebuild` with
   `If-Match`/`Idempotency-Key` and returns the rebuild job's `status`/`job_id`/`replayed`
   (`PreviewRebuildResponse`). P4-07 requires project manager (or global admin) role plus
   `design:write`, so the UI only exposes the rebuild action with that permission (member+ decide
   and write remain available for other actions). Custom `requestRebuild` hooks (e.g. Rust proxy
-  command) and `preview.enableRebuild = false` are supported.
+  command) and `preview.enableRebuild = false` are supported. Each variant keeps the key
+  for its pending action across a lost response. An acknowledged request releases the key,
+  even at the same study revision. A replay reports that no new attempt started.
 - `getPreviewDescriptor(projectId, studyId, variantId)` probes the P4-07 descriptor endpoint
   `/api/v1/design/variants/{variant_id}/preview/descriptor` (404 -> `null`) so missing/corrupt/
   expired artifacts surface a typed state and rebuild/recovery action even when the variant still
-  carries an artifact id; active `latest_rebuild` jobs disable duplicate rebuild clicks. When a
+  carries an artifact id. A dispatched `latest_rebuild` disables duplicate clicks. A historical
+  queued job with an attempt count and no command or render job can be submitted again after
+  the study slot clears. The current round, attempt limit, project gate and adapter availability
+  determine whether the action is available. `preview.rebuild.*` events refresh the study,
+  variants and descriptors even when the study revision is unchanged. When a
   shell/custom fake omits the descriptor method, the UI falls back to artifact-id presence and
   iframe/render error states.
 - Previews render **only** through `PreviewFrame`: iframe `sandbox=""` (no `allow-scripts`, no

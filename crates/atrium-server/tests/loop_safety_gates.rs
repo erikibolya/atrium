@@ -655,7 +655,7 @@ async fn deleted_selection_pauses_instead_of_widening_until_explicit_project_res
             .unwrap()
             .is_none()
     );
-    let all = send_json(
+    let missing_deadline = send_json(
         &app,
         Method::POST,
         &format!("{base}/resume"),
@@ -663,7 +663,17 @@ async fn deleted_selection_pauses_instead_of_widening_until_explicit_project_res
         Some(&json!({"expected_revision":4,"resume_all_tasks":true})),
     )
     .await;
+    assert_eq!(missing_deadline.status, StatusCode::CONFLICT);
+    let all = send_json(
+        &app,
+        Method::POST,
+        &format!("{base}/resume"),
+        session.mutation_headers(),
+        Some(&json!({"expected_revision":4,"resume_all_tasks":true,"deadline_at":"2026-12-16T12:15:00.000Z"})),
+    )
+    .await;
     assert_eq!(all.status, StatusCode::OK, "{}", all.text);
+    assert_eq!(all.body["deadline_at"], "2026-12-16T12:15:00.000Z");
     assert!(all.body.get("only_task_id").is_none());
     service.tick(now()).await.unwrap();
     let claimed = queue

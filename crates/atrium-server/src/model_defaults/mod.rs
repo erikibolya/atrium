@@ -21,10 +21,7 @@
 pub(crate) mod availability;
 mod service;
 
-pub(crate) use service::{
-    resolve_agent_model_in, resolve_claim_phase_in, resolve_phase_model_for_project,
-    resolve_role_model_in,
-};
+pub(crate) use service::{resolve_agent_model_in, resolve_claim_phase_in, resolve_role_model_in};
 
 use atrium_contracts::auth::PrincipalKind;
 use atrium_contracts::model_defaults::{

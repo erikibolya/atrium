@@ -16,11 +16,13 @@
 //! through this single store; they never create a second blob store or duplicate artifact tables.
 
 mod backup;
+mod evidence;
 mod handlers;
 pub mod model;
 pub mod service;
 pub mod storage;
 
+pub(crate) use evidence::VerifiedFiles;
 pub(crate) use handlers::authorize_brief_blobs;
 
 use atrium_contracts::artifacts::ArtifactView;

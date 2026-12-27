@@ -301,6 +301,170 @@ pub async fn wait_for_lock_wait(
     .unwrap_or_else(|_| panic!("timed out waiting for {context}"));
 }
 
+/// When the only write lock held here is on a fixture row, identify the
+/// actual waiter by blocker PID. This also covers a query through a view
+/// and statements longer than PostgreSQL's activity text buffer.
+pub async fn wait_for_row_waiter(tx: &mut sqlx::Transaction<'_, Postgres>, context: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks
+                 WHERE NOT granted AND locktype IN ('transactionid','tuple')
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(tx.as_mut())
+            .await
+            .expect("observe the row lock's waiter");
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {context}"));
+}
+
+/// Let evidence expire during a real write, after it was read under a
+/// shared lock. Neither a background sweeper nor a racing UPDATE is needed.
+pub async fn expire_during_write<T>(
+    pool: &PgPool,
+    clock: &atrium_server::auth::ManualClock,
+    artifact: Uuid,
+    table: &'static str,
+    action: impl std::future::Future<Output = T>,
+) -> T {
+    let expiry = clock.current() + time::Duration::seconds(3);
+    sqlx::query("UPDATE artifacts SET retention_until=$2 WHERE id=$1 RETURNING id")
+        .bind(artifact)
+        .bind(expiry)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    during_write(pool, table, action, async {
+        clock.set(expiry);
+    })
+    .await
+}
+
+/// Pause the request on its actual SQL write, then change another input
+/// before PostgreSQL lets the request proceed.
+pub async fn during_write<T>(
+    pool: &PgPool,
+    table: &'static str,
+    action: impl std::future::Future<Output = T>,
+    change: impl std::future::Future<Output = ()>,
+) -> T {
+    let mut blocker = pool.begin().await.unwrap();
+    let lock = format!("LOCK TABLE {} IN SHARE MODE", quote_identifier(table));
+    sqlx::query(sqlx::AssertSqlSafe(lock))
+        .execute(blocker.as_mut())
+        .await
+        .unwrap();
+    tokio::pin!(action);
+    tokio::select! {
+        _=&mut action => panic!("request finished before writing {table}"),
+        ()=wait_for_lock_wait(pool,table,Some(false),"delayed evidence publication") => {}
+    }
+    tokio::time::timeout(Duration::from_secs(5), change)
+        .await
+        .expect("unrelated change was blocked");
+    blocker.commit().await.unwrap();
+    action.await
+}
+
+/// Keep the fixture's normal pool and server middleware. With all but one
+/// connection checked out, an accidental nested acquire cannot complete.
+pub async fn with_one_connection<T>(
+    pool: &PgPool,
+    action: impl std::future::Future<Output = T>,
+) -> T {
+    let mut held = Vec::new();
+    for _ in 1..pool.options().get_max_connections() {
+        held.push(pool.acquire().await.unwrap());
+    }
+    tokio::time::timeout(Duration::from_secs(5), action)
+        .await
+        .expect("HTTP request needed a second PostgreSQL connection")
+}
+
+/// A pending admission needs a project write lock. While it waits for an
+/// existing reader, a budget writer must still be able to reconcile the
+/// task, run and reservations without waiting for the admission.
+pub async fn with_project_reader<T>(
+    pool: &PgPool,
+    project: Uuid,
+    task: Uuid,
+    action: impl std::future::Future<Output = T>,
+) -> T {
+    let mut reader = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM projects WHERE id=$1 FOR SHARE")
+        .bind(project)
+        .fetch_one(reader.as_mut())
+        .await
+        .unwrap();
+    tokio::pin!(action);
+    tokio::select! {
+        _=&mut action => panic!("admission completed without serializing with project pricing"),
+        ()=wait_for_lock_wait(pool,"projects",Some(false),"admission project lock") => {}
+    }
+    sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE NOWAIT")
+        .bind(task)
+        .fetch_one(reader.as_mut())
+        .await
+        .expect("admission locked the task before the project");
+    sqlx::query("SELECT id FROM runs WHERE task_id=$1 FOR UPDATE NOWAIT")
+        .bind(task)
+        .fetch_all(reader.as_mut())
+        .await
+        .expect("admission locked the run before the project");
+    sqlx::query("SELECT id FROM budget_reservations WHERE task_id=$1 FOR UPDATE NOWAIT")
+        .bind(task)
+        .fetch_all(reader.as_mut())
+        .await
+        .expect("admission locked reservations before the project");
+    reader.commit().await.unwrap();
+    action.await
+}
+
+/// Recovery runs ahead of unrelated claims. A concurrent mutation may hold
+/// any one of these rows, in which case recovery must leave the lease intact.
+pub async fn assert_busy_expiry_deferred(
+    pool: &PgPool,
+    command: Uuid,
+    now: time::OffsetDateTime,
+    locks: &[&'static str],
+) {
+    let queue = atrium_server::queue::QueueService::new(pool.clone());
+    for sql in locks {
+        let mut editor = pool.begin().await.unwrap();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(*sql))
+            .bind(command)
+            .fetch_all(editor.as_mut())
+            .await
+            .unwrap();
+        assert!(!rows.is_empty(), "fixture has no rows for {sql}");
+        tokio::time::timeout(Duration::from_secs(5), queue.recover_expired(now))
+            .await
+            .unwrap_or_else(|_| panic!("expiry waited on {sql}"))
+            .unwrap();
+        let unchanged: bool = sqlx::query_scalar(
+            "SELECT status='running' AND result IS NULL AND finished_at IS NULL
+               AND NOT EXISTS(SELECT FROM budget_reservations
+                  WHERE (run_id=c.run_id OR capture_command_id=c.id OR design_generation_job_id IN
+                    (SELECT id FROM design_generation_jobs WHERE command_id=c.id))
+                    AND status<>'active')
+             FROM worker_commands c WHERE id=$1",
+        )
+        .bind(command)
+        .fetch_one(editor.as_mut())
+        .await
+        .unwrap();
+        assert!(unchanged, "partial expiry under {sql}");
+        editor.rollback().await.unwrap();
+    }
+}
+
 /// Installs a test-only trigger that pauses any update changing a reservation's expiry on an
 /// advisory lock. Returns the generated cluster-unique lock key used by the trigger. Callers hold
 /// that advisory lock in a control session to deterministically pause an authorization after it

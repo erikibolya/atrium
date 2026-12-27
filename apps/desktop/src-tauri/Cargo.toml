@@ -3,7 +3,7 @@ resolver = "2"
 
 [package]
 name = "atrium-desktop"
-version = "0.1.6"
+version = "0.1.7"
 description = "Atrium Desktop — native Tauri v2 shell for the Atrium operations floor"
 authors = ["Erik Ibolya"]
 license = "MIT"
@@ -37,6 +37,8 @@ png = "=0.18.1"
 minisign-verify = "=0.3.2"
 semver = "1"
 sha2 = "=0.11.3"
+# Already in the Tauri dependency tree; validate canonical server timestamps before storing receipts.
+time = { version = "=0.3.55", features = ["parsing"] }
 keyring = "=4.2.0"
 reqwest = { version = "=0.13.5", features = ["json", "stream"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

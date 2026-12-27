@@ -1,6 +1,12 @@
 # AT-S16 — Environment Management: alpha, beta and production deployment of a project
 
-Status: implemented; attempt 25 closes the production reclassification, approval-policy,
+Status: local implementation. Independent review and live activation are separate decisions.
+The current acceptance rules are in the architecture and acceptance sections below.
+Earlier attempt reports retain their original test counts and migration numbers.
+
+### Implementation history
+
+Attempt 25 closes the production reclassification, approval-policy,
 alpha-branch-binding and dispatch-durability follow-ups with real-PostgreSQL HTTP regressions and
 an additive migration: production kind cannot enter/leave the lane at contract, core, service or
 PostgreSQL trigger level; unsupported approval policies are rejected in create/update contracts,
@@ -40,10 +46,8 @@ destination-change rollback gap: rollback choices and direct rollback targets mu
 environment's currently configured provider destination (old destination A deployment is absent
 from `previous_succeeded_deployment`, direct rollback to A is rejected with zero provider
 dispatches, matching destination B rollback still succeeds) with a real-PostgreSQL HTTP
-regression. Attempt 33 also renumbers environment migrations to `0037`–`0045` after the dev sync
-added `0056_project_loop_configuration_pause.sql` (all dev versions/checksums through `0036` are
-preserved and migration compatibility tests target the `0036` baseline). Earlier attempt notes
-below that mention environment migration numbers `0036`–`0044` predate that dev sync renumbering.
+regression. Attempt 33 adjusted the migration sequence after a dev sync. The final environment
+schema starts at `0057` and preserves all published checksums through `0056`.
 Attempt 34 closes production replay identity/retry and frozen destination confirmation feedback:
 the deterministic production replay key now includes the immutable `beta_deployment_id` so two
 beta snapshots sharing a commit/tag cannot collide or replay each other; explicit-key replay is
@@ -75,7 +79,7 @@ provider/CI result.
      rejects concurrency.
    - Beta candidate manifest validation/freeze: non-empty selection of done tasks with exact
      merge commits, no duplicates/conflicts/duplicate merge commits, server-verified task
-     evidence (passing verification + approved review), contiguous merge-history selection and
+      evidence (passing verification + approved review), all transitive merge prerequisites and
      passing tests + summary; deterministic canonical SHA-256 digest and immutability once frozen.
    - Production guard: always protected + approval policy; automatic production is impossible
      (`auto_deploy_allowed(production, _) == false` and auto config rejected); requires explicit
@@ -94,18 +98,24 @@ provider/CI result.
    - `validate_remote_url` regression fix: allows `ssh://<username>@<host>:<port>/<path>` for SSH
      while still rejecting passwords/tokens/userinfo in `ssh://` and any `@` in `https://`.
 3. **PostgreSQL migration `0057_environments.sql`** (additive, idempotent; environment migrations
-   are `0037`–`0046` after dev migration `0056_project_loop_configuration_pause.sql`, with
+   are `0057`–`0066` after dev migration `0056_project_loop_configuration_pause.sql`, with
    `0066_environment_production_approval_replay.sql` adding per-approver production approval
    replay keys)
    - `environments`, `environment_deployments` (unique per environment idempotency key, partial
      unique one active deployment per environment, confirmed-success CHECK constraint requiring
      exact confirmed commit), `environment_candidates` + `environment_candidate_tasks`, and
      append-only `environment_deployment_events` with mutation-forbid triggers.
+   - Migration `0100_checkout_receipts.sql` verifies each checkout against the original
+      request, worker claims, bounded retries and ordered results. Direct alpha delivery,
+      protected integration, observed builds and independent acceptance use the same
+      check. Historical rows keep their original evidence. A lost or changed claim
+      cannot authorize a fresh worker attempt.
 4. **Server (`atrium-server::environments`)**
-   - RBAC capabilities `EnvironmentRead` (viewer/tester/member/manager + PAT `environment:read`),
-     `EnvironmentDeploy` (member/manager + PAT `environment:deploy`), `EnvironmentApprove` and
-     `EnvironmentManage` (manager/global admin only; production approval requires human session
-     or scoped PAT; worker/agent tokens denied).
+    - `EnvironmentRead` allows project readers (`environment:read` or `project:read` for PATs).
+      `EnvironmentDeploy` requires member rights and `environment:deploy` for PATs.
+      `EnvironmentManage` requires a project manager, global admin or owner and `environment:manage`
+      for PATs. `EnvironmentApprove` requires that role and a human session for every production
+      operation including refresh and cancel. Team-restricted and agent tokens cannot use these routes.
    - CRUD + optimistic revisions (`expected_revision`/`If-Match`), deployment trigger/refresh/
      cancel/rollback, beta candidate create/list/promote, production target and explicit
      production approval, task deployment summary. Production approval and production rollback
@@ -114,10 +124,11 @@ provider/CI result.
      event in the same transaction.
    - Server-authoritative candidate verification: candidate freeze queries persisted merged run
      status/verification (`verify_exit_code = 0`) and latest approved review decision per selected
-     task, rejects noncontiguous selections (an unselected merged task between first and last
-     selected task), and records `verification.authority = "server"` plus per-task run/review
-     evidence refs in the immutable manifest. Promotion and beta candidate triggers re-validate
-     current persisted evidence/contiguity and exact manifest head; provider requests carry the
+      task. Each selected branch must start from the proven project baseline or a selected
+      predecessor. Independent branches can be selected separately. `selection_contiguous`
+      records that the prerequisites are complete. The manifest contains
+      `verification.authority = "server"` and task/run/review evidence. Promotion and beta
+      triggers re-validate the prerequisites and exact manifest head; provider requests carry the
      verified candidate facts and fail closed (`candidate_verification_missing`,
      `candidate_unverified`, `candidate_selection_noncontiguous`, `candidate_head_mismatch`).
    - Current-snapshot task visibility: `task_deployment_summary` reports only the environment's
@@ -136,10 +147,16 @@ provider/CI result.
      deployment only becomes `succeeded` when the provider/CI report matches the exact commit and
      version/tag. Tests use a recording transport + ORCHID-like Gitea Actions/Watchtower fixture
      and never perform live deployments or network calls.
-   - Checkout-sync integration: a succeeded sync of the exact reviewed merge commit on the
-     default branch idempotently triggers alpha auto-deployments (never beta/production);
-     checkout-sync `needs_attention` stays visible in events and the task deployment projection
-     forces `deployed = false` so the task is never presented as deployed.
+   - Direct checkout records eligible automatic alpha work in the same transaction as the
+     confirmed sync. Idle and busy destinations share a FIFO. The first dispatch, reactivation
+     and release after a terminal transition all wait for the relevant transaction to commit.
+     The server locks and verifies the checkout, merge, review, project and destination before
+      sending a request. A lock on the destination, binding, deployment or FIFO head
+      defers that item without charging a provider attempt or stopping reconciliation
+      of independent environments. Lost evidence precludes
+     provider confirmation, live attribution, acceptance and rollback. Protected integration
+     uses the separate push observer. Checkout-sync `needs_attention` stays visible in events
+     and forces `deployed = false` in task summaries.
 5. **Desktop Hub UI (`apps/desktop/src/modules/hub/EnvironmentsPanel.tsx`)**
    - "Environments / Prostředí" tab: environment list with URL, kind, status, policy, last
      deployment/current commit; create/edit/delete; deploy dialog with exact commit validation;
@@ -147,7 +164,14 @@ provider/CI result.
      beta candidate picker from done tasks with impact explanation, test confirmation, freeze
      and promote; production panel with latest stable beta snapshot, current/previous deployment
      and manager/owner-only "Deploy to production" confirmation requiring reason + checkbox.
-     Task detail shows honest deployment status and checkout-sync needs-attention warning.
+      Task detail shows honest deployment status and checkout-sync needs-attention warning.
+   - Configuration changes check both revision preconditions against the locked environment.
+     PATCH returns its own saved revision. The desktop validates nested provider settings,
+     integer ranges and the DELETE receipt. An active deployment precludes a competing trigger
+     or rollback. The same beta request can be recovered, and a distinct authorized human can
+     continue a verified production vote. A changed vote or lost permission withdraws
+     confirmation. A rejected request leaves editable input in the dialog; uncertain delivery
+     requires an explicit refresh, including after switching tabs.
    - Live SSE updates via `RealtimeQueryBridge` invalidation of environment/task deployment
      queries; shared `@atrium/ui` primitives, semantic tokens only, EN/CS catalogs, keyboard
      labels/focus rings.
@@ -158,13 +182,13 @@ provider/CI result.
 
 ## Acceptance mapping
 
-- Core pure tests: `atrium-core::environments` (10 tests: config/production never auto, state
+- Core pure tests: `atrium-core::environments` (config/production never auto, state
   machine invalid transitions, alpha auto guards, idempotency key, beta candidate validation
-  including server verification/review/duplicate merge commit, contiguous selection regression,
+  including server verification/review/duplicate merge commit, selective dependency checks,
   production approval guard, rollback, revisions/refs/URLs, secret config rejection).
-- Contract tests: `atrium-contracts::environments` (4 tests) + `updates.rs` SSH URL regression
+- Contract tests: `atrium-contracts::environments`, `schema_export` and `updates.rs` SSH URL regression
   tests (SSH username/port accepted, passwords/tokens and HTTPS userinfo rejected).
-- Server provider tests: `atrium-server::environments::provider` (11 tests: fake mismatch/fail/
+- Server provider tests: `atrium-server::environments::provider` (fake mismatch/fail/
   pending, real-transport Gitea signed dispatch without persisted secrets, status poll matching
   exact commit/tag/image + authenticated cancel, generic webhook signed dispatch/status/cancel,
   transport/secret fail-closed, exact commit/tag/image confirmation, ORCHID Gitea+Watchtower
@@ -172,19 +196,52 @@ provider/CI result.
   provider fail-closed unverified/noncontiguous/missing/wrong-head regression, exact-target
   provider rollback + Watchtower supersede/rollback fixture regression).
 - Real-PostgreSQL HTTP integration tests: `crates/atrium-server/tests/at_s16_environments_http.rs`
-  (5 tests covering CRUD/audit/RBAC/PAT/worker-token denial/idempotency/concurrency/provider
+   and its `selection`, `delivery` and `alpha` modules (CRUD/audit/RBAC/PAT/worker-token denial/idempotency/concurrency/provider
   confirmation/mismatch/cancel, beta candidate validation/promotion/production-only human-session
   approval + PAT denial/rollback, alpha auto-deploy after confirmed checkout sync +
   needs-attention task deployment honesty + events, operational registry rejection of fake, and
-  server-authoritative selective candidate/current-snapshot regressions covering noncontiguous
-  selection, unverified/review-rejected candidates, superseding beta/production deployments and
+  server-authoritative candidate/current-snapshot regressions covering missing prerequisites,
+  unverified/review-rejected candidates, superseding beta/production deployments and
   production rollback/idempotent replay).
-- Desktop UI tests: `apps/desktop/tests/at-s16-environments.test.tsx` (7 tests covering empty/
+- Desktop UI tests: `apps/desktop/tests/at-s16-environments.test.tsx` (empty/
   add/deploy/refresh with operational provider fields, beta picker, production confirm-with-reason
   gating, rollback, viewer/member permissions, manager-PAT production denial, EN/CS, error
   state, task deployment honesty, SSE environment/checkout-sync query invalidation, API routes).
 - Existing tests kept passing by extending the P1-04 capability matrix expectations, token scope
   catalog and event catalog/schema artifacts.
+
+## Selection, approval and recovery
+
+- The Hub submits the selected task revisions in request order and the displayed destination
+  revision. Changes to a selection, destination or access invalidate the test confirmation.
+  An uncertain response requires a successful status refresh before another submission.
+- The server checks authorization and persisted inputs on both sides of provider composition.
+  It holds no database locks during the remote build. Each new creation audit retains
+  `manifest_sha256` and `destination_sha256`. These cover the entire manifest and provider
+  configuration without storing the configuration in audit metadata. A metadata edit can
+  advance revisions while the original frozen evidence stays unchanged.
+- Reconstruct the selected tasks from `environment_candidate_tasks`, the merged runs, their
+  latest reviews and the audit. Reject orphaned or superseded candidates. The prior manifest
+  format remains readable with its original receipt and source checks. Replaying a request
+  cannot rewrite that receipt.
+- Approval uses the latest confirmed beta, its original provider dispatch, artifact and review.
+  The server compares each durable vote with its timeline and audit, and verifies that previous
+  voters still have approval rights before a pending request can advance. An operator can
+  cancel a pending request and collect new votes. Rollback retains the original provenance.
+- Before a provider success advances the live pointer, check the frozen request and evidence
+  again. A mismatch records `deployment_evidence_mismatch`; the last confirmed deployment
+  stays in place. A busy proof row returns a conflict to retry after the writer finishes.
+- Each eligible direct alpha joins the pending queue in the checkout transaction.
+  Delivery starts after commit. A busy review keeps its position; an invalid proof causes
+  an audited discard. A manual action cannot overtake the queue. An unresolved provider
+  claim or a pending checkout prevents deletion even with an empty deployment timeline.
+- The Hub delivery test uses a local Git merge and a separate acceptance report. It loses
+  the response to a committed promotion, reopens the environment, refreshes the state,
+  approves production and verifies both releases after reload.
+
+The [test inventory](../TESTING.md#environment-selection-and-delivery) links these checks to
+the HTTP, database, contract and desktop suites. See the [runbook](../runbooks/environments.md)
+for current procedures. The following sections are chronological records of earlier attempts.
 
 ## Local verification evidence (worktree, attempt 4)
 

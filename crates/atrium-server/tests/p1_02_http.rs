@@ -138,7 +138,7 @@ async fn bearer_without_installed_authenticator_returns_401_invalid_token_withou
 }
 
 #[derive(Debug)]
-struct FakeBearerAuthenticator;
+struct FakeBearerAuthenticator(&'static str);
 
 impl BearerTokenAuthenticator for FakeBearerAuthenticator {
     fn authenticate<'a>(&'a self, token: &'a str, _now: OffsetDateTime) -> BearerAuthFuture<'a> {
@@ -163,7 +163,7 @@ impl BearerTokenAuthenticator for FakeBearerAuthenticator {
                     created_at: timestamp,
                     updated_at: timestamp,
                 }),
-                vec![Scope::parse("project:read").expect("scope")],
+                vec![Scope::parse(self.0).expect("scope")],
                 vec![ProjectId::from_uuid(project_id)],
                 true,
                 Some(PatId::from_uuid(Uuid::now_v7())),
@@ -175,11 +175,32 @@ impl BearerTokenAuthenticator for FakeBearerAuthenticator {
 }
 
 #[tokio::test]
-async fn installed_bearer_authenticator_returns_principal_and_bypasses_cookie_csrf() {
+async fn unavailable_project_directory_cannot_look_like_a_successful_empty_session() {
     let state = test_state();
     state
         .auth()
-        .install_bearer_authenticator(Arc::new(FakeBearerAuthenticator));
+        .install_bearer_authenticator(Arc::new(FakeBearerAuthenticator("project:read")));
+    let mut req = request(Method::GET, "/api/v1/auth/me", None, "");
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        "Bearer atr_pat_TEST_token_value".parse().unwrap(),
+    );
+    let response = send(state, req).await;
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_envelope(&response, "internal_error");
+    assert!(response.body.get("available_projects").is_none());
+    assert!(!response.text.contains("token@example.test"));
+    assert!(!response.text.contains("atr_pat_TEST_token_value"));
+}
+
+#[tokio::test]
+async fn installed_bearer_authenticator_returns_principal_and_bypasses_cookie_csrf() {
+    let state = test_state();
+    // A task-only token never queries the project directory. The project:read
+    // success path uses the real directory and grants in p1_05_db.
+    state
+        .auth()
+        .install_bearer_authenticator(Arc::new(FakeBearerAuthenticator("task:read")));
     let mut req = request(Method::GET, "/api/v1/auth/me", None, "");
     req.headers_mut().insert(
         header::AUTHORIZATION,
@@ -189,7 +210,8 @@ async fn installed_bearer_authenticator_returns_principal_and_bypasses_cookie_cs
     assert_eq!(me.status, StatusCode::OK, "me failed: {}", me.text);
     assert_eq!(me.body["principal"]["kind"], "pat");
     assert_eq!(me.body["principal"]["read_only"], true);
-    assert_eq!(me.body["principal"]["scopes"], json!(["project:read"]));
+    assert_eq!(me.body["principal"]["scopes"], json!(["task:read"]));
+    assert_eq!(me.body["available_projects"], json!([]));
     assert_eq!(me.body["account"]["email"], "token@example.test");
     assert!(me.body.get("csrf_token").is_none());
     assert!(me.body.get("session_id").is_none());

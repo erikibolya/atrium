@@ -49,6 +49,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
 
+pub(crate) mod push;
+
 /// Boxed future returned by async provider adapters.
 pub type ProviderFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, ProviderError>> + Send + 'a>>;
@@ -250,6 +252,9 @@ pub struct ProviderDeploymentRequest {
 /// Returns [`ProviderError::Rejected`] with a stable non-secret code when a candidate deployment
 /// lacks authoritative verification, has a noncontiguous selection or points at another commit.
 pub fn validate_provider_request(request: &ProviderDeploymentRequest) -> Result<(), ProviderError> {
+    if push::enabled(&request.provider_config) {
+        return Err(ProviderError::InvalidConfig("observation_only"));
+    }
     let candidate_scoped = request.source_type == DeploymentSourceType::Candidate
         || request.candidate_facts.is_some()
         || request.environment_kind == EnvironmentKind::Production;
@@ -667,7 +672,7 @@ impl ProviderHttpTransport for ReqwestHttpTransport {
             if !request.body.is_null() {
                 builder = builder.json(&request.body);
             }
-            let response = builder
+            let mut response = builder
                 .send()
                 .await
                 .map_err(|_| ProviderError::Unavailable)?;
@@ -677,17 +682,27 @@ impl ProviderHttpTransport for ReqwestHttpTransport {
                 .get(reqwest::header::LOCATION)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            let text = response
-                .text()
-                .await
-                .map_err(|_| ProviderError::Unavailable)?;
             if !(200..300).contains(&status) {
                 return Err(ProviderError::Rejected(format!("http_status_{status}")));
             }
+            // In particular, a failed publish job's log can be very large.
+            // Bound the bytes consumed even when there is no Content-Length.
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| ProviderError::Unavailable)?
+            {
+                if bytes.len().saturating_add(chunk.len()) > 8 * 1024 * 1024 {
+                    return Err(ProviderError::Unavailable);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8_lossy(&bytes);
             let body = if text.trim().is_empty() {
                 Value::Null
             } else {
-                serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text))
+                serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.into_owned()))
             };
             Ok(ProviderHttpResponse {
                 status,
@@ -1206,6 +1221,7 @@ pub fn canonical_provider_name(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "gitea" | "gitea_actions" => Some("gitea_actions"),
         "webhook" | "generic_webhook" => Some("generic_webhook"),
+        "push_evidence" => Some("push_evidence"),
         "fake" => Some("fake"),
         _ => None,
     }
@@ -1262,6 +1278,9 @@ fn config_url_alias_field(
 pub fn provider_secret_binding_requirements(
     config: &Value,
 ) -> Result<Vec<ProviderSecretBindingRequirement>, ProviderError> {
+    let observer = push::enabled(config)
+        .then(|| push::Config::parse(config))
+        .transpose()?;
     let Some(reference) = config.get("secret_ref") else {
         return Ok(Vec::new());
     };
@@ -1325,14 +1344,18 @@ pub fn provider_secret_binding_requirements(
         }
         _ => return Err(ProviderError::InvalidConfig("secret_ref")),
     }
-    Ok(destinations
+    let mut requirements: Vec<_> = destinations
         .into_iter()
         .map(|destination| ProviderSecretBindingRequirement {
             provider: provider_raw.to_owned(),
             secret_ref: secret_ref.to_owned(),
             destination,
         })
-        .collect())
+        .collect();
+    if let Some(observer) = observer {
+        requirements.push(observer.evidence_binding());
+    }
+    Ok(requirements)
 }
 
 /// Returns true when every secret binding requirement for `config` is covered by an active
@@ -1354,6 +1377,22 @@ pub fn provider_secret_bindings_cover(
                 && binding.destination == requirement.destination
         })
     })
+}
+
+/// Resolves a non-secret `secret_ref` only after every requirement derived from `config` is
+/// covered by an active owner-authorized project/destination binding.
+///
+/// # Errors
+///
+/// Returns [`ProviderError::InvalidConfig`] with `secret_ref`, `secret_binding_denied` or
+/// `secret_unavailable` when the reference/config/binding/resolver fails closed.
+pub fn resolve_bound_provider_secret(
+    project_id: uuid::Uuid,
+    config: &Value,
+    secret_bindings: &[ProviderSecretBinding],
+    resolver: Option<&dyn ProviderSecretResolver>,
+) -> Result<String, ProviderError> {
+    resolve_required_secret_for_config(project_id, config, secret_bindings, resolver)
 }
 
 fn resolve_required_secret_for_config(
@@ -1518,6 +1557,9 @@ pub fn build_gitea_candidate_compose_request(
     secret_resolver: Option<&dyn ProviderSecretResolver>,
 ) -> Result<HttpRequestTemplate, ProviderError> {
     let config = &request.provider_config;
+    if push::enabled(config) {
+        return Err(ProviderError::InvalidConfig("observation_only"));
+    }
     let base = config_url_alias_field(config, &["base_url", "gitea_url"], "base_url")?
         .ok_or(ProviderError::InvalidConfig("base_url"))?;
     let repository = config_str_value(config, "repository")
@@ -4156,6 +4198,9 @@ impl WatchtowerAlphaFixture {
 ///
 /// Returns [`ProviderError::InvalidConfig`] with the offending non-secret field name.
 pub fn validate_provider_config_shape(config: &Value) -> Result<(), ProviderError> {
+    if push::enabled(config) {
+        return push::Config::parse(config).map(|_| ());
+    }
     let object = config
         .as_object()
         .ok_or(ProviderError::InvalidConfig("provider_config"))?;

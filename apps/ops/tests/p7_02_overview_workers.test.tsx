@@ -9,6 +9,7 @@ import {
   fixtureOverview,
   fixtureWorkerCapacityResponse,
   fixtureWorkerDetail,
+  fixtureWorkers,
   makePatSession,
   networkError,
 } from "./fakes";
@@ -124,6 +125,30 @@ describe("Ops overview and workers views", () => {
     expect(within(detail).getByText("node 22.11.0")).toBeInTheDocument();
     expect(within(detail).getByText("P702 Project")).toBeInTheDocument();
     expect(within(detail).getByText("fresh")).toBeInTheDocument();
+  });
+
+  it("distinguishes Git checkouts from command slots while an update waits", async () => {
+    const user = userEvent.setup();
+    const workers = fixtureWorkers();
+    const detail = fixtureWorkerDetail();
+    workers.workers[0]!.active_leases = 2;
+    workers.workers[0]!.used_slots = 1;
+    Object.assign(detail, workers.workers[0], { desired_state: "update" });
+    renderView(createFakeApi({
+      getWorkers: vi.fn().mockResolvedValue(workers),
+      getWorkerDetail: vi.fn().mockResolvedValue(detail),
+    }), "workers");
+    const inspect = await screen.findByRole("button", { name: "Inspect worker: wsl-worker-1" });
+    const row = inspect.closest("tr")!;
+    expect(row).toHaveTextContent("1 / 2");
+    expect(row).toHaveTextContent("Git checkouts: 1");
+    expect(screen.getByText("offline-worker").closest("tr")).not.toHaveTextContent("Git checkouts");
+    await user.click(inspect);
+    const panel = await screen.findByTestId("worker-detail");
+    expect(panel).toHaveTextContent("Git checkouts: 1");
+    expect(panel).toHaveTextContent("1 / 2");
+    expect(within(panel).getByText("update")).toBeVisible();
+    expect(panel).toHaveTextContent(/waiting for commands and Git checkouts to finish/i);
   });
 
   it("shows capacity projection and sets/clears overrides from the worker detail", async () => {

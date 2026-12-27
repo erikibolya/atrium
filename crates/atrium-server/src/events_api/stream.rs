@@ -4,8 +4,6 @@
 //! single project (or unrestricted global view) is requested; multi-project non-admin views use a
 //! scoped read over the same columns/mapper. Payloads are re-redacted defensively before framing.
 
-use std::collections::BTreeSet;
-
 use atrium_contracts::auth::PrincipalKind;
 use atrium_contracts::common::{ActorKind, ActorRef};
 use atrium_contracts::events::{
@@ -36,8 +34,8 @@ pub(crate) struct EventScope {
     pub run_id: Option<Uuid>,
     /// Exact event type filter.
     pub event_type: Option<String>,
-    /// Visible non-deleted project ids for an unfiltered (non-project-scoped) stream. Membership,
-    /// PAT allowlists and soft-deleted project exclusion are already applied.
+    /// Visible project ids (a singleton for scoped requests), checked before
+    /// delivery and on idle streams. A changed set requires a new subscription.
     pub visible_project_ids: Vec<Uuid>,
     /// The caller's own account stream id (`account:<account_id>`) included on unfiltered streams.
     /// Other accounts' account-stream events are never delivered.
@@ -69,7 +67,9 @@ fn push_unfiltered_visibility(builder: &mut QueryBuilder<Postgres>, scope: &Even
         builder
             .push(" OR (stream_id = ")
             .push_bind(stream_id.to_owned())
-            .push(" AND project_id IS NULL)");
+            .push(" AND project_id IS NULL AND (payload->>'project_id' IS NULL OR payload->>'project_id'=ANY(")
+            .push_bind(scope.visible_project_ids.iter().map(Uuid::to_string).collect::<Vec<_>>())
+            .push(")))");
     }
     builder.push(")");
 }
@@ -193,151 +193,92 @@ pub(crate) fn envelope_from_record(
     })
 }
 
-/// Computes accessible non-deleted project ids for an unfiltered stream.
-///
-/// Global admins receive every visible (non-deleted) project; members receive their membership
-/// projects; PATs are additionally restricted by their project allowlist. Account-stream events
-/// are never part of this list; callers include only the caller's own account stream separately.
+/// Resolve the original credential, all grants and visible projects in one
+/// read-only snapshot. An open connection must never extend its own idle time.
 pub(crate) async fn accessible_project_ids(
     state: &AppState,
     principal: &Principal,
+    digest: &str,
+    project: Option<Uuid>,
 ) -> ApiResult<Vec<Uuid>> {
-    let account = principal.account().ok_or_else(|| {
-        ApiError::new(
-            crate::error::ErrorCode::InsufficientScope,
-            "Account authentication is required.",
-        )
-    })?;
-    let global_admin = crate::authz::AccessPolicy::is_global_admin(account.global_role);
-    let allowlist: Option<BTreeSet<Uuid>> = if principal.kind == PrincipalKind::Pat {
-        Some(
-            principal
+    type Access = (String, Option<OffsetDateTime>, String, Vec<Uuid>);
+    let account = principal.account().ok_or_else(ApiError::not_found)?;
+    let mut sql = QueryBuilder::<Postgres>::new("WITH credential AS (");
+    match principal.kind {
+        PrincipalKind::Session => {
+            sql.push("SELECT account_id,token_hash,LEAST(expires_at,last_seen_at+")
+                .push_bind(state.auth().config().session_idle_timeout)
+                .push(
+                    "::interval) AS deadline,NULL::uuid[] AS grants
+                     FROM sessions WHERE revoked_at IS NULL AND id=",
+                )
+                .push_bind(
+                    principal
+                        .session_id()
+                        .ok_or_else(crate::auth::session_expired_error)?,
+                );
+        }
+        PrincipalKind::Pat if principal.team_ids.is_empty() => {
+            let grants: Vec<_> = principal
                 .project_ids
                 .iter()
                 .map(|id| id.as_uuid())
-                .collect(),
-        )
-    } else {
-        None
-    };
-    if global_admin && allowlist.is_none() {
-        let mut visible: Vec<Uuid> =
-            sqlx::query_scalar("SELECT id FROM projects WHERE deleted_at IS NULL")
-                .fetch_all(state.pool())
-                .await
-                .map_err(|error| database_error(&error))?;
-        visible.sort_unstable();
-        visible.dedup();
-        return Ok(visible);
-    }
-    let memberships: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT pm.project_id FROM project_memberships pm \
-         JOIN projects p ON p.id = pm.project_id \
-         WHERE pm.account_id = $1 AND p.deleted_at IS NULL",
-    )
-    .bind(account.id)
-    .fetch_all(state.pool())
-    .await
-    .map_err(|error| database_error(&error))?;
-    if let Some(allowlist) = allowlist {
-        if global_admin {
-            let allowlisted: Vec<Uuid> = allowlist.into_iter().collect();
-            let mut visible: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM projects WHERE id = ANY($1) AND deleted_at IS NULL",
-            )
-            .bind(&allowlisted)
-            .fetch_all(state.pool())
-            .await
-            .map_err(|error| database_error(&error))?;
-            visible.sort_unstable();
-            visible.dedup();
-            return Ok(visible);
+                .collect();
+            let scopes: Vec<_> = principal
+                .scopes
+                .iter()
+                .map(atrium_contracts::Scope::as_str)
+                .collect();
+            sql.push("SELECT account_id,token_hash,expires_at AS deadline,")
+                .push_bind(grants.clone())
+                .push("::uuid[] AS grants FROM personal_access_tokens t WHERE revoked_at IS NULL AND id=")
+                .push_bind(principal.token_id.ok_or_else(crate::auth::invalid_token_error)?.as_uuid())
+                .push(" AND read_only=").push_bind(principal.read_only)
+                .push(" AND scopes=").push_bind(scopes)
+                .push(" AND NOT EXISTS(SELECT FROM personal_access_token_teams WHERE token_id=t.id)
+                    AND ARRAY(SELECT project_id FROM personal_access_token_projects
+                              WHERE token_id=t.id ORDER BY project_id)=").push_bind(grants);
         }
-        let mut visible = memberships
-            .into_iter()
-            .filter(|id| allowlist.contains(id))
-            .collect::<Vec<_>>();
-        visible.sort_unstable();
-        visible.dedup();
-        return Ok(visible);
+        _ => return Err(ApiError::not_found()),
     }
-    let mut visible = memberships;
-    visible.sort_unstable();
-    visible.dedup();
+    sql.push(") SELECT c.token_hash,c.deadline,a.global_role,
+             ARRAY(SELECT p.id FROM projects p WHERE p.deleted_at IS NULL AND (")
+        .push_bind(crate::authz::AccessPolicy::is_global_admin(account.global_role))
+        .push(" OR EXISTS(SELECT FROM project_memberships m WHERE m.project_id=p.id AND m.account_id=a.id))
+               AND (c.grants IS NULL OR p.id=ANY(c.grants))");
+    if let Some(project) = project {
+        sql.push(" AND p.id=").push_bind(project);
+    }
+    sql.push(
+        " ORDER BY p.id) FROM credential c JOIN accounts a ON a.id=c.account_id
+              WHERE a.status='active' AND a.id=",
+    )
+    .push_bind(account.id);
+    let (stored, deadline, role, visible) = sql
+        .build_query_as::<Access>()
+        .fetch_optional(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?
+        .ok_or_else(ApiError::not_found)?;
+    if !crate::tokens::constant_time_equals(stored.as_bytes(), digest.as_bytes())
+        || deadline.is_some_and(|end| end <= state.auth().now())
+        || crate::projects::parse_global_role(&role) != Some(account.global_role)
+        || (project.is_some() && visible.is_empty())
+    {
+        return Err(ApiError::not_found());
+    }
     Ok(visible)
 }
 
-/// Re-checks session/PAT validity (and explicit project membership) while a stream is open.
 pub(crate) async fn stream_access_still_valid(
     state: &AppState,
     principal: &Principal,
+    digest: &str,
     scope: &EventScope,
 ) -> bool {
-    let now: OffsetDateTime = state.auth().now();
-    let valid = match principal.kind {
-        PrincipalKind::Session => {
-            let Some(session_id) = principal.session_id() else {
-                return false;
-            };
-            let exists: Result<bool, sqlx::Error> = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN accounts a ON a.id = s.account_id \
-                 WHERE s.id = $1 AND s.revoked_at IS NULL AND s.expires_at > $2 \
-                   AND a.status = 'active')",
-            )
-            .bind(session_id)
-            .bind(now)
-            .fetch_one(state.pool())
-            .await;
-            matches!(exists, Ok(true))
-        }
-        PrincipalKind::Pat => {
-            let Some(token_id) = principal.token_id else {
-                return false;
-            };
-            let exists: Result<bool, sqlx::Error> = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM personal_access_tokens t \
-                 JOIN accounts a ON a.id = t.account_id \
-                 WHERE t.id = $1 AND t.revoked_at IS NULL \
-                   AND (t.expires_at IS NULL OR t.expires_at > $2) \
-                   AND a.status = 'active')",
-            )
-            .bind(token_id.as_uuid())
-            .bind(now)
-            .fetch_one(state.pool())
-            .await;
-            matches!(exists, Ok(true))
-        }
-        PrincipalKind::AgentToken => false,
-    };
-    if !valid {
-        return false;
-    }
-    let Some(project_id) = scope.project_id else {
-        return true;
-    };
-    let Some(account) = principal.account() else {
-        return false;
-    };
-    let exists_result: Result<bool, sqlx::Error> =
-        if crate::authz::AccessPolicy::is_global_admin(account.global_role) {
-            sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1 AND deleted_at IS NULL)",
-            )
-            .bind(project_id)
-            .fetch_one(state.pool())
-            .await
-        } else {
-            sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM project_memberships m \
-                 JOIN projects p ON p.id = m.project_id \
-                 WHERE m.project_id = $1 AND m.account_id = $2 AND p.deleted_at IS NULL)",
-            )
-            .bind(project_id)
-            .bind(account.id)
-            .fetch_one(state.pool())
-            .await
-        };
-    matches!(exists_result, Ok(true))
+    accessible_project_ids(state, principal, digest, scope.project_id)
+        .await
+        .is_ok_and(|visible| visible == scope.visible_project_ids)
 }
 
 /// Fetches one channel capacity constant used by the SSE stream.

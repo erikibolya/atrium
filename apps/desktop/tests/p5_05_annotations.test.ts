@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { getBuiltInTheme, DEFAULT_THEME_ID } from "@atrium/tokens";
 import {
   CaptureDraftValidationError,
@@ -553,6 +553,30 @@ describe("P5-05 desktop drafts, redaction, upload metadata and offline bundles",
     expect(uploaded.summary).toBe(""); // original submitted capture stays immutable
   });
 
+  it("checks base64 lengths without allocating the whole clip when reading draft metadata", () => {
+    const data = `data:video/webm;base64,${"ABCD".repeat(90_000)}AA==`;
+    const decode = vi.spyOn(globalThis, "atob");
+    try {
+      expect(parseMediaDataUrl(data)?.decodedBytes).toBe(270_001);
+      expect(decode.mock.calls.every(([encoded]) => encoded.length <= 4)).toBe(true);
+      expect(parseMediaDataUrl(`${data}more`)).toBeNull();
+      expect(parseMediaDataUrl("data:video/webm;base64,AAAA==")).toBeNull();
+      expect(parseMediaDataUrl("data:video/webm;base64,AA?=")).toBeNull();
+      expect(parseMediaDataUrl("data:video/webm;base64,AB==")).toBeNull();
+    } finally {
+      decode.mockRestore();
+    }
+  });
+
+  it("rejects oversized exports before duplicating media or silently dropping drafts", () => {
+    const draft = makeDraft();
+    expect(() => buildOfflineBundle(Array(51).fill(draft))).toThrow(/too large/i);
+    // The v1 bundle contains the original data twice. Preflight its size
+    // without materializing either JSON representation.
+    const clip = { ...draft, media_data_url: "A".repeat(49 * 1024 * 1024) };
+    expect(() => buildOfflineBundle([clip])).toThrow(/too large/i);
+  });
+
   it("exports deterministic redacted offline bundles and imports them strictly", () => {
     const annotation = createAnnotationFromDrag(
       rectInput({ note: "Fix <script>alert(1)</script> token=notetoken" }),
@@ -616,8 +640,11 @@ describe("P5-05 desktop drafts, redaction, upload metadata and offline bundles",
     expect(imported[0]!.idempotency_key).toBe(`desktop-capture:${imported[0]!.draft_id}`);
     expect(imported[0]!.receipt).toBeNull();
     const merged = mergeImportedDrafts([draft], imported, FIXED_NOW);
-    expect(merged).toHaveLength(1);
-    expect(merged[0]!.upload_state).toBe("local");
+    expect(merged).toHaveLength(2);
+    expect(merged[0]).toEqual(draft);
+    expect(merged[1]!.upload_state).toBe("local");
+    expect(merged[1]!.draft_id).not.toBe(draft.draft_id);
+    expect(merged[1]!.idempotency_key).not.toBe(draft.idempotency_key);
 
     // Defensive redaction on import: a tampered bundle text is scrubbed.
     const tampered = clone(bundle);

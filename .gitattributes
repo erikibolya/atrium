@@ -3,6 +3,7 @@ crates/atrium-server/migrations/*.sql text eol=lf
 # rustfmt and the contract exporter check LF bytes even on Windows checkouts.
 crates/**/*.rs text eol=lf
 docs/api/*.json text eol=lf
+schemas/mcp-tools.json text eol=lf
 # Windows-built archives must run under Bash in the Linux worker environment.
 deploy/worker/*.sh text eol=lf
 # Minisign verifies exact bytes, including newlines, on every platform.

@@ -253,6 +253,8 @@ export const en = {
   "workers.registered": "Registered",
   "workers.usedSlots": "Used slots",
   "workers.activeLeases": "Active leases",
+  "workers.gitCheckouts": "Git checkouts: {count}",
+  "workers.updateWaiting": "Update waiting for commands and Git checkouts to finish.",
   "workers.opencodeLive": "OpenCode live probe",
   "workers.online": "Online",
   "workers.offline": "Offline",
@@ -976,7 +978,7 @@ export const en = {
   "workers.updates.requestTitle": "Request worker update",
   "workers.updates.scheduleDialogTitle": "Schedule worker update",
   "workers.updates.requestDescription":
-    "Schedules signed update jobs for the selected workers. Signing happens offline in the release pipeline; private keys and secrets must never be entered here.",
+    "Scheduling stops new work on the selected workers. Updates wait for commands and Git checkouts to finish. Sign the manifest offline. Never enter private keys or secrets here.",
   "workers.updates.workers": "Target workers",
   "workers.updates.noWorkers": "No eligible workers registered.",
   "workers.updates.manifestJson": "Signed manifest JSON (optional)",
@@ -1091,9 +1093,9 @@ export const en = {
   "maintenance.resumeTitle": "Resume deploy drain?",
   "maintenance.abortTitle": "Abort deploy drain?",
   "maintenance.startConsequence":
-    "Stops new claims and enqueues for the whole deployment. Active leases finish and the drain completes when no active leases remain.",
+    "Stops new claims and enqueues across all projects. Pauses automatic deployments and status checks. Wait for the server to confirm that work has finished.",
   "maintenance.waitConsequence":
-    "Polls the saved drain state until it drains or the wait timeout elapses. This does not change the drain state.",
+    "Checks active leases and pending deployment writes. If the wait ends early, the drain continues.",
   "maintenance.resumeConsequence":
     "Ends the deploy drain immediately and allows new claims and enqueues to resume.",
   "maintenance.abortConsequence":
@@ -1115,6 +1117,7 @@ export const en = {
   "maintenance.working": "Working…",
   "maintenance.waiting": "Waiting…",
   "maintenance.invalidTimeout": "Enter a positive timeout in milliseconds.",
+  "maintenance.changed": "The maintenance window changed. Close this dialog and check the current status before confirming again.",
   "maintenance.receiptStarted": "Deploy drain started",
   "maintenance.receiptWaited": "Deploy drain wait finished",
   "maintenance.receiptResumed": "Deploy drain resumed",
@@ -1123,7 +1126,8 @@ export const en = {
   "maintenance.receiptRevision": "Revision: {revision}",
   "maintenance.receiptLeases":
     "Active leases: {leases} · Projects: {projects} · Workers: {workers}",
-  "maintenance.receiptTimedOut": "The wait timed out with active leases remaining.",
+  "maintenance.receiptPending": "Wait for the server to confirm the drain. Deployment writes may still be in progress.",
+  "maintenance.receiptTimedOut": "Postpone maintenance. The drain exceeded its time limit.",
 } as const;
 
 export type OpsMessageKey = keyof typeof en;
@@ -1376,7 +1380,9 @@ export const cs: Record<OpsMessageKey, string> = {
   "workers.lastHeartbeat": "Poslední heartbeat",
   "workers.registered": "Registrován",
   "workers.usedSlots": "Využité sloty",
-  "workers.activeLeases": "Aktivní leasingy",
+  "workers.activeLeases": "Aktivní přidělení",
+  "workers.gitCheckouts": "Synchronizace Gitu: {count}",
+  "workers.updateWaiting": "Aktualizace čeká na dokončení příkazů a synchronizace Gitu.",
   "workers.opencodeLive": "Živá sonda OpenCode",
   "workers.online": "Online",
   "workers.offline": "Offline",
@@ -2103,7 +2109,7 @@ export const cs: Record<OpsMessageKey, string> = {
   "workers.updates.requestTitle": "Vyžádat aktualizaci workera",
   "workers.updates.scheduleDialogTitle": "Naplánovat aktualizaci workerů",
   "workers.updates.requestDescription":
-    "Naplánuje podepsané aktualizace vybraných workerů. Podepisování probíhá offline v release pipeline; soukromé klíče ani tajemství sem nikdy nezadávejte.",
+    "Vybraní workeři přestanou přijímat novou práci. Aktualizace počká na dokončení příkazů a synchronizace Gitu. Manifest podepište offline. Soukromé klíče ani přístupové údaje sem nezadávejte.",
   "workers.updates.workers": "Cíloví workeři",
   "workers.updates.noWorkers": "Nejsou zaregistrováni žádní způsobilí workeři.",
   "workers.updates.manifestJson": "JSON podepsaného manifestu (volitelné)",
@@ -2207,7 +2213,7 @@ export const cs: Record<OpsMessageKey, string> = {
   "maintenance.drainedAt": "Vypuštěno v",
   "maintenance.timedOutAt": "Časový limit vypršel v",
   "maintenance.resumedAt": "Obnoveno v",
-  "maintenance.activeLeases": "Aktivní leasingy",
+  "maintenance.activeLeases": "Aktivní přidělení",
   "maintenance.activeProjects": "Aktivní projekty",
   "maintenance.activeWorkers": "Aktivní workeři",
   "maintenance.start": "Spustit drain",
@@ -2219,9 +2225,9 @@ export const cs: Record<OpsMessageKey, string> = {
   "maintenance.resumeTitle": "Obnovit deploy drain?",
   "maintenance.abortTitle": "Přerušit deploy drain?",
   "maintenance.startConsequence":
-    "Zastaví nové převzetí a zařazování pro celé nasazení. Aktivní leasingy doběhnou a drain se dokončí, až nezůstanou žádné aktivní leasingy.",
+    "Zastaví přidělování a zařazování nové práce ve všech projektech. Pozastaví automatická nasazení a kontroly stavu. Vyčkejte, až server potvrdí dokončení práce.",
   "maintenance.waitConsequence":
-    "Dokud drain neskončí nebo nevyprší časový limit čekání, opakovaně kontroluje uložený stav. Stav drain nemění.",
+    "Zkontroluje rozpracované operace a probíhající zápisy o nasazení. Po vypršení limitu čekání mohou operace dál dobíhat.",
   "maintenance.resumeConsequence":
     "Okamžitě ukončí deploy drain a obnoví nové převzetí a zařazování.",
   "maintenance.abortConsequence":
@@ -2243,6 +2249,7 @@ export const cs: Record<OpsMessageKey, string> = {
   "maintenance.working": "Provádím…",
   "maintenance.waiting": "Čekám…",
   "maintenance.invalidTimeout": "Zadejte kladný časový limit v milisekundách.",
+  "maintenance.changed": "Okno údržby se změnilo. Zavřete dialog a před dalším potvrzením zkontrolujte aktuální stav.",
   "maintenance.receiptStarted": "Deploy drain spuštěn",
   "maintenance.receiptWaited": "Čekání na deploy drain dokončeno",
   "maintenance.receiptResumed": "Deploy drain obnoven",
@@ -2250,8 +2257,9 @@ export const cs: Record<OpsMessageKey, string> = {
   "maintenance.receiptState": "Stav drainu: {state}",
   "maintenance.receiptRevision": "Revize: {revision}",
   "maintenance.receiptLeases":
-    "Aktivní leasingy: {leases} · Projekty: {projects} · Workeři: {workers}",
-  "maintenance.receiptTimedOut": "Čekání vypršelo s aktivními leasingy.",
+    "Aktivní přidělení: {leases} · Projekty: {projects} · Workeři: {workers}",
+  "maintenance.receiptPending": "Vyčkejte na potvrzení serveru. Mohou ještě probíhat zápisy o nasazení.",
+  "maintenance.receiptTimedOut": "Odložte údržbu. Vypršel časový limit pro dokončení práce.",
 };
 
 export const catalogs: Record<OpsLocale, Record<OpsMessageKey, string>> = { en, cs };

@@ -1220,6 +1220,62 @@ async fn worker_openai_device_flow_survives_restart_without_a_command_or_lost_he
 }
 
 #[tokio::test]
+async fn registration_requires_an_explicit_model_only_for_managed_login_without_a_default() {
+    for (managed, default, required) in [
+        (true, None, true),
+        (true, Some("acme/design"), false),
+        (false, None, false),
+    ] {
+        let server = FakeWorkerServer::start().await;
+        let fixture = RuntimeFixture::new("managed-designer");
+        let mut env = fixture.env(server.base_url());
+        env.insert(RUNTIME_ENV.into(), "opencode".into());
+        if managed {
+            env.insert("ATRIUM_WORKER_OPENAI_OAUTH".into(), "1".into());
+        }
+        if let Some(model) = default {
+            env.insert(
+                atrium_worker::config::OPENCODE_MODEL_ENV.into(),
+                model.into(),
+            );
+        }
+        let config = WorkerConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+        let runtime =
+            WorkerRuntime::new(config, Arc::new(ScriptedHandler::new(success_result()))).unwrap();
+        let stop = Cancellation::new();
+        let signal = stop.clone();
+        let task = tokio::spawn(async move { runtime.run_with_shutdown(signal).await });
+        let registered = server
+            .wait_for(Duration::from_secs(8), |state| {
+                state
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.path.ends_with("/register"))
+            })
+            .await;
+        stop.cancel(CommandCancelReason::Shutdown);
+        task.await.unwrap().unwrap();
+        assert!(registered);
+        let register = server
+            .requests()
+            .into_iter()
+            .find(|r| r.path.ends_with("/register"))
+            .unwrap();
+        let registration: RegisterRequest = serde_json::from_str(&register.body).unwrap();
+        let labels = registration.capabilities.labels;
+        assert!(labels.iter().any(|s| s == "design-model-v1"));
+        assert_eq!(
+            labels.iter().any(|s| s == "explicit-model-required-v1"),
+            required
+        );
+        assert!(!register.body.contains("acme/design"));
+        assert!(server.results().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn idle_managed_worker_does_not_report_an_unrelated_local_server_as_its_runtime() {
     let server = FakeWorkerServer::start().await;
     let fixture = RuntimeFixture::new("idle-managed");

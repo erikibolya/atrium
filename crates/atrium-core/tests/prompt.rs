@@ -67,6 +67,7 @@ fn visual() -> Vec<VisualContext> {
         kind: "screenshot".to_owned(),
         viewport: Some("1440x900".to_owned()),
         summary: Some("Checkout button overlaps footer.".to_owned()),
+        trace_excerpts: Vec::new(),
         annotations: vec![
             VisualAnnotation {
                 id: "ann-2".to_owned(),

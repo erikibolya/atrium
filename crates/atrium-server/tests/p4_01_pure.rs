@@ -473,7 +473,17 @@ fn storage_staging_temp_cleanup_and_verified_commit_are_safe() {
         store.inspect_stored_blob(&key).expect("inspect changed"),
         StoredBlobCheck::Present { sha256_hex, .. } if sha256_hex != hex
     ));
+    assert!(matches!(
+        store.read_blob_verified(&key, &format!("sha256:{hex}"), Some(bytes.len() as u64)),
+        Err(atrium_server::artifacts::ArtifactStoreError::HashMismatch)
+    ));
     fs::write(&blob_path, &bytes).expect("restore blob");
+    for wrong_size in [bytes.len() - 1, bytes.len() + 1] {
+        assert!(matches!(
+            store.read_blob_verified(&key, &format!("sha256:{hex}"), Some(wrong_size as u64)),
+            Err(atrium_server::artifacts::ArtifactStoreError::HashMismatch)
+        ));
+    }
     // Staging dropped without promotion cleans its temp file.
     let mut abandoned = store.stage_upload().expect("stage abandoned");
     let abandoned_path = abandoned.path().to_path_buf();

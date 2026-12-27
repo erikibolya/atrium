@@ -28,10 +28,8 @@
 //!
 //! Baseline schema constraints and deviations:
 //!
-//! - `projects`, `roles` and `agent_instances` have no `revision` column in the P1-01 baseline,
-//!   so wire `revision` is the documented placeholder `1` and `ETag: W/"1"`; `If-Match` /
-//!   `expected_revision` are enforced against that value and stale values return
-//!   `409 revision_conflict` with `details.revision = 1`.
+//! - Project settings and lifecycle writes check the locked row's revision.
+//!   `roles` and `agent_instances` still use the baseline revision `1`.
 //! - `roles` and `agent_instances` are disabled rather than hard-deleted where applicable; there
 //!   are no DELETE routes in the P1-07 contracts. Agent instances are disabled through
 //!   `PATCH .../agents/{agent_id}` (`status: "disabled"`), and role definitions keep their
@@ -44,6 +42,8 @@
 //! `lib.rs` and must not be edited concurrently by this module's owner.
 
 pub(crate) mod access;
+mod events;
+pub(crate) use events::ProjectChange;
 mod handlers_agents;
 mod handlers_memberships;
 mod handlers_projects;
@@ -51,11 +51,26 @@ mod handlers_roles;
 pub(crate) mod http;
 pub mod roster;
 mod store;
-pub(crate) use store::{parse_project_role, parse_project_status};
+pub(crate) use store::pending_preview_job;
+pub(crate) use store::{
+    PROJECT_COLUMNS, parse_global_role, parse_project_role, parse_project_status, project_from_row,
+};
 
 use axum::Router;
 
 use crate::AppState;
+
+/// Command context is informational. Only the checkout protocol can authorize
+/// the actual Git destination. Do not copy a partial signed URL into a prompt.
+pub(crate) fn command_repository_url(value: Option<&str>) -> Option<String> {
+    use atrium_core::redaction::{REDACTED, redact_text};
+    let url = value.filter(|v| !v.trim().is_empty())?;
+    if atrium_contracts::validation::is_valid_repository_url(url) && redact_text(url) == url {
+        Some(url.to_owned())
+    } else {
+        Some(REDACTED.to_owned())
+    }
+}
 
 /// Normalizes an optional configured model reference to canonical `provider/id#variant` form.
 ///

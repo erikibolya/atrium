@@ -771,6 +771,225 @@ async fn loop_controls_drive_claim_gating_drain_and_completion_real_db() {
 }
 
 #[tokio::test]
+async fn retry_revalidates_its_session_before_committing_the_admission() {
+    revoked_during_run_action(false).await;
+}
+
+#[tokio::test]
+async fn recovery_revalidates_its_ops_token_before_committing_the_refund() {
+    revoked_during_run_action(true).await;
+}
+
+async fn revoked_during_run_action(recover: bool) {
+    let Some(db) = migrated_test_db_or_skip("ops_run_revoked").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let pool = &app.pool;
+    let owner = seed_account(pool, "ops@example.test", "owner").await;
+    let project = seed_project(pool, "ops", "Ops", owner).await;
+    let worker = seed_worker(pool, "ops").await;
+    let (action, status) = if recover {
+        ("recover", "running")
+    } else {
+        ("retry", "blocked")
+    };
+    let task = seed_task(pool, project, "Interrupted", status, 1, 0, 3, 3).await;
+    let (run, mut headers, token) = if recover {
+        let run = seed_run(pool, task, Some(worker), "running", None, None).await;
+        seed_command(
+            pool,
+            project,
+            task,
+            Some(run),
+            Some(worker),
+            "running",
+            Some(now() - time::Duration::minutes(1)),
+            Some(&"a".repeat(64)),
+        )
+        .await;
+        let (pat, id) = create_pat(pool, owner, &[], &["ops:action"], false, "run recovery").await;
+        (run, bearer_headers(&pat), Some(id))
+    } else {
+        let run = seed_run(
+            pool,
+            task,
+            Some(worker),
+            "failed",
+            Some("task_attributable"),
+            Some("verify_failed"),
+        )
+        .await;
+        (
+            run,
+            login(&app, "ops@example.test").await.mutation_headers(),
+            None,
+        )
+    };
+    headers.insert("idempotency-key", "retry-after-revocation".parse().unwrap());
+    let path = format!("/api/v1/ops/actions/runs/{run}/{action}");
+    let body = reason_body("incident");
+    let response = support::db::during_write(
+        pool,
+        "audit_events",
+        send_json(&app, Method::POST, &path, headers.clone(), Some(&body)),
+        async {
+            if let Some(id) = token {
+                sqlx::query(
+                    "UPDATE personal_access_tokens SET revoked_at=now() WHERE id=$1 RETURNING id",
+                )
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            } else {
+                sqlx::query(
+                    "UPDATE sessions SET revoked_at=now() WHERE account_id=$1 RETURNING id",
+                )
+                .bind(owner)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            }
+        },
+    )
+    .await;
+    response.assert_error(
+        StatusCode::UNAUTHORIZED,
+        if recover {
+            "invalid_token"
+        } else {
+            "session_expired"
+        },
+    );
+    let intact:bool=sqlx::query_scalar("SELECT status=$2 AND revision=1 AND attempts_used=1 AND infra_attempts=0 AND
+        NOT EXISTS(SELECT FROM worker_commands WHERE task_id=$1 AND status<>'running') AND
+        NOT EXISTS(SELECT FROM knowledge_idempotency_keys) AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=$1)
+        FROM tasks WHERE id=$1").bind(task).bind(status).fetch_one(pool).await.unwrap();
+    assert!(intact);
+    let (fresh, _) = create_pat(pool, owner, &[], &["ops:admin"], false, "resubmitted").await;
+    let mut again = bearer_headers(&fresh);
+    again.insert("idempotency-key", "retry-after-revocation".parse().unwrap());
+    for replay in [false, true] {
+        let result = send_json(&app, Method::POST, &path, again.clone(), Some(&body)).await;
+        assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+        assert_eq!(
+            result.header("x-atrium-idempotent-replay"),
+            replay.then_some("true")
+        );
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn recover_checks_the_run_revision_after_waiting_for_the_lease() {
+    check_concurrent_run_edit(true).await;
+}
+
+#[tokio::test]
+async fn retry_checks_the_run_revision_after_waiting_for_the_task() {
+    check_concurrent_run_edit(false).await;
+}
+
+async fn check_concurrent_run_edit(recover: bool) {
+    let Some(db) = migrated_test_db_or_skip("p703_stale_run").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let session = login(&app, "owner@example.test").await;
+    let project = seed_project(&app.pool, "ops-lock", "Ops Lock", owner).await;
+    let worker = seed_worker(&app.pool, "ops-lock").await;
+    let (action, status) = if recover {
+        ("recover", "running")
+    } else {
+        ("retry", "blocked")
+    };
+    let task = seed_task(
+        &app.pool,
+        project,
+        "Changed during recovery",
+        status,
+        1,
+        0,
+        3,
+        3,
+    )
+    .await;
+    let run = if recover {
+        seed_run(&app.pool, task, Some(worker), "running", None, None).await
+    } else {
+        seed_run(
+            &app.pool,
+            task,
+            Some(worker),
+            "failed",
+            Some("task_attributable"),
+            Some("verify_failed"),
+        )
+        .await
+    };
+    let mut edit = app.pool.begin().await.unwrap();
+    let wait = if recover {
+        let cmd = seed_command(
+            &app.pool,
+            project,
+            task,
+            Some(run),
+            Some(worker),
+            "running",
+            Some(now() - time::Duration::minutes(1)),
+            Some(&"a".repeat(64)),
+        )
+        .await;
+        sqlx::query("SELECT id FROM worker_commands WHERE id=$1 FOR UPDATE")
+            .bind(cmd)
+            .fetch_one(edit.as_mut())
+            .await
+            .unwrap();
+        "FROM worker_commands"
+    } else {
+        sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE")
+            .bind(task)
+            .fetch_one(edit.as_mut())
+            .await
+            .unwrap();
+        "FROM tasks"
+    };
+    sqlx::query("UPDATE runs SET revision=revision+1 WHERE id=$1")
+        .bind(run)
+        .execute(edit.as_mut())
+        .await
+        .unwrap();
+    let path = format!("/api/v1/ops/actions/runs/{run}/{action}");
+    let body =
+        json!({"reason_code":"incident","expected_run_revision":1,"expected_task_revision":1});
+    let request = send_json(
+        &app,
+        Method::POST,
+        &path,
+        session.mutation_headers(),
+        Some(&body),
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        response=&mut request => panic!("operation skipped lock: {}",response.text),
+        ()=support::db::wait_for_lock_wait(&app.pool,wait,Some(false),"Ops action")=>{}
+    }
+    edit.commit().await.unwrap();
+    let response = request.await;
+    response.assert_error(StatusCode::CONFLICT, "revision_conflict");
+    let untouched:bool=sqlx::query_scalar(
+        "SELECT t.status=$3 AND t.revision=1 AND t.attempts_used=1 AND t.infra_attempts=0 AND r.revision=2
+         AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=t.id)
+         AND NOT EXISTS(SELECT FROM worker_commands WHERE task_id=t.id AND status<>'running')
+         FROM tasks t JOIN runs r ON r.task_id=t.id WHERE t.id=$1 AND r.id=$2"
+    ).bind(task).bind(run).bind(status).fetch_one(&app.pool).await.unwrap();
+    assert!(untouched);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn stuck_run_recover_and_retry_actions_use_real_queue_rules() {
     let Some(db) =
         migrated_test_db_or_skip("stuck_run_recover_and_retry_actions_use_real_queue_rules").await
@@ -803,16 +1022,21 @@ async fn stuck_run_recover_and_retry_actions_use_real_queue_rules() {
         Some(&"a".repeat(64)),
     )
     .await;
-    let response = send_json(
-        &app,
-        Method::POST,
-        &format!("/api/v1/ops/actions/runs/{run1}/recover"),
-        owner_session.mutation_headers(),
-        Some(&json!({
-            "reason_code": "stuck_lease",
-            "note": "expired worker lease",
-            "expected_run_revision": 1
-        })),
+    let response = support::db::with_project_reader(
+        &app.pool,
+        project,
+        task1,
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/ops/actions/runs/{run1}/recover"),
+            owner_session.mutation_headers(),
+            Some(&json!({
+                "reason_code": "stuck_lease",
+                "note": "expired worker lease",
+                "expected_run_revision": 1
+            })),
+        ),
     )
     .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
@@ -951,12 +1175,17 @@ async fn stuck_run_recover_and_retry_actions_use_real_queue_rules() {
     // 3. Orphan active run with no active command is recovered through core run/task rules.
     let task3 = seed_task(&app.pool, project, "Orphan active", "running", 2, 0, 3, 3).await;
     let run3 = seed_run(&app.pool, task3, Some(worker), "starting", None, None).await;
-    let response = send_json(
-        &app,
-        Method::POST,
-        &format!("/api/v1/ops/actions/runs/{run3}/recover"),
-        owner_session.mutation_headers(),
-        Some(&reason_body("stuck_lease")),
+    let response = support::db::with_project_reader(
+        &app.pool,
+        project,
+        task3,
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/ops/actions/runs/{run3}/recover"),
+            owner_session.mutation_headers(),
+            Some(&reason_body("stuck_lease")),
+        ),
     )
     .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
@@ -1016,12 +1245,17 @@ async fn stuck_run_recover_and_retry_actions_use_real_queue_rules() {
         Some("verify_failed"),
     )
     .await;
-    let response = send_json(
-        &app,
-        Method::POST,
-        &format!("/api/v1/ops/actions/runs/{run5}/retry"),
-        owner_session.mutation_headers(),
-        Some(&json!({ "reason_code": "incident", "note": "manual retry after fix" })),
+    let response = support::db::with_project_reader(
+        &app.pool,
+        project,
+        task5,
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/ops/actions/runs/{run5}/retry"),
+            owner_session.mutation_headers(),
+            Some(&json!({ "reason_code": "incident", "note": "manual retry after fix" })),
+        ),
     )
     .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);

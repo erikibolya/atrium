@@ -9,11 +9,14 @@
  */
 
 import type { DesktopCaptureDraft } from "../../modules/capture/types";
+
 import type {
   DesignStudioActivityCounts,
   DesignStudioActivityView,
   DesignStudyActivityView,
 } from "../../modules/studio/types";
+
+type CaptureActivity = Pick<DesktopCaptureDraft, "project_id" | "upload_state">;
 
 export type ActivityModuleId = "hub" | "design" | "capture" | "brief" | "ops";
 
@@ -60,7 +63,7 @@ export interface ActivityProjectionInput {
   hubNeedsAttention?: number;
   hubActiveRuns?: number;
   designActivity?: DesignStudioActivityView | null;
-  captureDrafts?: readonly DesktopCaptureDraft[] | null;
+  captureDrafts?: readonly CaptureActivity[] | null;
 }
 
 export interface ActivityProjection {
@@ -256,7 +259,7 @@ function deriveDesignBadge(
 }
 
 function deriveCaptureBadge(
-  drafts: readonly DesktopCaptureDraft[] | null | undefined,
+  drafts: readonly CaptureActivity[] | null | undefined,
   projectId: string,
 ): ModuleActivityBadge | undefined {
   const projectDrafts = (drafts ?? []).filter((draft) => draft.project_id === projectId);

@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use atrium_contracts::updates::PlatformExpectation;
 use atrium_contracts::worker::{DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS, RunTaskLimits};
 use thiserror::Error;
 use url::Url;
@@ -18,6 +19,13 @@ use crate::ai::{
 };
 use crate::preview::PreviewConfig;
 use atrium_contracts::preview::LIVE_PREVIEW_PROXY_SECRET_ENV;
+
+/// One project override policy for task agents and the Designer, including recovery.
+pub(crate) fn effective_agent_timeout_ms(server_ms: u64, project_ms: Option<u64>) -> u64 {
+    project_ms
+        .filter(|ms| (1..=MAX_AGENT_TIMEOUT_MS).contains(ms))
+        .unwrap_or(server_ms)
+}
 
 /// Environment variable holding the PostgreSQL connection URL.
 pub const DATABASE_URL_ENV: &str = "DATABASE_URL";
@@ -90,7 +98,7 @@ pub struct ServerConfig {
     log_filter: String,
     public_url: Option<Url>,
     dev_insecure_cookies: bool,
-    expected_commit: Option<String>,
+    expected_platform: PlatformExpectation,
     supervisor_enabled: bool,
     supervisor_tick_interval_ms: u64,
     supervisor_wake_fallback_ms: u64,
@@ -150,8 +158,7 @@ impl ServerConfig {
             Some(value) => parse_bool(DEV_INSECURE_COOKIES_ENV, &value)?,
             None => false,
         };
-        let expected_commit =
-            lookup_value(&lookup, EXPECTED_COMMIT_ENV).filter(|value| !value.is_empty());
+        let expected_platform = crate::updates::validate_expected_platform(None, &lookup)?;
         let supervisor_enabled = match lookup_value(&lookup, SUPERVISOR_ENABLED_ENV) {
             Some(value) => parse_bool(SUPERVISOR_ENABLED_ENV, &value)?,
             None => true,
@@ -220,7 +227,7 @@ impl ServerConfig {
             log_filter,
             public_url,
             dev_insecure_cookies,
-            expected_commit,
+            expected_platform,
             supervisor_enabled,
             supervisor_tick_interval_ms,
             supervisor_wake_fallback_ms,
@@ -277,7 +284,13 @@ impl ServerConfig {
     /// Expected worker build commit used for stale-build reporting, when configured.
     #[must_use]
     pub fn expected_commit(&self) -> Option<&str> {
-        self.expected_commit.as_deref()
+        self.expected_platform.expected_commit.as_deref()
+    }
+
+    /// Validated once for update scheduling, Ops, registration and worker admission.
+    #[must_use]
+    pub const fn expected_platform(&self) -> &PlatformExpectation {
+        &self.expected_platform
     }
 
     /// True when the deterministic supervisor path is enabled (default on).
@@ -316,6 +329,12 @@ impl ServerConfig {
         self.worker_offline_after_ms
     }
 
+    pub(crate) fn worker_offline_after(&self) -> time::Duration {
+        time::Duration::milliseconds(
+            i64::try_from(self.worker_offline_after_ms).unwrap_or(i64::MAX),
+        )
+    }
+
     /// Default agent/OpenCode wall timeout in milliseconds.
     #[must_use]
     pub const fn agent_timeout_ms(&self) -> u64 {
@@ -326,11 +345,11 @@ impl ServerConfig {
     /// per-project override.
     #[must_use]
     pub fn run_task_limits(&self, project_agent_timeout_ms: Option<u64>) -> RunTaskLimits {
-        let agent_timeout_ms = project_agent_timeout_ms
-            .filter(|timeout| (1..=MAX_AGENT_TIMEOUT_MS).contains(timeout))
-            .unwrap_or(self.agent_timeout_ms);
         RunTaskLimits {
-            agent_timeout_ms,
+            agent_timeout_ms: effective_agent_timeout_ms(
+                self.agent_timeout_ms,
+                project_agent_timeout_ms,
+            ),
             ..RunTaskLimits::default()
         }
     }
@@ -400,7 +419,7 @@ impl fmt::Debug for ServerConfig {
             .field("log_filter", &self.log_filter)
             .field("public_url", &self.public_url)
             .field("dev_insecure_cookies", &self.dev_insecure_cookies)
-            .field("expected_commit", &self.expected_commit)
+            .field("expected_commit", &self.expected_platform.expected_commit)
             .field("supervisor_enabled", &self.supervisor_enabled)
             .field(
                 "supervisor_tick_interval_ms",
@@ -446,6 +465,9 @@ pub enum ConfigError {
     /// `ATRIUM_PUBLIC_URL` is not a valid HTTP(S) URL without credentials.
     #[error("ATRIUM_PUBLIC_URL is not a valid http(s) URL")]
     InvalidPublicUrl,
+    /// A worker build or renderer expectation is malformed.
+    #[error(transparent)]
+    InvalidPlatform(#[from] crate::updates::ExpectedConfigError),
     /// A boolean environment variable has an unsupported value.
     #[error("{0} must be one of 0, 1, true or false")]
     InvalidBoolean(&'static str),

@@ -39,6 +39,9 @@ export const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "project.created",
   "project.updated",
   "project.archived",
+  "project.restored",
+  "project.deleted",
+  "project.permanently_deleted",
   "membership.added",
   "membership.updated",
   "membership.removed",
@@ -52,6 +55,7 @@ export const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "task.unblocked",
   "task.split",
   "task.deleted",
+  "task.permanently_deleted",
   "run.created",
   "run.status_changed",
   "run.event",
@@ -63,6 +67,8 @@ export const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "loop.updated",
   "capture.created",
   "capture.updated",
+  "capture.evidence_missing",
+  "capture.evidence_restored",
   "round.created",
   "design.study_created",
   "design.study_updated",
@@ -83,11 +89,17 @@ export const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "design.decision_recorded",
   "design.comment_created",
   "design.handoff_created",
+  "design.handoff_pending_rebuild",
+  "design.handoff_restored",
   "design.render.requested",
   "design.render.retried",
   "design.render.completed",
   "design.render.failed",
   "design.render.cancelled",
+  "preview.rebuild.requested",
+  "preview.rebuild.dispatched",
+  "preview.rebuild.failed",
+  "preview.rebuild.succeeded",
   "knowledge.proposed",
   "knowledge.activated",
   "knowledge.superseded",
@@ -131,6 +143,7 @@ export const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "environment.updated",
   "environment.deleted",
   "environment.deployment_status_changed",
+  "environment.push_observed",
   "environment.candidate_created",
   // P5-07 additive notification events (pending server contract; listed for forward tolerance).
   "notification.created",
@@ -140,6 +153,11 @@ export const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 const EVENT_TYPE_PATTERN = /^[a-z0-9][a-z0-9._]*$/;
+
+/** Rebuilds can change a variant or its recovery options without changing the study revision. */
+export function isStudioEvent(type: string): boolean {
+  return type.startsWith("design.") || (type.startsWith("preview.rebuild.") && KNOWN_EVENT_TYPES.has(type));
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

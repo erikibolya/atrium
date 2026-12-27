@@ -327,6 +327,7 @@ export function createFakeRuntime(options: FakeRuntimeOptions = {}): FakeRuntime
           profile,
           status: "offline",
           credential_kind: "pat",
+          logout_ticket: "test-offline-ticket",
           keyring: "os_keyring",
           error: { code: "network_error", message: "Offline.", status: null, retryable: true },
         };

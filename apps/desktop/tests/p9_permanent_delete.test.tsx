@@ -58,6 +58,7 @@ describe("P9-08 permanent delete confirmation UI", () => {
               status: "active",
               role: "manager",
             },
+            { id: OTHER_PROJECT_ID, name: "Payments v2", slug: "payments-v2", status: "archived", role: "manager" },
           ],
         }),
       },
@@ -97,9 +98,11 @@ describe("P9-08 permanent delete confirmation UI", () => {
     );
     expect(api.calls.find((call) => call.method === "permanentlyDeleteProject")?.args).toEqual([
       PROJECT_ID,
-      { confirmation: "Checkout Revamp", replacement_project_id: OTHER_PROJECT_ID },
+      { confirmation: "Checkout Revamp", expected_revision: 3,
+        replacement_project_id: OTHER_PROJECT_ID, expected_replacement_revision: 1 },
     ]);
     expect(api.state.projects.map((project) => project.id)).toEqual([OTHER_PROJECT_ID]);
+    expect(api.state.projects[0]).toMatchObject({ status: "active", revision: 2 });
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Permanently delete this project?" })).not.toBeInTheDocument(),
     );
@@ -107,13 +110,16 @@ describe("P9-08 permanent delete confirmation UI", () => {
 
   it("requires the exact task title, shows server refusals inline and calls the task permanent endpoint", async () => {
     const user = userEvent.setup();
-    const api = createFakeHubApi();
+    const session = makeSession();
+    session.available_projects[0]!.role = "manager";
+    const api = createFakeHubApi({ state: { session } });
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
     await screen.findByText("Add receipt PDF export");
     await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
     await screen.findByRole("region", { name: "Overview" });
 
-    await user.click(screen.getByRole("button", { name: "Delete permanently" }));
+    await user.click(screen.getByRole("button", { name: "More task actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Delete permanently" }));
     let dialog = await screen.findByRole("dialog", {
       name: "Permanently delete this task?",
     });

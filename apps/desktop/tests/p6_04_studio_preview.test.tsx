@@ -17,14 +17,16 @@ import {
   StudioI18nProvider,
   StudioModule,
 } from "../src/modules/studio";
-import type { StudioPreviewDescriptor } from "../src/modules/studio";
+import type { StudioPreviewDescriptor, StudioRealtimeEvent } from "../src/modules/studio";
 import {
   STUDIO_PROJECT_ID,
   STUDIO_STUDY_ID,
   STUDIO_VARIANT_A_ID,
   STUDIO_VARIANT_B_ID,
   createFakeStudioApi,
+  makeJob,
   makeStudioSession,
+  makeStudy,
   makeVariant,
 } from "./p6_04_fakes";
 
@@ -220,6 +222,131 @@ describe("PreviewFrame sandboxed preview", () => {
 });
 
 describe("Studio preview host integration (P4-07 seam)", () => {
+  it("recovers a lost rebuild reply once, then allows a separate explicit attempt", async () => {
+    const user = userEvent.setup();
+    const session = makeStudioSession();
+    session.available_projects[0]!.role = "manager";
+    const api = createFakeStudioApi({ session, variants: [makeVariant({ preview_artifact_id: null })] });
+    const keys: (string | undefined)[] = [];
+    const attempts = new Set<string>();
+    api.requestRebuild = async (_project, _study, variant, revision, key) => {
+      expect([variant, revision]).toEqual([STUDIO_VARIANT_A_ID, 5]);
+      keys.push(key);
+      if (key) attempts.add(key);
+      if (keys.length === 1) throw new TypeError("response lost");
+      return keys.length === 2
+        ? { requested: true, status: "failed", replayed: true }
+        : { requested: true, status: "queued" };
+    };
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session, projects: api.state.projects }} />);
+    const submit = async () => user.click(await screen.findByRole("button", { name: "Request rebuild" }));
+    await submit();
+    expect(await screen.findByText(/Rebuild request failed/)).toBeVisible();
+    await submit();
+    expect(keys[0]).toBeTruthy();
+    expect(keys).toEqual([keys[0], keys[0]]);
+    expect(attempts.size).toBe(1);
+    expect(await screen.findByText(/No new rebuild was started/)).toBeVisible();
+    expect(screen.queryByText("Rebuild requested.")).toBeNull();
+    await submit();
+    expect(await screen.findByText("Rebuild requested.")).toBeVisible();
+    expect(attempts.size).toBe(2);
+  });
+
+  it.each(["failed", "succeeded"])("refreshes a %s preview rebuild even at the same study revision", async (outcome) => {
+    const session = makeStudioSession();
+    session.available_projects[0]!.role = "manager";
+    const api = createFakeStudioApi({ session, jobs: [makeJob({ state: "running" })], variants: [makeVariant()] });
+    let status = "running";
+    api.getPreviewDescriptor = vi.fn(async () => ({
+      state: status === "succeeded" ? "available" : "missing",
+      latest_rebuild: { state: status, id: "rebuild-1", retryable: status === "failed" },
+    }));
+    const listeners = new Set<(event: StudioRealtimeEvent) => void>();
+    const subscribeEvents = (listener: (event: StudioRealtimeEvent) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    };
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID} pollIntervalMs={0}
+      runtime={{ session, projects: api.state.projects, subscribeEvents }} />);
+    expect(await screen.findByRole("button", { name: "Requesting rebuild…" })).toBeDisabled();
+    const send = async (id: string) => act(async () => {
+      for (const listener of listeners) listener({ type: `preview.rebuild.${outcome}`,
+        project_id: STUDIO_PROJECT_ID, payload: { study_id: id, variant_id: STUDIO_VARIANT_A_ID } });
+    });
+    status = outcome;
+    api.state.jobs[STUDIO_STUDY_ID]![0]!.state = outcome as "failed" | "succeeded";
+    if (outcome === "succeeded") {
+      api.state.variants[STUDIO_STUDY_ID]![0]!.updated_at = "2026-12-17T10:00:00.000Z";
+    }
+    await send("another-study");
+    expect(screen.getByRole("button", { name: "Requesting rebuild…" })).toBeDisabled();
+    await send(STUDIO_STUDY_ID);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Requesting rebuild…" })).toBeNull());
+    if (outcome === "succeeded") {
+      expect(document.querySelector("iframe[data-preview-frame]")).toBeVisible();
+    } else {
+      expect(screen.getByRole("button", { name: "Request rebuild" })).toBeEnabled();
+    }
+    expect(api.state.studies[STUDIO_STUDY_ID]!.revision).toBe(5);
+    expect(api.rebuildCalls).toHaveLength(0);
+  });
+
+  it("explains an unavailable renderer and waits for recovery before a new rebuild", async () => {
+    const session = makeStudioSession();
+    session.available_projects[0]!.role = "manager";
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({ session, variants: [makeVariant()],
+      study: makeStudy({ render_availability: { adapters: [] } }) });
+    api.getPreviewDescriptor = async () => ({ state: "missing", latest_rebuild: {
+      state: "unrecoverable", failure_code: "renderer_unavailable", retryable: false,
+    } });
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session, projects: api.state.projects }} />);
+    expect(await screen.findByText(/No connected worker can render/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Request rebuild" })).toBeNull();
+    expect(api.rebuildCalls).toHaveLength(0);
+    api.state.studies[STUDIO_STUDY_ID]!.render_availability = { adapters: ["playwright-web"] };
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await user.click(await screen.findByRole("button", { name: "Request rebuild" }));
+    expect(api.rebuildCalls).toHaveLength(1);
+  });
+
+  it("respects the project gate and can recover an older rebuild with no command", async () => {
+    const user = userEvent.setup();
+    const session = makeStudioSession();
+    session.available_projects[0]!.role = "manager";
+    const api = createFakeStudioApi({ session, variants: [makeVariant()],
+      study: makeStudy({ render_availability: { adapters: ["playwright-web"], gate: "generation_only" } }) });
+    api.getPreviewDescriptor = async () => ({ state: "missing", latest_rebuild: {
+      state: "queued", id: "waiting", attempt: 0, command_id: null,
+    } });
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session, projects: api.state.projects }} />);
+    expect(await screen.findByText(/Only the selected generation can run/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Request rebuild" })).toBeNull();
+    expect(api.rebuildCalls).toHaveLength(0);
+    api.state.studies[STUDIO_STUDY_ID]!.render_availability = { adapters: ["playwright-web"] };
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await user.click(await screen.findByRole("button", { name: "Request rebuild" }));
+    expect(api.rebuildCalls).toHaveLength(1);
+  });
+
+  it("does not offer an exhausted rebuild as a new request", async () => {
+    const session = makeStudioSession();
+    session.available_projects[0]!.role = "manager";
+    const api = createFakeStudioApi({ session, variants: [makeVariant()] });
+    api.getPreviewDescriptor = async () => ({ state: "missing", latest_rebuild: {
+      state: "unrecoverable", failure_code: "config_invalid", retryable: false,
+    } });
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session, projects: api.state.projects }} />);
+    expect(await screen.findByText(/This preview cannot be rebuilt/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Request rebuild" })).toBeNull();
+    expect(api.rebuildCalls).toHaveLength(0);
+  });
+
   it("uses only the API preview/screenshot URLs and surfaces missing-artifact rebuild", async () => {
     const user = userEvent.setup();
     const managerSession = makeStudioSession();

@@ -180,6 +180,7 @@ describe("AT-S12 agent model source and unavailability warnings", () => {
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
     const roster = await screen.findByRole("complementary", {name: "Team roster"});
     const snapshot = await within(roster).findByText(/Current run model · Programmer: acme\/strong/);
+    expect(snapshot).toBeVisible();
     expect(snapshot).toHaveAttribute("data-agent-current-model-source", "escalation");
     expect(snapshot).toHaveTextContent("Escalation");
     expect(within(roster).getByText(/Effective model: acme\/regular/)).toBeVisible();

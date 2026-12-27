@@ -24,6 +24,7 @@ use super::limits::{
 use super::redaction::redact_json_value;
 use crate::api::{auth_headers, error_from_response};
 use crate::auth::{Profile, StoredCredential};
+use crate::identity::AccountScope;
 use crate::security::resolve_api_url;
 use crate::BackendState;
 
@@ -60,7 +61,103 @@ pub struct UploadEnvelope {
     pub body: Vec<u8>,
     pub metadata_json: String,
     pub media_size: usize,
+    pub(super) media_sha256: String,
+    pub(super) trace_sha256: Option<String>,
     pub trace_size: Option<usize>,
+    expected: UploadTarget,
+}
+
+#[derive(Debug, Clone)]
+struct UploadTarget {
+    project_id: String,
+    task_id: Option<String>,
+    kind: String,
+    mime: String,
+}
+
+pub(super) struct VerifiedUpload {
+    pub body: Value,
+    pub receipt: Value,
+}
+
+fn server_id(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        Uuid::parse_str(s).is_ok_and(|id| {
+            id.get_version_num() == 7
+                && id.get_variant() == uuid::Variant::RFC4122
+                && id.to_string() == s
+        })
+    })
+}
+
+fn submission_timestamp(value: &Value) -> bool {
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+    value.as_str().is_some_and(|s| {
+        s.len() == 24
+            && s.ends_with('Z')
+            && s.as_bytes()[19] == b'.'
+            && OffsetDateTime::parse(s, &Rfc3339).is_ok_and(|time| {
+                u64::try_from(time.unix_timestamp_nanos() / 1_000_000)
+                    .is_ok_and(|ms| super::format_unix_ms_rfc3339(ms) == s)
+            })
+    })
+}
+
+impl UploadEnvelope {
+    // A successful HTTP status alone cannot authorize an intake action. Check
+    // both server records against the owner and the bytes sent by this command.
+    fn verify_response(&self, owner: &AccountScope, body: Value) -> CaptureResult<VerifiedUpload> {
+        let capture = &body["capture"];
+        let round = &body["round"];
+        let media = &capture["media"];
+        let matches_target = |record: &Value| {
+            record["project_id"] == self.expected.project_id
+                && record
+                    .get("task_id")
+                    .is_some_and(|id| match self.expected.task_id.as_deref() {
+                        Some(task) => id == task,
+                        None => id.is_null(),
+                    })
+                && record["created_by"]["kind"] == "user"
+                && record["created_by"]["id"] == owner.account_id
+                && record["status"] == "submitted"
+        };
+        let receipt = serde_json::json!({
+            "capture_id": capture["id"],
+            "round_id": round["id"],
+            "round_number": round["round_number"],
+            "submitted_at": round["submitted_at"],
+        });
+        if !server_id(&capture["id"])
+            || !server_id(&round["id"])
+            || !matches_target(capture)
+            || !matches_target(round)
+            || capture["round_id"] != round["id"]
+            || round["capture_id"] != capture["id"]
+            || round["round_number"]
+                .as_u64()
+                .is_none_or(|n| n == 0 || n > u64::from(u32::MAX))
+            || capture["round_number"] != round["round_number"]
+            || !submission_timestamp(&round["submitted_at"])
+            || capture["source"] != "desktop"
+            || capture["kind"] != self.expected.kind
+            || media["mime"] != self.expected.mime
+            || media["size_bytes"].as_u64() != Some(self.media_size as u64)
+            || media["sha256"] != format!("sha256:{}", self.media_sha256)
+            || ["capture_id", "round_id", "round_number", "submitted_at"]
+                .iter()
+                .any(|&field| {
+                    body.get(field)
+                        .is_some_and(|value| value != &receipt[field])
+                })
+        {
+            return Err(CaptureCommandError::new(
+                "invalid_server_response",
+                "The server confirmation does not match this capture.",
+            ));
+        }
+        Ok(VerifiedUpload { body, receipt })
+    }
 }
 
 /// One multipart part for the pure body builder.
@@ -466,40 +563,18 @@ pub fn build_upload_envelope(request: &UploadRequest) -> CaptureResult<UploadEnv
         body,
         metadata_json,
         media_size: media_bytes.len(),
+        media_sha256: crate::updater::sha256_hex(&media_bytes),
+        trace_sha256: trace_owned
+            .as_ref()
+            .map(|(_, _, bytes)| crate::updater::sha256_hex(bytes)),
         trace_size,
+        expected: UploadTarget {
+            project_id,
+            task_id,
+            kind: kind.to_owned(),
+            mime: media_mime,
+        },
     })
-}
-
-fn resolve_profile_and_credential(
-    state: &BackendState,
-    profile_id: Option<&str>,
-) -> CaptureResult<(Profile, StoredCredential)> {
-    let settings = state.settings();
-    let profile = match profile_id {
-        Some(id) => settings.profile(id).cloned(),
-        None => settings.active_profile().cloned(),
-    }
-    .ok_or_else(|| {
-        if profile_id.is_some() {
-            CaptureCommandError::new("profile_not_found", "Server profile was not found.")
-        } else {
-            CaptureCommandError::new(
-                "profile_required",
-                "Add a server profile before signing in.",
-            )
-        }
-    })?;
-    let credential = state.credentials().get(&profile.id)?;
-    let Some(credential) = credential else {
-        return Err(CaptureCommandError::new(
-            "auth_required",
-            "Sign in before calling the Atrium API.",
-        )
-        .with_status(401)
-        .with_retryable(false));
-    };
-    credential.validate()?;
-    Ok((profile, credential))
 }
 
 fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
@@ -562,39 +637,45 @@ async fn send_authorized(
     if let Some(key) = idempotency_key {
         builder = builder.header("Idempotency-Key", key);
     }
-    let builder = builder.body(body);
-    let response = match tokio::time::timeout(timeout, builder.send()).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(_)) => {
-            return Err(CaptureCommandError::new(
-                "network_error",
-                "Could not reach the Atrium server.",
-            )
-            .with_retryable(true));
-        }
-        Err(_) => {
-            return Err(
-                CaptureCommandError::new("timeout", "The Atrium request timed out.")
-                    .with_retryable(true),
-            );
-        }
-    };
-    read_bounded_response(response).await
+    // The streaming client has no total deadline. Include the body so a server
+    // which sends headers and stalls cannot hold the draft or update lock.
+    tokio::time::timeout(timeout, async {
+        let response = builder.body(body).send().await.map_err(|_| {
+            CaptureCommandError::new("network_error", "Could not reach the Atrium server.")
+                .with_retryable(true)
+        })?;
+        read_bounded_response(response).await
+    })
+    .await
+    .map_err(|_| {
+        CaptureCommandError::new("timeout", "The Atrium request timed out.").with_retryable(true)
+    })?
 }
 
-fn response_to_result(
-    app: Option<&AppHandle>,
+fn response_to_result<R: tauri::Runtime>(
+    app: Option<&AppHandle<R>>,
     state: &BackendState,
-    profile_id: &str,
+    session: (&AccountScope, &Profile, &StoredCredential),
     status: u16,
     body: &[u8],
     retry_after_ms: Option<u64>,
     request_id: Option<String>,
 ) -> CaptureResult<Value> {
+    let (owner, profile, credential) = session;
     if status == 401 {
-        if let Some(app) = app {
-            crate::handle_revocation(app, state, profile_id);
+        let revoked = if let Some(app) = app {
+            crate::handle_revocation(app, state, profile, credential)
+        } else {
+            matches!(
+                state.forget_credential(profile, Some(credential))?,
+                crate::identity::ForgetOutcome::Removed(_)
+            )
+        };
+        if !revoked {
+            return Err(crate::identity::account_changed().into());
         }
+    } else {
+        drop(state.recheck_account(owner, credential)?);
     }
     if (200..300).contains(&status) {
         if body.is_empty() {
@@ -625,11 +706,20 @@ fn response_to_result(
 pub async fn perform_upload(
     app: Option<&AppHandle>,
     state: &BackendState,
-    profile_id: Option<&str>,
+    owner: &AccountScope,
     request: UploadRequest,
 ) -> CaptureResult<Value> {
     let envelope = build_upload_envelope(&request)?;
-    let (profile, credential) = resolve_profile_and_credential(state, profile_id)?;
+    Ok(send_upload(app, state, owner, envelope).await?.body)
+}
+
+pub(super) async fn send_upload<R: tauri::Runtime>(
+    app: Option<&AppHandle<R>>,
+    state: &BackendState,
+    owner: &AccountScope,
+    mut envelope: UploadEnvelope,
+) -> CaptureResult<VerifiedUpload> {
+    let (profile, credential) = state.authorize_account(owner)?;
     let (status, body, retry_after_ms, request_id) = send_authorized(
         state,
         &profile,
@@ -638,19 +728,20 @@ pub async fn perform_upload(
         &envelope.path,
         Some(&envelope.idempotency_key),
         &envelope.content_type,
-        envelope.body,
+        std::mem::take(&mut envelope.body),
         UPLOAD_TIMEOUT,
     )
     .await?;
-    response_to_result(
+    let response = response_to_result(
         app,
         state,
-        &profile.id,
+        (owner, &profile, &credential),
         status,
         &body,
         retry_after_ms,
         request_id,
-    )
+    )?;
+    envelope.verify_response(owner, response)
 }
 
 fn validate_task_create_body(request: &Value) -> CaptureResult<()> {
@@ -747,7 +838,7 @@ fn validate_attach_body(request: &Value) -> CaptureResult<()> {
 pub(super) async fn conversation(
     app: Option<&AppHandle>,
     state: &BackendState,
-    profile_id: Option<&str>,
+    owner: &AccountScope,
     project: &str,
     capture: &str,
     request: Option<&Value>,
@@ -766,7 +857,7 @@ pub(super) async fn conversation(
     } else {
         (Method::GET, Vec::new())
     };
-    let (profile, credential) = resolve_profile_and_credential(state, profile_id)?;
+    let (profile, credential) = state.authorize_account(owner)?;
     let path = format!("/api/v1/projects/{project}/captures/{capture}/conversation");
     let (status, body, retry, id) = send_authorized(
         state,
@@ -780,13 +871,21 @@ pub(super) async fn conversation(
         INTAKE_TIMEOUT,
     )
     .await?;
-    response_to_result(app, state, &profile.id, status, &body, retry, id)
+    response_to_result(
+        app,
+        state,
+        (owner, &profile, &credential),
+        status,
+        &body,
+        retry,
+        id,
+    )
 }
 
 async fn perform_intake(
     app: Option<&AppHandle>,
     state: &BackendState,
-    profile_id: Option<&str>,
+    owner: &AccountScope,
     capture_id: &str,
     idempotency_key: &str,
     request: &Value,
@@ -812,7 +911,7 @@ async fn perform_intake(
         )
         .with_status(413));
     }
-    let (profile, credential) = resolve_profile_and_credential(state, profile_id)?;
+    let (profile, credential) = state.authorize_account(owner)?;
     let path = format!("/api/v1/captures/{capture_id}/{action}");
     let (status, response_body, retry_after_ms, request_id) = send_authorized(
         state,
@@ -829,7 +928,7 @@ async fn perform_intake(
     response_to_result(
         app,
         state,
-        &profile.id,
+        (owner, &profile, &credential),
         status,
         &response_body,
         retry_after_ms,
@@ -841,7 +940,7 @@ async fn perform_intake(
 pub async fn perform_create_task(
     app: Option<&AppHandle>,
     state: &BackendState,
-    profile_id: Option<&str>,
+    owner: &AccountScope,
     capture_id: &str,
     idempotency_key: &str,
     request: &Value,
@@ -849,7 +948,7 @@ pub async fn perform_create_task(
     perform_intake(
         app,
         state,
-        profile_id,
+        owner,
         capture_id,
         idempotency_key,
         request,
@@ -862,7 +961,7 @@ pub async fn perform_create_task(
 pub async fn perform_attach_capture(
     app: Option<&AppHandle>,
     state: &BackendState,
-    profile_id: Option<&str>,
+    owner: &AccountScope,
     capture_id: &str,
     idempotency_key: &str,
     request: &Value,
@@ -870,7 +969,7 @@ pub async fn perform_attach_capture(
     perform_intake(
         app,
         state,
-        profile_id,
+        owner,
         capture_id,
         idempotency_key,
         request,
@@ -887,22 +986,78 @@ mod discussion_tests {
     use std::sync::Arc;
 
     #[tokio::test]
+    async fn a_stalled_response_body_cannot_hold_an_upload_open_past_its_timeout() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let (finish, held) = std::sync::mpsc::channel::<()>();
+        let response = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&client);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut headers).unwrap() > 0);
+            }
+            client
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{")
+                .unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(3));
+        });
+        let state = BackendState::new(
+            std::env::temp_dir().join(Uuid::new_v4().to_string()),
+            Arc::new(MemoryCredentialBackend::new()),
+        );
+        let profile = Profile::with_id(Some("local"), "Local", &server).unwrap();
+        let key = StoredCredential::Pat {
+            token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            send_authorized(
+                &state,
+                &profile,
+                &key,
+                Method::GET,
+                "/api/v1/auth/me",
+                None,
+                "application/json",
+                Vec::new(),
+                Duration::from_millis(300),
+            ),
+        )
+        .await;
+        let _ = finish.send(());
+        response.join().unwrap();
+        let error = result
+            .expect("transport omitted the body timeout")
+            .unwrap_err();
+        assert_eq!(error.code, "timeout");
+        assert!(error.retryable);
+    }
+
+    #[tokio::test]
     async fn conversation_rejects_bad_ids_and_oversized_questions_before_transport() {
         let state = BackendState::new(
             std::env::temp_dir().join(Uuid::new_v4().to_string()),
             Arc::new(MemoryCredentialBackend::new()),
         );
         let id = "01900000-0000-7000-8000-000000000001";
+        let owner = AccountScope {
+            profile_id: "missing".to_owned(),
+            server_url: "http://127.0.0.1:9".to_owned(),
+            account_id: id.to_owned(),
+        };
         let long = json!({"question":"x".repeat(32768)});
         for (project, capture, request) in
             [("../", id, None), (id, "../", None), (id, id, Some(&long))]
         {
-            let error = conversation(None, &state, None, project, capture, request)
+            let error = conversation(None, &state, &owner, project, capture, request)
                 .await
                 .unwrap_err();
             assert_eq!(error.code, "invalid_request");
         }
-        let error = conversation(None, &state, Some("missing"), id, id, None)
+        let error = conversation(None, &state, &owner, id, id, None)
             .await
             .unwrap_err();
         assert_eq!(error.code, "profile_not_found");

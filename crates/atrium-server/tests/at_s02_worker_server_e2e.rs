@@ -1316,6 +1316,22 @@ async fn exercise_self_repair(case: Repair) {
             .3
             .as_ref()
             .expect("persisted merge SHA");
+        let approval: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM runs r JOIN review_decisions d ON d.run_id=r.id
+             WHERE r.task_id=$1 AND r.merge_commit=$2 AND d.source='reviewer_agent'
+             AND d.verdict='approve' AND d.policy_snapshot->'independent_review'='true'::jsonb
+             AND d.policy_snapshot->>'approved_head'=r.head_commit
+             AND d.policy_snapshot->>'approved_base'=r.base_commit)",
+        )
+        .bind(task)
+        .bind(merge)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(
+            approval,
+            "the approved Git parents and distinct sessions must be recorded"
+        );
         assert_eq!(git(&["rev-parse", "dev"]).trim(), merge);
         let actual = git(&["show", "dev:src/lib.rs"]);
         assert_eq!(actual, final_code);

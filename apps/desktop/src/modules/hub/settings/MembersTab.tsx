@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
   Badge,
@@ -11,6 +12,7 @@ import type { HubMessageKey } from "../catalog";
 import { localizedError } from "../errors";
 import { useHubI18n } from "../i18n";
 import type { HubApi, MembershipView, ProjectRole } from "../types";
+import { queryKeys, refreshAccess } from "../../../lib/events/reconcile";
 
 const PROJECT_ROLES: ProjectRole[] = ["manager", "member", "viewer", "tester"];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -24,10 +26,13 @@ export interface MembersTabProps {
 export function MembersTab({ api, projectId, canManage }: MembersTabProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
-  const [members, setMembers] = React.useState<MembershipView[]>([]);
-  const [loading, setLoading] = React.useState(true);
-  const [error, setError] = React.useState<unknown>(null);
-  const [reloadKey, setReloadKey] = React.useState(0);
+  const client = useQueryClient();
+  const queryKey = queryKeys.members(projectId);
+  const { data: members = [], isFetching: loading, error, refetch } = useQuery({
+    queryKey,
+    queryFn: () => api.listMemberships(projectId),
+    retry: false,
+  });
   const [pending, setPending] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<unknown>(null);
   const [notice, setNotice] = React.useState<HubMessageKey | null>(null);
@@ -36,26 +41,21 @@ export function MembersTab({ api, projectId, canManage }: MembersTabProps) {
   const [addError, setAddError] = React.useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = React.useState<MembershipView | null>(null);
 
+  // A role change or deletion invalidates a destructive confirmation made
+  // against the old row. Structural sharing preserves an unchanged member.
+  const canRemove = !!removeTarget && canManage && !error && members.includes(removeTarget);
   React.useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    api
-      .listMemberships(projectId)
-      .then((items) => {
-        if (cancelled) return;
-        setMembers(items);
-        setLoading(false);
-      })
-      .catch((caught: unknown) => {
-        if (cancelled) return;
-        setError(caught);
-        setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, projectId, reloadKey]);
+    if (!canRemove) setRemoveTarget(null);
+  }, [canRemove]);
+
+  const refresh = (id: string) => {
+    void client.invalidateQueries({ queryKey });
+    const current = client.getQueryData<{account: {id: string}}>(queryKeys.access);
+    if (current?.account.id === id) {
+      refreshAccess(client);
+      void client.invalidateQueries({ queryKey: queryKeys.projects });
+    }
+  };
 
   React.useEffect(() => {
     setNotice(null);
@@ -80,7 +80,7 @@ export function MembersTab({ api, projectId, canManage }: MembersTabProps) {
     api
       .addMembership(projectId, { account_id: trimmed, role })
       .then((created) => {
-        setMembers((previous) => [created, ...previous]);
+        refresh(created.account_id);
         setAccountId("");
         setRole("member");
         setNotice("members.added");
@@ -97,11 +97,7 @@ export function MembersTab({ api, projectId, canManage }: MembersTabProps) {
     api
       .updateMembership(projectId, member.account_id, nextRole)
       .then((updated) => {
-        setMembers((previous) =>
-          previous.map((item) =>
-            item.account_id === updated.account_id ? updated : item,
-          ),
-        );
+        refresh(updated.account_id);
         setNotice("members.updated");
       })
       .catch((caught: unknown) => setActionError(caught))
@@ -109,7 +105,7 @@ export function MembersTab({ api, projectId, canManage }: MembersTabProps) {
   };
 
   const handleRemove = () => {
-    if (!removeTarget || pending) return;
+    if (!canRemove || !removeTarget || pending || loading) return;
     const target = removeTarget;
     setRemoveTarget(null);
     setPending(`remove-${target.account_id}`);
@@ -118,9 +114,7 @@ export function MembersTab({ api, projectId, canManage }: MembersTabProps) {
     api
       .removeMembership(projectId, target.account_id)
       .then(() => {
-        setMembers((previous) =>
-          previous.filter((item) => item.account_id !== target.account_id),
-        );
+        refresh(target.account_id);
         setNotice("members.removed");
       })
       .catch((caught: unknown) => setActionError(caught))
@@ -165,7 +159,7 @@ export function MembersTab({ api, projectId, canManage }: MembersTabProps) {
           variant="ghost"
           size="xs"
           className="ml-auto"
-          onClick={() => setReloadKey((key) => key + 1)}
+          onClick={() => void refetch()}
           disabled={loading}
         >
           <RefreshCw className="size-3" aria-hidden="true" />
@@ -283,7 +277,7 @@ export function MembersTab({ api, projectId, canManage }: MembersTabProps) {
       ) : null}
 
       <ConfirmDialog
-        open={removeTarget !== null}
+        open={canRemove}
         onOpenChange={(open) => {
           if (!open) setRemoveTarget(null);
         }}
@@ -297,7 +291,7 @@ export function MembersTab({ api, projectId, canManage }: MembersTabProps) {
         confirmLabel={t("members.remove")}
         cancelLabel={t("common.cancel")}
         tone="destructive"
-        loading={pending !== null}
+        loading={pending !== null || loading}
         onConfirm={handleRemove}
       />
     </div>

@@ -11,7 +11,7 @@ use atrium_contracts::validation::ValidationIssue;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Multipart, Path, Request, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use serde_json::{Value, json};
@@ -23,18 +23,23 @@ use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::access::{Actor, authorize_project, load_run_authorized, require_actor};
+use crate::api::access::{
+    Actor, MutationCredential, authorize_project, load_run_authorized, lock_and_authorize_project,
+    require_actor,
+};
 use crate::api::http::{
-    body_validation_failed, database_error, datetime_from_timestamp, json_ok, json_response,
-    parse_path_uuid, parse_query_pairs, parse_query_u32, parse_query_uuid, payload_too_large_error,
-    query_validation_failed, read_json_body, reject_unknown_query, single_query_value,
+    body_validation_failed, check_expected_revision, database_error, datetime_from_timestamp,
+    json_ok, json_response, parse_if_match, parse_path_uuid, parse_query_pairs, parse_query_u32,
+    parse_query_uuid, payload_too_large_error, query_validation_failed, read_json_body,
+    reject_unknown_query, single_query_value,
 };
 use crate::artifacts::model::{
-    ARTIFACT_COLUMNS, ArtifactActor, ArtifactListFilter, ArtifactRecord, IngestInput,
-    WorkerIngestInput, map_artifact_row,
+    ARTIFACT_COLUMNS, ArtifactActor, ArtifactListFilter, ArtifactMetadataView, ArtifactRecord,
+    IngestInput, WorkerIngestInput, map_artifact_row,
 };
 use crate::artifacts::service::{
-    ARTIFACT_LIST_DEFAULT_LIMIT, ARTIFACT_LIST_MAX_LIMIT, ArtifactService, parse_kind_field,
+    ARTIFACT_LIST_DEFAULT_LIMIT, ARTIFACT_LIST_MAX_LIMIT, ArtifactService, Mutation, PendingBlob,
+    lock_artifact_in_tx, parse_kind_field, require_unexpired, validate_links_in_tx,
 };
 use crate::artifacts::storage::{
     ArtifactStoreError, StagedUpload, ascii_filename_fallback, detect_upload_mime,
@@ -63,7 +68,7 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route(
             "/api/v1/artifacts/{artifact_id}",
-            get(download_artifact).delete(delete_artifact),
+            get(download_artifact).delete(mutate_artifact),
         )
         .route(
             "/api/v1/artifacts/{artifact_id}/metadata",
@@ -71,11 +76,11 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route(
             "/api/v1/artifacts/{artifact_id}/restore",
-            post(restore_artifact),
+            post(mutate_artifact),
         )
         .route(
             "/api/v1/artifacts/{artifact_id}/retention",
-            put(set_artifact_retention),
+            put(mutate_artifact),
         )
         .route("/api/v1/worker/artifacts", post(upload_worker_artifact))
         .route(
@@ -470,7 +475,53 @@ fn parse_retention_field(raw: Option<&String>) -> ApiResult<Option<OffsetDateTim
     datetime_from_timestamp(timestamp).map(Some)
 }
 
-#[allow(clippy::too_many_lines)]
+async fn publish_user_upload(
+    state: &AppState,
+    actor: &Actor<'_>,
+    credential: &MutationCredential<'_>,
+    context: &RequestContext,
+    staged: StagedUpload,
+    input: IngestInput,
+) -> ApiResult<ArtifactMetadataView> {
+    let project = input.project_id;
+    let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
+    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
+    lock_and_authorize_project(
+        tx.as_mut(),
+        actor,
+        project,
+        Capability::ArtifactWrite,
+        &["artifact:write"],
+    )
+    .await?;
+    let (view, blob) = service
+        .stage_user_in_tx(
+            &mut tx,
+            staged,
+            input,
+            state.auth().now(),
+            Some(context),
+            actor.allowed_team_ids().as_deref(),
+        )
+        .await?;
+    let end = view
+        .retention_until
+        .map(datetime_from_timestamp)
+        .transpose()?;
+    let checked = credential
+        .check(state, tx.as_mut(), project, Capability::ArtifactWrite)
+        .await?;
+    require_unexpired(end, checked)?;
+    let published = PendingBlob::publish_all(service.store(), vec![blob])?;
+    let checked = credential
+        .check(state, tx.as_mut(), project, Capability::ArtifactWrite)
+        .await?;
+    require_unexpired(end, checked)?;
+    published.before_commit();
+    tx.commit().await.map_err(|e| database_error(&e))?;
+    Ok(view)
+}
+
 async fn upload_run_artifact(
     State(state): State<AppState>,
     principal: Principal,
@@ -490,6 +541,7 @@ async fn upload_run_artifact(
     .await?;
     let artifact_actor = artifact_actor(&actor);
     enforce_upload_rate_limit(&state, artifact_actor, &context).await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let result = async {
         let parsed = parse_multipart_upload(&state, request, &[]).await?;
         let filename = validate_filename(parsed.filename.as_deref()).map_err(filename_issue)?;
@@ -504,10 +556,7 @@ async fn upload_run_artifact(
             retention_until: None,
             actor: artifact_actor,
         };
-        let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
-        let now = state.auth().now();
-        let view = service
-            .ingest_staged_user(parsed.staged, input, now, Some(&context))
+        let view = publish_user_upload(&state, &actor, &credential, &context, parsed.staged, input)
             .await?;
         json_ok(&view, Some(view.revision))
     }
@@ -545,6 +594,7 @@ async fn upload_project_artifact(
     .await?;
     let artifact_actor = artifact_actor(&actor);
     enforce_upload_rate_limit(&state, artifact_actor, &context).await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let result = async {
         let content_type = request
             .headers()
@@ -582,10 +632,7 @@ async fn upload_project_artifact(
             retention_until,
             actor: artifact_actor,
         };
-        let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
-        let now = state.auth().now();
-        let view = service
-            .ingest_staged_user(parsed.staged, input, now, Some(&context))
+        let view = publish_user_upload(&state, &actor, &credential, &context, parsed.staged, input)
             .await?;
         json_response(StatusCode::CREATED, &view, Some(view.revision))
     }
@@ -626,6 +673,8 @@ async fn upload_worker_artifact(
         worker_id: worker_uuid,
         agent_token_id,
     };
+    let credential =
+        crate::worker_api::http::worker_credential(&state, &principal, request.headers())?;
     enforce_upload_rate_limit(&state, artifact_actor, &context).await?;
     let mut known_project = None;
     let result = async {
@@ -692,7 +741,7 @@ async fn upload_worker_artifact(
         let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
         let now = state.auth().now();
         let view = service
-            .ingest_staged_worker(parsed.staged, input, now, Some(&context))
+            .ingest_worker(parsed.staged, input, now, Some(&context), Some(&credential))
             .await?;
         json_response(StatusCode::CREATED, &view, Some(view.revision))
     }
@@ -1055,74 +1104,7 @@ async fn download_artifact(
     Ok(response.into_response())
 }
 
-async fn delete_artifact(
-    State(state): State<AppState>,
-    principal: Principal,
-    context: RequestContext,
-    Path(artifact_id_raw): Path<String>,
-) -> ApiResult<Response> {
-    let actor = require_actor(&principal)?;
-    let artifact_id = parse_path_uuid(&artifact_id_raw)?;
-    let Some(record) = load_artifact_record(state.pool(), artifact_id).await? else {
-        return Err(ApiError::not_found());
-    };
-    check_artifact_team(state.pool(), &principal, record.task_id).await?;
-    if record.is_purged() {
-        return Err(ApiError::not_found());
-    }
-    authorize_project(
-        &state,
-        &actor,
-        record.project_id,
-        Capability::ArtifactWrite,
-        &["artifact:write"],
-    )
-    .await?;
-    let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
-    let view = service
-        .soft_delete(
-            artifact_id,
-            artifact_actor(&actor),
-            state.auth().now(),
-            Some(&context),
-        )
-        .await?;
-    json_ok(&view, Some(view.revision))
-}
-
-async fn restore_artifact(
-    State(state): State<AppState>,
-    principal: Principal,
-    context: RequestContext,
-    Path(artifact_id_raw): Path<String>,
-) -> ApiResult<Response> {
-    let actor = require_actor(&principal)?;
-    let artifact_id = parse_path_uuid(&artifact_id_raw)?;
-    let Some(record) = load_artifact_record(state.pool(), artifact_id).await? else {
-        return Err(ApiError::not_found());
-    };
-    check_artifact_team(state.pool(), &principal, record.task_id).await?;
-    authorize_project(
-        &state,
-        &actor,
-        record.project_id,
-        Capability::ArtifactWrite,
-        &["artifact:write"],
-    )
-    .await?;
-    let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
-    let view = service
-        .restore(
-            artifact_id,
-            artifact_actor(&actor),
-            state.auth().now(),
-            Some(&context),
-        )
-        .await?;
-    json_ok(&view, Some(view.revision))
-}
-
-async fn set_artifact_retention(
+async fn mutate_artifact(
     State(state): State<AppState>,
     principal: Principal,
     context: RequestContext,
@@ -1143,6 +1125,67 @@ async fn set_artifact_retention(
         &["artifact:write"],
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
+    let revision = parse_if_match(request.headers())?;
+    let change = match *request.method() {
+        Method::DELETE => Mutation::Delete,
+        Method::POST => Mutation::Restore,
+        Method::PUT => Mutation::Retention(read_retention(request).await?),
+        _ => return Err(ApiError::not_found()),
+    };
+    let project = record.project_id;
+    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
+    lock_and_authorize_project(
+        tx.as_mut(),
+        &actor,
+        project,
+        Capability::ArtifactWrite,
+        &["artifact:write"],
+    )
+    .await?;
+    validate_links_in_tx(
+        &mut tx,
+        project,
+        record.task_id,
+        record.run_id,
+        actor.allowed_team_ids().as_deref(),
+    )
+    .await?;
+    let current = lock_artifact_in_tx(&mut tx, artifact_id)
+        .await?
+        .filter(|file| {
+            file.project_id == project
+                && file.task_id == record.task_id
+                && file.run_id == record.run_id
+        })
+        .ok_or_else(ApiError::not_found)?;
+    check_expected_revision(
+        None,
+        revision,
+        u64::try_from(current.revision).map_err(|_| ApiError::internal_error())?,
+    )?;
+    let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
+    let view = service
+        .mutate_locked(
+            &mut tx,
+            &current,
+            change,
+            artifact_actor(&actor),
+            state.auth().now(),
+            Some(&context),
+        )
+        .await?;
+    let checked = credential
+        .check(&state, tx.as_mut(), project, Capability::ArtifactWrite)
+        .await?;
+    if matches!(change, Mutation::Restore) {
+        require_unexpired(current.retention_until, checked)?;
+    }
+    tx.commit().await.map_err(|e| database_error(&e))?;
+    json_ok(&view, Some(view.revision))
+}
+
+async fn read_retention(request: Request) -> ApiResult<Option<OffsetDateTime>> {
     let body: Value = read_json_body(request).await?;
     let object = body.as_object().ok_or_else(|| {
         validation_issue("", "invalid_body", "Request body must be a JSON object.")
@@ -1175,17 +1218,7 @@ async fn set_artifact_retention(
             ));
         }
     };
-    let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
-    let view = service
-        .set_retention(
-            artifact_id,
-            retention_until,
-            artifact_actor(&actor),
-            state.auth().now(),
-            Some(&context),
-        )
-        .await?;
-    json_ok(&view, Some(view.revision))
+    Ok(retention_until)
 }
 
 /// Lists non-deleted artifact metadata for one run (newest first, bounded to 100 rows).

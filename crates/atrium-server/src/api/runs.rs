@@ -31,9 +31,9 @@ use atrium_contracts::reviews::{
     ReviewSummaryView,
 };
 use atrium_contracts::runs::{
-    FailureSummaryView, RunCancelRequest, RunCancelResponse, RunDetailView, RunEventListQuery,
-    RunEventPage, RunEventView, RunEvidenceView, RunPage, RunPromptCitationView,
-    RunPromptEvidenceView, RunView, VerifyResultView,
+    RunCancelRequest, RunCancelResponse, RunDetailView, RunEventListQuery, RunEventPage,
+    RunEventView, RunEvidenceView, RunPage, RunPromptCitationView, RunPromptEvidenceView, RunView,
+    VerifyResultView,
 };
 use atrium_contracts::validation::Validate;
 use axum::Router;
@@ -45,7 +45,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::access::{
-    Actor, authorize_project, load_run_authorized, map_queue_error, require_actor,
+    MutationCredential, authorize_project, authorize_project_conn, load_run_authorized,
+    lock_task_authorized, map_queue_error, require_actor,
 };
 use crate::api::http::{
     CursorPosition, check_expected_revision, database_error, datetime_from_micros, datetime_micros,
@@ -82,7 +83,7 @@ pub(crate) fn router() -> Router<AppState> {
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-fn usage_view(
+pub(crate) fn usage_view(
     tokens_in: Option<i64>,
     tokens_out: Option<i64>,
     cost_usd: Option<f64>,
@@ -112,6 +113,10 @@ pub(crate) fn run_view(run: &RunRecord, project_id: Uuid) -> ApiResult<RunView> 
         worker_id: run.worker_id.map(WorkerId::from_uuid),
         agent_id: run.agent_id.map(AgentInstanceId::from_uuid),
         temporary_agent_id: run.temporary_agent_id.map(TemporaryAgentId::from_uuid),
+        agent_released_at: run
+            .agent_released_at
+            .map(timestamp_from_datetime)
+            .transpose()?,
         status: WireRunStatus::from(run.status),
         failure_class: run.failure_class.map(WireFailureClass::from),
         failure_reason: run.failure_reason.map(WireFailureReason::from),
@@ -120,6 +125,10 @@ pub(crate) fn run_view(run: &RunRecord, project_id: Uuid) -> ApiResult<RunView> 
         base_commit: run.base_commit.clone(),
         head_commit: run.head_commit.clone(),
         merge_commit: run.merge_commit.clone(),
+        merge_evidence_held_at: run
+            .merge_evidence_held_at
+            .map(timestamp_from_datetime)
+            .transpose()?,
         verify_command: run.verify_command.clone(),
         verify_exit_code: run.verify_exit_code,
         verify_output: run.verify_output.clone(),
@@ -395,16 +404,10 @@ async fn build_run_detail(
     } = latest_result_row
         .as_ref()
         .map_or_else(LatestResultFields::default, extract_latest_result_fields);
-    let failure_message = latest_result_row
-        .as_ref()
-        .and_then(crate::runs::failure::stored_result_failure_message);
-    let provider_auth_required = crate::runs::failure::run_provider_auth_required_for_evidence(
-        state.pool(),
-        run.id,
-        latest_result_row.as_ref(),
-    )
-    .await
-    .map_err(map_queue_error)?;
+    let failure =
+        crate::runs::failure::failure_summary(state.pool(), run, latest_result_row.as_ref())
+            .await
+            .map_err(map_queue_error)?;
     let (summary, reviewer_summary) = latest_result_row
         .as_ref()
         .map_or((None, None), extract_run_summaries);
@@ -461,16 +464,6 @@ async fn build_run_detail(
         })
     } else {
         None
-    };
-
-    let failure = match (run.failure_class, run.failure_reason) {
-        (Some(class), Some(reason)) => Some(FailureSummaryView {
-            class: WireFailureClass::from(class),
-            reason: WireFailureReason::from(reason),
-            message: failure_message,
-            provider_auth_required,
-        }),
-        _ => None,
     };
 
     let evidence = RunEvidenceView {
@@ -732,7 +725,7 @@ async fn cancel_run(
     Path(run_id): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
-    let actor: Actor<'_> = require_actor(&principal)?;
+    let actor = require_actor(&principal)?;
     let run_id = parse_path_uuid(&run_id)?;
     let if_match = parse_if_match(request.headers())?;
     let access = load_run_authorized(
@@ -743,9 +736,9 @@ async fn cancel_run(
         &["run:cancel"],
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: RunCancelRequest = read_json_body_or_default(request).await?;
     validate_body(&body)?;
-    let now = state.auth().now();
     let mut tx = state
         .pool()
         .begin()
@@ -756,37 +749,41 @@ async fn cancel_run(
     let locks = crate::queue::tx::lock_cancellation_in_tx(&mut tx, access.task.id)
         .await
         .map_err(map_queue_error)?;
+    authorize_project_conn(
+        tx.as_mut(),
+        &actor,
+        locks.task.project_id,
+        Capability::RunAction,
+        &["run:cancel"],
+    )
+    .await?;
     let run = lock_run_in_tx(&mut tx, run_id)
         .await
         .map_err(map_queue_error)?
         .ok_or_else(ApiError::not_found)?;
     actor.require_run_teams(&locks.task, &run)?;
     check_expected_revision(None, if_match, run.revision)?;
-    if run.status == atrium_core::RunStatus::Cancelled {
-        return cancel_response(tx, &actor, &run, locks.task.project_id).await;
-    }
-    let updated = crate::queue::tx::stop_locked_run_in_tx(
-        &mut tx,
-        &locks,
-        &run,
-        body.reason.as_deref(),
-        actor.queue_actor(),
-        now,
-    )
-    .await
-    .map_err(map_queue_error)?;
-    cancel_response(tx, &actor, &updated, locks.task.project_id).await
-}
-
-async fn cancel_response(
-    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
-    actor: &Actor<'_>,
-    run: &RunRecord,
-    project_id: Uuid,
-) -> ApiResult<Response> {
-    let mut view = run_view(run, project_id)?;
+    let run = if run.status == atrium_core::RunStatus::Cancelled {
+        run
+    } else {
+        crate::queue::tx::stop_locked_run_in_tx(
+            &mut tx,
+            &locks,
+            &run,
+            body.reason.as_deref(),
+            actor.queue_actor(),
+            state.auth().now(),
+        )
+        .await
+        .map_err(map_queue_error)?
+    };
+    let project_id = locks.task.project_id;
+    let mut view = run_view(&run, project_id)?;
     actor
         .scope_run_views(tx.as_mut(), std::slice::from_mut(&mut view))
+        .await?;
+    credential
+        .check(&state, tx.as_mut(), project_id, Capability::RunAction)
         .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     json_ok(&RunCancelResponse { run: view }, Some(run.revision))
@@ -811,30 +808,53 @@ async fn submit_review(
     )
     .await?;
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: ReviewSubmitRequest = read_json_body(request).await?;
     validate_body(&body)?;
     check_expected_revision(None, if_match, access.run.revision)?;
-    let outcome = crate::review::submit_human_review(
-        state.pool(),
-        crate::review::HumanReviewRequest {
-            run_id,
-            actor_account_id: actor.account_id,
-            request: body,
-            expected_revision: if_match,
-            context: crate::review::HumanReviewContext {
-                request_id: Some(context.request_id),
-                allowed_team_ids: actor.allowed_team_ids(),
-                ip_address: context.ip_address.clone(),
-                user_agent: context.user_agent.clone(),
-                token_id: actor
-                    .principal
-                    .token_id
-                    .map(atrium_contracts::PatId::as_uuid),
-            },
-            now: state.auth().now(),
-        },
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let task = lock_task_authorized(
+        &mut tx,
+        &actor,
+        access.task.id,
+        Capability::TaskReview,
+        &["task:review"],
     )
-    .await
-    .map_err(map_queue_error)?;
+    .await?;
+    let project = task.project_id;
+    let write = crate::review::ReviewService::new(state.pool().clone())
+        .with_artifact_store(state.artifact_store())
+        .submit_locked_human_review(
+            &mut tx,
+            task,
+            crate::review::HumanReviewRequest {
+                run_id,
+                actor_account_id: actor.account_id,
+                request: body,
+                expected_revision: if_match,
+                context: crate::review::HumanReviewContext {
+                    request_id: Some(context.request_id),
+                    allowed_team_ids: actor.allowed_team_ids(),
+                    ip_address: context.ip_address.clone(),
+                    user_agent: context.user_agent.clone(),
+                    token_id: actor
+                        .principal
+                        .token_id
+                        .map(atrium_contracts::PatId::as_uuid),
+                },
+                now: state.auth().now(),
+            },
+        )
+        .await
+        .map_err(map_queue_error)?;
+    write.verify_files().await?;
+    let checked = credential
+        .check(&state, tx.as_mut(), project, Capability::TaskReview)
+        .await?;
+    let outcome = write.commit(tx, checked).await.map_err(map_queue_error)?;
     json_ok(&outcome.response, Some(outcome.run.revision))
 }

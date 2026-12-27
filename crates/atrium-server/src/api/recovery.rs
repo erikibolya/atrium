@@ -43,7 +43,7 @@ pub fn recovery_interval_from_env() -> Option<Duration> {
 ///
 /// Returns [`QueueError`] when the sweep cannot access PostgreSQL.
 pub async fn recover_once(state: &AppState) -> Result<RecoveryReport, QueueError> {
-    QueueService::new(state.pool().clone())
+    QueueService::for_server(state)
         .recover_expired(state.auth().now())
         .await
 }

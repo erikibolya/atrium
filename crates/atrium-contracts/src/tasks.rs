@@ -74,9 +74,20 @@ pub struct GoalIntakeRequest {
     pub attachments: Vec<IntakeAttachmentInput>,
 }
 
+fn check_board_kind(issues: &mut Vec<ValidationIssue>, kind: Option<TaskKind>) {
+    if kind == Some(TaskKind::DesignStudy) {
+        issues.push(ValidationIssue::body(
+            "/kind",
+            "invalid_value",
+            "Create design studies in Design Studio or from Capture.",
+        ));
+    }
+}
+
 impl Validate for GoalIntakeRequest {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
+        check_board_kind(&mut issues, self.kind);
         push_required_text(
             &mut issues,
             "/message",
@@ -272,6 +283,7 @@ pub struct CreateTaskRequest {
 impl Validate for CreateTaskRequest {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
+        check_board_kind(&mut issues, self.kind);
         push_required_text(&mut issues, "/title", &self.title, MAX_TASK_TITLE_CHARS);
         push_optional_text(
             &mut issues,

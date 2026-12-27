@@ -35,6 +35,20 @@ pub struct TestApp {
 }
 
 impl TestApp {
+    /// Simulate storage loss independently of a lock on the artifact row.
+    pub async fn lose_blob(&self, id: Uuid) -> impl FnOnce() + use<> {
+        let key: String = sqlx::query_scalar("SELECT storage_key FROM artifacts WHERE id=$1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        assert!(atrium_server::artifacts::is_valid_storage_key(&key));
+        let path = self.artifact_root.join(key);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        move || std::fs::write(path, bytes).unwrap()
+    }
+
     pub fn new(db: &TestDatabase, artifact_max_bytes: u64) -> Self {
         Self::with_sse(db, artifact_max_bytes, short_sse_config())
     }
@@ -53,9 +67,21 @@ impl TestApp {
         sse_config: SseConfig,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        Self::with_settings(db, artifact_max_bytes, sse_config, clock, |_| None)
+    }
+
+    pub fn with_settings(
+        db: &TestDatabase,
+        artifact_max_bytes: u64,
+        sse_config: SseConfig,
+        clock: Arc<dyn Clock>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
         let pool = db.pool().clone();
         let config = ServerConfig::from_lookup(|name| {
-            (name == DATABASE_URL_ENV).then(|| db.url().to_owned())
+            (name == DATABASE_URL_ENV)
+                .then(|| db.url().to_owned())
+                .or_else(|| lookup(name))
         })
         .expect("valid server config");
         let auth_config =
@@ -363,13 +389,20 @@ pub async fn create_pat(
 }
 
 pub async fn seed_worker(pool: &PgPool, key: &str) -> Uuid {
+    seed_worker_at(pool, key, OffsetDateTime::now_utc()).await
+}
+
+/// Service-level tests can use a fixed clock. Register the worker on the
+/// same timeline as its claims so the offline sweep sees its real age.
+pub async fn seed_worker_at(pool: &PgPool, key: &str, now: OffsetDateTime) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO workers (id, worker_key, name, version, platform, status, last_heartbeat_at) \
-         VALUES ($1, $2, 'P207 Test Worker', '0.1.0', 'linux', 'idle', now())",
+        "INSERT INTO workers (id, worker_key, name, version, platform, status, registered_at, last_heartbeat_at) \
+         VALUES ($1, $2, 'P207 Test Worker', '0.1.0', 'linux', 'idle', $3, $3)",
     )
     .bind(id)
     .bind(key)
+    .bind(now)
     .execute(pool)
     .await
     .expect("insert worker");

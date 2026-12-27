@@ -18,10 +18,11 @@ use crate::budgets::BudgetActor;
 use crate::budgets::ai::estimate_and_reserve_run_in_tx;
 use crate::budgets::boosts::active_boosts_in_tx;
 use crate::budgets::gate::{GateOutcome, GateRequest};
+use crate::queue::contention::Candidate;
 use crate::queue::tx::{
     NewEvent, append_event_in_tx,
     apply_project_loop_transition_in_tx as queue_apply_loop_transition_in_tx,
-    enqueue_run_task_in_tx, record_audit_in_tx,
+    enqueue_admitted_run_task_in_tx, record_audit_in_tx,
     set_project_loop_state_in_tx as queue_set_project_loop_state_in_tx,
 };
 use crate::queue::{
@@ -42,14 +43,26 @@ use crate::supervisor::planner::{
 
 /// Fixed advisory transaction lock key serialising supervisor publishers with deploy drain.
 const SUPERVISOR_ADVISORY_LOCK_KEY: i64 = 7_301_041_091_701;
+// PR reconciliation, automatic deployment and provider status checks run
+// inside transactions without worker leases. Keep them off the common
+// scheduler lock; a drain can start and report progress during provider I/O.
+const AUTOMATIC_DELIVERY_LOCK_KEY: i64 = 7_301_041_091_703;
 /// Highest command priority used for the first planned task; subsequent entries decrement.
 // Reserve 1_000_000 for urgent policy-required commands (merge_run) so planner-scheduled
 // run_task commands cannot starve merges.
 const PLAN_PRIORITY_TOP: i32 = 999_999;
 /// Maximum number of entries embedded in the bounded `supervisor.plan_published` event payload.
 const EVENT_ENTRY_PREVIEW_LIMIT: usize = 8;
-/// Maximum number of snapshot/lock retries when a worker claims a queued command concurrently.
-const SNAPSHOT_RETRY_LIMIT: usize = 4;
+
+#[derive(Clone, Copy)]
+pub(crate) enum DrainAction<'a> {
+    Start {
+        timeout_ms: Option<u32>,
+        reason: Option<&'a str>,
+    },
+    Resume,
+    Evaluate,
+}
 
 #[derive(Debug, Clone)]
 struct StateRow {
@@ -67,6 +80,17 @@ struct StateRow {
     deploy_drain_resumed_at: Option<OffsetDateTime>,
     last_tick_at: Option<OffsetDateTime>,
     updated_at: OffsetDateTime,
+}
+
+impl StateRow {
+    fn drain_deadline_elapsed(&self, now: OffsetDateTime) -> bool {
+        self.deploy_draining
+            && self.deploy_drain_drained_at.is_none()
+            && self
+                .deploy_drain_started_at
+                .zip(self.deploy_drain_timeout_ms)
+                .is_some_and(|(start, ms)| now >= start + Duration::milliseconds(i64::from(ms)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -103,22 +127,47 @@ struct PlannerProjectRow {
 pub struct SupervisorService {
     pool: PgPool,
     config: SupervisorConfig,
+    artifacts: Option<crate::artifacts::ArtifactStore>,
+    clock: Option<std::sync::Arc<dyn crate::auth::Clock>>,
 }
 
 impl SupervisorService {
     /// Creates a service with default supervisor configuration.
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self {
-            pool,
-            config: SupervisorConfig::default(),
-        }
+        Self::with_config(pool, SupervisorConfig::default())
     }
 
     /// Creates a service with explicit configuration.
     #[must_use]
     pub fn with_config(pool: PgPool, config: SupervisorConfig) -> Self {
-        Self { pool, config }
+        Self {
+            pool,
+            config,
+            artifacts: None,
+            clock: None,
+        }
+    }
+
+    /// Recheck retention at publication in a running server. Standalone
+    /// ticks without a clock use their explicit timestamp throughout.
+    #[must_use]
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn crate::auth::Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn current(&self, now: OffsetDateTime) -> OffsetDateTime {
+        self.clock
+            .as_ref()
+            .map_or(now, |clock| now.max(clock.now()))
+    }
+
+    /// Validate Capture sources and Design handoffs in the server's artifact store.
+    #[must_use]
+    pub fn with_artifact_store(mut self, store: &crate::artifacts::ArtifactStore) -> Self {
+        self.artifacts = Some(store.clone());
+        self
     }
 
     /// Returns the underlying PostgreSQL pool.
@@ -146,8 +195,13 @@ impl SupervisorService {
             .bind(crate::supervisor::ready_wait::SUPERVISOR_READY_WAIT_LOCK_KEY)
             .execute(tx.as_mut())
             .await?;
-        let changed =
-            crate::supervisor::ready_wait::check_all_in_tx(&mut tx, now, &self.config).await?;
+        let changed = crate::supervisor::ready_wait::check_all_in_tx(
+            &mut tx,
+            now,
+            &self.config,
+            super::ready_wait::Proof::Inspect(self.artifacts.as_ref()),
+        )
+        .await?;
         tx.commit().await?;
         Ok(changed)
     }
@@ -168,11 +222,17 @@ impl SupervisorService {
         now: OffsetDateTime,
     ) -> Result<atrium_contracts::supervisor::ReadyWaitView, SupervisorError> {
         let mut tx = self.pool.begin().await?;
+        // The selection, held count and incident history describe the same point in time,
+        // even when a manager changes the selection during this read.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(tx.as_mut())
+            .await?;
         let view = crate::supervisor::ready_wait::read_project_in_tx(
             &mut tx,
             project_id,
             now,
             &self.config,
+            self.artifacts.as_ref(),
         )
         .await?;
         tx.commit().await?;
@@ -189,8 +249,26 @@ impl SupervisorService {
     /// # Errors
     ///
     /// Returns validation, storage, queue or budget integration errors.
-    #[allow(clippy::too_many_lines)]
     pub async fn tick(&self, now: OffsetDateTime) -> Result<TickOutcome, SupervisorError> {
+        // The serialized tick owns the planner, Design dispatch and budget
+        // futures. Keep their combined state off each caller's task stack.
+        // The entire failed plan is still private to its transaction. Replan
+        // once so another project can use the slot freed by missing evidence.
+        for _ in 0..2 {
+            if let Some(tick) = Box::pin(self.tick_inner(self.current(now))).await? {
+                return Ok(tick);
+            }
+        }
+        Err(SupervisorError::Conflict(
+            "Task evidence changed while publishing the plan.",
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn tick_inner(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<Option<TickOutcome>, SupervisorError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(SUPERVISOR_ADVISORY_LOCK_KEY)
@@ -206,15 +284,6 @@ impl SupervisorService {
         crate::autonomy::apply_autonomy_in_tx(&mut tx, now)
             .await
             .map_err(|_| SupervisorError::Internal("autonomy scheduler tick failed"))?;
-        advance_generating_studies_in_tx(&mut tx, now).await?;
-        crate::design::generation::dispatch_pending_generation_jobs_in_tx(
-            &mut tx,
-            now,
-            state.deploy_draining,
-        )
-        .await
-        .map_err(|_| SupervisorError::Internal("design generation dispatch failed"))?;
-
         // Evaluate deterministic loop safety gates (deadline, budget, repeated task-attributable
         // failures) before building the plan so a stopped loop cannot be scheduled in the same
         // tick. Each stop is a conditional update guarded by the observed loop revision; a
@@ -245,19 +314,58 @@ impl SupervisorService {
             }
         }
 
+        if !state.deploy_draining {
+            crate::queue::dependencies::defer_waiting_estimates(&mut tx, None, now).await?;
+        }
+        advance_generating_studies_in_tx(&mut tx, now, self.config.agent_timeout_ms).await?;
+        let mut funded = crate::design::generation::dispatch_pending_generation_jobs_in_tx(
+            &mut tx,
+            self.artifacts.as_ref(),
+            now,
+            self.config.heartbeat_threshold(now),
+            &self.config.expected_platform,
+            state.deploy_draining,
+        )
+        .await?;
+
         let worker_snapshot =
-            load_worker_capacity_in_tx(&mut tx, now, self.config.worker_offline_after).await?;
+            load_worker_capacity_in_tx(&mut tx, self.config.heartbeat_threshold(now)).await?;
         let pool_capacity = worker_snapshot.capacity;
 
         let mut projects =
             load_planner_projects_in_tx(&mut tx, now, &self.config, pool_capacity).await?;
         let active_project_ids: Vec<Uuid> =
             projects.iter().map(|project| project.project_id).collect();
-        let (ready_tasks, in_flight_by_project, in_flight_by_team, existing_commands) =
-            load_ready_snapshot_locked_in_tx(&mut tx, &active_project_ids).await?;
-        let agent_capacity_by_project =
-            load_project_agent_capacity_in_tx(&mut tx, &active_project_ids, now, &ready_tasks)
-                .await?;
+        crate::design::handoff::reconcile(
+            &mut tx,
+            &active_project_ids,
+            self.artifacts.as_ref(),
+            now,
+        )
+        .await?;
+        let ReadySnapshot {
+            ready_tasks,
+            guards,
+            in_flight_by_project,
+            in_flight_by_team,
+            existing_commands,
+            mut deferred,
+            idle_commands,
+        } = load_ready_snapshot_locked_in_tx(
+            &mut tx,
+            &active_project_ids,
+            self.artifacts.as_ref(),
+            now,
+        )
+        .await?;
+        let agent_capacity_by_project = load_project_agent_capacity_in_tx(
+            &mut tx,
+            &active_project_ids,
+            now,
+            &ready_tasks,
+            &idle_commands,
+        )
+        .await?;
         for project in &mut projects {
             project.team_in_flight = in_flight_by_team
                 .iter()
@@ -314,6 +422,7 @@ impl SupervisorService {
                 .collect();
             let planner_tasks: Vec<PlannerTask> = ready_tasks
                 .iter()
+                .filter(|task| !deferred.contains(&task.task_id))
                 .map(|task| {
                     let exclusion = exclusion_reason_for(&task.task_id, &exclusions);
                     PlannerTask {
@@ -357,8 +466,17 @@ impl SupervisorService {
                 let request = GateRequest::new(task.project_id, now)
                     .with_task(task_id)
                     .with_actor(BudgetActor::system());
-                let (outcome, _estimate) =
-                    estimate_and_reserve_run_in_tx(&mut tx, &request).await?;
+                // Expiry and repricing can also touch another reservation in
+                // this project. A busy row is neither a denial nor a wait.
+                let mut candidate = Candidate::begin(&mut tx).await?;
+                let result = estimate_and_reserve_run_in_tx(&mut candidate.tx, &request)
+                    .await
+                    .map_err(QueueError::from);
+                let Some((outcome, _estimate)) = candidate.finish(result).await? else {
+                    deferred.insert(task_id);
+                    newly_denied = true;
+                    continue;
+                };
                 if outcome.wait_started || outcome.wait_cleared || outcome.task_blocked {
                     budget_transitions = budget_transitions.saturating_add(1);
                 }
@@ -414,7 +532,7 @@ impl SupervisorService {
                     continue;
                 }
             }
-            match enqueue_run_task_in_tx(
+            match enqueue_admitted_run_task_in_tx(
                 &mut tx,
                 &EnqueueRunTaskRequest {
                     task_id: entry.task_id,
@@ -475,31 +593,6 @@ impl SupervisorService {
         )
         .await?;
 
-        // Publish plan order onto queued run_task command priorities so the P2 claim path
-        // (`ORDER BY priority DESC, created_at ASC, id ASC`) serves work in plan order.
-        let mut scheduled_index: i32 = 0;
-        for entry in &entries {
-            if entry.decision != PlanDecision::Scheduled {
-                continue;
-            }
-            let Some(command_id) = entry.command_id else {
-                continue;
-            };
-            let priority = PLAN_PRIORITY_TOP
-                .saturating_sub(scheduled_index)
-                .clamp(-1_000_000, 1_000_000);
-            sqlx::query(
-                "UPDATE worker_commands SET priority = $1, updated_at = $2 \
-                 WHERE id = $3 AND status = 'queued' AND kind = 'run_task'",
-            )
-            .bind(priority)
-            .bind(now)
-            .bind(command_id)
-            .execute(tx.as_mut())
-            .await?;
-            scheduled_index = scheduled_index.saturating_add(1);
-        }
-
         // Keep planned entries in final order; reset command ids that disappeared above.
         plan.entries = entries;
         plan.scheduled_new.clear();
@@ -516,6 +609,7 @@ impl SupervisorService {
         // plan.rotation_after comes from the allocation decision; if the final recomputation had a
         // task dropped above, keep the deterministic allocation rotation.
         let queue_state = if ready_tasks.is_empty()
+            && deferred.is_empty()
             && in_flight_by_project
                 .iter()
                 .filter(|(project_id, _)| active_project_ids.contains(project_id))
@@ -526,7 +620,7 @@ impl SupervisorService {
             SupervisorQueueState::Running
         };
         let fingerprint = plan_fingerprint(
-            &plan,
+            plan.rotation_after,
             pool_capacity,
             queue_state,
             state.deploy_draining,
@@ -534,13 +628,54 @@ impl SupervisorService {
         );
 
         let latest = load_latest_plan_row_in_tx(&mut tx).await?;
-        let should_publish = latest
-            .as_ref()
-            .is_none_or(|(latest_fingerprint, _)| latest_fingerprint != &fingerprint);
+        // A competing claim can temporarily hide both the selected task and
+        // every other Ready task in its project. Compare the same subset of
+        // the last plan, so a lock alone cannot publish an intermediate plan
+        // or renumber the queue. Real changes elsewhere still publish now.
+        let should_publish = match latest {
+            Some((prior, _)) if prior == fingerprint => false,
+            Some((_, sequence)) if !deferred.is_empty() => {
+                let mut prior = load_plan_snapshot_in_tx(&mut tx, sequence)
+                    .await?
+                    .ok_or(SupervisorError::CorruptRow)?;
+                prior
+                    .entries
+                    .retain(|entry| !deferred.contains(&entry.task_id));
+                plan_fingerprint(
+                    prior.rotation_after,
+                    prior.capacity,
+                    prior.queue_state,
+                    prior.deploy_draining,
+                    &prior.entries,
+                ) != fingerprint
+            }
+            _ => true,
+        };
         let published_plan: Option<PlanSnapshot>;
         let mut plan_sequence = state.plan_sequence;
         let mut rotation_offset = state.rotation_offset;
         if should_publish {
+            // Workers claim by priority, then creation time and id. Change
+            // command order atomically with the immutable plan that owns it.
+            let scheduled = plan
+                .entries
+                .iter()
+                .filter(|entry| entry.decision == PlanDecision::Scheduled)
+                .filter_map(|entry| entry.command_id);
+            for (index, command_id) in scheduled.enumerate() {
+                let priority = PLAN_PRIORITY_TOP
+                    .saturating_sub(i32::try_from(index).unwrap_or(i32::MAX))
+                    .clamp(-1_000_000, 1_000_000);
+                sqlx::query(
+                    "UPDATE worker_commands SET priority = $1, updated_at = $2 \
+                     WHERE id = $3 AND status = 'queued' AND kind = 'run_task'",
+                )
+                .bind(priority)
+                .bind(now)
+                .bind(command_id)
+                .execute(tx.as_mut())
+                .await?;
+            }
             let sequence = state.plan_sequence.saturating_add(1);
             let plan_id = Uuid::now_v7();
             let entry_count = i32::try_from(plan.entries.len())
@@ -717,18 +852,34 @@ impl SupervisorService {
 
         let drained_projects = evaluate_project_drains_in_tx(&mut tx, now).await?;
         let deploy_drain =
-            evaluate_deploy_drain_in_tx(&mut tx, &mut state, now, QueueActor::System).await?;
+            evaluate_deploy_drain_in_tx(&mut tx, &mut state, now, QueueActor::System, &self.config)
+                .await?;
         // Deterministic long-waiting Ready check: classifies legitimate waits/pauses without
         // alarms and maintains at most one durable incident per actionable project episode. It
         // only writes incident bookkeeping/events/audit and never enqueues or modifies work.
-        crate::supervisor::ready_wait::check_all_in_tx(&mut tx, now, &self.config).await?;
+        crate::supervisor::ready_wait::check_all_in_tx(
+            &mut tx,
+            now,
+            &self.config,
+            super::ready_wait::Proof::Planned,
+        )
+        .await?;
+        funded.extend(
+            guards
+                .into_iter()
+                .filter_map(|(id, guard)| allowed.contains(&id).then_some(guard)),
+        );
+        if !crate::queue::evidence::Guard::all_available(&funded, || self.current(now)).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         tx.commit().await?;
 
         let plan = match published_plan {
             Some(plan) => Some(plan),
             None => self.load_plan_by_sequence(plan_sequence).await?,
         };
-        Ok(TickOutcome {
+        Ok(Some(TickOutcome {
             published: should_publish,
             plan,
             enqueued_command_ids,
@@ -741,7 +892,7 @@ impl SupervisorService {
                 .map(|completion| completion.project_id)
                 .collect(),
             deploy_drain,
-        })
+        }))
     }
 
     /// Loads the latest immutable plan snapshot (if any).
@@ -837,7 +988,6 @@ impl SupervisorService {
     /// # Errors
     ///
     /// Returns validation/storage errors or a queue/wake-independent failure.
-    #[allow(clippy::too_many_lines)]
     pub async fn start_deploy_drain(
         &self,
         now: OffsetDateTime,
@@ -845,6 +995,76 @@ impl SupervisorService {
         reason: Option<&str>,
         actor_account_id: Option<Uuid>,
     ) -> Result<DeployDrainStatus, SupervisorError> {
+        self.apply_drain_action(
+            now,
+            actor_account_id,
+            DrainAction::Start { timeout_ms, reason },
+        )
+        .await
+    }
+
+    async fn apply_drain_action(
+        &self,
+        now: OffsetDateTime,
+        actor_account_id: Option<Uuid>,
+        action: DrainAction<'_>,
+    ) -> Result<DeployDrainStatus, SupervisorError> {
+        let mut tx = self.pool.begin().await?;
+        let status = self
+            .drain_action_in_tx(&mut tx, || now, actor_account_id, action, None)
+            .await?;
+        tx.commit().await?;
+        if !matches!(action, DrainAction::Evaluate) {
+            wake_supervisor(WakeReason::DeployDrain);
+        }
+        Ok(status)
+    }
+
+    // Ops keeps this transaction open until the original operator grant has
+    // been rechecked, including after any wait for an audit write.
+    pub(crate) async fn drain_action_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        clock: impl Fn() -> OffsetDateTime,
+        actor_account_id: Option<Uuid>,
+        action: DrainAction<'_>,
+        expected_revision: Option<u64>,
+    ) -> Result<DeployDrainStatus, SupervisorError> {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SUPERVISOR_ADVISORY_LOCK_KEY)
+            .execute(tx.as_mut())
+            .await?;
+        let mut state = ensure_and_lock_state_in_tx(tx, clock()).await?;
+        let now = clock();
+        if expected_revision.is_some_and(|expected| expected != state.deploy_drain_revision) {
+            return Err(SupervisorError::RevisionConflict {
+                current: state.deploy_drain_revision,
+            });
+        }
+        let actor = actor_account_id.map_or(QueueActor::System, QueueActor::User);
+        match action {
+            DrainAction::Start { timeout_ms, reason } => {
+                self.start_drain_in_tx(tx, &mut state, now, timeout_ms, reason, actor_account_id)
+                    .await?;
+            }
+            DrainAction::Resume => {
+                Self::resume_drain_in_tx(tx, &mut state, now, actor).await?;
+                return deploy_status_from_state(tx, &state, now, &self.config).await;
+            }
+            DrainAction::Evaluate => {}
+        }
+        evaluate_deploy_drain_in_tx(tx, &mut state, clock(), actor, &self.config).await
+    }
+
+    async fn start_drain_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        state: &mut StateRow,
+        now: OffsetDateTime,
+        timeout_ms: Option<u32>,
+        reason: Option<&str>,
+        actor_account_id: Option<Uuid>,
+    ) -> Result<(), SupervisorError> {
         let timeout = match timeout_ms {
             Some(0) => {
                 return Err(SupervisorError::Validation(
@@ -861,12 +1081,6 @@ impl SupervisorService {
         };
         let sanitized_reason = sanitize_reason(reason)?;
         let actor = actor_account_id.map_or(QueueActor::System, QueueActor::User);
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SUPERVISOR_ADVISORY_LOCK_KEY)
-            .execute(tx.as_mut())
-            .await?;
-        let mut state = ensure_and_lock_state_in_tx(&mut tx, now).await?;
         if !state.deploy_draining {
             let revision = state.deploy_drain_revision.saturating_add(1);
             sqlx::query(
@@ -888,7 +1102,7 @@ impl SupervisorService {
             state.deploy_drain_revision = revision;
             state.deploy_drain_started_at = Some(now);
             state.deploy_drain_timeout_ms = Some(timeout);
-            state.deploy_drain_reason = sanitized_reason.clone();
+            state.deploy_drain_reason = sanitized_reason;
             state.deploy_drain_started_by = actor_account_id;
             state.deploy_drain_drained_at = None;
             state.deploy_drain_timed_out_at = None;
@@ -899,34 +1113,22 @@ impl SupervisorService {
                 "timeout_ms": timeout,
                 "active": true,
             });
-            if let Some(reason) = sanitized_reason.as_deref()
+            if let Some(reason) = state.deploy_drain_reason.as_deref()
                 && let Some(object) = payload.as_object_mut()
             {
                 object.insert("reason".to_owned(), Value::String(reason.to_owned()));
             }
-            append_global_event_in_tx(
-                &mut tx,
-                "supervisor.deploy_drain_started",
-                payload.clone(),
-                Some(revision),
-                now,
-            )
-            .await?;
-            record_audit_in_tx(
-                &mut tx,
+            record_drain_transition_in_tx(
+                tx,
                 actor,
                 "supervisor.deploy_drain_started",
-                None,
-                "supervisor_deploy_drain",
-                deploy_transition_target_id(revision, now),
+                revision,
+                now,
                 payload,
             )
             .await?;
         }
-        let status = evaluate_deploy_drain_in_tx(&mut tx, &mut state, now, actor).await?;
-        tx.commit().await?;
-        wake_supervisor(WakeReason::DeployDrain);
-        Ok(status)
+        Ok(())
     }
 
     /// Resumes from deploy-wide drain (idempotent while already inactive) and wakes the scheduler.
@@ -939,13 +1141,16 @@ impl SupervisorService {
         now: OffsetDateTime,
         actor_account_id: Option<Uuid>,
     ) -> Result<DeployDrainStatus, SupervisorError> {
-        let actor = actor_account_id.map_or(QueueActor::System, QueueActor::User);
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SUPERVISOR_ADVISORY_LOCK_KEY)
-            .execute(tx.as_mut())
-            .await?;
-        let mut state = ensure_and_lock_state_in_tx(&mut tx, now).await?;
+        self.apply_drain_action(now, actor_account_id, DrainAction::Resume)
+            .await
+    }
+
+    async fn resume_drain_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        state: &mut StateRow,
+        now: OffsetDateTime,
+        actor: QueueActor,
+    ) -> Result<(), SupervisorError> {
         if state.deploy_draining {
             let revision = state.deploy_drain_revision.saturating_add(1);
             sqlx::query(
@@ -967,29 +1172,17 @@ impl SupervisorService {
                 "drained": state.deploy_drain_drained_at.is_some(),
                 "timed_out": state.deploy_drain_timed_out_at.is_some(),
             });
-            append_global_event_in_tx(
-                &mut tx,
-                "supervisor.deploy_drain_resumed",
-                payload.clone(),
-                Some(revision),
-                now,
-            )
-            .await?;
-            record_audit_in_tx(
-                &mut tx,
+            record_drain_transition_in_tx(
+                tx,
                 actor,
                 "supervisor.deploy_drain_resumed",
-                None,
-                "supervisor_deploy_drain",
-                deploy_transition_target_id(revision, now),
+                revision,
+                now,
                 payload,
             )
             .await?;
         }
-        let status = deploy_status_from_state(&mut tx, &state, now).await?;
-        tx.commit().await?;
-        wake_supervisor(WakeReason::DeployDrain);
-        Ok(status)
+        Ok(())
     }
 
     /// Evaluates deploy drain progress at an explicit `now`, persisting one-shot drained/timeout
@@ -1002,16 +1195,8 @@ impl SupervisorService {
         &self,
         now: OffsetDateTime,
     ) -> Result<DeployDrainStatus, SupervisorError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SUPERVISOR_ADVISORY_LOCK_KEY)
-            .execute(tx.as_mut())
-            .await?;
-        let mut state = ensure_and_lock_state_in_tx(&mut tx, now).await?;
-        let status =
-            evaluate_deploy_drain_in_tx(&mut tx, &mut state, now, QueueActor::System).await?;
-        tx.commit().await?;
-        Ok(status)
+        self.apply_drain_action(now, None, DrainAction::Evaluate)
+            .await
     }
 
     /// Returns the current deploy drain status without mutating state.
@@ -1025,7 +1210,7 @@ impl SupervisorService {
     ) -> Result<DeployDrainStatus, SupervisorError> {
         let mut tx = self.pool.begin().await?;
         let state = ensure_and_lock_state_read_in_tx(&mut tx).await?;
-        let status = deploy_status_from_state(&mut tx, &state, now).await?;
+        let status = deploy_status_from_state(&mut tx, &state, now, &self.config).await?;
         tx.commit().await?;
         Ok(status)
     }
@@ -1045,22 +1230,11 @@ impl SupervisorService {
         poll: std::time::Duration,
     ) -> Result<DeployDrainStatus, SupervisorError> {
         let started = tokio::time::Instant::now();
-        let poll = poll.max(std::time::Duration::from_millis(5));
-        loop {
-            let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-            let step = now + Duration::milliseconds(elapsed_ms);
-            let status = self.evaluate_deploy_drain(step).await?;
-            if !status.active || status.drained || status.timed_out {
-                return Ok(status);
-            }
-            if started.elapsed() >= timeout {
-                let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-                return self
-                    .evaluate_deploy_drain(now + Duration::milliseconds(elapsed_ms))
-                    .await;
-            }
-            tokio::time::sleep(poll).await;
-        }
+        wait_for_drain(timeout, poll, || {
+            let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+            self.evaluate_deploy_drain(now + Duration::milliseconds(elapsed))
+        })
+        .await
     }
 
     /// Transitions a project's persisted loop state and updates supervisor drain bookkeeping in a
@@ -1157,6 +1331,27 @@ pub async fn deploy_draining_in_tx(
             .fetch_optional(tx.as_mut())
             .await?;
     Ok(value.unwrap_or(false))
+}
+
+/// Acquire shared ownership before the fresh state read. A concurrent drain
+/// either observes this transaction or excludes it until the flag is visible.
+/// A durable worker or observation lease uses the ordinary claim guard instead.
+pub(crate) async fn begin_automatic_delivery_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<bool, sqlx::Error> {
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+        .bind(AUTOMATIC_DELIVERY_LOCK_KEY)
+        .fetch_one(tx.as_mut())
+        .await?;
+    if !acquired {
+        return Ok(false);
+    }
+    Ok(
+        sqlx::query_scalar("SELECT NOT deploy_draining FROM supervisor_state WHERE id=1")
+            .fetch_optional(tx.as_mut())
+            .await?
+            .unwrap_or(false),
+    )
 }
 
 /// Transitions project loop state inside an existing transaction, manages one-shot drain
@@ -1319,6 +1514,7 @@ pub async fn cancel_queued_commands_for_tasks_in_tx(
     let rows = sqlx::query(
         "SELECT id, project_id, task_id FROM worker_commands \
          WHERE task_id = ANY($1) AND kind = 'run_task' AND status = 'queued' \
+           AND dependency_deferred_at IS NULL \
          ORDER BY id FOR UPDATE SKIP LOCKED",
     )
     .bind(task_ids)
@@ -1329,15 +1525,18 @@ pub async fn cancel_queued_commands_for_tasks_in_tx(
         let command_id: Uuid = row.try_get("id")?;
         let project_id: Uuid = row.try_get("project_id")?;
         let task_id: Uuid = row.try_get("task_id")?;
-        let updated = sqlx::query(
-            "UPDATE worker_commands SET status = 'cancelled', finished_at = $2, updated_at = $2, \
-             lease_token_hash = NULL WHERE id = $1 AND status = 'queued'",
+        // The row is locked and still queued. Close any model pause and
+        // release the unclaimed estimate together with the command.
+        let mut candidate = Candidate::begin(tx).await?;
+        let result = crate::queue::tx::cancel_command_with_reason_in_tx(
+            &mut candidate.tx,
+            command_id,
+            atrium_core::EscalationSkipReason::BudgetInsufficient,
+            QueueActor::System,
+            now,
         )
-        .bind(command_id)
-        .bind(now)
-        .execute(tx.as_mut())
-        .await?;
-        if updated.rows_affected() == 0 {
+        .await;
+        if candidate.finish(result).await?.is_none() {
             continue;
         }
         cancelled = cancelled.saturating_add(1);
@@ -1381,11 +1580,16 @@ pub async fn evaluate_project_drains_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     now: OffsetDateTime,
 ) -> Result<Vec<ProjectDrainCompletion>, SupervisorError> {
+    // A routine scan must leave unrelated loop controls available. A writer
+    // with either row can finish first: the next tick observes its committed
+    // state, including stale drain bookkeeping left by a direct transition.
     let rows = sqlx::query(
         "SELECT pl.project_id, pl.state, pl.revision \
          FROM project_loops pl JOIN projects p ON p.id = pl.project_id \
          WHERE p.status = 'active' AND p.deleted_at IS NULL \
-         ORDER BY pl.project_id FOR UPDATE OF pl",
+           AND (pl.state = 'draining' OR EXISTS ( \
+             SELECT FROM supervisor_project_drains d WHERE d.project_id=pl.project_id)) \
+         ORDER BY pl.project_id FOR SHARE OF p SKIP LOCKED FOR UPDATE OF pl SKIP LOCKED",
     )
     .fetch_all(tx.as_mut())
     .await?;
@@ -1515,18 +1719,94 @@ async fn emit_project_drained_once_in_tx(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+pub(crate) async fn wait_for_drain<E, F: Future<Output = Result<DeployDrainStatus, E>>>(
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+    mut evaluate: impl FnMut() -> F,
+) -> Result<DeployDrainStatus, E> {
+    let started = tokio::time::Instant::now();
+    let poll = poll.max(std::time::Duration::from_millis(5));
+    loop {
+        let status = evaluate().await?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if !status.active || status.drained || status.timed_out || remaining.is_zero() {
+            return Ok(status);
+        }
+        tokio::time::sleep(poll.min(remaining)).await;
+    }
+}
+
+async fn record_drain_transition_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: QueueActor,
+    action: &str,
+    revision: u64,
+    now: OffsetDateTime,
+    payload: Value,
+) -> Result<(), SupervisorError> {
+    append_global_event_in_tx(tx, action, payload.clone(), Some(revision), now).await?;
+    record_audit_in_tx(
+        tx,
+        actor,
+        action,
+        None,
+        "supervisor_deploy_drain",
+        deploy_transition_target_id(revision, now),
+        payload,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn evaluate_deploy_drain_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     state: &mut StateRow,
     now: OffsetDateTime,
     actor: QueueActor,
+    config: &SupervisorConfig,
 ) -> Result<DeployDrainStatus, SupervisorError> {
-    let (active_leases, active_projects) = count_active_lease_summary_in_tx(tx, now).await?;
-    let active_workers = count_active_workers_in_tx(tx, now, Duration::seconds(300)).await?;
+    let (active_leases, active_projects) = count_active_lease_summary_in_tx(tx, None, now).await?;
+    let active_workers = load_worker_capacity_in_tx(tx, config.heartbeat_threshold(now))
+        .await?
+        .active;
     if state.deploy_draining {
         let mut changed = false;
-        if active_leases == 0 && state.deploy_drain_drained_at.is_none() {
+        // A read may already have exposed a timeout. Record it before the
+        // first completion observed after the deadline, even with zero leases.
+        if state.deploy_drain_timed_out_at.is_none() && state.drain_deadline_elapsed(now) {
+            sqlx::query(
+                "UPDATE supervisor_state SET deploy_drain_timed_out_at = $1, updated_at = $1 \
+                 WHERE id = 1",
+            )
+            .bind(now)
+            .execute(tx.as_mut())
+            .await?;
+            state.deploy_drain_timed_out_at = Some(now);
+            state.updated_at = now;
+            changed = true;
+            let payload = json!({
+                "revision": state.deploy_drain_revision,
+                "timeout_ms": state.deploy_drain_timeout_ms,
+                "active_leases": active_leases,
+                "timed_out_at": timestamp_millis(now),
+            });
+            record_drain_transition_in_tx(
+                tx,
+                actor,
+                "supervisor.deploy_drain_timed_out",
+                state.deploy_drain_revision,
+                now,
+                payload,
+            )
+            .await?;
+        }
+        if active_leases == 0
+            && state.deploy_drain_drained_at.is_none()
+            && sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock($1)")
+                .bind(AUTOMATIC_DELIVERY_LOCK_KEY)
+                .fetch_one(tx.as_mut())
+                .await?
+        {
             sqlx::query(
                 "UPDATE supervisor_state SET deploy_drain_drained_at = $1, updated_at = $1 \
                  WHERE id = 1",
@@ -1542,69 +1822,15 @@ async fn evaluate_deploy_drain_in_tx(
                 "active_leases": 0,
                 "drained_at": timestamp_millis(now),
             });
-            append_global_event_in_tx(
-                tx,
-                "supervisor.deploy_drain_drained",
-                payload.clone(),
-                Some(state.deploy_drain_revision),
-                now,
-            )
-            .await?;
-            record_audit_in_tx(
+            record_drain_transition_in_tx(
                 tx,
                 actor,
                 "supervisor.deploy_drain_drained",
-                None,
-                "supervisor_deploy_drain",
-                deploy_transition_target_id(state.deploy_drain_revision, now),
+                state.deploy_drain_revision,
+                now,
                 payload,
             )
             .await?;
-        }
-        if let Some(started_at) = state.deploy_drain_started_at
-            && let Some(timeout_ms) = state.deploy_drain_timeout_ms
-        {
-            let deadline = started_at + Duration::milliseconds(i64::from(timeout_ms));
-            if active_leases > 0
-                && state.deploy_drain_drained_at.is_none()
-                && state.deploy_drain_timed_out_at.is_none()
-                && now >= deadline
-            {
-                sqlx::query(
-                    "UPDATE supervisor_state SET deploy_drain_timed_out_at = $1, updated_at = $1 \
-                     WHERE id = 1",
-                )
-                .bind(now)
-                .execute(tx.as_mut())
-                .await?;
-                state.deploy_drain_timed_out_at = Some(now);
-                state.updated_at = now;
-                changed = true;
-                let payload = json!({
-                    "revision": state.deploy_drain_revision,
-                    "timeout_ms": timeout_ms,
-                    "active_leases": active_leases,
-                    "timed_out_at": timestamp_millis(now),
-                });
-                append_global_event_in_tx(
-                    tx,
-                    "supervisor.deploy_drain_timed_out",
-                    payload.clone(),
-                    Some(state.deploy_drain_revision),
-                    now,
-                )
-                .await?;
-                record_audit_in_tx(
-                    tx,
-                    actor,
-                    "supervisor.deploy_drain_timed_out",
-                    None,
-                    "supervisor_deploy_drain",
-                    deploy_transition_target_id(state.deploy_drain_revision, now),
-                    payload,
-                )
-                .await?;
-            }
         }
         let report = json!({
             "revision": state.deploy_drain_revision,
@@ -1637,9 +1863,12 @@ async fn deploy_status_from_state(
     tx: &mut Transaction<'_, Postgres>,
     state: &StateRow,
     now: OffsetDateTime,
+    config: &SupervisorConfig,
 ) -> Result<DeployDrainStatus, SupervisorError> {
-    let (active_leases, active_projects) = count_active_lease_summary_in_tx(tx, now).await?;
-    let active_workers = count_active_workers_in_tx(tx, now, Duration::seconds(300)).await?;
+    let (active_leases, active_projects) = count_active_lease_summary_in_tx(tx, None, now).await?;
+    let active_workers = load_worker_capacity_in_tx(tx, config.heartbeat_threshold(now))
+        .await?
+        .active;
     Ok(deploy_status_from_counts(
         state,
         now,
@@ -1656,14 +1885,8 @@ fn deploy_status_from_counts(
     active_projects: u64,
     active_workers: u64,
 ) -> DeployDrainStatus {
-    let effective_timed_out = state.deploy_drain_timed_out_at.is_some()
-        || (state.deploy_draining
-            && state.deploy_drain_drained_at.is_none()
-            && state.deploy_drain_started_at.is_some_and(|started_at| {
-                state.deploy_drain_timeout_ms.is_some_and(|timeout_ms| {
-                    now >= started_at + Duration::milliseconds(i64::from(timeout_ms))
-                })
-            }));
+    let effective_timed_out =
+        state.deploy_drain_timed_out_at.is_some() || state.drain_deadline_elapsed(now);
     DeployDrainStatus {
         active: state.deploy_draining,
         drained: state.deploy_drain_drained_at.is_some(),
@@ -1746,47 +1969,28 @@ fn map_state_row(row: &sqlx::postgres::PgRow) -> Result<StateRow, SupervisorErro
 }
 
 struct WorkerCapacitySnapshot {
+    active: u64,
     capacity: u32,
 }
 
 async fn load_worker_capacity_in_tx(
     tx: &mut Transaction<'_, Postgres>,
-    now: OffsetDateTime,
-    worker_offline_after: std::time::Duration,
+    threshold: OffsetDateTime,
 ) -> Result<WorkerCapacitySnapshot, SupervisorError> {
-    let threshold = now - duration_from_std(worker_offline_after);
-    let rows = sqlx::query(
-        "SELECT capacity_slots, last_heartbeat_at FROM workers \
-         WHERE revoked_at IS NULL AND status IN ('idle', 'busy', 'degraded') ORDER BY id",
-    )
-    .fetch_all(tx.as_mut())
-    .await?;
-    let mut capacity = 0_u32;
-    for row in &rows {
-        let last_heartbeat: Option<OffsetDateTime> = row.try_get("last_heartbeat_at")?;
-        let slots: i32 = row.try_get("capacity_slots")?;
-        if last_heartbeat.is_some_and(|beat| beat >= threshold) {
-            capacity = capacity.saturating_add(u32::try_from(slots.max(0)).unwrap_or(0));
-        }
-    }
-    Ok(WorkerCapacitySnapshot { capacity })
-}
-
-async fn count_active_workers_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    now: OffsetDateTime,
-    worker_offline_after: Duration,
-) -> Result<u64, SupervisorError> {
-    let threshold = now - worker_offline_after;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM workers WHERE revoked_at IS NULL \
+    let (active, slots): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), COALESCE(sum(LEAST(capacity_slots,capacity_override)),0) \
+         FROM workers WHERE revoked_at IS NULL \
          AND status IN ('idle', 'busy', 'degraded') \
-         AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at >= $1",
+         AND NOT EXISTS (SELECT FROM active_worker_updates u WHERE u.worker_id=workers.id) \
+         AND last_heartbeat_at > $1",
     )
     .bind(threshold)
     .fetch_one(tx.as_mut())
     .await?;
-    Ok(u64::try_from(count.max(0)).unwrap_or(0))
+    Ok(WorkerCapacitySnapshot {
+        active: u64::try_from(active).unwrap_or(0),
+        capacity: u32::try_from(slots.max(0)).unwrap_or(u32::MAX),
+    })
 }
 
 async fn load_planner_projects_in_tx(
@@ -1852,11 +2056,16 @@ async fn pause_finished_selections_in_tx(
 ) -> Result<(), SupervisorError> {
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT pl.project_id, pl.revision FROM project_loops pl \
-         WHERE pl.state='active' AND pl.only_task_id IS NOT NULL AND NOT EXISTS ( \
+         WHERE pl.state='active' AND ((pl.only_task_id IS NOT NULL AND NOT EXISTS ( \
              SELECT 1 FROM tasks t WHERE t.project_id=pl.project_id AND t.id=pl.only_task_id \
              AND t.deleted_at IS NULL AND t.kind='implementation' \
              AND COALESCE(t.role_key,'programmer') IN ('programmer','qa') \
-             AND t.status IN ('ready','running','review')) \
+             AND t.status IN ('ready','running','review'))) \
+           OR (pl.only_generation_job_id IS NOT NULL AND NOT EXISTS ( \
+             SELECT 1 FROM design_generation_jobs j WHERE j.project_id=pl.project_id \
+             AND j.id=pl.only_generation_job_id AND ( \
+                (j.state='queued' AND j.attempt=pl.generation_attempts_used) OR \
+                (j.state='running' AND j.attempt::bigint=pl.generation_attempts_used::bigint+1))))) \
          ORDER BY pl.project_id FOR UPDATE OF pl SKIP LOCKED",
     )
     .fetch_all(tx.as_mut())
@@ -1879,176 +2088,212 @@ async fn pause_finished_selections_in_tx(
     Ok(())
 }
 
-#[allow(clippy::type_complexity, clippy::too_many_lines)]
+struct ReadySnapshot {
+    ready_tasks: Vec<ReadyTaskRow>,
+    guards: BTreeMap<Uuid, crate::queue::evidence::Guard>,
+    in_flight_by_project: BTreeMap<Uuid, u32>,
+    in_flight_by_team: BTreeMap<(Uuid, Uuid), u32>,
+    existing_commands: BTreeMap<Uuid, Uuid>,
+    /// Tasks omitted due to lock contention during this tick.
+    deferred: BTreeSet<Uuid>,
+    idle_commands: Vec<Uuid>,
+}
+
+/// These commands cannot occupy a worker, team or agent on this tick. Count
+/// actual leases even after a pause. A busy funded command still holds its
+/// slot while its claim or cancellation is in progress.
+async fn idle_commands_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    busy: &[Uuid],
+    now: OffsetDateTime,
+) -> Result<Vec<Uuid>, SupervisorError> {
+    let binding = crate::design::generation::matches_attempt();
+    let sql = format!(
+        "SELECT c.id FROM worker_commands c
+         LEFT JOIN projects p ON p.id=c.project_id
+         LEFT JOIN project_loops l ON l.project_id=c.project_id
+         WHERE c.status='queued' AND (
+            p.status IS DISTINCT FROM 'active' OR p.deleted_at IS NOT NULL
+            OR l.state<>'active' OR l.deadline_at<=$2
+            OR (l.only_task_id IS NOT NULL AND (l.only_task_id IS DISTINCT FROM c.task_id
+                OR c.kind NOT IN ('run_task','merge_run')))
+            OR (l.only_generation_job_id IS NOT NULL AND NOT EXISTS (
+                SELECT FROM design_generation_jobs j WHERE j.id=l.only_generation_job_id
+                  AND j.project_id=l.project_id AND j.state='queued'
+                  AND j.attempt=l.generation_attempts_used AND {binding}))
+            OR EXISTS (SELECT FROM project_schedules ps WHERE ps.project_id=c.project_id AND ps.enabled
+                       AND NOT atrium_schedule_open(ps.timezone,ps.windows,ps.manual_override_until,$2))
+            OR c.dependency_deferred_at IS NOT NULL
+            OR (c.kind IN ('run_task','merge_run') AND (
+                EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=c.task_id)
+                OR EXISTS (SELECT FROM open_task_dependencies d WHERE d.task_id=c.task_id)
+                OR EXISTS (SELECT FROM tasks t WHERE t.id=c.task_id AND t.pending_approver_id IS NOT NULL)))
+            OR (c.task_id=ANY($1) AND c.kind='run_task' AND NOT EXISTS(SELECT FROM budget_reservations b
+               WHERE b.project_id=c.project_id AND b.task_id=c.task_id AND b.run_id IS NULL
+                 AND b.status='active' AND b.phase='run'
+                 AND b.reservation_key LIKE 'run-estimate:' || c.task_id::text || ':rev:%'
+                 AND (b.expires_at IS NULL OR b.expires_at>$2))))",
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(busy)
+        .bind(now)
+        .fetch_all(tx.as_mut())
+        .await?)
+}
+
+/// A claim locks the command before the task. A budget writer locks the
+/// project before the task. Take only the rows we can acquire immediately,
+/// in batches, and keep an occupied command distinct from an absent one.
+async fn lock_ready_candidates(
+    tx: &mut Transaction<'_, Postgres>,
+    active_project_ids: &[Uuid],
+) -> Result<(Vec<sqlx::postgres::PgRow>, Vec<Uuid>), SupervisorError> {
+    let candidates: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM tasks \
+                 WHERE status = 'ready' AND deleted_at IS NULL AND kind <> 'design_study' AND project_id = ANY($1) \
+                   AND pending_approver_id IS NULL \
+                   AND NOT EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=tasks.id) \
+                   AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=tasks.project_id \
+                       AND (pl.only_generation_job_id IS NOT NULL OR pl.only_task_id <> tasks.id)) \
+                   AND NOT EXISTS (SELECT FROM open_task_dependencies d WHERE d.task_id=tasks.id) \
+                 ORDER BY id",
+            )
+        .bind(active_project_ids)
+        .fetch_all(tx.as_mut()).await?;
+    if candidates.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let commands: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM worker_commands WHERE task_id=ANY($1) AND kind='run_task'
+         AND status='queued' ORDER BY id FOR UPDATE SKIP LOCKED",
+    )
+    .bind(&candidates)
+    .fetch_all(tx.as_mut())
+    .await?;
+    // Re-read the active command after attempting the locks. If a command
+    // appeared or changed meanwhile it must wait for the next snapshot too.
+    let rows = sqlx::query(
+        "WITH available AS MATERIALIZED (
+            SELECT p.id FROM projects p WHERE p.status='active' AND p.deleted_at IS NULL
+             AND p.id=ANY($3) AND EXISTS(SELECT FROM tasks t WHERE t.id=ANY($1) AND t.project_id=p.id)
+            ORDER BY p.id FOR NO KEY UPDATE OF p SKIP LOCKED
+         ), locked_tasks AS MATERIALIZED (
+         SELECT t.id,t.project_id,t.team_id,t.role_key,t.kind,t.priority,t.created_at,
+                (t.design_handoff_id IS NOT NULL OR EXISTS(
+                    SELECT FROM task_capture_inputs i WHERE i.task_id=t.id)) AS needs_evidence,
+                CASE WHEN c.dependency_deferred_at IS NULL THEN c.id END AS command_id
+         FROM tasks t JOIN available a ON a.id=t.project_id
+         LEFT JOIN worker_commands c ON c.task_id=t.id AND c.kind='run_task'
+              AND c.status IN ('queued','claimed','running')
+         WHERE t.id=ANY($1) AND t.status='ready' AND t.deleted_at IS NULL AND t.pending_approver_id IS NULL
+           AND (c.id IS NULL OR c.id=ANY($2))
+           AND NOT EXISTS (SELECT FROM open_task_dependencies d WHERE d.task_id=t.id)
+            AND NOT EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=t.id)
+         ORDER BY t.id FOR UPDATE OF t SKIP LOCKED
+         )
+         SELECT t.* FROM locked_tasks t
+         WHERE NOT EXISTS (
+             SELECT FROM budget_reservations b
+             WHERE b.task_id=t.id AND b.status='active' AND b.phase='run' AND b.run_id IS NULL
+               AND b.reservation_key LIKE 'run-estimate:' || t.id::text || ':rev:%'
+               AND NOT EXISTS (SELECT FROM budget_reservations ready WHERE ready.id=b.id FOR UPDATE SKIP LOCKED))
+         ORDER BY t.id")
+        .bind(&candidates).bind(&commands).bind(active_project_ids).fetch_all(tx.as_mut()).await?;
+    let mut busy: BTreeSet<_> = candidates.into_iter().collect();
+    for row in &rows {
+        busy.remove(&row.try_get::<Uuid, _>("id")?);
+    }
+    Ok((rows, busy.into_iter().collect()))
+}
+
+#[allow(clippy::too_many_lines)]
 async fn load_ready_snapshot_locked_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     active_project_ids: &[Uuid],
-) -> Result<
-    (
-        Vec<ReadyTaskRow>,
-        BTreeMap<Uuid, u32>,
-        BTreeMap<(Uuid, Uuid), u32>,
-        BTreeMap<Uuid, Uuid>,
-    ),
-    SupervisorError,
-> {
-    for _ in 0..SNAPSHOT_RETRY_LIMIT {
-        let task_rows = if active_project_ids.is_empty() {
-            Vec::new()
-        } else {
-            sqlx::query(
-                "SELECT id, project_id, team_id, role_key, kind, priority, created_at FROM tasks \
-                 WHERE status = 'ready' AND deleted_at IS NULL AND kind <> 'design_study' AND project_id = ANY($1) \
-                   AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=tasks.project_id \
-                       AND pl.only_task_id IS NOT NULL AND pl.only_task_id <> tasks.id) \
-                   AND NOT EXISTS ( \
-                       SELECT 1 FROM task_dependencies td \
-                       LEFT JOIN tasks dep ON dep.id = td.depends_on_task_id AND dep.deleted_at IS NULL AND kind <> 'design_study' \
-                       WHERE td.task_id = tasks.id \
-                         AND (dep.id IS NULL OR dep.status <> 'done') \
-                   ) \
-                 ORDER BY id",
-            )
-            .bind(active_project_ids)
-            .fetch_all(tx.as_mut())
-            .await?
-        };
-        let mut ready_tasks = Vec::with_capacity(task_rows.len());
-        let mut task_ids = Vec::with_capacity(task_rows.len());
-        for row in &task_rows {
-            let task_id: Uuid = row.try_get("id")?;
-            let project_id: Uuid = row.try_get("project_id")?;
-            let team_id: Option<Uuid> = row.try_get("team_id")?;
-            let role_key: Option<String> = row.try_get("role_key")?;
-            let kind_raw: String = row.try_get("kind")?;
-            let kind = parse_task_kind(&kind_raw).ok_or(SupervisorError::CorruptRow)?;
-            let priority: i32 = row.try_get("priority")?;
-            let created_at: OffsetDateTime = row.try_get("created_at")?;
-            task_ids.push(task_id);
-            ready_tasks.push(ReadyTaskRow {
-                task_id,
-                project_id,
-                team_id,
-                role_key,
-                priority,
-                created_at,
-                kind,
-            });
-        }
-        let command_rows = if task_ids.is_empty() {
-            Vec::new()
-        } else {
-            sqlx::query(
-                "SELECT id, task_id, status FROM worker_commands \
-                 WHERE task_id = ANY($1) AND kind = 'run_task' AND status = 'queued' \
-                 ORDER BY id FOR UPDATE",
-            )
-            .bind(&task_ids)
-            .fetch_all(tx.as_mut())
-            .await?
-        };
-        let mut existing_commands = BTreeMap::new();
-        let mut changed = false;
-        let mut locked_ids = Vec::with_capacity(command_rows.len());
-        for row in &command_rows {
-            let id: Uuid = row.try_get("id")?;
-            let task_id: Uuid = row.try_get("task_id")?;
-            let status: String = row.try_get("status")?;
-            locked_ids.push(id);
-            if status == "queued" {
-                existing_commands.insert(task_id, id);
-            } else {
-                changed = true;
-            }
-        }
-        // Lock the mapped commands explicitly (FOR UPDATE) so concurrent claims skip them with
-        // SKIP LOCKED instead of racing our plan priority update. If any changed while waiting,
-        // rebuild the snapshot from committed state.
-        if !locked_ids.is_empty() {
-            let rows = sqlx::query(
-                "SELECT id, task_id, status FROM worker_commands WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-            )
-            .bind(&locked_ids)
-            .fetch_all(tx.as_mut())
-            .await?;
-            existing_commands.clear();
-            for row in &rows {
-                let id: Uuid = row.try_get("id")?;
-                let task_id: Uuid = row.try_get("task_id")?;
-                let status: String = row.try_get("status")?;
-                if status == "queued" {
-                    existing_commands.insert(task_id, id);
-                } else {
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            continue;
-        }
-        if !task_ids.is_empty() {
-            let status_rows = sqlx::query(
-                "SELECT id, status FROM tasks WHERE id = ANY($1) AND deleted_at IS NULL",
-            )
-            .bind(&task_ids)
-            .fetch_all(tx.as_mut())
-            .await?;
-            let mut all_ready = status_rows.len() == task_ids.len();
-            for row in &status_rows {
-                let status: String = row.try_get("status")?;
-                if status != "ready" {
-                    all_ready = false;
-                    break;
-                }
-            }
-            if !all_ready {
+    store: Option<&crate::artifacts::ArtifactStore>,
+    now: OffsetDateTime,
+) -> Result<ReadySnapshot, SupervisorError> {
+    let (task_rows, mut busy) = lock_ready_candidates(tx, active_project_ids).await?;
+    let mut ready_tasks = Vec::with_capacity(task_rows.len());
+    let mut guards = BTreeMap::new();
+    let mut existing_commands = BTreeMap::new();
+    for row in task_rows {
+        let task_id = row.try_get("id")?;
+        if row.try_get::<bool, _>("needs_evidence")? {
+            let task = crate::queue::load_task_in_tx(tx, task_id)
+                .await?
+                .ok_or(SupervisorError::CorruptRow)?;
+            let mut candidate = Candidate::begin(tx).await?;
+            let result =
+                crate::queue::evidence::check(&mut candidate.tx, store, &task, None, now).await;
+            let Some(evidence) = candidate.finish(result).await? else {
+                busy.push(task_id);
+                continue;
+            };
+            if evidence.reason().is_some() {
                 continue;
             }
+            if let Some(guard) = evidence.guard() {
+                guards.insert(task_id, guard);
+            }
         }
-        let in_flight_rows = sqlx::query(
-            "SELECT project_id, COUNT(*)::bigint AS active FROM ( \
+        if let Some(command) = row.try_get("command_id")? {
+            existing_commands.insert(task_id, command);
+        }
+        ready_tasks.push(ReadyTaskRow {
+            task_id,
+            project_id: row.try_get("project_id")?,
+            team_id: row.try_get("team_id")?,
+            role_key: row.try_get("role_key")?,
+            priority: row.try_get("priority")?,
+            created_at: row.try_get("created_at")?,
+            kind: parse_task_kind(row.try_get("kind")?).ok_or(SupervisorError::CorruptRow)?,
+        });
+    }
+    let idle_commands = idle_commands_in_tx(tx, &busy, now).await?;
+    let in_flight_rows = sqlx::query(
+        "SELECT project_id, COUNT(*)::bigint AS active FROM ( \
                 SELECT wc.id AS lane_id, wc.project_id \
                 FROM worker_commands wc \
-                WHERE wc.status IN ('queued', 'claimed', 'running') \
-                  AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=wc.project_id \
-                    AND wc.status='queued' AND pl.only_task_id IS NOT NULL AND \
-                    (pl.only_task_id IS DISTINCT FROM wc.task_id OR wc.kind NOT IN ('run_task','merge_run'))) \
+                  WHERE wc.status IN ('queued', 'claimed', 'running') \
+                  AND NOT (wc.status='queued' AND wc.id=ANY($1)) \
                 UNION ALL \
                 SELECT r.id AS lane_id, t.project_id \
                 FROM runs r JOIN tasks t ON t.id = r.task_id \
                 WHERE r.status IN ('starting', 'running', 'waiting_for_approval') \
+                  AND NOT EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=r.task_id) \
                   AND NOT EXISTS ( \
                     SELECT 1 FROM worker_commands wc2 \
                     WHERE wc2.run_id = r.id AND wc2.status IN ('queued', 'claimed', 'running') \
                   ) \
              ) lanes GROUP BY project_id ORDER BY project_id",
-        )
-        .fetch_all(tx.as_mut())
-        .await?;
-        let mut in_flight = BTreeMap::new();
-        for row in &in_flight_rows {
-            let project_id: Uuid = row.try_get("project_id")?;
-            let active: i64 = row.try_get("active")?;
-            let active = u32::try_from(active.max(0)).unwrap_or(u32::MAX);
-            if active > 0 {
-                in_flight.insert(project_id, active);
-            }
+    )
+    .bind(&idle_commands)
+    .fetch_all(tx.as_mut())
+    .await?;
+    let mut in_flight = BTreeMap::new();
+    for row in &in_flight_rows {
+        let project_id: Uuid = row.try_get("project_id")?;
+        let active: i64 = row.try_get("active")?;
+        let active = u32::try_from(active.max(0)).unwrap_or(u32::MAX);
+        if active > 0 {
+            in_flight.insert(project_id, active);
         }
-        let team_in_flight_rows = if active_project_ids.is_empty() {
-            Vec::new()
-        } else {
-            sqlx::query(
-                "SELECT t.project_id, t.team_id, COUNT(*)::bigint AS active FROM ( \
+    }
+    let team_in_flight_rows = if active_project_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query(
+            "SELECT t.project_id, t.team_id, COUNT(*)::bigint AS active FROM ( \
                     SELECT wc.id AS lane_id, wc.task_id \
                     FROM worker_commands wc \
-                    WHERE wc.status IN ('queued', 'claimed', 'running') \
-                      AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=wc.project_id \
-                        AND wc.status='queued' AND pl.only_task_id IS NOT NULL AND \
-                        (pl.only_task_id IS DISTINCT FROM wc.task_id OR wc.kind NOT IN ('run_task','merge_run'))) \
+                      WHERE wc.status IN ('queued', 'claimed', 'running') \
+                      AND NOT (wc.status='queued' AND wc.id=ANY($2)) \
                     UNION ALL \
                     SELECT r.id AS lane_id, r.task_id \
                     FROM runs r \
                     WHERE r.status IN ('starting', 'running', 'waiting_for_approval') \
+                      AND NOT EXISTS (SELECT FROM task_evidence_holds h WHERE h.task_id=r.task_id) \
                       AND NOT EXISTS ( \
                         SELECT 1 FROM worker_commands wc2 \
                         WHERE wc2.run_id = r.id AND wc2.status IN ('queued', 'claimed', 'running') \
@@ -2057,26 +2302,31 @@ async fn load_ready_snapshot_locked_in_tx(
                  WHERE t.team_id IS NOT NULL AND t.project_id = ANY($1) \
                    AND t.deleted_at IS NULL \
                  GROUP BY t.project_id, t.team_id ORDER BY t.project_id, t.team_id",
-            )
-            .bind(active_project_ids)
-            .fetch_all(tx.as_mut())
-            .await?
-        };
-        let mut in_flight_by_team = BTreeMap::new();
-        for row in &team_in_flight_rows {
-            let project_id: Uuid = row.try_get("project_id")?;
-            let team_id: Uuid = row.try_get("team_id")?;
-            let active: i64 = row.try_get("active")?;
-            let active = u32::try_from(active.max(0)).unwrap_or(u32::MAX);
-            if active > 0 {
-                in_flight_by_team.insert((project_id, team_id), active);
-            }
+        )
+        .bind(active_project_ids)
+        .bind(&idle_commands)
+        .fetch_all(tx.as_mut())
+        .await?
+    };
+    let mut in_flight_by_team = BTreeMap::new();
+    for row in &team_in_flight_rows {
+        let project_id: Uuid = row.try_get("project_id")?;
+        let team_id: Uuid = row.try_get("team_id")?;
+        let active: i64 = row.try_get("active")?;
+        let active = u32::try_from(active.max(0)).unwrap_or(u32::MAX);
+        if active > 0 {
+            in_flight_by_team.insert((project_id, team_id), active);
         }
-        return Ok((ready_tasks, in_flight, in_flight_by_team, existing_commands));
     }
-    Err(SupervisorError::Internal(
-        "could not lock a consistent ready snapshot",
-    ))
+    Ok(ReadySnapshot {
+        ready_tasks,
+        guards,
+        in_flight_by_project: in_flight,
+        in_flight_by_team,
+        existing_commands,
+        deferred: busy.into_iter().collect(),
+        idle_commands,
+    })
 }
 
 /// Loads active permanent + temporary externalist agent capacity, role-scoped capacity and
@@ -2087,6 +2337,7 @@ async fn load_project_agent_capacity_in_tx(
     active_project_ids: &[Uuid],
     now: OffsetDateTime,
     ready_tasks: &[ReadyTaskRow],
+    idle_commands: &[Uuid],
 ) -> Result<BTreeMap<Uuid, ProjectAgentCapacity>, SupervisorError> {
     let mut capacities: BTreeMap<Uuid, ProjectAgentCapacity> = active_project_ids
         .iter()
@@ -2151,12 +2402,11 @@ async fn load_project_agent_capacity_in_tx(
         "WITH work AS ( \
              SELECT r.task_id FROM runs r \
              WHERE r.status IN ('starting', 'running', 'waiting_for_approval') \
+               AND r.design_agent_released_at IS NULL \
              UNION \
              SELECT wc.task_id FROM worker_commands wc \
              WHERE wc.kind = 'run_task' AND wc.status IN ('queued', 'claimed', 'running') \
-               AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=wc.project_id \
-                 AND wc.status='queued' AND pl.only_task_id IS NOT NULL \
-                 AND pl.only_task_id IS DISTINCT FROM wc.task_id) \
+               AND NOT (wc.status='queued' AND wc.id=ANY($2)) \
          ) \
          SELECT t.project_id, t.team_id, t.role_key, COUNT(*)::bigint AS active \
          FROM work JOIN tasks t ON t.id = work.task_id AND t.deleted_at IS NULL \
@@ -2164,6 +2414,7 @@ async fn load_project_agent_capacity_in_tx(
          GROUP BY 1, 2, 3",
     )
     .bind(active_project_ids)
+    .bind(idle_commands)
     .fetch_all(tx.as_mut())
     .await?;
     let mut work: Vec<(Uuid, Option<Uuid>, String, u32)> = Vec::new();
@@ -2253,7 +2504,7 @@ fn budget_reason(prefix: &str, outcome: &GateOutcome) -> String {
 }
 
 fn plan_fingerprint(
-    plan: &crate::supervisor::planner::PlannerOutput,
+    rotation_after: i32,
     pool_capacity: u32,
     queue_state: SupervisorQueueState,
     deploy_draining: bool,
@@ -2261,14 +2512,15 @@ fn plan_fingerprint(
 ) -> String {
     let entry_values: Vec<Value> = entries
         .iter()
-        .map(|entry| {
+        .enumerate()
+        .map(|(position, entry)| {
             let normalized_reason = if entry.decision == PlanDecision::Scheduled {
                 "scheduled"
             } else {
                 entry.reason.as_str()
             };
             json!({
-                "position": entry.position,
+                "position": position,
                 "project_id": entry.project_id,
                 "task_id": entry.task_id,
                 "command_id": entry.command_id,
@@ -2286,7 +2538,7 @@ fn plan_fingerprint(
         .collect();
     let payload = json!({
         "pool_capacity": pool_capacity,
-        "rotation_after": plan.rotation_after,
+        "rotation_after": rotation_after,
         "queue_state": queue_state.as_str(),
         "deploy_draining": deploy_draining,
         "entries": entry_values,
@@ -2493,33 +2745,29 @@ async fn count_active_leases_in_tx(
     project_id: Option<Uuid>,
     now: OffsetDateTime,
 ) -> Result<u64, SupervisorError> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM worker_commands \
-         WHERE status IN ('claimed', 'running') \
-           AND command_lease_deadline(lease_expires_at, lease_renewed_at, $3) > $2 \
-           AND ($1::uuid IS NULL OR project_id = $1)",
-    )
-    .bind(project_id)
-    .bind(now)
-    .bind(crate::queue::DEFAULT_LEASE_TTL)
-    .fetch_one(tx.as_mut())
-    .await?;
-    Ok(u64::try_from(count.max(0)).unwrap_or(0))
+    let (leases, _) = count_active_lease_summary_in_tx(tx, project_id, now).await?;
+    Ok(leases)
 }
 
+// Push observers use the database clock for both claiming and expiring
+// their short poll leases. Command and Git workers use the server clock.
 async fn count_active_lease_summary_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    project_id: Option<Uuid>,
     now: OffsetDateTime,
 ) -> Result<(u64, u64), SupervisorError> {
     let row = sqlx::query(
-        "SELECT count(*)::bigint AS active_leases, \
-                count(DISTINCT project_id)::bigint AS active_projects \
-         FROM worker_commands \
-         WHERE status IN ('claimed', 'running') \
-           AND command_lease_deadline(lease_expires_at, lease_renewed_at, $2) > $1",
+        "SELECT count(*) AS active_leases, count(DISTINCT project_id) AS active_projects
+         FROM (
+             SELECT project_id FROM live_worker_leases($1,$2)
+             UNION ALL
+             SELECT project_id FROM environment_push_observations
+              WHERE poll_id IS NOT NULL AND poll_until>clock_timestamp()
+         ) live WHERE ($3::uuid IS NULL OR project_id=$3)",
     )
     .bind(now)
     .bind(crate::queue::DEFAULT_LEASE_TTL)
+    .bind(project_id)
     .fetch_one(tx.as_mut())
     .await?;
     let active_leases: i64 = row.try_get("active_leases")?;
@@ -2573,21 +2821,27 @@ fn unix_millis(value: OffsetDateTime) -> i64 {
     i64::try_from(value.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
 }
 
-fn duration_from_std(value: std::time::Duration) -> Duration {
-    let millis = i64::try_from(value.as_millis()).unwrap_or(i64::MAX);
-    Duration::milliseconds(millis)
-}
-
 /// Deterministic supervisor trigger for Design Studio studies in the `generating` state:
 /// ensures each study has an active automatic generation render job/command without any task row.
 async fn advance_generating_studies_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     now: OffsetDateTime,
+    agent_timeout_ms: u64,
 ) -> Result<(), SupervisorError> {
     let study_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM design_studies WHERE state = 'generating' \
+         AND source_capture_id IS NULL AND task_id IS NULL \
+         AND EXISTS (SELECT FROM projects p WHERE p.id=design_studies.project_id \
+             AND p.status='active' AND p.deleted_at IS NULL) \
+         AND NOT EXISTS (SELECT FROM project_schedules ps WHERE ps.project_id=design_studies.project_id \
+             AND ps.enabled AND NOT atrium_schedule_open(ps.timezone,ps.windows,ps.manual_override_until,$1)) \
+         AND NOT EXISTS (SELECT FROM project_loops pl WHERE pl.project_id=design_studies.project_id \
+            AND (pl.state<>'active' OR pl.deadline_at <= $1 OR pl.only_task_id IS NOT NULL OR pl.only_generation_job_id IS NOT NULL)) \
+         AND NOT EXISTS (SELECT FROM design_generation_jobs j WHERE j.study_id=design_studies.id \
+            AND j.state IN ('queued','running')) \
          ORDER BY created_at ASC, id ASC LIMIT 50 FOR UPDATE SKIP LOCKED",
     )
+    .bind(now)
     .fetch_all(tx.as_mut())
     .await?;
     for study_id in study_ids {
@@ -2604,7 +2858,7 @@ async fn advance_generating_studies_in_tx(
         };
         let study = crate::design::model::map_study_row(&row)
             .map_err(|_| SupervisorError::Internal("design study row decode failed"))?;
-        crate::design::service::ensure_generation_in_tx(tx, &study, now)
+        crate::design::service::ensure_generation_in_tx(tx, &study, now, agent_timeout_ms)
             .await
             .map_err(|_| SupervisorError::Internal("design generation trigger failed"))?;
     }

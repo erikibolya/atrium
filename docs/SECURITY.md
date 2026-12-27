@@ -135,6 +135,19 @@ Mitigations:
   insufficient_scope`. Lists omit inaccessible rows; counts/summaries use the same ACL filter.
 - Authorization matrices per role × route/action are centralized (not re-implemented per handler)
   and tested; project membership changes are audited and immediate.
+- A PAT with an empty project allowlist has no project access, including for
+  a global administrator. Showing roles in the session profile requires
+  `project:read` and a current grant. Global Ops writes still recheck the
+  initiating token's precise grants, account and expiry.
+- Open event streams revalidate the original credential, role and visible
+  projects before delivery, after backpressure and while idle. Close on
+  revoked access. Apply project visibility to account events, notification
+  lists, unread totals and read receipts. An orphaned notification with an
+  original project in its payload retains that restriction.
+- Desktop caches belong to one profile, server and account. Share only the
+  necessary authorization fields between modules. Purge unavailable project
+  data on loss of access, discard late responses, and check visibility again
+  after waiting for OS notification permission.
 - Workers/agents see only projects in their allowlist and only command payloads for their
   assigned runs; worker endpoints reject PAT/session and validate `worker_id` binding. No client
   or worker accesses Postgres directly. Postgres is not exposed beyond loopback/private network.
@@ -192,6 +205,54 @@ Mitigations:
   tokens in OS keyring/DPAPI; local drafts/offline queue stored under app data with user-only ACL
   and redacted before upload; deep links validated against allowed origins/actions; updater
   signature verification required.
+- Desktop account changes: native login or `/auth/me` verifies an active account and
+  matching principal. Native operations compare the profile, server origin, account
+  and current credential before use and recheck the initiating credential after
+  authenticated network requests. Session cookies and CSRF stay in the native client.
+  An offline sign-out ticket allows local removal of the checked credential only.
+  Signing out disables native access before contacting the server. An unavailable
+  keyring leaves the credential blocked for this process until the user can retry
+  local removal or explicitly signs in again. Unlock the keyring and finish removal
+  before restarting. A local sign-out can succeed while the server is unreachable or
+  a restricted PAT lacks permission to revoke itself. The login screen warns when
+  the server did not confirm the requested revocation.
+  Capture drafts use `capture/drafts/v2-<owner hash>/<uuid>/` in per-user app data.
+  Older unscoped directories have no reliable owner. They remain on disk and are
+  excluded from listings, recovery, export and upload. The hash separates namespaces;
+  file confidentiality still depends on the operating system account and permissions.
+- Capture writes: create once, then require the exact revision to edit or delete.
+  Media is immutable; the native store checks length, format and SHA-256 on read.
+  Metadata is replaced atomically. Cleanup recognizes only private staging names
+  and refuses links, Windows reparse points and unexpected files. Automatic recovery
+  copies stay local. Bundles create new drafts and cannot replace a local receipt.
+- Video preview: the desktop CSP limits media to `blob:`. The editor builds a local
+  object URL from the draft bytes, disables remote playback and picture-in-picture,
+  pauses when hidden and revokes the URL on close or replacement. The editor checks
+  decoded dimensions and duration before enabling drawing or submission. Muting the
+  preview leaves any original audio in the clip, including exports and uploads.
+  Creating a video-based study sends the generator text and timed notes only.
+- Capture uploads: the initiating window reserves one revision. Native code compares
+  the target, redacted metadata, annotations and media/trace hashes before sending.
+  The timeout includes reading the bounded response body. Both server records must
+  agree on the authenticated owner, project, task and round. The returned media must
+  match the submitted bytes. Only this verified receipt may transition a draft to
+  `uploaded`. A local retry can persist the receipt without sending the media again.
+  Process loss before persistence uses server idempotency, which expires after 24 hours.
+  Check existing captures and tasks before retrying an ambiguous older submission.
+- Capture task creation: a cached response requires a live task and the original
+  account's matching task, capture and intake round. For the desktop's single-task
+  key, any existing creation link for that account and capture prevents a second
+  submission after cache expiry, including a link to a soft-deleted task.
+- Capture to Studio: the account's private draft metadata holds a random request ID
+  and start time until confirmation. Every transition checks the exact stored
+  revision and uploaded capture. Confirming also requires the reserved ID. A lost
+  response can be replayed for 23 h 55 min. A clock rollback past the start or an
+  expired request requires an explicit check in Studio before replacement. The
+  server rechecks access and source availability. Exports omit this private state.
+  Capture intake for a study requires `design:write` in addition to the intake
+  permissions. Read the original round under lock and require `capture:read`,
+  `artifact:read` and, for task-owned uploads, `task:read` and the original
+  team grant. An independent study can still have a task-owned source.
 - Atrium Ops (web): admin-only routes/API; strict CSP, no third-party scripts; served by server
   under the app origin or dedicated origin; token/session admin actions require CSRF + audit.
 - Preview/variant HTML is never rendered directly in the app WebView without sandboxing/CSP
@@ -206,6 +267,25 @@ insecure direct object URL access.
 
 Mitigations:
 
+- Hub, Brief and Capture check the initiating credential again after audit
+  and file publication. A queued submission must still have its original
+  approval requirement. An existing receipt never grants new permissions.
+- Verify every human Capture round, its selected source, original upload,
+  redacted trace and ordered media before dispatch. Compare the full input
+  identity with the run, independently of Design approval and prompt length.
+  Treat all excerpts as untrusted text. Reserve space for the closing delimiter
+  when truncating escaped UTF-8. Never reconstruct a historical review hash
+  from the current files.
+- Recheck actual bytes and the earliest retention deadline after a tentative
+  admission, including a retry created by settlement or recovery. A charge
+  for work already performed can survive a missing input. The missing input
+  prevents a new paid command, approval or final acceptance.
+- Charge the combined size of all parts under the project and total quota
+  locks. Store only a scrubbed trace. A trace-only capture has one file.
+  Verify staging path, type, length and digest again during publication.
+  On a known rejection, remove only newly installed, unshared blobs under
+  their content locks. After an uncertain database commit, defer to garbage
+  collection. A referenced purged record stays as historical metadata.
 - Uploads stream to server with hard caps enforced **before and during** buffering/decoding
   (central config: images e.g. 25 MiB, video e.g. 500 MiB, trace/JSON e.g. 5 MiB, renderer
   artifacts bounded by manifest limits, request body cap): reject with `413 payload_too_large` /
@@ -258,6 +338,22 @@ Mitigations:
   + reviewer policy + server checks (branch, base, commit, dirty-tree, no force-push, never
   `main` without human release approval); review feedback/signature logic lives in `atrium-core`.
   Design Studio is human-only; visual proof never bypasses gates.
+- A Studio draft cannot run as an implementation, consume its pending approval
+  through the queue, or serve as a hidden prerequisite. Refuse even a previously
+  issued worker lease for the backing task. Audit and Design tasks cannot merge.
+  When an issued merge can no longer be retried after archival or a change in
+  task eligibility, require a reviewer session, current revision and evidence
+  about the target branch before another run. A PAT cannot authorize this step.
+- A Design decision binds the account, credential, current round, approved brief and
+  variant revision. Returning a full handoff requires both Design and task read access.
+  Every linked task and artifact must belong to the same project. An ambiguous legacy
+  link prevents dispatch until repaired.
+- The server checks Design files using the artifact store and the original worker
+  receipt, manifest, lease identity and artifact metadata. A missing store or source
+  prevents dispatch and review. The run records the content fingerprint at claim.
+  An older run without this fingerprint cannot inherit current evidence. A changed
+  preview requires new verification and review before an unstarted merge. After
+  a merge, keep the commit and require a fresh independent acceptance observation.
 - Agent/reviewer instructions and tool results from untrusted sources are delimited and
   redacted; MCP tool results/tool descriptions cannot elevate scopes or activate knowledge.
 - Budgets, timeouts, max attempts and loop stop gates bound runaway agents; suspicious
@@ -309,6 +405,11 @@ Mitigations:
   read-only source/toolchain, writable output only, no network by default) or Docker (non-root,
   `--network none`, `--read-only`, cap-drop, no-new-privileges, cgroup limits); process mode is
   explicitly dev-only and not a security boundary.
+- The Bubblewrap probe and adapter launch use the same required namespace
+  flags and read-only system directories. The probe mounts neither the host
+  root nor a project. A failed namespace, mount or shell check makes the
+  sandbox unavailable. Keep the requested isolation mode and repair the host
+  before retrying. A skipped containment test leaves deployment verification open.
 - Resource limits: CPU seconds, wall timeout, memory, pids/processes, file descriptors, file size,
   artifact count/total bytes, output bytes. Do **not** set a low per-UID `RLIMIT_NPROC` with
   bubblewrap user namespaces; provide sufficient virtual address space for .NET GC; resolve

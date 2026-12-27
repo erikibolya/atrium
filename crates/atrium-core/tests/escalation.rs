@@ -389,6 +389,73 @@ fn progress_only_verification_output_never_qualifies_as_a_hypothesis() {
 }
 
 #[test]
+fn successful_runner_output_does_not_spend_the_only_escalation() {
+    for progress in [
+        "✓ tests/parser.test.ts (12 tests) 43ms\n[truncated]",
+        "\x1b[32m✓\x1b[39m tests/failed login.test.ts (3 tests) 5ms",
+        "Test Files  2 passed (2)\nTests  47 passed (47)\nDuration  1.98s",
+        "PASS  src/error-handler.test.ts\nTests: 2 passed, 2 total",
+        "================= 91 passed in 1.7s =================",
+        "Passed! - Failed: 0, Passed: 17, Skipped: 0, Total: 17",
+        "ok 4 - reports an error when parsing an invalid input",
+        "Build succeeded.\n    0 Warning(s)\n    0 Error(s)",
+        "Running tests with parser v3\nready in 35.1s\n[truncated]",
+        "Tests: 3 failed, 12 passed\n1 failed, 12 passed in 3.4s",
+        "✓ verifies assertion failed on malformed data (2 ms)",
+        "✔ handles failure without retrying (2.1ms)",
+        "ℹ failure 0\n# failure 0\n# tests 12",
+        "test catches failure when token expires ... ok",
+        "test_no_error (test_app.Verify.test_no_error) ... ok",
+        "tests/test_login.py::test_error[failure case] PASSED [100%]",
+        "FAIL tests/parser.test.ts > handles assertion failed output",
+        "not ok 2 - expected failure of malformed double quote",
+        "No failure detected\n0 failure(s)",
+        "All checks passed with no failure",
+        "✓\u{fe0f} verifies failure for invalid data",
+        "Failure: 0, Passed: 15",
+        "Failures: 0, Errors: 0, Skipped: 0",
+        "FAILURE: Build failed with an exception.",
+    ] {
+        assert_eq!(
+            atrium_core::normalize_escalation_hypothesis(progress),
+            None,
+            "{progress:?}"
+        );
+        assert_eq!(
+            evaluate_escalation(
+                &enabled_policy(),
+                &EscalationInput {
+                    hypothesis: Some(progress),
+                    ..base_input(&[])
+                }
+            ),
+            EscalationDecision::Skip(EscalationSkipReason::HypothesisMissing)
+        );
+        let output = format!("{progress}\nAssertionError: expected 42 to equal 7");
+        assert_eq!(
+            atrium_core::normalize_escalation_hypothesis(&output).as_deref(),
+            Some("assertionerror: expected 42 to equal 7")
+        );
+    }
+    for diagnostic in [
+        "error[E0308]: mismatched types",
+        "src/parser.ts(44,7): error TS2345: Argument of type string is not assignable",
+        "Parser.cs(3,10): error CS0103: The name 'token' does not exist",
+        "ValueError: unexpected separator",
+        "E   assert 'parser' == 'lexer'",
+        "assertion failed: dotted keys",
+        "failure while parsing a quoted string",
+        "failed to parse manifest: missing version",
+        "failure: output was not valid JSON",
+    ] {
+        assert!(
+            atrium_core::normalize_escalation_hypothesis(diagnostic).is_some(),
+            "{diagnostic:?}"
+        );
+    }
+}
+
+#[test]
 fn quiet_test_progress_output_never_qualifies_as_a_hypothesis() {
     let policy = enabled_policy();
     let previous = Vec::new();

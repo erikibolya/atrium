@@ -266,25 +266,29 @@ fn generation_script() -> FakeScript {
     )
 }
 
-/// Fake runtime wrapper that cancels the command as a failed session's final stats return,
-/// modelling cancellation racing a failed result with unknown cost.
-struct CancelOnFailedStatsRuntime {
+enum SessionInterruption {
+    CancelOnStats(Cancellation),
+    StallTranscript,
+}
+
+/// Exercise interruptions outside the bounded event stream.
+struct InterruptedRuntime {
     inner: FakeRuntime,
-    cancellation: Cancellation,
+    interruption: SessionInterruption,
     cancelled: AtomicBool,
 }
 
-impl CancelOnFailedStatsRuntime {
-    fn new(inner: FakeRuntime, cancellation: Cancellation) -> Self {
+impl InterruptedRuntime {
+    fn new(inner: FakeRuntime, interruption: SessionInterruption) -> Self {
         Self {
             inner,
-            cancellation,
+            interruption,
             cancelled: AtomicBool::new(false),
         }
     }
 }
 
-impl OpenCodeRuntime for CancelOnFailedStatsRuntime {
+impl OpenCodeRuntime for InterruptedRuntime {
     fn start(&self, scope: RuntimeScope) -> BoxFuture<'_, OpenCodeResult<RuntimeHealth>> {
         self.inner.start(scope)
     }
@@ -325,6 +329,9 @@ impl OpenCodeRuntime for CancelOnFailedStatsRuntime {
         session_id: &'a str,
         cancel: CancelToken,
     ) -> BoxFuture<'a, OpenCodeResult<TranscriptSummary>> {
+        if matches!(self.interruption, SessionInterruption::StallTranscript) {
+            return Box::pin(std::future::pending());
+        }
         self.inner.transcript(session_id, cancel)
     }
 
@@ -335,9 +342,11 @@ impl OpenCodeRuntime for CancelOnFailedStatsRuntime {
     ) -> BoxFuture<'a, OpenCodeResult<SessionStats>> {
         Box::pin(async move {
             let result = self.inner.stats(session_id, cancel).await;
-            if result.is_ok() && !self.cancelled.swap(true, Ordering::SeqCst) {
-                self.cancellation
-                    .cancel(CommandCancelReason::ServerRequested);
+            if let SessionInterruption::CancelOnStats(token) = &self.interruption
+                && result.is_ok()
+                && !self.cancelled.swap(true, Ordering::SeqCst)
+            {
+                token.cancel(CommandCancelReason::ServerRequested);
             }
             result
         })
@@ -370,6 +379,59 @@ fn drain_events(
         events.push(event);
     }
     events
+}
+
+#[tokio::test]
+async fn generation_requires_a_current_binary_but_can_run_during_a_manual_renderer_upgrade() {
+    use atrium_contracts::updates::PlatformExpectation;
+    use atrium_worker::update::{
+        WorkerBuildProfile,
+        gate::{StaleBuildGuard, first_party_renderer_profile},
+    };
+    let env = TestEnv::new("p909_adapter_change");
+    let repo = env.init_repo(PROJECT_ID);
+    let head = env.head_of(&repo, "dev");
+    let services = env.services();
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![generation_script()]));
+    let uploader = RecordingUploader::new(false);
+    let (handler, _) = build_handler(fake.clone(), uploader.clone());
+    let inner: Arc<dyn CommandHandler> = Arc::new(handler);
+    let expected = PlatformExpectation {
+        expected_version: Some("0.2.0".to_owned()),
+        expected_commit: Some(head.clone()),
+        expected_renderers: first_party_renderer_profile("0.2.0", &[1]),
+    };
+    for version in ["0.1.0", "0.2.0"] {
+        let profile = WorkerBuildProfile {
+            version: version.to_owned(),
+            build_commit: head.clone(),
+            renderers: first_party_renderer_profile("0.1.0", &[1]),
+        };
+        let guarded = StaleBuildGuard::new(inner.clone(), profile, expected.clone());
+        let (context, _events) = context_for(
+            &services,
+            CommandPayload::DesignGenerate(generation_payload(3)),
+            Cancellation::new(),
+        );
+        let result = guarded.handle(context).await;
+        if version == "0.1.0" {
+            let error = result.error.unwrap();
+            assert_eq!(error.code, "renderer_stale_build");
+            assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+            assert_eq!(fake.recorded().prompts.len(), 0);
+            assert!(uploader.uploads().is_empty());
+        } else {
+            assert_eq!(
+                result.status,
+                CommandResultStatus::Succeeded,
+                "{:?}",
+                result.error
+            );
+            assert_eq!(fake.recorded().prompts.len(), 1);
+            assert_eq!(uploader.uploads().len(), 4);
+            assert_eq!(env.head_of(&repo, "dev"), head);
+        }
+    }
 }
 
 #[tokio::test]
@@ -458,7 +520,12 @@ async fn fake_opencode_generates_variants_uploads_previews_and_leaves_default_br
     assert!(prompt.contains("Make the checkout cleaner"));
     assert!(prompt.contains("Primary button contrast is too low"));
     assert!(prompt.contains("Checkout screenshot"));
-    assert!(prompt.contains(SCREENSHOT_ARTIFACT_ID));
+    // The server and worker retain the evidence binding. The model needs its text only.
+    assert_eq!(
+        payload.visual_evidence[0].artifact_id.unwrap().to_string(),
+        SCREENSHOT_ARTIFACT_ID
+    );
+    assert!(!prompt.contains(SCREENSHOT_ARTIFACT_ID));
     assert!(!prompt.contains("data:image/"));
     assert!(!prompt.contains("iVBORw0KGgo"));
     assert!(prompt.contains("Annotated screenshot shows cramped spacing"));
@@ -579,6 +646,80 @@ async fn fake_opencode_generates_variants_uploads_previews_and_leaves_default_br
 }
 
 #[tokio::test]
+async fn a_legacy_capture_brief_sends_the_notes_once_without_intake_metadata_or_source_url() {
+    let env = TestEnv::new("p909legacy");
+    let _repo = env.init_repo(PROJECT_ID);
+    let services = env.services();
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![generation_script()]));
+    let (handler, _) = build_handler(fake.clone(), RecordingUploader::new(false));
+    let mut payload = generation_payload(3);
+    payload.brief = format!(
+        "Visual intake capture {STUDY_ID} (round {ROUND_ID}).\n\
+         Summary: Zjednodušit tabuli\n\
+         Source URL: https://private.example.test/board\n\
+         Annotation 0 (pin): Private note from the unselected round.\nDo not include this continuation.\n\
+         Annotation 1 (rectangle): Posunout seznam nahoru.\nVedle navigace.\n\
+         Annotation 2 (arrow): Přesunout navigaci.\n\
+         Annotation 3 (pin): Odstranit druhý nadpis.\n\
+         Evidence artifacts: media {SCREENSHOT_ARTIFACT_ID} (sha256 sha256:{}), round {ROUND_ID}.\n\n\
+         Preserve the separately approved text.\nApproved capture documentation (turn {GENERATION_JOB_ID}):\n\
+         Schválený popis:\n- první řádek\n- druhý řádek",
+        "b".repeat(64)
+    );
+    payload.annotations = vec![
+        "Zjednodušit tabuli".into(),
+        "Posunout seznam nahoru.\nVedle navigace.".into(),
+        "Přesunout navigaci.".into(),
+        "Odstranit druhý nadpis.".into(),
+        "Keep the filters.".into(),
+    ];
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::DesignGenerate(payload),
+        Cancellation::new(),
+    );
+    let execution = handler.handle(context).await;
+    let _events = drain_events(&mut receiver);
+    assert_eq!(
+        execution.status,
+        CommandResultStatus::Succeeded,
+        "{:?}",
+        execution.error
+    );
+    let recorded = fake.recorded();
+    assert_eq!(recorded.prompts.len(), 1);
+    let prompt = &recorded.prompts[0];
+    for private in [
+        STUDY_ID,
+        ROUND_ID,
+        GENERATION_JOB_ID,
+        SCREENSHOT_ARTIFACT_ID,
+        "private.example.test",
+        "Evidence artifacts:",
+        "Visual intake capture",
+        "sha256:",
+        "Private note from the unselected round.",
+        "Do not include this continuation.",
+    ] {
+        assert!(
+            !prompt.contains(private),
+            "private intake metadata: {private}"
+        );
+    }
+    for note in [
+        "Zjednodušit tabuli",
+        "Posunout seznam nahoru.\nVedle navigace.",
+        "Přesunout navigaci.",
+        "Schválený popis:\n- první řádek\n- druhý řádek",
+        "Odstranit druhý nadpis.",
+        "Keep the filters.",
+        "Preserve the separately approved text.",
+    ] {
+        assert_eq!(prompt.matches(note).count(), 1, "{note}");
+    }
+}
+
+#[tokio::test]
 async fn generated_previews_prefer_the_variant_root_index_over_other_html() {
     let env = TestEnv::new("p909index");
     env.init_repo(PROJECT_ID);
@@ -623,6 +764,99 @@ async fn generated_previews_prefer_the_variant_root_index_over_other_html() {
             "variants/concept_c/index.html",
         ]
     );
+}
+
+#[tokio::test]
+async fn generation_honours_the_agent_timeout_including_long_sessions_and_legacy_plans() {
+    use atrium_contracts::validation::Validate;
+    use atrium_contracts::worker::{DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS};
+    let env = TestEnv::new("p909gentime");
+    let repo = env.init_repo(PROJECT_ID);
+    let base = env.head_of(&repo, "dev");
+    let services = env.services();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let seen = observed.clone();
+    let provider: atrium_worker::executor::RuntimeProvider = Arc::new(move |config, _| {
+        seen.lock().unwrap().push(config.prompt_timeout);
+        Err(OpenCodeError::offline("health", "offline fixture"))
+    });
+    let uploader = RecordingUploader::new(false);
+    let handler = DesignGenerationHandler::new(
+        Arc::new(RecordingInner {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        provider,
+        uploader.clone(),
+    );
+    for ms in [
+        180_000,
+        1_234_567,
+        DEFAULT_AGENT_TIMEOUT_MS,
+        MAX_AGENT_TIMEOUT_MS,
+    ] {
+        let mut payload = generation_payload(2);
+        payload.limits.wall_timeout_ms = ms;
+        let (context, _events) = context_for(
+            &services,
+            CommandPayload::DesignGenerate(payload),
+            Cancellation::new(),
+        );
+        let result = handler.handle(context).await;
+        let error = result.error.expect("offline provider");
+        assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+        assert_eq!(error.details["model_session_started"], false);
+        assert_eq!(
+            observed.lock().unwrap().pop(),
+            Some(Duration::from_millis(ms))
+        );
+    }
+    assert!(uploader.uploads().is_empty());
+    assert_eq!(env.head_of(&repo, "dev"), base);
+    let mut invalid = generation_payload(2);
+    invalid.limits.wall_timeout_ms = MAX_AGENT_TIMEOUT_MS + 1;
+    assert!(
+        invalid
+            .validation_issues()
+            .iter()
+            .any(|issue| issue.path == "/limits/wall_timeout_ms")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn generation_deadline_includes_a_stalled_transcript_and_preserves_usage() {
+    let env = TestEnv::new("p909genstall");
+    let repo = env.init_repo(PROJECT_ID);
+    let base = env.head_of(&repo, "dev");
+    let services = env.services();
+    let runtime = Arc::new(InterruptedRuntime::new(
+        FakeRuntime::new(generation_script()),
+        SessionInterruption::StallTranscript,
+    ));
+    let uploader = RecordingUploader::new(false);
+    let (handler, _) = build_handler(runtime.clone(), uploader.clone());
+    let mut payload = generation_payload(3);
+    payload.limits.wall_timeout_ms = 1_234_567;
+    let (context, _events) = context_for(
+        &services,
+        CommandPayload::DesignGenerate(payload),
+        Cancellation::new(),
+    );
+    let start = tokio::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(1236), handler.handle(context))
+        .await
+        .expect("Designer must enforce its own deadline after the event stream ends");
+    assert!(start.elapsed() >= Duration::from_millis(1_234_567));
+    let error = result.error.expect("deadline failure");
+    assert_eq!(error.code, "opencode_timeout");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    assert_eq!(error.details["model_session_started"], true);
+    assert_design_ai_usage(&error, 320, 180, Some(42_500), true, true);
+    let calls = runtime.inner.recorded();
+    assert_eq!(calls.prompts.len(), 1);
+    assert_eq!(calls.aborts.len(), 1);
+    assert!(calls.stopped);
+    assert!(uploader.uploads().is_empty());
+    assert_eq!(env.head_of(&repo, "dev"), base);
 }
 
 #[tokio::test]
@@ -1150,9 +1384,9 @@ async fn cancellation_racing_failed_result_with_unknown_cost_keeps_unknown_flag(
         .with_usage(320, 180, 0)
         .with_unknown_cost();
     let cancellation = Cancellation::new();
-    let runtime: Arc<dyn OpenCodeRuntime> = Arc::new(CancelOnFailedStatsRuntime::new(
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::new(InterruptedRuntime::new(
         FakeRuntime::with_scripts(vec![failed]),
-        cancellation.clone(),
+        SessionInterruption::CancelOnStats(cancellation.clone()),
     ));
     let uploader = RecordingUploader::new(false);
     let (handler, _) = build_handler(runtime, Arc::clone(&uploader));

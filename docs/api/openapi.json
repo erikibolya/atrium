@@ -618,7 +618,7 @@
       },
       "ArchiveProjectRequest": {
         "additionalProperties": false,
-        "description": "`POST /api/v1/projects/{id}/archive` request body.",
+        "description": "Optional project revision for archive, restore and soft delete.",
         "properties": {
           "expected_revision": {
             "description": "Expected current revision (alternative to `If-Match`).",
@@ -1641,6 +1641,13 @@
             ],
             "description": "Account designated to approve this submission before queueing."
           },
+          "pending_dependency_count": {
+            "default": 0,
+            "description": "Direct prerequisites of this task, excluding children and hidden teams.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "priority": {
             "description": "Root priority.",
             "format": "int32",
@@ -1809,6 +1816,13 @@
               }
             ],
             "description": "Account designated to approve this submission before queueing."
+          },
+          "pending_dependency_count": {
+            "default": 0,
+            "description": "Direct prerequisites visible to this reader whose status is not `done`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           },
           "priority": {
             "description": "Child priority.",
@@ -2467,6 +2481,158 @@
           }
         ]
       },
+      "CancelDeploymentRequest": {
+        "additionalProperties": false,
+        "description": "Request to cancel a deployment.",
+        "properties": {
+          "reason": {
+            "description": "Cancellation reason.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CandidateManifestView": {
+        "description": "Immutable candidate manifest view.",
+        "properties": {
+          "artifact_digest": {
+            "description": "Immutable artifact/bundle digest (`sha256:<hex>`) of the composed candidate.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_commit": {
+            "description": "Proven persisted baseline commit the candidate tree was composed on.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "digest": {
+            "description": "Deterministic SHA-256 manifest digest.",
+            "type": "string"
+          },
+          "head_commit": {
+            "description": "Exact head commit representing the composed candidate snapshot.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Candidate display name.",
+            "type": "string"
+          },
+          "request_digest": {
+            "description": "Deterministic request digest used for idempotent candidate composition.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "selection_contiguous": {
+            "default": false,
+            "description": "True when the selected tasks form a contiguous block in persisted merge history.",
+            "type": "boolean"
+          },
+          "tasks": {
+            "description": "Sorted selected tasks/merge commits.",
+            "items": {
+              "$ref": "#/components/schemas/CandidateTaskView"
+            },
+            "type": "array"
+          },
+          "test_summary": {
+            "description": "Test evidence summary.",
+            "type": "string"
+          },
+          "tree_sha": {
+            "description": "Exact git tree SHA of the composed candidate snapshot, when verified by a provider/CI.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verified": {
+            "default": false,
+            "description": "True when the server verified every selected task from persisted verification/review\nevidence; unverified or client-attested-only candidates are never frozen or promoted.",
+            "type": "boolean"
+          },
+          "verified_ancestors": {
+            "description": "Commits the provider/CI verified as ancestors of the composed candidate head.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "digest",
+          "head_commit",
+          "name",
+          "tasks",
+          "test_summary"
+        ],
+        "type": "object"
+      },
+      "CandidateStatus": {
+        "description": "Wire candidate status.",
+        "oneOf": [
+          {
+            "const": "draft",
+            "description": "Draft.",
+            "type": "string"
+          },
+          {
+            "const": "frozen",
+            "description": "Validated immutable snapshot.",
+            "type": "string"
+          },
+          {
+            "const": "promoted",
+            "description": "Promoted to a beta deployment.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Superseded.",
+            "type": "string"
+          }
+        ]
+      },
+      "CandidateTaskView": {
+        "description": "Candidate task item in a manifest.",
+        "properties": {
+          "base_commit": {
+            "description": "Task branch base commit used for candidate composition, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "head_commit": {
+            "description": "Task branch head commit used as the composed candidate source commit, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "merge_commit": {
+            "description": "Exact merge commit sha.",
+            "type": "string"
+          },
+          "task_id": {
+            "$ref": "#/components/schemas/TaskId",
+            "description": "Done task id."
+          }
+        },
+        "required": [
+          "merge_commit",
+          "task_id"
+        ],
+        "type": "object"
+      },
       "CaptureChatAsk": {
         "additionalProperties": false,
         "description": "Request id is generated once per user action and reused on transport retry.",
@@ -2846,6 +3012,351 @@
           "new_password"
         ],
         "type": "object"
+      },
+      "CheckoutSyncJobListResponse": {
+        "description": "Response for listing checkout sync jobs.",
+        "properties": {
+          "items": {
+            "description": "Jobs newest-first.",
+            "items": {
+              "$ref": "#/components/schemas/CheckoutSyncJobView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "CheckoutSyncJobView": {
+        "description": "Wire view of a checkout sync job.",
+        "properties": {
+          "attempt": {
+            "description": "Attempts spent.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "auto_merge": {
+            "default": false,
+            "description": "Whether native Gitea auto-merge was explicitly enabled in project configuration.",
+            "type": "boolean"
+          },
+          "auto_merge_armed": {
+            "default": false,
+            "description": "Whether native Gitea auto-merge was successfully armed for the pull request.",
+            "type": "boolean"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Terminal timestamp when finished."
+          },
+          "integration_branch": {
+            "description": "Deterministic integration branch in protected mode.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job_id": {
+            "description": "Job UUID string.",
+            "type": "string"
+          },
+          "last_error_code": {
+            "description": "Last typed error code.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error_message": {
+            "description": "Last bounded error message.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "local_merge_commit": {
+            "description": "Exact approved/local merge commit SHA the worker pushed to the integration branch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_attempts": {
+            "description": "Maximum attempts.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "merge_verified_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Timestamp when fetch/ancestry merge verification succeeded."
+          },
+          "next_attempt_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Next eligible claim time when queued."
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project."
+          },
+          "protected_base_branch": {
+            "description": "Protected base branch (`dev`/default branch) the PR targets; never pushed to directly.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pull_request_number": {
+            "description": "Gitea pull request number in protected mode.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pull_request_url": {
+            "description": "Gitea pull request URL in protected mode.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_head": {
+            "description": "Remote head evidence on success/attempt.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_merge_commit": {
+            "description": "Actual remote merge commit SHA reported/verified for the Gitea pull request.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_ref": {
+            "description": "Remote ref evidence on success.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewed_base_commit": {
+            "description": "Immutable reviewed run base commit snapshot carried in the dispatch lease.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewed_head_commit": {
+            "description": "Immutable reviewed run head commit snapshot carried in the dispatch lease.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional run."
+          },
+          "status": {
+            "$ref": "#/components/schemas/CheckoutSyncStatus",
+            "description": "Status."
+          },
+          "sync_mode": {
+            "$ref": "#/components/schemas/CheckoutSyncMode",
+            "default": "direct",
+            "description": "Execution mode (`direct` or `protected_integration`)."
+          },
+          "sync_phase": {
+            "$ref": "#/components/schemas/CheckoutSyncPhase",
+            "default": "push",
+            "description": "Current protected-integration phase (`push` or `verify_merge`)."
+          },
+          "target_branch": {
+            "description": "Target branch (always the project default branch, never main/master).",
+            "type": "string"
+          },
+          "target_commit": {
+            "description": "Reviewed commit to push.",
+            "type": "string"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional task."
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last update timestamp."
+          },
+          "worker_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkerId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Worker that last claimed/attempted the job."
+          }
+        },
+        "required": [
+          "attempt",
+          "created_at",
+          "job_id",
+          "max_attempts",
+          "project_id",
+          "status",
+          "target_branch",
+          "target_commit",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "CheckoutSyncMode": {
+        "description": "Checkout sync execution mode.\n\n`direct` is the standard P3-09 path (a non-force fast-forward push to the project's\nnon-protected default branch). `protected_integration` is the explicit owner-configured path\nfor a protected integration branch (for example `dev` behind Gitea branch protection): the\nworker pushes the exact approved commit to a deterministic integration branch, the server\nidempotently opens/re-finds a Gitea pull request to the protected base branch and verifies its\nactual merge, and the worker verifies via fetch/ancestry that the updated base branch contains\nthe approved commit.",
+        "oneOf": [
+          {
+            "const": "direct",
+            "description": "Standard direct non-force push to the non-protected default branch.",
+            "type": "string"
+          },
+          {
+            "const": "protected_integration",
+            "description": "Protected integration branch via deterministic branch, Gitea PR and merge verification.",
+            "type": "string"
+          }
+        ]
+      },
+      "CheckoutSyncPhase": {
+        "description": "Checkout sync phase within a protected integration job.",
+        "oneOf": [
+          {
+            "const": "push",
+            "description": "Worker pushes the exact approved commit to the integration branch (or direct branch).",
+            "type": "string"
+          },
+          {
+            "const": "verify_merge",
+            "description": "Pull request was verified merged by the server; worker fetches and proves ancestry.",
+            "type": "string"
+          }
+        ]
+      },
+      "CheckoutSyncReconcileRequest": {
+        "additionalProperties": false,
+        "description": "An interactive operator explicitly requests one global reconciliation sweep.",
+        "type": "object"
+      },
+      "CheckoutSyncResultStatus": {
+        "description": "Terminal result status for checkout sync.",
+        "oneOf": [
+          {
+            "const": "succeeded",
+            "description": "Sync succeeded/idempotent.",
+            "type": "string"
+          },
+          {
+            "const": "awaiting_merge",
+            "description": "Protected integration branch was pushed and awaits Gitea pull request merge/CI.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "Sync failed (classification carried in fields).",
+            "type": "string"
+          },
+          {
+            "const": "skipped",
+            "description": "Sync skipped (no remote configured).",
+            "type": "string"
+          }
+        ]
+      },
+      "CheckoutSyncStatus": {
+        "description": "Checkout sync job lifecycle state.",
+        "oneOf": [
+          {
+            "const": "queued",
+            "description": "Durable outbox row waiting for a worker claim.",
+            "type": "string"
+          },
+          {
+            "const": "running",
+            "description": "Claimed/running by a worker lease.",
+            "type": "string"
+          },
+          {
+            "const": "awaiting_merge",
+            "description": "Protected integration branch was pushed and the Gitea pull request is awaiting CI/merge.",
+            "type": "string"
+          },
+          {
+            "const": "succeeded",
+            "description": "Reviewed commit is present on the configured remote branch (and, in protected mode,\nincluded in the protected base branch by verified fetch/ancestry).",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "Failed after bounded retries or non-retryable infrastructure failure.",
+            "type": "string"
+          },
+          {
+            "const": "skipped",
+            "description": "Not applicable (for example no remote configured).",
+            "type": "string"
+          },
+          {
+            "const": "needs_attention",
+            "description": "Requires human attention (diverged/non-fast-forward/conflict/unsafe config).",
+            "type": "string"
+          }
+        ]
       },
       "ClaimRequest": {
         "additionalProperties": false,
@@ -3712,6 +4223,78 @@
         ],
         "type": "object"
       },
+      "CreateCandidateRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/projects/{project_id}/environment-candidates` request.",
+        "properties": {
+          "conflicts": {
+            "default": [],
+            "description": "Optional explicit conflict markers detected before freezing.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "environment_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional beta environment scope."
+          },
+          "expected_revision": {
+            "description": "Revision of the explicitly selected beta environment.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expected_task_revisions": {
+            "description": "One positive revision per selected task, in the same order as `task_ids`.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Candidate display name.",
+            "type": "string"
+          },
+          "task_ids": {
+            "description": "Selected done task ids.",
+            "items": {
+              "$ref": "#/components/schemas/TaskId"
+            },
+            "type": "array"
+          },
+          "test_summary": {
+            "default": "",
+            "description": "Test evidence summary/reference.",
+            "type": "string"
+          },
+          "tests_passed": {
+            "default": false,
+            "description": "Whether the composed candidate's tests passed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "task_ids"
+        ],
+        "type": "object"
+      },
       "CreateDesignCommentRequest": {
         "additionalProperties": false,
         "description": "Comment create request.",
@@ -3758,6 +4341,15 @@
           },
           "expected_revision": {
             "description": "Expected study revision (also accepted via `If-Match`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expected_variant_revision": {
+            "description": "Revision of the preview reviewed by the human. Omission selects the first version.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -3898,6 +4490,127 @@
         "required": [
           "brief",
           "title"
+        ],
+        "type": "object"
+      },
+      "CreateEnvironmentRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/projects/{project_id}/environments` request.",
+        "properties": {
+          "deploy_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeployPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Deploy policy (production defaults to approval; others manual)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/EnvironmentKind",
+            "description": "Lane/kind."
+          },
+          "name": {
+            "description": "Display name.",
+            "type": "string"
+          },
+          "order": {
+            "description": "Sort order (defaults to 100).",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "protected": {
+            "description": "Protected flag (production always protected).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "provider_config": {
+            "additionalProperties": true,
+            "default": {},
+            "description": "Non-secret provider config. See `PushObserverConfig` for the owner-only `observe_push` mode.",
+            "type": "object"
+          },
+          "required_approvals": {
+            "description": "Required approvals.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "slug": {
+            "description": "Stable slug.",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Initial status."
+          },
+          "target_branch": {
+            "description": "Target branch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_tag": {
+            "description": "Target tag.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "Public URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "slug"
+        ],
+        "type": "object"
+      },
+      "CreateEnvironmentSecretBindingRequest": {
+        "additionalProperties": false,
+        "description": "Request to authorize a provider secret reference for a project and destination.",
+        "properties": {
+          "destination": {
+            "description": "Provider destination URL (Gitea repository URL or webhook/status/cancel URL).",
+            "type": "string"
+          },
+          "provider": {
+            "description": "Binding purpose (`gitea_actions`, `generic_webhook` or `push_evidence`).",
+            "type": "string"
+          },
+          "secret_ref": {
+            "description": "Non-secret secret reference.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination",
+          "provider",
+          "secret_ref"
         ],
         "type": "object"
       },
@@ -5161,6 +5874,132 @@
         ],
         "type": "object"
       },
+      "DeleteProjectResponse": {
+        "description": "Successful soft deletion of a project. No repository cleanup is requested.",
+        "properties": {
+          "deleted": {
+            "description": "The project is no longer visible.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Project removed from the project list."
+          }
+        },
+        "required": [
+          "deleted",
+          "project_id"
+        ],
+        "type": "object"
+      },
+      "DeleteTaskResponse": {
+        "description": "Successful soft deletion of a task.",
+        "properties": {
+          "deleted": {
+            "description": "The task is no longer visible.",
+            "type": "boolean"
+          },
+          "task_id": {
+            "$ref": "#/components/schemas/TaskId",
+            "description": "Task removed from the board."
+          }
+        },
+        "required": [
+          "deleted",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "DeployPolicy": {
+        "description": "Wire deployment policy.",
+        "oneOf": [
+          {
+            "const": "auto",
+            "description": "Automatic (alpha only).",
+            "type": "string"
+          },
+          {
+            "const": "manual",
+            "description": "Manual trigger.",
+            "type": "string"
+          },
+          {
+            "const": "approval",
+            "description": "Approval required (mandatory for production).",
+            "type": "string"
+          }
+        ]
+      },
+      "DeploymentSourceType": {
+        "description": "Wire deployment source type.",
+        "oneOf": [
+          {
+            "const": "branch",
+            "description": "Branch head.",
+            "type": "string"
+          },
+          {
+            "const": "tag",
+            "description": "Release tag.",
+            "type": "string"
+          },
+          {
+            "const": "commit",
+            "description": "Exact commit.",
+            "type": "string"
+          },
+          {
+            "const": "task",
+            "description": "Task merge commit.",
+            "type": "string"
+          },
+          {
+            "const": "candidate",
+            "description": "Immutable candidate manifest.",
+            "type": "string"
+          }
+        ]
+      },
+      "DeploymentStatus": {
+        "description": "Wire deployment status.",
+        "oneOf": [
+          {
+            "const": "queued",
+            "description": "Accepted, awaiting provider dispatch.",
+            "type": "string"
+          },
+          {
+            "const": "building",
+            "description": "Provider build/CI running.",
+            "type": "string"
+          },
+          {
+            "const": "deploying",
+            "description": "Provider rollout in progress.",
+            "type": "string"
+          },
+          {
+            "const": "succeeded",
+            "description": "Provider/CI confirmed exact commit/tag and success.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "Terminal failure.",
+            "type": "string"
+          },
+          {
+            "const": "cancelled",
+            "description": "Cancelled before completion.",
+            "type": "string"
+          },
+          {
+            "const": "rolled_back",
+            "description": "Superseded by a rollback.",
+            "type": "string"
+          }
+        ]
+      },
       "DerivationStatus": {
         "description": "Derivation processing state for derived evidence (annotated image/thumbnail/contact sheet).",
         "oneOf": [
@@ -6245,6 +7084,33 @@
         },
         "type": "object"
       },
+      "DesignRenderAvailability": {
+        "description": "Read-only snapshot for manual previews; no worker identities or credentials.",
+        "properties": {
+          "adapters": {
+            "description": "Compatible adapters registered on live, authorized project workers.",
+            "items": {
+              "$ref": "#/components/schemas/RendererAdapter"
+            },
+            "type": "array"
+          },
+          "gate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DesignRenderGate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Current project gate, independent of adapter availability or busy slots."
+          }
+        },
+        "required": [
+          "adapters"
+        ],
+        "type": "object"
+      },
       "DesignRenderCommandPayload": {
         "additionalProperties": false,
         "description": "Payload for `kind = design.render`.",
@@ -6307,6 +7173,36 @@
           "variants"
         ],
         "type": "object"
+      },
+      "DesignRenderGate": {
+        "description": "Project restrictions that currently prevent a manual renderer claim.",
+        "oneOf": [
+          {
+            "const": "project_inactive",
+            "description": "The project is archived or inactive.",
+            "type": "string"
+          },
+          {
+            "const": "outside_schedule",
+            "description": "The current time falls outside the project's working hours.",
+            "type": "string"
+          },
+          {
+            "const": "loop_paused",
+            "description": "The loop is stopped, paused, draining or past its deadline.",
+            "type": "string"
+          },
+          {
+            "const": "task_only",
+            "description": "Only one selected task can run.",
+            "type": "string"
+          },
+          {
+            "const": "generation_only",
+            "description": "Only one selected generation can run.",
+            "type": "string"
+          }
+        ]
       },
       "DesignRenderJobId": {
         "description": "UUIDv7 string identifier (design render job id)",
@@ -7223,6 +8119,17 @@
             "$ref": "#/components/schemas/ProjectId",
             "description": "Owning project."
           },
+          "render_availability": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DesignRenderAvailability"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Live manual rendering status on individual study GETs. Does not change the study revision."
+          },
           "revision": {
             "description": "Optimistic concurrency revision.",
             "format": "uint64",
@@ -7465,6 +8372,12 @@
               "null"
             ]
           },
+          "revision": {
+            "description": "Changes on preview replacement, even when the study revision stays the same.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "round_id": {
             "$ref": "#/components/schemas/DesignRoundId",
             "description": "Round id."
@@ -7532,6 +8445,7 @@
           "id",
           "name",
           "position",
+          "revision",
           "round_id",
           "state",
           "status",
@@ -7642,10 +8556,687 @@
         },
         "type": "object"
       },
+      "EnvironmentCandidateId": {
+        "description": "UUIDv7 identifier (environment candidate).",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
+      "EnvironmentCandidateListResponse": {
+        "description": "List response for beta candidates.",
+        "properties": {
+          "items": {
+            "description": "Candidates newest first.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentCandidateView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EnvironmentCandidateView": {
+        "description": "Beta candidate read model.",
+        "properties": {
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "created_by": {
+            "$ref": "#/components/schemas/AccountId",
+            "description": "Creating account."
+          },
+          "digest": {
+            "description": "Manifest digest.",
+            "type": "string"
+          },
+          "environment_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Beta environment when scoped to one."
+          },
+          "frozen_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Frozen timestamp."
+          },
+          "id": {
+            "$ref": "#/components/schemas/EnvironmentCandidateId",
+            "description": "Candidate id."
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/CandidateManifestView",
+            "description": "Immutable manifest snapshot."
+          },
+          "name": {
+            "description": "Candidate name.",
+            "type": "string"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project."
+          },
+          "promoted_deployment_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Deployment created from promotion when present."
+          },
+          "status": {
+            "$ref": "#/components/schemas/CandidateStatus",
+            "description": "Candidate status."
+          }
+        },
+        "required": [
+          "created_at",
+          "created_by",
+          "digest",
+          "frozen_at",
+          "id",
+          "manifest",
+          "name",
+          "project_id",
+          "status"
+        ],
+        "type": "object"
+      },
+      "EnvironmentDeploymentEventListResponse": {
+        "description": "List response for deployment events.",
+        "properties": {
+          "items": {
+            "description": "Timeline events oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentDeploymentEventView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EnvironmentDeploymentEventView": {
+        "description": "Deployment timeline event read model.",
+        "properties": {
+          "actor_id": {
+            "description": "Actor account/worker id/type summary.",
+            "type": "string"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Event timestamp."
+          },
+          "deployment_id": {
+            "$ref": "#/components/schemas/EnvironmentDeploymentId",
+            "description": "Deployment id."
+          },
+          "environment_id": {
+            "$ref": "#/components/schemas/EnvironmentId",
+            "description": "Environment id."
+          },
+          "event_type": {
+            "description": "Event type label.",
+            "type": "string"
+          },
+          "from_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeploymentStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Previous status when a status change."
+          },
+          "id": {
+            "description": "Monotonic event id.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "default": {},
+            "description": "Redacted event payload.",
+            "type": "object"
+          },
+          "to_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeploymentStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New status when a status change."
+          }
+        },
+        "required": [
+          "actor_id",
+          "created_at",
+          "deployment_id",
+          "environment_id",
+          "event_type",
+          "id"
+        ],
+        "type": "object"
+      },
       "EnvironmentDeploymentId": {
         "description": "UUIDv7 identifier (environment deployment).",
         "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         "type": "string"
+      },
+      "EnvironmentDeploymentListResponse": {
+        "description": "List response for deployment timeline.",
+        "properties": {
+          "items": {
+            "description": "Deployments newest first.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentDeploymentView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EnvironmentDeploymentView": {
+        "description": "Deployment read model.",
+        "properties": {
+          "approved_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Approving account (production)."
+          },
+          "candidate_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentCandidateId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Candidate snapshot when deployed from beta candidate."
+          },
+          "commit_sha": {
+            "description": "Exact commit sha.",
+            "type": "string"
+          },
+          "confirmed_commit_sha": {
+            "description": "Exact commit confirmed by provider/CI (only set on confirmed success).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "confirmed_version_tag": {
+            "description": "Exact tag/version confirmed by provider/CI.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "environment_id": {
+            "$ref": "#/components/schemas/EnvironmentId",
+            "description": "Environment id."
+          },
+          "error": {
+            "description": "Redacted failure/cancel error.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external_run_url": {
+            "description": "External CI/build run URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Terminal timestamp."
+          },
+          "id": {
+            "$ref": "#/components/schemas/EnvironmentDeploymentId",
+            "description": "Deployment id."
+          },
+          "idempotency_key": {
+            "description": "Durable idempotency key.",
+            "type": "string"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project."
+          },
+          "provider_status": {
+            "description": "Provider status raw label/result summary (non-secret).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Reason/approval note.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Requesting account."
+          },
+          "rollback_of_deployment_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Previous deployment superseded by this rollback deployment."
+          },
+          "snapshot": {
+            "additionalProperties": true,
+            "default": {},
+            "description": "Immutable request snapshot.",
+            "type": "object"
+          },
+          "source_ref": {
+            "description": "Source reference (branch/tag/task/candidate) when applicable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_type": {
+            "$ref": "#/components/schemas/DeploymentSourceType",
+            "description": "Source descriptor type."
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Provider dispatch start timestamp."
+          },
+          "status": {
+            "$ref": "#/components/schemas/DeploymentStatus",
+            "description": "Deployment status."
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Source task when task-originated."
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last update timestamp."
+          },
+          "version_tag": {
+            "description": "Version/tag when applicable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "commit_sha",
+          "created_at",
+          "environment_id",
+          "id",
+          "idempotency_key",
+          "project_id",
+          "source_type",
+          "status",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "EnvironmentId": {
+        "description": "UUIDv7 identifier (environment).",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
+      "EnvironmentKind": {
+        "description": "Wire environment lane/kind.",
+        "oneOf": [
+          {
+            "const": "alpha",
+            "description": "Automatic alpha lane.",
+            "type": "string"
+          },
+          {
+            "const": "beta",
+            "description": "Selective manual beta lane.",
+            "type": "string"
+          },
+          {
+            "const": "production",
+            "description": "Manual-only production lane.",
+            "type": "string"
+          },
+          {
+            "const": "custom",
+            "description": "Project-defined custom environment.",
+            "type": "string"
+          }
+        ]
+      },
+      "EnvironmentListResponse": {
+        "description": "List response for environments.",
+        "properties": {
+          "items": {
+            "description": "Environments ordered by sort order/name.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EnvironmentSecretBindingId": {
+        "description": "UUIDv7 identifier (environment secret binding).",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
+      "EnvironmentSecretBindingListResponse": {
+        "description": "List response for owner-authorized provider secret bindings.",
+        "properties": {
+          "items": {
+            "description": "Bindings ordered by provider/secret reference/destination.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentSecretBindingView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EnvironmentSecretBindingView": {
+        "description": "Owner-authorized provider secret binding view (never contains secret values).",
+        "properties": {
+          "authorized_by": {
+            "$ref": "#/components/schemas/AccountId",
+            "description": "Global owner/admin account that authorized the binding."
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "destination": {
+            "description": "Normalized provider destination authorized for the reference.",
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/EnvironmentSecretBindingId",
+            "description": "Binding id."
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project."
+          },
+          "provider": {
+            "description": "Binding purpose (`gitea_actions`, `generic_webhook` or `push_evidence`).",
+            "type": "string"
+          },
+          "secret_ref": {
+            "description": "Non-secret secret reference (`secret://`, `env://`, `vault://`, `ref://`).",
+            "type": "string"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last update timestamp."
+          }
+        },
+        "required": [
+          "authorized_by",
+          "created_at",
+          "destination",
+          "id",
+          "project_id",
+          "provider",
+          "secret_ref",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "EnvironmentStatus": {
+        "description": "Wire environment status.",
+        "oneOf": [
+          {
+            "const": "active",
+            "description": "Active and deployable.",
+            "type": "string"
+          },
+          {
+            "const": "disabled",
+            "description": "Disabled/read-only.",
+            "type": "string"
+          }
+        ]
+      },
+      "EnvironmentView": {
+        "description": "Environment read model.",
+        "properties": {
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "current_deployment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Currently live deployment loaded from `current_deployment_id` (only set after provider\nconfirmation; distinct from `last_deployment`)."
+          },
+          "current_deployment_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Currently live deployment (only set after provider confirmation)."
+          },
+          "deploy_policy": {
+            "$ref": "#/components/schemas/DeployPolicy",
+            "description": "Deployment policy."
+          },
+          "id": {
+            "$ref": "#/components/schemas/EnvironmentId",
+            "description": "Environment id."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/EnvironmentKind",
+            "description": "Environment lane/kind."
+          },
+          "last_deployment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest deployment for list/summary rendering (may be failed/cancelled even when a\nprevious deployment is still live)."
+          },
+          "name": {
+            "description": "Display name.",
+            "type": "string"
+          },
+          "order": {
+            "description": "Display sort order.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "pending_alpha": {
+            "default": false,
+            "description": "A confirmed checkout is waiting in the automatic alpha queue.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project."
+          },
+          "protected": {
+            "description": "Protected flag (always true for production).",
+            "type": "boolean"
+          },
+          "provider_config": {
+            "additionalProperties": true,
+            "default": {},
+            "description": "Non-secret provider configuration (secret references only).",
+            "type": "object"
+          },
+          "push_observation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PushObservationView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest progress of an owner-configured, read-only push workflow observer."
+          },
+          "required_approvals": {
+            "description": "Required approvals (production always >= 1).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revision": {
+            "description": "Optimistic concurrency revision.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "slug": {
+            "description": "Stable project-unique slug.",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/EnvironmentStatus",
+            "description": "Environment status."
+          },
+          "target_branch": {
+            "description": "Target branch for the lane when applicable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_tag": {
+            "description": "Target tag for the lane when applicable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unresolved_dispatch": {
+            "default": false,
+            "description": "A provider dispatch was claimed but no matching result has been stored.",
+            "type": "boolean"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last update timestamp."
+          },
+          "url": {
+            "description": "Public environment URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "created_at",
+          "deploy_policy",
+          "id",
+          "kind",
+          "name",
+          "order",
+          "project_id",
+          "protected",
+          "required_approvals",
+          "revision",
+          "slug",
+          "status",
+          "updated_at"
+        ],
+        "type": "object"
       },
       "ErrorCode": {
         "description": "Stable machine error code. New codes may be added additively in v1; clients must fall back to the HTTP status for unknown codes.",
@@ -7753,6 +9344,9 @@
           "project.created",
           "project.updated",
           "project.archived",
+          "project.restored",
+          "project.deleted",
+          "project.permanently_deleted",
           "membership.added",
           "membership.updated",
           "membership.removed",
@@ -7761,6 +9355,8 @@
           "token.revoked",
           "task.created",
           "task.updated",
+          "task.deleted",
+          "task.permanently_deleted",
           "task.status_changed",
           "task.feedback_updated",
           "task.unblocked",
@@ -7776,6 +9372,8 @@
           "loop.updated",
           "capture.created",
           "capture.updated",
+          "capture.evidence_missing",
+          "capture.evidence_restored",
           "round.created",
           "design.study_created",
           "design.generation_requested",
@@ -7785,6 +9383,9 @@
           "design.generation_cancelled",
           "design.variant_ready",
           "design.decision_recorded",
+          "design.handoff_created",
+          "design.handoff_pending_rebuild",
+          "design.handoff_restored",
           "knowledge.proposed",
           "knowledge.activated",
           "knowledge.superseded",
@@ -7831,6 +9432,7 @@
           "environment.updated",
           "environment.deleted",
           "environment.deployment_status_changed",
+          "environment.push_observed",
           "environment.candidate_created"
         ],
         "maxLength": 128,
@@ -7842,6 +9444,9 @@
           "project.created",
           "project.updated",
           "project.archived",
+          "project.restored",
+          "project.deleted",
+          "project.permanently_deleted",
           "membership.added",
           "membership.updated",
           "membership.removed",
@@ -7850,6 +9455,8 @@
           "token.revoked",
           "task.created",
           "task.updated",
+          "task.deleted",
+          "task.permanently_deleted",
           "task.status_changed",
           "task.feedback_updated",
           "task.unblocked",
@@ -7865,6 +9472,8 @@
           "loop.updated",
           "capture.created",
           "capture.updated",
+          "capture.evidence_missing",
+          "capture.evidence_restored",
           "round.created",
           "design.study_created",
           "design.generation_requested",
@@ -7874,6 +9483,9 @@
           "design.generation_cancelled",
           "design.variant_ready",
           "design.decision_recorded",
+          "design.handoff_created",
+          "design.handoff_pending_rebuild",
+          "design.handoff_restored",
           "knowledge.proposed",
           "knowledge.activated",
           "knowledge.superseded",
@@ -7920,6 +9532,7 @@
           "environment.updated",
           "environment.deleted",
           "environment.deployment_status_changed",
+          "environment.push_observed",
           "environment.candidate_created"
         ]
       },
@@ -8134,6 +9747,11 @@
             "$ref": "#/components/schemas/FailureClass",
             "description": "Failure class."
           },
+          "merge_reconciliation_required": {
+            "default": false,
+            "description": "An issued merge failed without a confirmed Git outcome. Check the target\nbranch for the approved commit before starting another implementation.",
+            "type": "boolean"
+          },
           "message": {
             "description": "Short bounded/redacted diagnostic message.",
             "type": [
@@ -8171,6 +9789,26 @@
         ],
         "type": "object"
       },
+      "Freshness": {
+        "description": "Freshness/status of an evaluated build component.",
+        "oneOf": [
+          {
+            "const": "current",
+            "description": "Reported value matches the configured expectation.",
+            "type": "string"
+          },
+          {
+            "const": "stale",
+            "description": "Reported value is known and differs from the expectation.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "Cannot be determined honestly (either side unknown/unconfigured); see `stale_*` flags.",
+            "type": "string"
+          }
+        ]
+      },
       "FutureRule": {
         "additionalProperties": false,
         "description": "One candidate for future tasks. The server derives project and team from the goal.",
@@ -8200,6 +9838,27 @@
           "rule",
           "source",
           "targets"
+        ],
+        "type": "object"
+      },
+      "GenerationSelection": {
+        "additionalProperties": false,
+        "description": "One pending preview at the study revision the operator reviewed.",
+        "properties": {
+          "job_id": {
+            "$ref": "#/components/schemas/DesignGenerationJobId",
+            "description": "The current queued job, never a project, task or study wildcard."
+          },
+          "study_revision": {
+            "description": "Required revision of the associated study.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "job_id",
+          "study_revision"
         ],
         "type": "object"
       },
@@ -8368,6 +10027,35 @@
         "required": [
           "branch",
           "head_sha"
+        ],
+        "type": "object"
+      },
+      "GiteaPullRequestConfig": {
+        "additionalProperties": false,
+        "description": "Non-secret Gitea pull-request configuration for protected integration sync.\n\nOnly a non-secret `secret_ref` is accepted; the value is resolved server-side through the\nowner-authorized `environment_secret_bindings` row for the exact project destination.",
+        "properties": {
+          "auto_merge": {
+            "default": false,
+            "description": "Explicit opt-in to arm Gitea native auto-merge (`merge_when_checks_succeed`).",
+            "type": "boolean"
+          },
+          "base_url": {
+            "description": "Gitea base URL (http/https, no credentials/query/fragment).",
+            "type": "string"
+          },
+          "repository": {
+            "description": "Gitea repository (`owner/repo`).",
+            "type": "string"
+          },
+          "secret_ref": {
+            "description": "Non-secret secret reference (`secret://...`, `env://...`, `vault://...`, `ref://...`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "base_url",
+          "repository",
+          "secret_ref"
         ],
         "type": "object"
       },
@@ -8674,7 +10362,7 @@
           },
           "stale_build": {
             "default": false,
-            "description": "True when the worker build/adapters are stale.",
+            "description": "True when the worker binary is stale. Ops reports adapter compatibility separately.",
             "type": "boolean"
           }
         },
@@ -9328,6 +11016,10 @@
               "null"
             ]
           },
+          "only_generation": {
+            "$ref": "#/components/schemas/GenerationSelection",
+            "description": "A versioned, interactive resume for a single preview. Null cannot remove a restriction."
+          },
           "only_task_id": {
             "anyOf": [
               {
@@ -9340,7 +11032,7 @@
             "description": "Limit a paused or stopped loop to one ready implementation and its merge."
           },
           "resume_all_tasks": {
-            "description": "Explicitly clear a prior task restriction when resuming the project.",
+            "description": "Explicitly resume all work. Requires an interactive manager, the current\nrevision and a new deadline within one hour, including after a task selection.",
             "type": "boolean"
           },
           "verify_existing": {
@@ -9913,7 +11605,7 @@
             "type": "integer"
           },
           "included_commits": {
-            "description": "Other required child merges confirmed in the tested build's ancestry.",
+            "description": "Required child merges, followed by the plan's original local build\nwhen the tested deployment is a distinct, verified remote merge.",
             "items": {
               "type": "string"
             },
@@ -10588,6 +12280,15 @@
           "confirmation": {
             "description": "Exact project name (trimmed, case-sensitive).",
             "type": "string"
+          },
+          "expected_replacement_revision": {
+            "description": "Revision of the selected replacement before activation. A replay checks\nthe original receipt even if the replacement has been edited since.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "expected_revision": {
             "description": "Optional expected project revision (`If-Match` alternative).",
@@ -11816,6 +13517,95 @@
         ],
         "type": "object"
       },
+      "ProductionDeployRequest": {
+        "additionalProperties": false,
+        "description": "Request to approve and trigger a production deployment.",
+        "properties": {
+          "beta_deployment_id": {
+            "$ref": "#/components/schemas/EnvironmentDeploymentId",
+            "description": "Succeeded beta deployment snapshot being promoted."
+          },
+          "confirmed": {
+            "default": false,
+            "description": "Explicit human confirmation flag (must be true).",
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "description": "Optimistic concurrency precondition.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Explicit human approval reason (required).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "beta_deployment_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "ProductionTargetView": {
+        "description": "Production page projection: latest stable beta snapshot, current production deployment and\nrollback target.",
+        "properties": {
+          "current_deployment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Currently live production deployment."
+          },
+          "environment_id": {
+            "$ref": "#/components/schemas/EnvironmentId",
+            "description": "Production environment id."
+          },
+          "latest_stable_beta": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest succeeded beta deployment (candidate snapshot) or none."
+          },
+          "previous_succeeded_deployment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Previous succeeded production deployment available for rollback."
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Project id."
+          },
+          "requires_approval": {
+            "description": "True when the caller/rules allow triggering production approval.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "environment_id",
+          "project_id",
+          "requires_approval"
+        ],
+        "type": "object"
+      },
       "ProjectAccessView": {
         "description": "Project link included in the session response.",
         "properties": {
@@ -11852,6 +13642,38 @@
           "name",
           "slug",
           "status"
+        ],
+        "type": "object"
+      },
+      "ProjectCheckoutSyncConfig": {
+        "additionalProperties": false,
+        "description": "Explicit project checkout-sync configuration stored in `projects.settings.checkout_sync`.\n\nAbsence of the key keeps the standard direct mode. Setting `mode = protected_integration`\nrequires an active global owner/admin (and an owner-authorized Gitea secret binding for the\nexact project/destination) plus the Gitea provider configuration.",
+        "properties": {
+          "gitea": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GiteaPullRequestConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Gitea repository/API configuration required in `protected_integration` mode."
+          },
+          "integration_branch_prefix": {
+            "description": "Optional deterministic integration branch prefix (default `atrium/integration`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/CheckoutSyncMode",
+            "description": "Sync mode (`direct` or `protected_integration`)."
+          }
+        },
+        "required": [
+          "mode"
         ],
         "type": "object"
       },
@@ -11968,6 +13790,17 @@
               }
             ],
             "description": "Optional wall-clock deadline for the active loop."
+          },
+          "only_generation_job_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DesignGenerationJobId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Persistent preview restriction, visible only with Design read permission."
           },
           "only_task_id": {
             "anyOf": [
@@ -12237,6 +14070,36 @@
         ],
         "type": "object"
       },
+      "PromoteCandidateRequest": {
+        "additionalProperties": false,
+        "description": "Request to promote a frozen candidate to its beta environment.",
+        "properties": {
+          "expected_revision": {
+            "description": "Optimistic concurrency precondition.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Reason/note.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version_tag": {
+            "description": "Optional version/tag label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "PromptCitationScope": {
         "description": "Knowledge citation marker returned by the server-side prompt renderer.",
         "oneOf": [
@@ -12278,6 +14141,42 @@
         ],
         "type": "object"
       },
+      "ProtectedIntegrationReconcileReport": {
+        "description": "Outcome counters for one protected integration reconciliation sweep.",
+        "properties": {
+          "merged_jobs": {
+            "description": "Verified PR merges queued for ancestry checks.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "needs_attention_jobs": {
+            "description": "Jobs blocked by a changed target, missing approval or other terminal issue.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "polled_jobs": {
+            "description": "Awaiting-merge jobs inspected.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejected_jobs": {
+            "description": "Jobs for which Gitea rejected native auto-merge.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "merged_jobs",
+          "needs_attention_jobs",
+          "polled_jobs",
+          "rejected_jobs"
+        ],
+        "type": "object"
+      },
       "ProtocolFailureClass": {
         "description": "Classification carried by worker/renderer protocol errors (`infrastructure` or `task`).\n\nThe server validates this proposed classification against the shared `RunFailureClassifier`;\n`task` maps to [`FailureClass::TaskAttributable`] in core domain terms.",
         "oneOf": [
@@ -12293,6 +14192,196 @@
           }
         ]
       },
+      "PushEvidenceSource": {
+        "additionalProperties": false,
+        "description": "Read-only inputs for checking publication, activation, and readiness.",
+        "properties": {
+          "evidence_url": {
+            "description": "Owner-bound endpoint that attests to the registry and running digests.",
+            "type": "string"
+          },
+          "publish_job": {
+            "description": "Exact display name of the single publish job.",
+            "type": "string"
+          },
+          "readiness_url": {
+            "description": "Independent readiness endpoint on the alpha origin.",
+            "type": "string"
+          },
+          "secret_ref": {
+            "description": "Separate `push_evidence` key reference, resolved only on the server.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "evidence_url",
+          "publish_job",
+          "readiness_url",
+          "secret_ref"
+        ],
+        "type": "object"
+      },
+      "PushObservationStage": {
+        "description": "Delivery progress of an existing push pipeline.",
+        "oneOf": [
+          {
+            "const": "push_ci",
+            "description": "Waiting for an exact, post-merge push run.",
+            "type": "string"
+          },
+          {
+            "const": "publish",
+            "description": "Waiting for the configured publish job.",
+            "type": "string"
+          },
+          {
+            "const": "activation",
+            "description": "Checking signed registry and runtime evidence.",
+            "type": "string"
+          },
+          {
+            "const": "readiness",
+            "description": "Verifying the environment is serving requests.",
+            "type": "string"
+          },
+          {
+            "const": "confirmed",
+            "description": "The environment was confirmed serving this digest.",
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Another build or destination took precedence.",
+            "type": "string"
+          }
+        ]
+      },
+      "PushObservationView": {
+        "description": "Observing a push has no deploy, cancel, or rollback authority.",
+        "properties": {
+          "commit_sha": {
+            "description": "Full post-merge commit on the authorized branch.",
+            "type": "string"
+          },
+          "environment_id": {
+            "$ref": "#/components/schemas/EnvironmentId",
+            "description": "Observed alpha environment."
+          },
+          "environment_name": {
+            "description": "Human-readable environment name.",
+            "type": "string"
+          },
+          "external_run_url": {
+            "description": "Attempt URL derived from the approved repository and the observed numeric IDs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image_digest": {
+            "description": "Verified registry manifest digest for this run, even while waiting for activation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Stable diagnostic code. No provider text or logs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_attempt": {
+            "description": "Gitea run attempt, when known.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "Gitea workflow run ID.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stage": {
+            "$ref": "#/components/schemas/PushObservationStage",
+            "description": "Last observation stage."
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last state change."
+          }
+        },
+        "required": [
+          "commit_sha",
+          "environment_id",
+          "environment_name",
+          "stage",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "PushObserverConfig": {
+        "additionalProperties": false,
+        "description": "Owner-supplied `provider_config` for watching an existing Gitea workflow.\nAvailable only on an unprotected automatic alpha targeting `dev`.",
+        "properties": {
+          "base_url": {
+            "description": "Gitea base URL, matching the protected checkout.",
+            "type": "string"
+          },
+          "candidate_workflow": {
+            "description": "Preserved for a future change of mode. Never dispatched by an observer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image_repository": {
+            "description": "Registry and repository without a mutable tag.",
+            "type": "string"
+          },
+          "observe_push": {
+            "$ref": "#/components/schemas/PushEvidenceSource",
+            "description": "Exact publish and evidence sources. Presence disables deployment operations."
+          },
+          "provider": {
+            "description": "Must be `gitea_actions`.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "Must be `dev`.",
+            "type": "string"
+          },
+          "repository": {
+            "description": "Exact `owner/repo` of the protected checkout.",
+            "type": "string"
+          },
+          "secret_ref": {
+            "description": "Owner-bound Gitea read credential reference.",
+            "type": "string"
+          },
+          "workflow": {
+            "description": "Workflow file name, e.g. `ci.yml`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "base_url",
+          "image_repository",
+          "observe_push",
+          "provider",
+          "ref",
+          "repository",
+          "secret_ref",
+          "workflow"
+        ],
+        "type": "object"
+      },
       "ReadinessStatus": {
         "description": "Readiness status.",
         "oneOf": [
@@ -12307,6 +14396,60 @@
             "type": "string"
           }
         ]
+      },
+      "ReadyHoldReason": {
+        "description": "A project-wide limit independent of individual incident thresholds.",
+        "oneOf": [
+          {
+            "const": "deadline",
+            "description": "The project reached its time limit.",
+            "type": "string"
+          },
+          {
+            "const": "preview_only",
+            "description": "Only one Design preview has permission to start.",
+            "type": "string"
+          },
+          {
+            "const": "preview_paused",
+            "description": "The preview scope remains in place until an explicit operator decision.",
+            "type": "string"
+          },
+          {
+            "const": "working_hours",
+            "description": "Working hours have temporarily paused the selected preview.",
+            "type": "string"
+          }
+        ]
+      },
+      "ReadyHoldView": {
+        "description": "The number of Ready tasks on hold, without exposing restricted resource identifiers.",
+        "properties": {
+          "preview_revision": {
+            "description": "Revision for an explicit change of scope after a preview, when applicable.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ready_count": {
+            "description": "Count across the project before any single-job filter.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/ReadyHoldReason",
+            "description": "Which project gate is holding the queue."
+          }
+        },
+        "required": [
+          "ready_count",
+          "reason"
+        ],
+        "type": "object"
       },
       "ReadyWaitCause": {
         "description": "Why long-waiting Ready work is not being picked up.",
@@ -12532,6 +14675,13 @@
             "description": "True when an incident alert is currently open for this project.",
             "type": "boolean"
           },
+          "capture_waiting_count": {
+            "default": 0,
+            "description": "Primary dependency waits missing a human Capture input. May overlap Design waits.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "cause": {
             "anyOf": [
               {
@@ -12548,6 +14698,13 @@
             "description": "Per-cause counts for long-waiting Ready tasks.",
             "type": "object"
           },
+          "design_waiting_count": {
+            "default": 0,
+            "description": "Subset of the primary dependency waits requiring a Design preview or source.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "evaluated_at": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "Explicit evaluation time."
@@ -12555,6 +14712,17 @@
           "explanation": {
             "description": "Human-readable explanation shown in the Hub.",
             "type": "string"
+          },
+          "hold": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReadyHoldView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Independent of the waiting threshold; a healthy incident check can coexist with a hold."
           },
           "incidents": {
             "description": "Recent incident history for the project (newest first, bounded).",
@@ -12656,7 +14824,7 @@
             "type": "integer"
           },
           "total_ready_count": {
-            "description": "Total Ready tasks observed in the project.",
+            "description": "Ready tasks in the current selection, excluding work outside the selected scope.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -12807,7 +14975,7 @@
           },
           "stale_build": {
             "default": false,
-            "description": "True when the worker build/adapters are stale.",
+            "description": "True when the worker binary is stale. Ops reports adapter compatibility separately.",
             "type": "boolean"
           },
           "worker_id": {
@@ -13176,10 +15344,13 @@
         ]
       },
       "RendererRegistration": {
+        "additionalProperties": false,
         "description": "Adapter registration/capability descriptor advertised by a worker.",
         "properties": {
           "adapter_version": {
-            "description": "Adapter semver.",
+            "description": "Adapter semantic version, including any build metadata.",
+            "maxLength": 64,
+            "minLength": 1,
             "type": "string"
           },
           "name": {
@@ -13187,13 +15358,16 @@
             "description": "Adapter name."
           },
           "protocol_versions": {
-            "description": "Supported protocol major versions.",
+            "description": "Distinct positive protocol major versions.",
             "items": {
               "format": "uint32",
-              "minimum": 0,
+              "minimum": 1,
               "type": "integer"
             },
-            "type": "array"
+            "maxItems": 8,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
           }
         },
         "required": [
@@ -13860,6 +16034,36 @@
           "project_id",
           "revision",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "RollbackDeploymentRequest": {
+        "additionalProperties": false,
+        "description": "Request to roll back an environment to a previous succeeded deployment.",
+        "properties": {
+          "expected_revision": {
+            "description": "Optimistic concurrency precondition.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Reason/note.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_deployment_id": {
+            "$ref": "#/components/schemas/EnvironmentDeploymentId",
+            "description": "Previous succeeded deployment to restore."
+          }
+        },
+        "required": [
+          "target_deployment_id"
         ],
         "type": "object"
       },
@@ -15225,6 +17429,17 @@
               "null"
             ]
           },
+          "agent_released_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When a suspended review released its agent. The original assignment\nand model remain visible in history even after a merge resumes."
+          },
           "agent_team_id": {
             "description": "Resolved team scope used for the recorded task-role model.",
             "type": [
@@ -15324,6 +17539,17 @@
               "string",
               "null"
             ]
+          },
+          "merge_evidence_held_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Since when a merge retry is held pending verification of its original review inputs."
           },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId",
@@ -15474,6 +17700,44 @@
           }
         ]
       },
+      "ScheduleUpdateRequest": {
+        "additionalProperties": false,
+        "description": "Admin request to schedule a platform update for one or more workers.",
+        "properties": {
+          "signed_manifest": {
+            "$ref": "#/components/schemas/SignedUpdateManifest",
+            "description": "Signed update manifest."
+          },
+          "worker_ids": {
+            "description": "Workers to update (1..=100 unique non-revoked workers).",
+            "items": {
+              "$ref": "#/components/schemas/WorkerId"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "signed_manifest",
+          "worker_ids"
+        ],
+        "type": "object"
+      },
+      "ScheduleUpdateResponse": {
+        "description": "Response for scheduling updates.",
+        "properties": {
+          "jobs": {
+            "description": "Created or idempotently replayed update jobs.",
+            "items": {
+              "$ref": "#/components/schemas/UpdateJobView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "jobs"
+        ],
+        "type": "object"
+      },
       "Scope": {
         "description": "Token scope in <resource>:<action> or <resource>:* form.",
         "pattern": "^[a-z][a-z0-9_]*:(\\*|[a-z][a-z0-9_]*)$",
@@ -15513,6 +17777,30 @@
         "description": "Content hash formatted as sha256:<64 lowercase hex>.",
         "pattern": "^sha256:[0-9a-f]{64}$",
         "type": "string"
+      },
+      "SignedUpdateManifest": {
+        "additionalProperties": false,
+        "description": "Signature envelope for a signed update manifest.",
+        "properties": {
+          "manifest": {
+            "$ref": "#/components/schemas/UpdateManifest",
+            "description": "Signed manifest."
+          },
+          "signature": {
+            "description": "Signature over the canonical manifest bytes.",
+            "type": "string"
+          },
+          "signing_key_id": {
+            "description": "Identifier of the trusted signing key.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "manifest",
+          "signature",
+          "signing_key_id"
+        ],
+        "type": "object"
       },
       "SketchShapeKind": {
         "description": "Wire sketch shape kind.",
@@ -15608,6 +17896,124 @@
         ],
         "type": "object"
       },
+      "StaleBuildSnapshot": {
+        "description": "Ops stale-build snapshot exposed for P3-08 metrics.",
+        "properties": {
+          "expected_commit": {
+            "description": "Configured expected commit, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_renderers": {
+            "default": [],
+            "description": "Configured expected renderers.",
+            "items": {
+              "$ref": "#/components/schemas/RendererRegistration"
+            },
+            "type": "array"
+          },
+          "expected_version": {
+            "description": "Configured expected version, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_time": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Consumer timestamp."
+          },
+          "workers": {
+            "description": "Per-worker evaluation views.",
+            "items": {
+              "$ref": "#/components/schemas/WorkerStaleBuildView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "server_time",
+          "workers"
+        ],
+        "type": "object"
+      },
+      "StaleReason": {
+        "additionalProperties": false,
+        "description": "One bounded stale reason (no secrets; versions/commits/adapters only).",
+        "properties": {
+          "actual": {
+            "description": "Optional reported/actual value.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "code": {
+            "$ref": "#/components/schemas/StaleReasonCode",
+            "description": "Stable reason code."
+          },
+          "component": {
+            "description": "Optional component/adapter name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected": {
+            "description": "Optional expected value.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "StaleReasonCode": {
+        "description": "Typed reason code explaining a stale build/renderer evaluation.",
+        "oneOf": [
+          {
+            "const": "build_commit_unknown",
+            "description": "Reported build commit was missing/unknown/invalid while an expected commit is configured.",
+            "type": "string"
+          },
+          {
+            "const": "build_commit_mismatch",
+            "description": "Reported build commit differs from the expected commit.",
+            "type": "string"
+          },
+          {
+            "const": "build_version_unknown",
+            "description": "Reported worker version was missing/unknown/invalid while an expected version is configured.",
+            "type": "string"
+          },
+          {
+            "const": "build_version_mismatch",
+            "description": "Reported worker version differs from the expected version.",
+            "type": "string"
+          },
+          {
+            "const": "renderer_missing",
+            "description": "An expected renderer adapter is not advertised by the worker.",
+            "type": "string"
+          },
+          {
+            "const": "renderer_version_mismatch",
+            "description": "A renderer adapter version differs from the expected version.",
+            "type": "string"
+          },
+          {
+            "const": "renderer_protocol_mismatch",
+            "description": "A renderer adapter does not support a required protocol version.",
+            "type": "string"
+          }
+        ]
+      },
       "StartLivePreviewRequest": {
         "additionalProperties": false,
         "description": "Request to start a bounded live-preview session for one rendered variant.",
@@ -15621,6 +18027,26 @@
           "variant_id"
         ],
         "type": "object"
+      },
+      "SyncFailureClass": {
+        "description": "Checkout sync failure classification.",
+        "oneOf": [
+          {
+            "const": "infrastructure",
+            "description": "Infrastructure-shaped failure: never consumes task attempts; bounded retry allowed.",
+            "type": "string"
+          },
+          {
+            "const": "needs_attention",
+            "description": "Needs human attention (diverged/non-fast-forward/conflict/unsafe config); no retry.",
+            "type": "string"
+          },
+          {
+            "const": "skipped",
+            "description": "Skipped/not applicable (no remote configured).",
+            "type": "string"
+          }
+        ]
       },
       "TaskCancelRequest": {
         "additionalProperties": false,
@@ -15655,6 +18081,135 @@
         },
         "required": [
           "task"
+        ],
+        "type": "object"
+      },
+      "TaskDeploymentSummaryView": {
+        "description": "Task deployment projection returned by `GET /api/v1/tasks/{task_id}/deployments`.",
+        "properties": {
+          "checkout_sync_message": {
+            "description": "Redacted checkout sync failure message when needs attention.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkout_sync_needs_attention": {
+            "description": "True when checkout sync failed with needs-attention and the task must not be presented as\ndeployed.",
+            "type": "boolean"
+          },
+          "checkout_sync_status": {
+            "description": "Latest checkout sync status for this task when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deployed": {
+            "description": "True only when at least one environment's current confirmed snapshot includes this task.",
+            "type": "boolean"
+          },
+          "deployments": {
+            "description": "Current-snapshot environment visibility plus in-flight/terminal relevant deployments.",
+            "items": {
+              "$ref": "#/components/schemas/TaskDeploymentView"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Project id."
+          },
+          "push_observations": {
+            "description": "Current push observations for this task, with failures independent of checkout status.",
+            "items": {
+              "$ref": "#/components/schemas/PushObservationView"
+            },
+            "type": "array"
+          },
+          "task_id": {
+            "$ref": "#/components/schemas/TaskId",
+            "description": "Task id."
+          },
+          "task_status": {
+            "$ref": "#/components/schemas/TaskStatus",
+            "description": "Task status."
+          }
+        },
+        "required": [
+          "checkout_sync_needs_attention",
+          "deployed",
+          "deployments",
+          "project_id",
+          "task_id",
+          "task_status"
+        ],
+        "type": "object"
+      },
+      "TaskDeploymentView": {
+        "description": "Task deployment summary: which environments' **current snapshot** actually has a confirmed\nsuccessful deployment that includes this task. Superseded or rolled-back deployments never\ncount as currently deployed.",
+        "properties": {
+          "commit_sha": {
+            "description": "Exact commit sha.",
+            "type": "string"
+          },
+          "deployed": {
+            "description": "True only when the deployment was confirmed succeeded by provider/CI and is the\nenvironment's current live deployment containing this task.",
+            "type": "boolean"
+          },
+          "deployment_id": {
+            "$ref": "#/components/schemas/EnvironmentDeploymentId",
+            "description": "Deployment for this task in the environment (the environment's current confirmed\ndeployment when it includes the task, otherwise the latest relevant pending/terminal one)."
+          },
+          "environment_id": {
+            "$ref": "#/components/schemas/EnvironmentId",
+            "description": "Environment id."
+          },
+          "environment_kind": {
+            "$ref": "#/components/schemas/EnvironmentKind",
+            "description": "Environment kind."
+          },
+          "environment_name": {
+            "description": "Environment name.",
+            "type": "string"
+          },
+          "environment_url": {
+            "description": "Environment public URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_current": {
+            "default": false,
+            "description": "True when this entry is the environment's current confirmed deployment snapshot.",
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/DeploymentStatus",
+            "description": "Deployment status."
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last update timestamp."
+          },
+          "version_tag": {
+            "description": "Version/tag label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "commit_sha",
+          "deployed",
+          "deployment_id",
+          "environment_id",
+          "environment_kind",
+          "environment_name",
+          "status",
+          "updated_at"
         ],
         "type": "object"
       },
@@ -16096,6 +18651,77 @@
           }
         ]
       },
+      "TriggerDeploymentRequest": {
+        "additionalProperties": false,
+        "description": "Request to trigger a deployment.",
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentCandidateId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Candidate snapshot id when candidate-originated."
+          },
+          "commit_sha": {
+            "description": "Exact commit sha.",
+            "type": "string"
+          },
+          "expected_revision": {
+            "description": "Optimistic concurrency precondition.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Reason/note.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_ref": {
+            "description": "Source ref (branch/tag or free task/candidate ref).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_type": {
+            "$ref": "#/components/schemas/DeploymentSourceType",
+            "description": "Source descriptor type."
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Source task id when task-originated."
+          },
+          "version_tag": {
+            "description": "Version/tag.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "commit_sha",
+          "source_type"
+        ],
+        "type": "object"
+      },
       "UpdateAccountRequest": {
         "additionalProperties": false,
         "description": "`PATCH /api/v1/accounts/{id}` request body. Present fields are changed; `expected_revision`\nis an alternative to `If-Match`.",
@@ -16201,6 +18827,42 @@
         },
         "type": "object"
       },
+      "UpdateDependencyArtifact": {
+        "additionalProperties": false,
+        "description": "Dependency bundle entry in an update manifest.",
+        "properties": {
+          "artifact_url": {
+            "description": "HTTPS artifact URL (no embedded credentials).",
+            "type": "string"
+          },
+          "name": {
+            "description": "Dependency bundle name (safe ASCII identifier).",
+            "type": "string"
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Hash",
+            "description": "SHA-256 content hash."
+          },
+          "size_bytes": {
+            "description": "Exact byte size.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "description": "Dependency version.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifact_url",
+          "name",
+          "sha256",
+          "size_bytes",
+          "version"
+        ],
+        "type": "object"
+      },
       "UpdateDesignBriefRequest": {
         "additionalProperties": false,
         "description": "`PATCH /api/v1/projects/{project_id}/design/studies/{study_id}` request body.",
@@ -16231,6 +18893,115 @@
         },
         "type": "object"
       },
+      "UpdateEnvironmentRequest": {
+        "additionalProperties": false,
+        "description": "`PATCH /api/v1/projects/{project_id}/environments/{environment_id}` request.",
+        "properties": {
+          "deploy_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeployPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New policy."
+          },
+          "expected_revision": {
+            "description": "Optimistic concurrency precondition.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New kind."
+          },
+          "name": {
+            "description": "New display name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "order": {
+            "description": "New sort order.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "protected": {
+            "description": "New protected flag.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "provider_config": {
+            "additionalProperties": true,
+            "description": "New provider config. Entering or leaving `PushObserverConfig` requires an owner session.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "required_approvals": {
+            "description": "New required approvals.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New status."
+          },
+          "target_branch": {
+            "description": "New target branch (null clears).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_tag": {
+            "description": "New target tag (null clears).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "New URL (null clears).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateInstanceModelDefaultsRequest": {
         "additionalProperties": false,
         "description": "Full-replacement request for `PUT /api/v1/settings/model-defaults`.",
@@ -16251,6 +19022,280 @@
         },
         "required": [
           "roles"
+        ],
+        "type": "object"
+      },
+      "UpdateJobListResponse": {
+        "description": "Response for listing update jobs.",
+        "properties": {
+          "items": {
+            "description": "Update jobs newest-first.",
+            "items": {
+              "$ref": "#/components/schemas/UpdateJobView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "UpdateJobStatus": {
+        "description": "Update job lifecycle state.",
+        "oneOf": [
+          {
+            "const": "requested",
+            "description": "Admin scheduled the update; worker has not verified it yet.",
+            "type": "string"
+          },
+          {
+            "const": "verified",
+            "description": "Worker verified signature/hash/commit/manifest.",
+            "type": "string"
+          },
+          {
+            "const": "draining",
+            "description": "Worker is draining active leases before install.",
+            "type": "string"
+          },
+          {
+            "const": "installed",
+            "description": "New bundle was installed/swapped atomically.",
+            "type": "string"
+          },
+          {
+            "const": "restarted",
+            "description": "Worker requested restart into the new build.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "Update failed before or during the flow; old build remains intact when pre-swap.",
+            "type": "string"
+          }
+        ]
+      },
+      "UpdateJobView": {
+        "description": "Wire view of an update job (safe fields; no lease credentials).",
+        "properties": {
+          "artifact_url": {
+            "description": "Worker artifact URL.",
+            "type": "string"
+          },
+          "attempt": {
+            "description": "Number of claim attempts.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "drain_deadline_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Drain deadline once draining."
+          },
+          "drain_timeout_ms": {
+            "description": "Drain timeout.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "drained": {
+            "description": "Whether active leases were drained.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "expected_commit": {
+            "description": "Target expected commit.",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Terminal timestamp when restarted/failed."
+          },
+          "installed_version": {
+            "description": "Installed version after install.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job_id": {
+            "description": "Update job UUID string.",
+            "type": "string"
+          },
+          "last_error_code": {
+            "description": "Typed error code when failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error_message": {
+            "description": "Bounded error message when failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/UpdateManifest",
+            "description": "Signing manifest."
+          },
+          "requested_by": {
+            "description": "Creating account when scheduled via API.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restart_policy": {
+            "$ref": "#/components/schemas/WorkerRestartPolicy",
+            "description": "Restart policy."
+          },
+          "restart_scheduled": {
+            "description": "Whether restart was requested/scheduled.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Hash",
+            "description": "Worker artifact hash."
+          },
+          "signing_key_id": {
+            "description": "Signing key id.",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/UpdateJobStatus",
+            "description": "Current state."
+          },
+          "target_version": {
+            "description": "Target version.",
+            "type": "string"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last update timestamp."
+          },
+          "worker_id": {
+            "$ref": "#/components/schemas/WorkerId",
+            "description": "Target worker."
+          }
+        },
+        "required": [
+          "artifact_url",
+          "attempt",
+          "created_at",
+          "drain_timeout_ms",
+          "expected_commit",
+          "job_id",
+          "manifest",
+          "restart_policy",
+          "sha256",
+          "signing_key_id",
+          "status",
+          "target_version",
+          "updated_at",
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "UpdateManifest": {
+        "additionalProperties": false,
+        "description": "Signed update manifest: worker + first-party renderers + dependencies in sync.",
+        "properties": {
+          "dependencies": {
+            "description": "Dependency bundle artifacts (must be non-empty, unique names).",
+            "items": {
+              "$ref": "#/components/schemas/UpdateDependencyArtifact"
+            },
+            "type": "array"
+          },
+          "drain_timeout_ms": {
+            "description": "Bounded drain timeout before restart.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_commit": {
+            "description": "Target expected commit (full 40/64 lowercase hex).",
+            "type": "string"
+          },
+          "expires_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the manifest expires (must be after `issued_at`)."
+          },
+          "issued_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the manifest was issued."
+          },
+          "manifest_version": {
+            "description": "Manifest schema version (must be 1).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "renderers": {
+            "description": "First-party renderer artifacts (must include all [`FIRST_PARTY_RENDERERS`] once each).",
+            "items": {
+              "$ref": "#/components/schemas/UpdateRendererArtifact"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "restart_policy": {
+            "$ref": "#/components/schemas/WorkerRestartPolicy",
+            "description": "Restart policy (drain then restart)."
+          },
+          "target_version": {
+            "description": "Target worker version (semver).",
+            "type": "string"
+          },
+          "update_id": {
+            "description": "Opaque update identifier (1..=128 printable characters).",
+            "type": "string"
+          },
+          "worker": {
+            "$ref": "#/components/schemas/UpdateWorkerArtifact",
+            "description": "Worker artifact entry."
+          }
+        },
+        "required": [
+          "dependencies",
+          "drain_timeout_ms",
+          "expected_commit",
+          "expires_at",
+          "issued_at",
+          "manifest_version",
+          "renderers",
+          "restart_policy",
+          "target_version",
+          "update_id",
+          "worker"
         ],
         "type": "object"
       },
@@ -16350,6 +19395,57 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpdateRendererArtifact": {
+        "additionalProperties": false,
+        "description": "Renderer adapter bundle entry in an update manifest.",
+        "properties": {
+          "adapter_version": {
+            "description": "Adapter semantic version, including any build metadata.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "artifact_url": {
+            "description": "HTTPS artifact URL (no embedded credentials).",
+            "type": "string"
+          },
+          "name": {
+            "$ref": "#/components/schemas/RendererAdapter",
+            "description": "First-party adapter name."
+          },
+          "protocol_versions": {
+            "description": "Distinct positive protocol major versions. A bundle must support version 1.",
+            "items": {
+              "format": "uint32",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Hash",
+            "description": "SHA-256 content hash."
+          },
+          "size_bytes": {
+            "description": "Exact byte size.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "adapter_version",
+          "artifact_url",
+          "name",
+          "protocol_versions",
+          "sha256",
+          "size_bytes"
+        ],
         "type": "object"
       },
       "UpdateRoleRequest": {
@@ -16483,6 +19579,42 @@
         },
         "type": "object"
       },
+      "UpdateWorkerArtifact": {
+        "additionalProperties": false,
+        "description": "Worker/platform update artifact entry for the worker itself.",
+        "properties": {
+          "artifact_url": {
+            "description": "HTTPS artifact URL (no embedded credentials).",
+            "type": "string"
+          },
+          "commit": {
+            "description": "Target build commit (full 40/64 lowercase hex).",
+            "type": "string"
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Hash",
+            "description": "SHA-256 content hash."
+          },
+          "size_bytes": {
+            "description": "Exact byte size.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "description": "Target worker version (semver).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifact_url",
+          "commit",
+          "sha256",
+          "size_bytes",
+          "version"
+        ],
+        "type": "object"
+      },
       "ValidationIssue": {
         "description": "One deterministic validation issue placed in `details.issues`.",
         "properties": {
@@ -16546,6 +19678,15 @@
           },
           "expected_revision": {
             "description": "Expected study revision (also accepted via `If-Match`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expected_variant_revision": {
+            "description": "Revision of the preview reviewed by the human. Omission selects the first version.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -16883,11 +20024,13 @@
           },
           "renderers": {
             "default": [],
-            "description": "Installed renderer adapters.",
+            "description": "Installed renderer adapters, one registration per adapter name.",
             "items": {
               "$ref": "#/components/schemas/RendererRegistration"
             },
-            "type": "array"
+            "maxItems": 3,
+            "type": "array",
+            "uniqueItems": true
           },
           "sandboxes": {
             "default": [],
@@ -16958,6 +20101,310 @@
         },
         "required": [
           "slots"
+        ],
+        "type": "object"
+      },
+      "WorkerCheckoutSyncClaimRequest": {
+        "additionalProperties": false,
+        "description": "Worker claim request for checkout sync jobs.",
+        "properties": {
+          "protected_integration_v1": {
+            "default": false,
+            "description": "Worker understands the integration-only push and read-only verification\nphases. Absent on direct-only workers, which must not receive these jobs.",
+            "type": "boolean"
+          },
+          "worker_id": {
+            "$ref": "#/components/schemas/WorkerId",
+            "description": "Bound worker id."
+          }
+        },
+        "required": [
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "WorkerCheckoutSyncClaimResponse": {
+        "description": "Worker claim response for checkout sync.",
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/WorkerCheckoutSyncJobDispatch",
+            "description": "Claimed sync job."
+          }
+        },
+        "required": [
+          "job"
+        ],
+        "type": "object"
+      },
+      "WorkerCheckoutSyncJobDispatch": {
+        "description": "Worker dispatch payload for a checkout sync job.",
+        "properties": {
+          "attempt": {
+            "description": "Attempt number.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "description": "Idempotency key for the push side effect.",
+            "type": "string"
+          },
+          "integration_branch": {
+            "description": "Deterministic integration branch in protected mode.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job_id": {
+            "description": "Job UUID string.",
+            "type": "string"
+          },
+          "lease_expires_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Lease expiry."
+          },
+          "lease_id": {
+            "description": "Lease id UUID string.",
+            "type": "string"
+          },
+          "lease_issued_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Server clock at claim, used with expiry to bound Git work independently of clock skew."
+          },
+          "lease_token": {
+            "description": "Opaque lease credential (never log).",
+            "type": "string"
+          },
+          "local_merge_commit": {
+            "description": "Exact approved/local merge commit SHA pushed to the integration branch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project."
+          },
+          "protected_base_branch": {
+            "description": "Protected base branch (`dev`/default branch) targeted by the pull request.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_merge_commit": {
+            "description": "Actual remote merge commit SHA confirmed by Gitea before ancestry verification.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository_url": {
+            "description": "Authorized project repository URL that the worker must match against the effective\n`origin` fetch and push destinations before any Git network operation.",
+            "type": "string"
+          },
+          "reviewed_base_commit": {
+            "description": "Immutable reviewed run base commit snapshot for protected integration validation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewed_head_commit": {
+            "description": "Immutable reviewed run head commit snapshot for protected integration validation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional run."
+          },
+          "sync_mode": {
+            "$ref": "#/components/schemas/CheckoutSyncMode",
+            "default": "direct",
+            "description": "Execution mode (`direct` or `protected_integration`)."
+          },
+          "sync_phase": {
+            "$ref": "#/components/schemas/CheckoutSyncPhase",
+            "default": "push",
+            "description": "Phase the claimed worker must execute (`push` or `verify_merge`)."
+          },
+          "target_branch": {
+            "description": "Default branch. In protected mode this is a PR base, never a push destination.",
+            "type": "string"
+          },
+          "target_commit": {
+            "description": "Exact reviewed commit to sync.",
+            "type": "string"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional task."
+          }
+        },
+        "required": [
+          "attempt",
+          "idempotency_key",
+          "job_id",
+          "lease_expires_at",
+          "lease_id",
+          "lease_token",
+          "project_id",
+          "repository_url",
+          "target_branch",
+          "target_commit"
+        ],
+        "type": "object"
+      },
+      "WorkerCheckoutSyncResultRequest": {
+        "additionalProperties": false,
+        "description": "Worker result submission for a checkout sync job.",
+        "properties": {
+          "ancestry_verified": {
+            "default": false,
+            "description": "True only when the worker fetched the protected base branch and proved via ancestry that\nit contains both the approved commit and the reported remote merge commit.",
+            "type": "boolean"
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SyncFailureClass"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Failure classification when failed."
+          },
+          "error_code": {
+            "description": "Typed error code for failure/skip.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_message": {
+            "description": "Bounded safe error message.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "integration_branch": {
+            "description": "Deterministic integration branch pushed by the worker (protected mode).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lease_id": {
+            "$ref": "#/components/schemas/LeaseId",
+            "description": "Lease id."
+          },
+          "lease_token": {
+            "description": "Lease credential.",
+            "type": "string"
+          },
+          "local_merge_commit": {
+            "description": "Exact approved/local merge commit SHA pushed to the integration branch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_head": {
+            "description": "Remote head evidence.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_merge_commit": {
+            "description": "Actual remote merge commit SHA fetched and ancestry-verified by the worker.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_ref": {
+            "description": "Remote ref evidence.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retryable": {
+            "default": false,
+            "description": "Whether the failure is safe to retry on the infrastructure budget.",
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CheckoutSyncResultStatus",
+            "description": "Terminal/phase result status."
+          },
+          "worker_id": {
+            "$ref": "#/components/schemas/WorkerId",
+            "description": "Bound worker id."
+          }
+        },
+        "required": [
+          "lease_id",
+          "lease_token",
+          "status",
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "WorkerCheckoutSyncResultResponse": {
+        "description": "Response for checkout sync result submission.",
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/CheckoutSyncJobView",
+            "description": "Updated job view."
+          },
+          "job_id": {
+            "description": "Job UUID string.",
+            "type": "string"
+          },
+          "replayed": {
+            "default": false,
+            "description": "True when this was an idempotent replay.",
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CheckoutSyncStatus",
+            "description": "Resulting status."
+          }
+        },
+        "required": [
+          "job",
+          "job_id",
+          "status"
         ],
         "type": "object"
       },
@@ -17340,6 +20787,91 @@
           }
         ]
       },
+      "WorkerStaleBuildView": {
+        "description": "Worker build freshness view for Ops/P3-08 metrics.",
+        "properties": {
+          "build_status": {
+            "$ref": "#/components/schemas/Freshness",
+            "description": "Build freshness."
+          },
+          "degraded": {
+            "description": "Degraded flag (either stale).",
+            "type": "boolean"
+          },
+          "design_render_allowed": {
+            "description": "Whether `design.render` may run.",
+            "type": "boolean"
+          },
+          "evaluated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When evaluated."
+          },
+          "name": {
+            "description": "Worker display name.",
+            "type": "string"
+          },
+          "reasons": {
+            "default": [],
+            "description": "Typed reasons.",
+            "items": {
+              "$ref": "#/components/schemas/StaleReason"
+            },
+            "type": "array"
+          },
+          "renderer_status": {
+            "$ref": "#/components/schemas/Freshness",
+            "description": "Renderer freshness."
+          },
+          "reported_build_commit": {
+            "description": "Reported build commit.",
+            "type": "string"
+          },
+          "reported_version": {
+            "description": "Reported worker version.",
+            "type": "string"
+          },
+          "stale_build": {
+            "description": "Stale build flag.",
+            "type": "boolean"
+          },
+          "stale_renderer": {
+            "description": "Stale renderer flag.",
+            "type": "boolean"
+          },
+          "worker_id": {
+            "$ref": "#/components/schemas/WorkerId",
+            "description": "Worker id."
+          }
+        },
+        "required": [
+          "build_status",
+          "degraded",
+          "design_render_allowed",
+          "evaluated_at",
+          "name",
+          "renderer_status",
+          "reported_build_commit",
+          "reported_version",
+          "stale_build",
+          "stale_renderer",
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "WorkerUpdateClaimRequest": {
+        "additionalProperties": false,
+        "description": "Worker claim request for a pending update job.",
+        "properties": {
+          "worker_id": {
+            "$ref": "#/components/schemas/WorkerId",
+            "description": "Bound worker id (must match the agent token binding)."
+          }
+        },
+        "required": [
+          "worker_id"
+        ],
+        "type": "object"
+      },
       "WorkerUpdateCommandPayload": {
         "additionalProperties": false,
         "description": "Payload for `kind = worker.update`.",
@@ -17386,6 +20918,54 @@
         ],
         "type": "object"
       },
+      "WorkerUpdateJobDispatch": {
+        "description": "Worker dispatch payload for an update job.",
+        "properties": {
+          "attempt": {
+            "description": "Delivery attempt.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job_id": {
+            "description": "Update job UUID string.",
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/WorkerUpdateCommandPayload",
+            "description": "Legacy `worker.update` command payload derived from the signed manifest."
+          },
+          "signed_manifest": {
+            "$ref": "#/components/schemas/SignedUpdateManifest",
+            "description": "Signed manifest with worker/renderer/dependency hashes."
+          },
+          "status": {
+            "$ref": "#/components/schemas/UpdateJobStatus",
+            "description": "Current job state."
+          }
+        },
+        "required": [
+          "attempt",
+          "job_id",
+          "payload",
+          "signed_manifest",
+          "status"
+        ],
+        "type": "object"
+      },
+      "WorkerUpdateJobResponse": {
+        "description": "Worker claim response.",
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/WorkerUpdateJobDispatch",
+            "description": "Claimed/replayed update job."
+          }
+        },
+        "required": [
+          "job"
+        ],
+        "type": "object"
+      },
       "WorkerUpdateResult": {
         "additionalProperties": false,
         "description": "Result payload for `kind = worker.update`.",
@@ -17407,6 +20987,80 @@
           "drained",
           "installed_version",
           "restart_scheduled"
+        ],
+        "type": "object"
+      },
+      "WorkerUpdateStateReport": {
+        "additionalProperties": false,
+        "description": "Worker report of a typed update lifecycle transition.",
+        "properties": {
+          "attempt": {
+            "default": 1,
+            "description": "Attempt from the most recent claim. A v1 report without this field\ncan only acknowledge the first delivery.",
+            "format": "uint32",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "drained": {
+            "description": "Whether active leases were drained.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "error_code": {
+            "description": "Typed failure code when failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_message": {
+            "description": "Bounded failure message when failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "installed_version": {
+            "description": "Exact signed target version on installation, including build metadata.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restart_scheduled": {
+            "description": "Required on every `installed` (false) and `restarted` (true) report, including retries.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/UpdateJobStatus",
+            "description": "Reported state (`verified|draining|installed|restarted|failed`)."
+          },
+          "worker_id": {
+            "$ref": "#/components/schemas/WorkerId",
+            "description": "Bound worker id."
+          }
+        },
+        "required": [
+          "status",
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "WorkerUpdateStateResponse": {
+        "description": "Response for worker update state report.",
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/UpdateJobView",
+            "description": "Updated job view."
+          }
+        },
+        "required": [
+          "job"
         ],
         "type": "object"
       },
@@ -17490,7 +21144,7 @@
           },
           "stale_build": {
             "default": false,
-            "description": "True when build/adapters are stale.",
+            "description": "True when the worker binary is stale. Ops reports adapter compatibility separately.",
             "type": "boolean"
           },
           "status": {
@@ -18923,6 +22577,301 @@
         ]
       }
     },
+    "/api/v1/ops/updates": {
+      "get": {
+        "operationId": "update_job_list",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateJobListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "List recent signed worker updates",
+        "tags": [
+          "ops"
+        ]
+      },
+      "post": {
+        "operationId": "update_job_schedule",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleUpdateResponse"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "X-Atrium-Idempotent-Replay": {
+                "description": "Present on an exact replay",
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Schedule signed updates as a global owner or administrator",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/api/v1/ops/updates/checkout-sync": {
+      "get": {
+        "operationId": "checkout_sync_list",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckoutSyncJobListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Read recent checkout sync jobs within scope",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/api/v1/ops/updates/checkout-sync/reconcile": {
+      "post": {
+        "operationId": "checkout_sync_reconcile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckoutSyncReconcileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtectedIntegrationReconcileReport"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Recheck pending protected pull requests as an interactive owner or administrator",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/api/v1/ops/updates/stale-builds": {
+      "get": {
+        "operationId": "stale_builds",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StaleBuildSnapshot"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Inspect worker and renderer freshness",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/api/v1/ops/updates/stale-builds/refresh": {
+      "post": {
+        "operationId": "refresh_stale_builds",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StaleBuildSnapshot"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Recalculate worker and renderer freshness",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/api/v1/ops/updates/{job_id}": {
+      "get": {
+        "operationId": "update_job_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateJobView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Inspect one worker update and its recorded evidence",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
     "/api/v1/projects": {
       "get": {
         "operationId": "projects_list",
@@ -18988,7 +22937,16 @@
                 }
               }
             },
-            "description": "Success"
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/ApiError"
@@ -19001,6 +22959,57 @@
       }
     },
     "/api/v1/projects/{project_id}": {
+      "delete": {
+        "operationId": "projects_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteProjectResponse"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Soft-delete an idle project",
+        "tags": [
+          "projects"
+        ]
+      },
       "get": {
         "operationId": "projects_get",
         "parameters": [
@@ -19022,7 +23031,16 @@
                 }
               }
             },
-            "description": "Success"
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/ApiError"
@@ -19041,6 +23059,16 @@
             "name": "project_id",
             "required": true,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
               "type": "string"
             }
           }
@@ -19064,7 +23092,16 @@
                 }
               }
             },
-            "description": "Success"
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/ApiError"
@@ -19266,6 +23303,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -19276,7 +23323,7 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
           "200": {
@@ -19287,7 +23334,16 @@
                 }
               }
             },
-            "description": "Success"
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/ApiError"
@@ -21848,6 +25904,1110 @@
         ]
       }
     },
+    "/api/v1/projects/{project_id}/environment-candidates": {
+      "get": {
+        "operationId": "environment_candidates_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentCandidateListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Read beta candidate history",
+        "tags": [
+          "environments"
+        ]
+      },
+      "post": {
+        "operationId": "environment_candidates_create",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCandidateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentCandidateView"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "X-Atrium-Idempotent-Replay": {
+                "description": "Present when the original result was returned without repeating the action.",
+                "schema": {
+                  "const": true,
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Compose and freeze the selected reviewed tasks at the confirmed revisions",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environment-secret-bindings": {
+      "get": {
+        "operationId": "environment_bindings_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentSecretBindingListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "List reference bindings without secret values",
+        "tags": [
+          "environments"
+        ]
+      },
+      "post": {
+        "operationId": "environment_bindings_create",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateEnvironmentSecretBindingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentSecretBindingView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Authorize a reference for an exact destination; push_evidence requires an owner session",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environment-secret-bindings/{binding_id}": {
+      "delete": {
+        "operationId": "environment_bindings_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "binding_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Revoke a reference binding",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments": {
+      "get": {
+        "operationId": "environments_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Read environments and their latest push observations",
+        "tags": [
+          "environments"
+        ]
+      },
+      "post": {
+        "operationId": "environments_create",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateEnvironmentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Create an environment; observing a push requires an owner session",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}": {
+      "delete": {
+        "operationId": "environments_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed environment revision. If both conditions are supplied, both must match.",
+            "in": "query",
+            "name": "expected_revision",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Delete an unused environment",
+        "tags": [
+          "environments"
+        ]
+      },
+      "get": {
+        "operationId": "environments_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Read the last confirmed deployment and current observation",
+        "tags": [
+          "environments"
+        ]
+      },
+      "patch": {
+        "operationId": "environments_update",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateEnvironmentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Update an environment; observing a push requires an owner session",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}/candidates/{candidate_id}/promote": {
+      "post": {
+        "operationId": "environment_candidates_promote",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "candidate_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromoteCandidateRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentDeploymentView"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "X-Atrium-Idempotent-Replay": {
+                "description": "Present when the original result was returned without repeating the action.",
+                "schema": {
+                  "const": true,
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Request a deployment of a frozen candidate to its beta environment",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}/deployments": {
+      "get": {
+        "operationId": "environment_deployments",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentDeploymentListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "List deployments starting with the most recent",
+        "tags": [
+          "environments"
+        ]
+      },
+      "post": {
+        "operationId": "environment_deployments_trigger",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerDeploymentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentDeploymentView"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "X-Atrium-Idempotent-Replay": {
+                "description": "Present when the original result was returned without repeating the action.",
+                "schema": {
+                  "const": true,
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Request a non-production deployment; beta requires a frozen candidate",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}/deployments/{deployment_id}/cancel": {
+      "post": {
+        "operationId": "environment_deployments_cancel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "deployment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelDeploymentRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentDeploymentView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Cancel a deployment; production requires a human approval session",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}/deployments/{deployment_id}/refresh": {
+      "post": {
+        "operationId": "environment_deployments_refresh",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "deployment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentDeploymentView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Refresh provider status; production requires a human approval session",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}/events": {
+      "get": {
+        "operationId": "environment_deployment_events",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentDeploymentEventListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Read deployment history",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}/production-deployments": {
+      "post": {
+        "operationId": "environment_production_approve",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProductionDeployRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentDeploymentView"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "X-Atrium-Idempotent-Replay": {
+                "description": "Present when the original result was returned without repeating the action.",
+                "schema": {
+                  "const": true,
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Approve an exact stable beta snapshot for production as a human manager or owner",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}/production-target": {
+      "get": {
+        "operationId": "environment_production_target",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductionTargetView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Read the current stable beta snapshot and production rollback options",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/environments/{environment_id}/rollback": {
+      "post": {
+        "operationId": "environment_deployments_rollback",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RollbackDeploymentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentDeploymentView"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "X-Atrium-Idempotent-Replay": {
+                "description": "Present when the original result was returned without repeating the action.",
+                "schema": {
+                  "const": true,
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Request rollback to a confirmed snapshot; production requires a human approval session",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
     "/api/v1/projects/{project_id}/loop": {
       "get": {
         "operationId": "loop_get",
@@ -22340,6 +27500,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -22368,6 +27538,69 @@
           }
         },
         "summary": "Permanently delete a project with exact-name confirmation",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/restore": {
+      "post": {
+        "operationId": "projects_restore",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArchiveProjectRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "description": "Project revision after this operation.",
+                "schema": {
+                  "example": "W/\"3\"",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Restore an archived project",
         "tags": [
           "projects"
         ]
@@ -23042,6 +28275,48 @@
       }
     },
     "/api/v1/tasks/{task_id}": {
+      "delete": {
+        "operationId": "tasks_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteTaskResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Soft-delete an inactive task",
+        "tags": [
+          "tasks"
+        ]
+      },
       "get": {
         "operationId": "tasks_get",
         "parameters": [
@@ -23082,6 +28357,16 @@
             "name": "task_id",
             "required": true,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
               "type": "string"
             }
           }
@@ -23265,6 +28550,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -23351,6 +28646,48 @@
         ]
       }
     },
+    "/api/v1/tasks/{task_id}/deployments": {
+      "get": {
+        "operationId": "task_deployments",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskDeploymentSummaryView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearerPat": []
+          }
+        ],
+        "summary": "Read current deployment attribution and outstanding push observations",
+        "tags": [
+          "environments"
+        ]
+      }
+    },
     "/api/v1/tasks/{task_id}/permanent-delete": {
       "post": {
         "operationId": "tasks_permanent_delete",
@@ -23360,6 +28697,16 @@
             "name": "task_id",
             "required": true,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
               "type": "string"
             }
           }
@@ -23404,6 +28751,16 @@
             "name": "task_id",
             "required": true,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "example": "W/\"5\"",
               "type": "string"
             }
           }
@@ -23766,6 +29123,97 @@
         ]
       }
     },
+    "/api/v1/worker/checkout-sync/claim": {
+      "post": {
+        "operationId": "checkout_sync_claim",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerCheckoutSyncClaimRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerCheckoutSyncClaimResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "204": {
+            "description": "No eligible job"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "bearerAgentToken": []
+          }
+        ],
+        "summary": "Claim a checkout sync job; protected phases require explicit worker support",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/checkout-sync/{job_id}/result": {
+      "post": {
+        "operationId": "checkout_sync_result",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerCheckoutSyncResultRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerCheckoutSyncResultResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "bearerAgentToken": []
+          }
+        ],
+        "summary": "Submit the leased Git result for the current phase",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
     "/api/v1/worker/claim": {
       "post": {
         "operationId": "worker_claim",
@@ -24073,6 +29521,105 @@
           }
         },
         "summary": "Register or idempotently re-register a worker",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/update-jobs/claim": {
+      "post": {
+        "operationId": "update_job_claim",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerUpdateClaimRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerUpdateJobResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "204": {
+            "description": "No eligible job"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "bearerAgentToken": []
+          }
+        ],
+        "summary": "Claim an active signed update after all command and checkout leases end",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/update-jobs/{job_id}/state": {
+      "post": {
+        "operationId": "update_job_state",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerUpdateStateReport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerUpdateStateResponse"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "X-Atrium-Idempotent-Replay": {
+                "description": "Present on an exact replay",
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "bearerAgentToken": []
+          }
+        ],
+        "summary": "Report a transition or repeat its committed evidence for the current delivery",
         "tags": [
           "worker"
         ]

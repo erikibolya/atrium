@@ -214,6 +214,8 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "deleted_at",
             // Added additively by forward migration 0031_permanent_delete_lifecycle.sql (P9-08).
             "permanently_deleted_at",
+            // 0099_project_revisions.sql: optimistic concurrency for project lifecycle changes.
+            "revision",
         ]),
     );
     tables.insert(
@@ -463,6 +465,10 @@ async fn assert_schema_columns(pool: &PgPool) {
         .expect("personal_access_tokens.scopes exists");
     assert_eq!(scopes.0, "ARRAY");
     assert_eq!(scopes.1, "_text");
+    let revision = &actual["projects"]["revision"];
+    assert_eq!(revision.0, "bigint");
+    assert_eq!(revision.2, "NO");
+    assert_eq!(revision.3.as_deref(), Some("1"));
     let settings = actual
         .get("projects")
         .and_then(|columns| columns.get("settings"))

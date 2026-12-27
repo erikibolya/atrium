@@ -287,15 +287,43 @@ pub(crate) fn is_valid_branch_name(value: &str) -> bool {
         })
 }
 
-pub(crate) fn is_valid_repository_url(value: &str) -> bool {
-    if value.is_empty() || value.len() > 2048 || value.chars().any(char::is_whitespace) {
+/// Repository metadata may be returned by REST/MCP and snapshotted for checkout.
+/// A plain SSH login is allowed. Worker publication has a stricter protocol policy.
+#[must_use]
+pub fn is_valid_repository_url(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 2048
+        || value.contains(['?', '#', '\\'])
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
         return false;
     }
-    value.starts_with("https://")
-        || value.starts_with("http://")
-        || value.starts_with("ssh://")
-        || value.starts_with("file://")
-        || (value.starts_with("git@") && value.contains(':'))
+    let safe_path = |path: &str| {
+        !path.is_empty()
+            && !path
+                .split('/')
+                .any(atrium_core::environments::looks_like_raw_secret)
+    };
+    if let Some(remote) = value.strip_prefix("git@") {
+        return remote.split_once(':').is_some_and(|(host, path)| {
+            crate::updates::parse_host_port(host, false).is_some() && safe_path(path)
+        });
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let Some((host, path)) = rest.split_once('/') else {
+        return false;
+    };
+    let valid_host = match scheme {
+        "ssh" => crate::updates::parse_host_port(host, true).is_some(),
+        "http" | "https" => crate::updates::parse_host_port(host, false).is_some(),
+        "file" => host.is_empty() || crate::updates::parse_host_port(host, false).is_some(),
+        _ => false,
+    };
+    valid_host && safe_path(path)
 }
 
 pub(crate) fn is_valid_hex_color(value: &str) -> bool {

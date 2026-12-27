@@ -347,6 +347,253 @@ async fn worker_openai_signin_is_owner_initiated_bound_ephemeral_and_audited() {
     db.cleanup().await.unwrap();
 }
 
+async fn report_required(app: &TestApp, worker: Uuid, token: &str) -> p7_03_support::TestResponse {
+    send_json(
+        app,
+        Method::POST,
+        WORKER,
+        bearer_headers(token),
+        Some(&json!({"worker_id":worker,"state":"required"})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn worker_cannot_continue_a_device_request_after_owner_logout() {
+    let Some(db) = migrated_test_db_or_skip("worker_signin_logout").await else {
+        return;
+    };
+    let app = TestApp::new(&db, time::OffsetDateTime::now_utc());
+    let pool = &app.pool;
+    let owner = seed_account(pool, "owner@example.test", "owner").await;
+    let session = login(&app, "owner@example.test").await;
+    let project = seed_project(pool, "owner", "Owner", owner).await;
+    let worker = seed_worker(pool, "device").await;
+    let (token, _) =
+        create_agent_token(pool, owner, &[project], &["worker:heartbeat"], Some(worker)).await;
+    let path = format!("{LIST}/{worker}/openai");
+    let required = || report_required(&app, worker, &token);
+    assert_eq!(required().await.status, StatusCode::OK);
+    let start = send_json(
+        &app,
+        Method::POST,
+        &path,
+        session.mutation_headers(),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(start.body["state"], "starting");
+    let request_id = required().await.body["request_id"].clone();
+    assert!(request_id.is_string());
+    sqlx::query("UPDATE sessions SET revoked_at=now() WHERE id=$1")
+        .bind(session.session_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let later = required().await;
+    assert_eq!(later.status, StatusCode::OK);
+    assert!(
+        later.body["request_id"].is_null(),
+        "worker received a signed-out owner's directive"
+    );
+    let another = login(&app, "owner@example.test").await;
+    let fresh = send_json(
+        &app,
+        Method::POST,
+        &path,
+        another.mutation_headers(),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(fresh.body["state"], "starting");
+    let next = required().await.body["request_id"].clone();
+    assert!(next.is_string() && next != request_id);
+    let stale =
+        json!({"worker_id":worker,"state":"verifying","request_id":request_id,"code":"ABCD-1234"});
+    let ignored = send_json(
+        &app,
+        Method::POST,
+        WORKER,
+        bearer_headers(&token),
+        Some(&stale),
+    )
+    .await;
+    assert!(ignored.body["request_id"].is_null());
+    let view = send_json(&app, Method::GET, &path, another.read_headers(), None).await;
+    assert_eq!(view.body, json!({"state":"starting","code":null}));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn sign_in_audit_wait_is_local_to_the_worker_and_requires_a_live_owner() {
+    let Some(db) = migrated_test_db_or_skip("worker_signin_start").await else {
+        return;
+    };
+    let app = TestApp::new(&db, time::OffsetDateTime::now_utc());
+    let pool = &app.pool;
+    let owner = seed_account(pool, "owner@example.test", "owner").await;
+    let session = login(&app, "owner@example.test").await;
+    let project = seed_project(pool, "delayed", "Delayed", owner).await;
+    let worker = seed_worker(pool, "starting").await;
+    let other = seed_worker(pool, "online").await;
+    let (token, _) =
+        create_agent_token(pool, owner, &[project], &["worker:heartbeat"], Some(worker)).await;
+    let (second, _) =
+        create_agent_token(pool, owner, &[project], &["worker:heartbeat"], Some(other)).await;
+    assert_eq!(
+        report_required(&app, worker, &token).await.status,
+        StatusCode::OK
+    );
+    let path = format!("{LIST}/{worker}/openai");
+    let mut editing = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE audit_events IN SHARE MODE")
+        .execute(editing.as_mut())
+        .await
+        .unwrap();
+    let body = json!({});
+    let pending = send_json(
+        &app,
+        Method::POST,
+        &path,
+        session.mutation_headers(),
+        Some(&body),
+    );
+    tokio::pin!(pending);
+    tokio::select! {
+        reply=&mut pending => panic!("missing owner audit: {}",reply.status),
+        ()=support::db::wait_for_lock_wait(pool,"INSERT INTO audit_events",None,"owner sign-in audit") => {}
+    }
+    let active = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        report_required(&app, other, &second),
+    )
+    .await;
+    sqlx::query("UPDATE sessions SET revoked_at=now() WHERE id=$1")
+        .bind(session.session_id)
+        .execute(editing.as_mut())
+        .await
+        .unwrap();
+    editing.commit().await.unwrap();
+    let response = pending.await;
+    assert_eq!(
+        active
+            .expect("unrelated device poll stalled on the audit")
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert!(report_required(&app, worker, &token).await.body["request_id"].is_null());
+    let started: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE target_id=$1 AND action='worker.openai_requested'",
+    )
+    .bind(worker)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(started, 0);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn delayed_signin_must_recheck_the_reporting_token_before_confirming() {
+    let Some(db) = migrated_test_db_or_skip("worker_signin_scope").await else {
+        return;
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let app = TestApp::new(&db, now);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "owner@example.test", "owner").await;
+    let session = login(&app, "owner@example.test").await;
+    let project = seed_project(pool, "delayed", "Delayed", owner).await;
+    let worker = seed_worker(pool, "sign-in").await;
+    let (token, id) =
+        create_agent_token(pool, owner, &[project], &["worker:heartbeat"], Some(worker)).await;
+    let path = format!("{LIST}/{worker}/openai");
+    let report = async |body: Value| {
+        send_json(
+            &app,
+            Method::POST,
+            WORKER,
+            bearer_headers(&token),
+            Some(&body),
+        )
+        .await
+    };
+    assert_eq!(
+        report_required(&app, worker, &token).await.status,
+        StatusCode::OK
+    );
+    let start = send_json(
+        &app,
+        Method::POST,
+        &path,
+        session.mutation_headers(),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(start.body["state"], "starting");
+    let request_id = report_required(&app, worker, &token).await.body["request_id"].clone();
+    assert!(request_id.is_string());
+    let verifying =
+        json!({"worker_id":worker,"state":"verifying","request_id":request_id,"code":"ABCD-1234"});
+    assert_eq!(report(verifying).await.status, StatusCode::OK);
+    let success = json!({"worker_id":worker,"state":"connected","request_id":request_id});
+    let status = async || send_json(&app, Method::GET, &path, session.read_headers(), None).await;
+    let count = async || {
+        sqlx::query_scalar::<_,i64>(
+        "SELECT count(*) FROM audit_events WHERE target_id=$1 AND action='worker.openai_connected'"
+    ).bind(worker).fetch_one(pool).await.unwrap()
+    };
+    for edit in ["scope", "token", "attempt"] {
+        let deadline = now + time::Duration::seconds(5);
+        sqlx::query(
+            "UPDATE agent_tokens SET expires_at=$2,scopes=ARRAY['worker:heartbeat'] WHERE id=$1",
+        )
+        .bind(id)
+        .bind((edit == "token").then_some(deadline))
+        .execute(pool)
+        .await
+        .unwrap();
+        let response =
+            support::db::during_write(pool, "audit_events", report(success.clone()), async {
+                match edit {
+                    "scope" => {
+                        sqlx::query(
+                            "UPDATE agent_tokens SET scopes=ARRAY['worker:claim'] WHERE id=$1",
+                        )
+                        .bind(id)
+                        .execute(pool)
+                        .await
+                        .unwrap();
+                    }
+                    "token" => app.set_now(deadline),
+                    _ => app.set_now(now + time::Duration::minutes(11)),
+                }
+            })
+            .await;
+        let expected = match edit {
+            "scope" => StatusCode::FORBIDDEN,
+            "token" => StatusCode::UNAUTHORIZED,
+            _ => StatusCode::OK,
+        };
+        assert_eq!(response.status, expected, "stale {edit} accepted");
+        assert_eq!(
+            count().await,
+            0,
+            "sign-in audit committed after loss of {edit}"
+        );
+        let current = status().await;
+        if edit == "attempt" {
+            assert_eq!(current.status, StatusCode::NOT_FOUND);
+        } else {
+            assert_eq!(current.body["state"], "verifying");
+        }
+    }
+    assert!(report(success).await.body["request_id"].is_null());
+    assert_eq!(count().await, 0);
+    db.cleanup().await.unwrap();
+}
+
 async fn seed_block(app: &TestApp, project: Uuid, worker: Uuid, reason: &str) -> Uuid {
     let task = seed_task(&app.pool, project, "Work", "blocked", 0, 0, 5, 3).await;
     sqlx::query("UPDATE tasks SET needs_attention_reason='provider_auth_required' WHERE id=$1")

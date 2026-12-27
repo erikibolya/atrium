@@ -710,6 +710,92 @@ async fn board_http_auth_matrix_pat_agent_isolation_and_archived_read() {
 }
 
 #[tokio::test]
+async fn board_explains_waits_for_direct_dependencies_without_reclassifying_tasks() {
+    let Some(db) = migrated_test_db_or_skip("board_dependencies").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 16 * 1024);
+    let owner = seed_account(&app.pool, "dependency-owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "board-dependencies", owner).await;
+    let user = login(&app, "dependency-owner@example.test").await;
+    let create = async |body: Value| {
+        id(&create_task_via(&app, &user.mutation_headers(), project, body).await)
+    };
+    let first = create(json!({"title":"Design the header"})).await;
+    let second = create(json!({"title":"Review copy"})).await;
+    let root =
+        create(json!({"title":"Build the header","depends_on_task_ids":[first,second]})).await;
+    let parent = create(json!({"title":"Polish workspace"})).await;
+    let child =
+        create(json!({"title":"Check layout","parent_id":parent,"depends_on_task_ids":[first]}))
+            .await;
+    for (task, status) in [
+        (first, "cancelled"),
+        (second, "blocked"),
+        (root, "ready"),
+        (child, "ready"),
+    ] {
+        set_task_state(&app, task, status, None, None, None, 1_755_600_000_000, 2).await;
+    }
+    for expected in [2, 1, 0] {
+        let board = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/projects/{project}/board?expanded={parent}"),
+            user.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(board.status, StatusCode::OK, "{}", board.text);
+        let find = |task: Uuid| {
+            board.body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == json!(task))
+                .unwrap()
+        };
+        let row = find(root);
+        assert_eq!(row["pending_dependency_count"], expected);
+        assert_eq!(row["status"], "ready");
+        assert_eq!(row["tab"], "queued");
+        assert_eq!(row["needs_attention"], false);
+        let nested = &find(parent)["children"][0];
+        assert_eq!(nested["id"], json!(child));
+        assert_eq!(nested["pending_dependency_count"], i32::from(expected > 0));
+        let page = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/tasks/{parent}/children"),
+            user.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert_eq!(page.body["items"][0], *nested);
+        if expected > 0 {
+            set_task_state(
+                &app,
+                if expected == 2 { second } else { first },
+                "done",
+                None,
+                None,
+                None,
+                1_755_600_000_000,
+                3,
+            )
+            .await;
+        }
+    }
+    let unchanged: (String, i32, i64, i64) = sqlx::query_as(
+        "SELECT status,attempts_used, revision,(SELECT count(*) FROM task_dependencies WHERE task_id=$1)
+         FROM tasks WHERE id=$1")
+        .bind(root).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(unchanged, ("ready".to_owned(), 0, 2, 2));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn backlog_stays_out_of_the_active_queue_until_explicitly_admitted() {
     use atrium_server::queue::{ClaimContext, CommandKind, QueueService};
     use atrium_server::supervisor::SupervisorService;

@@ -143,6 +143,8 @@ pub enum ReadyWaitProjectState {
     Active,
     /// Loop explicitly paused.
     Paused,
+    /// Loop stopped or its claim deadline has passed.
+    Stopped,
     /// Loop draining (no new work).
     Draining,
 }
@@ -310,6 +312,11 @@ fn strings_for(
             ),
             "No action needed.".to_owned(),
         ),
+        (ReadyWaitState::Suppressed, _) if input.project_state == ReadyWaitProjectState::Stopped => (
+            "The project loop has stopped.".to_owned(),
+            "Queued tasks are being held. A worker cannot claim them while the loop is stopped or its deadline has passed.".to_owned(),
+            "Check the stop reason and the intended scope before resuming the project.".to_owned(),
+        ),
         (ReadyWaitState::Suppressed, _) => (
             "Ready work is paused or draining.".to_owned(),
             format!(
@@ -342,7 +349,7 @@ fn strings_for(
         (ReadyWaitState::Waiting, Some(ReadyWaitCause::Dependencies)) => (
             format!("{n} Ready task(s) are waiting on open dependencies."),
             "Long-waiting Ready work has an open child or referenced dependency task. No alert was raised because dependency waiting is legitimate.".to_owned(),
-            "Complete or cancel the blocking dependency, or adjust the task dependency.".to_owned(),
+            "Complete the prerequisite or update the dependency. A cancelled prerequisite still blocks a direct dependency.".to_owned(),
         ),
         (ReadyWaitState::Waiting, Some(ReadyWaitCause::WorkingHours)) => (
             format!("{n} Ready task(s) are waiting for project working hours."),

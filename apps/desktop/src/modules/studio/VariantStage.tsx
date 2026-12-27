@@ -21,6 +21,7 @@ import {
   cn,
 } from "@atrium/ui";
 import {
+  adapterLabel,
   canGenerateFromBrief,
   metadataString,
   roundStateBadge,
@@ -28,6 +29,7 @@ import {
   variantStateBadge,
   viewportSummary,
 } from "./helpers";
+import { newIdempotencyKey } from "../../lib/api/idempotency";
 import { useStudioI18n } from "./i18n";
 import { localizedError } from "./errors";
 import { PreviewFrame } from "./PreviewFrame";
@@ -71,6 +73,8 @@ export interface VariantStageProps {
   projectId: string;
   studyId: string;
   study: DesignStudyDetailView;
+  renderActive?: boolean;
+  availability?: DesignStudyDetailView["render_availability"];
   rounds: DesignRoundView[];
   variants: DesignVariantDetailView[];
   selectedRoundId: string | undefined;
@@ -92,6 +96,8 @@ export function VariantStage({
   projectId,
   studyId,
   study,
+  renderActive,
+  availability,
   rounds,
   variants,
   selectedRoundId,
@@ -109,7 +115,7 @@ export function VariantStage({
   const [fullscreen, setFullscreen] = React.useState(false);
   const [zoom, setZoom] = React.useState<ZoomValue>("fit");
   const [rebuildState, setRebuildState] = React.useState<
-    Record<string, { busy?: boolean; error?: unknown }>
+    Record<string, { busy?: boolean; error?: unknown; key?: string; revision?: number }>
   >({});
   const [descriptors, setDescriptors] = React.useState<
     Record<string, StudioPreviewDescriptor | null | undefined>
@@ -163,7 +169,8 @@ export function VariantStage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedVariant?.id, selectedVariant?.viewport.width, selectedVariant?.viewport.height, viewport.kind]);
 
-  const roundVariantsKey = roundVariants.map((variant) => variant.id).join("|");
+  // A rebuild can fail without advancing either the study or variant revision.
+  // Probe again when an authoritative variant list arrives, including on SSE.
   React.useEffect(() => {
     const probe = api.getPreviewDescriptor;
     if (!probe || roundVariants.length === 0) return undefined;
@@ -188,8 +195,7 @@ export function VariantStage({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, projectId, studyId, roundVariantsKey, study.revision, descriptorRefresh]);
+  }, [api, projectId, studyId, roundVariants, study.revision, descriptorRefresh]);
 
   const liveRequest = React.useRef(0);
   const sessionRevisions = React.useRef(new Map<string, number>());
@@ -396,25 +402,29 @@ export function VariantStage({
   };
 
   const handleRebuild = async (variantId: string) => {
-    if (!api.requestRebuild) return;
+    const previous = rebuildState[variantId];
+    if (!api.requestRebuild || previous?.busy) return;
+    // Rebuild retries share the same study revision. Retire a key only after
+    // acknowledgement, so a lost response and a fresh attempt stay distinct.
+    const revision = study.revision;
+    const key = previous?.revision === revision && previous.key ? previous.key : newIdempotencyKey();
     setRebuildState((previous) => ({
       ...previous,
-      [variantId]: { busy: true, error: undefined },
+      [variantId]: { busy: true, key, revision },
     }));
+    let response: StudioRebuildResponse;
     try {
-      const response = await api.requestRebuild(projectId, studyId, variantId, study.revision);
-      setRebuildState((previous) => ({
-        ...previous,
-        [variantId]: { busy: false, error: undefined },
-      }));
-      setDescriptorRefresh((value) => value + 1);
-      await onRebuildRequested?.(variantId, response);
+      response = await api.requestRebuild(projectId, studyId, variantId, revision, key);
     } catch (error) {
       setRebuildState((previous) => ({
         ...previous,
-        [variantId]: { busy: false, error },
+        [variantId]: { busy: false, error, key, revision },
       }));
+      return;
     }
+    setRebuildState((previous) => ({ ...previous, [variantId]: {} }));
+    setDescriptorRefresh((value) => value + 1);
+    await onRebuildRequested?.(variantId, response);
   };
 
   const previewUrlFor = (variant: DesignVariantDetailView) =>
@@ -478,8 +488,31 @@ export function VariantStage({
           ? screenshotState
           : undefined;
     const latestRebuild = descriptor?.latest_rebuild;
+    // Older servers could save a queued attempt before they acquired a study
+    // slot. The full descriptor distinguishes it from a dispatched attempt.
+    const waitingForSlot = latestRebuild?.state === "queued" &&
+      latestRebuild.attempt !== undefined && !latestRebuild.command_id && !latestRebuild.design_render_job_id;
     const latestRebuildActive =
-      latestRebuild?.state === "queued" || latestRebuild?.state === "running";
+      (latestRebuild?.state === "queued" && !waitingForSlot) || latestRebuild?.state === "running";
+    const adapter = variant.renderer_adapter ?? variant.manifest?.adapter?.name ?? selectedRound?.adapter;
+    const exhausted = latestRebuild?.attempt !== undefined && latestRebuild.max_attempts !== undefined &&
+      latestRebuild.attempt >= latestRebuild.max_attempts && latestRebuild.state !== "succeeded";
+    const terminal = latestRebuild?.state === "cancelled" ||
+      exhausted ||
+      (latestRebuild?.state === "failed" && latestRebuild.retryable === false) ||
+      (latestRebuild?.state === "unrecoverable" && latestRebuild.failure_code !== "renderer_unavailable");
+    const eligible = variant.round_id === study.active_round_id &&
+      (study.state === "variants_ready" || study.state === "approved") &&
+      (variant.state === "ready" || variant.state === "approved");
+    let rebuildBlocked: string | undefined;
+    if (permissions.canRebuild && !rebuild.busy && latestRebuild?.state !== "running") {
+      if (!eligible || (terminal && !latestRebuildActive)) rebuildBlocked = t("studio.preview.rebuildBlocked");
+      else if (availability?.gate) rebuildBlocked = t(`studio.render.gate.${availability.gate}` as const);
+      else if (renderActive && !latestRebuildActive) rebuildBlocked = t("studio.preview.rebuildBusy");
+      else if (adapter && availability && !availability.adapters.includes(adapter)) {
+        rebuildBlocked = t("studio.render.unavailable", { adapter: adapterLabel(adapter) });
+      }
+    }
     return (
       <div
         className={cn(
@@ -499,6 +532,7 @@ export function VariantStage({
           hasScreenshotArtifact={screenshotAvailable}
           {...(artifactState ? { artifactState } : {})}
           canRebuild={permissions.canRebuild}
+          rebuildBlocked={rebuildBlocked}
           onRequestRebuild={api.requestRebuild ? () => handleRebuild(variant.id) : undefined}
           rebuildBusy={Boolean(rebuild.busy) || latestRebuildActive}
           rebuildError={rebuild.error}

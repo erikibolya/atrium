@@ -1133,6 +1133,7 @@ async fn design_approval_links_selected_variant_without_changing_brief_approval_
     .expect("study ready");
 
     let decision = CreateDesignDecisionRequest {
+        expected_variant_revision: None,
         decision: DesignDecisionKind::ApproveVariant,
         variant_id: Some(
             atrium_contracts::ids::DesignVariantId::parse(&variant_id.to_string())

@@ -12,7 +12,7 @@ import {
   Textarea,
 } from "@atrium/ui";
 import { ChevronDown, ChevronUp, Paperclip, X } from "lucide-react";
-import { localizedError } from "./errors";
+import { blocksResubmission, localizedError, requireResponseMatch } from "./errors";
 import { useHubI18n } from "./i18n";
 import type {
   CreateIntakeInput,
@@ -25,6 +25,8 @@ import type {
 
 // Design studies are decoupled Studio entities created via auto-start generation, never tasks.
 const TASK_KINDS: TaskKind[] = ["implementation", "audit", "visual_task"];
+const MAX_MESSAGE_CHARS = 8_000;
+const MAX_CRITERIA_CHARS = 16_000;
 const MAX_ATTACHMENTS = 5;
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const MAX_TOTAL_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -34,14 +36,15 @@ function parsePriorityInput(raw: string): number | undefined {
   if (!trimmed) return undefined;
   if (!/^-?\d+$/.test(trimmed)) return undefined;
   const parsed = Number.parseInt(trimmed, 10);
-  return Number.isFinite(parsed) ? parsed : undefined;
+  return Math.abs(parsed) <= 1_000_000 ? parsed : undefined;
 }
 
-function readFileAsBase64(file: File): Promise<string> {
+function readFileAsBase64(file: File, signal: AbortSignal): Promise<string> {
   if (typeof FileReader !== "undefined") {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onerror = () => reject(new Error("read_failed"));
+      signal.addEventListener("abort", () => reader.abort(), { once: true });
+      reader.onerror = reader.onabort = () => reject(new Error("read_failed"));
       reader.onload = () => {
         const result = typeof reader.result === "string" ? reader.result : "";
         const comma = result.indexOf(",");
@@ -60,16 +63,20 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-interface PendingAttachment extends IntakeAttachmentInput {
+interface PendingAttachment {
   id: string;
+  filename: string;
   size: number;
+  /** undefined while reading, null after a failed read. */
+  data?: string | null;
 }
 
 export interface TaskCreateDialogProps {
   api: HubApi;
   projectId: string;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+  canWrite: boolean;
+  canQueue: boolean;
+  onClose: () => void;
   defaultKind?: TaskKind;
   /** When set, the kind selector is locked to this kind (e.g. audit tasks). */
   lockKind?: TaskKind;
@@ -78,7 +85,7 @@ export interface TaskCreateDialogProps {
 }
 
 /**
- * Unified "Talk to Aria" intake dialog used by the Board and the Audits panel.
+ * The board mounts a fresh dialog for each submission.
  *
  * Simple mode is one message composer with attachments (no Title field; the server derives the
  * title from the first line). Advanced mode reveals acceptance criteria, role, kind and priority.
@@ -88,8 +95,9 @@ export interface TaskCreateDialogProps {
 export function TaskCreateDialog({
   api,
   projectId,
-  open,
-  onOpenChange,
+  canWrite,
+  canQueue,
+  onClose,
   defaultKind = "implementation",
   lockKind,
   description,
@@ -110,29 +118,22 @@ export function TaskCreateDialog({
   const [creating, setCreating] = React.useState(false);
   const [createError, setCreateError] = React.useState<unknown>(null);
   const nextAttachmentId = React.useRef(1);
-  const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const readers = React.useRef(new Map<string, AbortController>());
+  const active = React.useRef(false);
+  const denied = blocksResubmission(createError);
+  const canAttach = canWrite && canQueue && !denied && !creating;
 
-  const reset = React.useCallback(() => {
-    setMessage("");
-    setAcceptance("");
-    setKind(lockKind ?? defaultKind);
-    setPriority("0");
-    setRoleKey("");
-    setAdvanced(false);
-    setAttachments([]);
-    setLocalError(null);
-    setCreateError(null);
-    if (fileInputRef.current) fileInputRef.current.value = "";
-  }, [defaultKind, lockKind]);
-
-  React.useEffect(() => {
-    if (open) reset();
-    // Reset only when the dialog opens so background rerenders do not clear a draft.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  React.useLayoutEffect(() => {
+    active.current = true;
+    const pending = readers.current;
+    return () => {
+      active.current = false;
+      for (const reader of pending.values()) reader.abort();
+      pending.clear();
+    };
+  }, []);
 
   React.useEffect(() => {
-    if (!open) return;
     let cancelled = false;
     api
       .listRoles(projectId)
@@ -145,52 +146,49 @@ export function TaskCreateDialog({
     return () => {
       cancelled = true;
     };
-  }, [api, open, projectId]);
+  }, [api, projectId]);
 
-  const addFiles = React.useCallback(
-    async (files: File[]) => {
-      if (files.length === 0) return;
-      setLocalError(null);
-      const accepted: PendingAttachment[] = [];
-      let total = attachments.reduce((sum, item) => sum + item.size, 0);
-      let count = attachments.length;
-      for (const file of files) {
-        if (count >= MAX_ATTACHMENTS) {
-          setLocalError(t("task.create.tooManyAttachments", { max: MAX_ATTACHMENTS }));
-          break;
-        }
-        if (file.size > MAX_ATTACHMENT_BYTES) {
-          setLocalError(t("task.create.fileTooLarge", { name: file.name, max: 5 }));
-          continue;
-        }
-        if (total + file.size > MAX_TOTAL_ATTACHMENT_BYTES) {
-          setLocalError(t("task.create.totalTooLarge", { max: 10 }));
-          break;
-        }
-        try {
-          const dataBase64 = await readFileAsBase64(file);
-          accepted.push({
-            id: `att-${nextAttachmentId.current++}`,
-            filename: file.name || `attachment-${count + 1}`,
-            size: file.size,
-            data_base64: dataBase64,
-          });
-          total += file.size;
-          count += 1;
-        } catch {
-          setLocalError(t("task.create.readError", { name: file.name }));
-        }
+  const addFiles = (files: File[]) => {
+    if (!canAttach || files.length === 0) return;
+    setLocalError(null);
+    let total = attachments.reduce((sum, item) => sum + item.size, 0);
+    let count = attachments.length;
+    for (const file of files) {
+      if (count >= MAX_ATTACHMENTS) {
+        setLocalError(t("task.create.tooManyAttachments", { max: MAX_ATTACHMENTS }));
+        break;
       }
-      if (accepted.length > 0) {
-        setAttachments((previous) => [...previous, ...accepted]);
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        setLocalError(t("task.create.fileTooLarge", { name: file.name, max: 5 }));
+        continue;
       }
-      if (fileInputRef.current) fileInputRef.current.value = "";
-    },
-    [attachments, t],
-  );
+      if (total + file.size > MAX_TOTAL_ATTACHMENT_BYTES) {
+        setLocalError(t("task.create.totalTooLarge", { max: 10 }));
+        break;
+      }
+      const id = `att-${nextAttachmentId.current++}`;
+      const filename = file.name || `attachment-${count + 1}`;
+      total += file.size;
+      count += 1;
+      // Reserve count, bytes and display order before the read starts. A
+      // removed file or a closed form can never be appended on completion.
+      const reader = new AbortController();
+      readers.current.set(id, reader);
+      setAttachments(previous => [...previous, { id, filename, size: file.size }]);
+      const finish = (data: string | null) => {
+        if (!readers.current.delete(id)) return;
+        setAttachments(previous => previous.map(item => item.id === id ? { ...item, data } : item));
+      };
+      void readFileAsBase64(file, reader.signal).then(data => finish(data || null), () => finish(null));
+    }
+  };
 
   const removeAttachment = (id: string) => {
+    if (creating) return;
+    readers.current.get(id)?.abort();
+    readers.current.delete(id);
     setAttachments((previous) => previous.filter((item) => item.id !== id));
+    setLocalError(null);
   };
 
   const effectiveRole = roleKey.trim().toLowerCase();
@@ -198,27 +196,38 @@ export function TaskCreateDialog({
     (effectiveRole === "" || effectiveRole === "orchestrator") &&
     (lockKind ?? kind) === "implementation";
 
+  const parsedPriority = parsePriorityInput(priority);
+  const invalidPriority = priority.trim() !== "" && parsedPriority === undefined;
+  // Match the server's Unicode scalar counts, including supplementary characters.
+  const messageTooLong = Array.from(message.trim()).length > MAX_MESSAGE_CHARS;
+  const criteriaTooLong = Array.from(acceptance.trim()).length > MAX_CRITERIA_CHARS;
+  const failed = attachments.find(item => item.data === null);
+  const invalidFields = !canWrite ? t("common.error.forbidden") :
+    messageTooLong ? t("task.create.messageTooLong", { max: MAX_MESSAGE_CHARS }) :
+    criteriaTooLong ? t("task.create.criteriaTooLong", { max: MAX_CRITERIA_CHARS }) :
+    invalidPriority ? t("task.create.invalidPriority") :
+    failed ? t("task.create.readError", { name: failed.filename }) : null;
+  const validation = invalidFields ?? localError;
+  const canSave = !creating && !denied && !invalidFields && Boolean(message.trim());
+  const canSend = canSave && canQueue && attachments.every(item => item.data);
   const handleCreate = (backlog = false) => {
-    if (!message.trim() || creating) return;
-    if (backlog && (attachments.length || lockKind)) return;
+    if (!active.current || !canSave || readers.current.size > 0) return;
+    if (backlog ? attachments.length > 0 || lockKind : !canSend) return;
+    const files: IntakeAttachmentInput[] = [];
+    for (const { filename, data } of attachments) {
+      if (!data) return;
+      files.push({ filename, data_base64: data });
+    }
     setCreating(true);
     setCreateError(null);
     setLocalError(null);
-    const parsedPriority = parsePriorityInput(priority);
     const input: CreateIntakeInput = {
       message: message.trim(),
-      ...(advanced && acceptance.trim() ? { acceptance_criteria: acceptance.trim() } : {}),
-      ...(advanced && roleKey.trim() ? { role_key: roleKey.trim() } : {}),
-      ...(lockKind ? { kind: lockKind } : advanced ? { kind } : {}),
-      ...(advanced && parsedPriority !== undefined ? { priority: parsedPriority } : {}),
-      ...(attachments.length > 0
-        ? {
-            attachments: attachments.map(({ filename, data_base64 }) => ({
-              filename,
-              data_base64,
-            })),
-          }
-        : {}),
+      ...(acceptance.trim() ? { acceptance_criteria: acceptance.trim() } : {}),
+      ...(roleKey.trim() ? { role_key: roleKey.trim() } : {}),
+      ...(lockKind || kind !== "implementation" ? { kind: lockKind ?? kind } : {}),
+      ...(parsedPriority ? { priority: parsedPriority } : {}),
+      ...(files.length > 0 ? { attachments: files } : {}),
     };
     const [first, ...rest] = input.message.split(/\r?\n/);
     const headline = first?.trim() ?? "";
@@ -232,11 +241,19 @@ export function TaskCreateDialog({
           acceptance_criteria: input.acceptance_criteria,
           role_key: input.role_key ?? ((input.kind ?? "implementation") === "implementation" ? "orchestrator" : undefined),
         })
-      : api.createIntake(projectId, input).then(response => response.task);
+      : api.createIntake(projectId, input).then(response => {
+          const artifacts = response?.artifacts;
+          requireResponseMatch(Array.isArray(artifacts) && artifacts.length === files.length &&
+            artifacts.every(item => Boolean(item?.id) && item.project_id === projectId && item.task_id === response.task?.id) &&
+            new Set(artifacts.map(item => item.id)).size === files.length);
+          return response.task;
+        });
     result
       .then((task) => {
-        onOpenChange(false);
-        reset();
+        if (!active.current) return;
+        requireResponseMatch(Boolean(task?.id) && task.project_id === projectId &&
+          task.kind === (input.kind ?? "implementation") && (!backlog || task.status === "backlog"));
+        onClose();
         onCreated?.(task);
       })
       .catch((caught: unknown) => setCreateError(caught))
@@ -244,11 +261,13 @@ export function TaskCreateDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={next => { if (!next && !creating) onClose(); }}>
       <DialogContent className="max-h-[90vh] max-w-2xl overflow-y-auto" data-task-intake-dialog="true">
         <DialogHeader>
           <DialogTitle>{t("task.createTitle")}</DialogTitle>
-          <DialogDescription>{description ?? t("task.create.hint")}</DialogDescription>
+          <DialogDescription>
+            {canWrite && !canQueue ? t("task.create.backlogOnly") : description ?? t("task.create.hint")}
+          </DialogDescription>
         </DialogHeader>
         <div className="grid gap-2">
           <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-task-message">
@@ -257,6 +276,8 @@ export function TaskCreateDialog({
               id="hub-new-task-message"
               data-testid="hub-new-task-message"
               rows={6}
+              aria-invalid={messageTooLong}
+              disabled={creating}
               placeholder={t("task.create.messagePlaceholder")}
               value={message}
               onChange={(event) => setMessage(event.target.value)}
@@ -264,7 +285,7 @@ export function TaskCreateDialog({
                 const files = Array.from(event.clipboardData?.files ?? []);
                 if (files.length > 0) {
                   event.preventDefault();
-                  void addFiles(files);
+                  addFiles(files);
                 }
               }}
             />
@@ -280,11 +301,13 @@ export function TaskCreateDialog({
                 >
                   <Paperclip className="size-3 text-muted" aria-hidden="true" />
                   <span className="max-w-52 truncate text-primary">{attachment.filename}</span>
-                  <span className="text-xs text-muted">
-                    {i18n.formatNumber(Math.max(1, Math.round(attachment.size / 1024)))} KiB
+                  <span className="text-xs text-muted" aria-live="polite">
+                    {attachment.data === undefined ? t("task.create.reading")
+                      : `${i18n.formatNumber(Math.max(1, Math.round(attachment.size / 1024)))} KiB`}
                   </span>
                   <button
                     type="button"
+                    disabled={creating}
                     aria-label={t("task.create.removeAttachment", { name: attachment.filename })}
                     onClick={() => removeAttachment(attachment.id)}
                     className="rounded-sm text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
@@ -304,7 +327,7 @@ export function TaskCreateDialog({
               <Paperclip className="size-3" aria-hidden="true" />
               {t("task.create.attach")}
               <input
-                ref={fileInputRef}
+                disabled={!canAttach}
                 id="hub-new-task-attachments"
                 data-testid="hub-new-task-attachments-input"
                 type="file"
@@ -313,7 +336,8 @@ export function TaskCreateDialog({
                 className="sr-only"
                 onChange={(event) => {
                   const files = Array.from(event.target.files ?? []);
-                  void addFiles(files);
+                  event.target.value = "";
+                  addFiles(files);
                 }}
               />
             </label>
@@ -331,6 +355,7 @@ export function TaskCreateDialog({
               className="ml-auto"
               data-testid="hub-new-task-advanced-toggle"
               aria-expanded={advanced}
+              disabled={creating}
               onClick={() => setAdvanced((value) => !value)}
             >
               {advanced ? (
@@ -355,6 +380,8 @@ export function TaskCreateDialog({
                 <Textarea
                   id="hub-new-task-acceptance"
                   value={acceptance}
+                  aria-invalid={criteriaTooLong}
+                  disabled={creating}
                   onChange={(event) => setAcceptance(event.target.value)}
                 />
               </label>
@@ -364,6 +391,7 @@ export function TaskCreateDialog({
                   <Select
                     id="hub-new-task-role"
                     value={roleKey}
+                    disabled={creating}
                     onChange={(event) => setRoleKey(event.target.value)}
                   >
                     <option value="">{t("task.create.roleAria")}</option>
@@ -381,7 +409,7 @@ export function TaskCreateDialog({
                   <Select
                     id="hub-new-task-kind"
                     value={lockKind ?? kind}
-                    disabled={Boolean(lockKind)}
+                    disabled={creating || Boolean(lockKind)}
                     onChange={(event) => setKind(event.target.value as TaskKind)}
                   >
                     {TASK_KINDS.map((item) => (
@@ -397,6 +425,8 @@ export function TaskCreateDialog({
                     id="hub-new-task-priority"
                     inputMode="numeric"
                     value={priority}
+                    aria-invalid={invalidPriority}
+                    disabled={creating}
                     onChange={(event) => setPriority(event.target.value)}
                   />
                 </label>
@@ -404,13 +434,13 @@ export function TaskCreateDialog({
             </div>
           ) : null}
 
-          {localError ? (
+          {validation ? (
             <p
               role="alert"
               data-testid="hub-new-task-validation-error"
               className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
             >
-              {localError}
+              {validation}
             </p>
           ) : null}
           {createError ? (
@@ -423,11 +453,11 @@ export function TaskCreateDialog({
           ) : null}
         </div>
         <DialogFooter>
-          <Button variant="secondary" onClick={() => onOpenChange(false)} disabled={creating}>
+          <Button variant="secondary" onClick={onClose} disabled={creating}>
             {t("common.cancel")}
           </Button>
           {!lockKind && !attachments.length && (
-            <Button variant="secondary" disabled={creating || !message.trim()}
+            <Button variant="secondary" disabled={!canSave}
               onClick={() => handleCreate(true)}>
               {t("task.create.backlog")}
             </Button>
@@ -436,7 +466,7 @@ export function TaskCreateDialog({
             variant="primary"
             data-testid="hub-new-task-send"
             onClick={() => handleCreate()}
-            disabled={creating || !message.trim()}
+            disabled={!canSend}
           >
             {creating
               ? t("common.working")

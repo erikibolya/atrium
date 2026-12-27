@@ -78,6 +78,29 @@ impl TaskStateMachine {
         }
     }
 
+    /// Quarantine a review when a pending or issued merge cannot safely
+    /// proceed. A restored audit may already be in this
+    /// invalid state. Recovery can only block it; ordinary audit transitions
+    /// still forbid both entering and leaving review.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskTransitionError::InvalidTransition`] outside of `Review`.
+    pub fn block_unconfirmed_merge(
+        from: TaskStatus,
+        kind: TaskKind,
+    ) -> Result<TaskStatus, TaskTransitionError> {
+        if from == TaskStatus::Review {
+            Ok(TaskStatus::Blocked)
+        } else {
+            Err(TaskTransitionError::InvalidTransition {
+                from,
+                to: TaskStatus::Blocked,
+                kind,
+            })
+        }
+    }
+
     /// Completes a read-only audit task directly from `Running` to `Done`.
     ///
     /// # Errors

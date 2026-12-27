@@ -364,6 +364,14 @@ async fn sse_account_events_are_private_and_include_own_events() {
         json!({"kind": "test", "for": "viewer"}),
     )
     .await;
+    let hidden_project = seed_project(&app.pool, "hidden-from-viewer", admin).await;
+    let hidden_notification = insert_account_event(
+        &app.pool,
+        viewer,
+        "notification.created",
+        json!({"kind":"test","project_id":hidden_project}),
+    )
+    .await;
     let admin_event = insert_account_event(
         &app.pool,
         admin,
@@ -403,6 +411,12 @@ async fn sse_account_events_are_private_and_include_own_events() {
         member_stream.buffer
     );
     member_stream.drain_for(Duration::from_millis(120)).await;
+    assert!(
+        !member_stream
+            .buffer
+            .contains(&hidden_notification.to_string())
+    );
+    assert!(!member_stream.buffer.contains(&hidden_project.to_string()));
     assert!(
         !member_stream.buffer.contains(&other_event.to_string()),
         "other account event leaked to member: {}",

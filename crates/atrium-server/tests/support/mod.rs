@@ -9,6 +9,28 @@ pub mod db;
 
 use std::path::{Path, PathBuf};
 
+/// When the test clock advances past the offline threshold, a returning
+/// worker has to establish presence independently of its old command lease.
+pub async fn idle_heartbeat(
+    queue: &atrium_server::queue::QueueService,
+    worker_id: uuid::Uuid,
+    now: time::OffsetDateTime,
+) {
+    use atrium_server::queue::{WorkerHeartbeatUpdate, WorkerStatus};
+    let worker = queue
+        .heartbeat_worker(&WorkerHeartbeatUpdate {
+            worker_id,
+            status: WorkerStatus::Idle,
+            version: String::new(),
+            build_commit: String::new(),
+            capabilities: None,
+            now,
+        })
+        .await
+        .expect("returning worker heartbeat");
+    assert_eq!(worker.status, WorkerStatus::Idle);
+}
+
 /// Provision the actual roster capacity used by queue tests with simultaneous runs.
 /// A fresh project has one programmer; Nova is the designer.
 pub async fn provision_programmers(pool: &sqlx::PgPool, project: uuid::Uuid, count: i32) {

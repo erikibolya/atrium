@@ -695,6 +695,14 @@ async fn apply_wait_state_in_tx(
             transition.wait_cleared = true;
         }
         if evaluation.is_blocked() && task.status == TaskStatus::Ready {
+            crate::queue::tx::cancel_queued_run_in_tx(
+                tx,
+                task_id,
+                atrium_core::EscalationSkipReason::BudgetInsufficient,
+                actor.queue_actor,
+                now,
+            )
+            .await?;
             transition_task_in_tx(
                 tx,
                 &TaskTransitionInput {
@@ -708,14 +716,6 @@ async fn apply_wait_state_in_tx(
                     now,
                 },
             )
-            .await?;
-            sqlx::query(
-                "UPDATE worker_commands SET status = 'cancelled', updated_at = $2 \
-                 WHERE task_id = $1 AND kind = 'run_task' AND status = 'queued'",
-            )
-            .bind(task_id)
-            .bind(now)
-            .execute(tx.as_mut())
             .await?;
             transition.task_blocked = true;
         }
@@ -756,7 +756,12 @@ pub async fn evaluate_gate_in_tx(
     let mut wait_started = false;
     let mut wait_cleared = false;
     let mut task_blocked = false;
-    if let Some(task_id) = request.task_id {
+    // A linked preview or a single model phase shares the limits, but
+    // does not decide admission of the task's next complete run.
+    if let Some(task_id) = request.task_id
+        && request.reservation_phase == "run"
+        && request.reservation_run_id.is_none()
+    {
         let transition = apply_wait_state_in_tx(
             tx,
             request.project_id,
@@ -918,7 +923,7 @@ pub async fn gate_and_reserve_in_tx(
         return Err(BudgetError::Validation("Unknown reservation phase."));
     }
 
-    let computation = compute_gate_in_tx(
+    let mut computation = compute_gate_in_tx(
         tx,
         request.project_id,
         request.task_id,
@@ -927,6 +932,33 @@ pub async fn gate_and_reserve_in_tx(
         request.unknown_policy,
     )
     .await?;
+    // A direct enqueue can arrive before the first supervisor tick. Avoid a
+    // circular wait when an unstarted dependent holds the project/day budget.
+    if computation.evaluation.decision == CoreDecision::Wait
+        && request.reservation_phase == "run"
+        && request.reservation_run_id.is_none()
+        && let Some(task) = request.task_id
+        && request
+            .reservation_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("run-estimate:"))
+        && crate::queue::dependencies::defer_waiting_estimates(
+            tx,
+            Some((request.project_id, task)),
+            request.now,
+        )
+        .await?
+    {
+        computation = compute_gate_in_tx(
+            tx,
+            request.project_id,
+            request.task_id,
+            request.now,
+            candidate,
+            request.unknown_policy,
+        )
+        .await?;
+    }
     let actor = request.actor.clone().unwrap_or_else(BudgetActor::system);
 
     let mut reservation_id = reused_reservation_id;
@@ -985,7 +1017,10 @@ pub async fn gate_and_reserve_in_tx(
     let mut wait_started = false;
     let mut wait_cleared = false;
     let mut task_blocked = false;
-    if let Some(task_id) = request.task_id {
+    if let Some(task_id) = request.task_id
+        && request.reservation_phase == "run"
+        && request.reservation_run_id.is_none()
+    {
         let transition = apply_wait_state_in_tx(
             tx,
             request.project_id,
@@ -1205,10 +1240,13 @@ pub async fn reconcile_waits_in_tx(
         // Re-evaluate the wait with the same whole-run estimate used by admission. A partial
         // budget increase that still cannot cover the pending run must keep the wait (and its
         // Hub reason) open instead of clearing it based only on already-recorded spend. If the
-        // task already holds an active reservation, `compute_gate_in_tx` already counts it.
+        // task holds a pending whole-run estimate, `compute_gate_in_tx` already counts it.
+        // A separate model phase or previous run still consumes its own capacity.
         let has_active_reservation: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM budget_reservations \
              WHERE project_id = $1 AND task_id = $2 AND status = 'active' \
+               AND phase='run' AND run_id IS NULL AND design_generation_job_id IS NULL \
+               AND reservation_key LIKE 'run-estimate:' || task_id::text || ':rev:%' \
                AND (expires_at IS NULL OR expires_at > $3) \
              ORDER BY created_at DESC, id DESC LIMIT 1",
         )

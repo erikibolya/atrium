@@ -3,6 +3,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { OpsApp } from "../src/app/OpsApp";
 import { opsActionRenderer } from "../src/features/actions";
+import { OpsApiError } from "../src/lib/api";
 import type {
   DeployDrainView,
   DrainWaitRequest,
@@ -80,6 +81,7 @@ describe("P7-05 deploy drain / maintenance panel", () => {
     expect(dialog).toHaveAttribute("data-kind", "start");
     expect(within(dialog).getByText("Start deploy drain?")).toBeInTheDocument();
     expect(within(dialog).getByText(/Stops new claims and enqueues/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/automatic deployments/)).toBeInTheDocument();
     expect(within(dialog).getByLabelText("Reason type")).toHaveValue("deploy");
     await user.selectOptions(within(dialog).getByLabelText("Reason type"), "maintenance");
     await user.type(within(dialog).getByLabelText("Reason note (optional)"), "planned deploy window");
@@ -90,6 +92,7 @@ describe("P7-05 deploy drain / maintenance panel", () => {
     const [body, options] = startDeployDrain.mock.calls[0]!;
     expect(body).toEqual({ reason: "planned deploy window", timeout_ms: 30000 });
     expect(options?.idempotencyKey).toBeTruthy();
+    expect(options?.expectedRevision).toBe(1);
     const receipt = await within(dialog).findByTestId("maintenance-receipt");
     expect(receipt).toHaveAttribute("data-kind", "start");
     expect(receipt).toHaveTextContent("Deploy drain started");
@@ -100,6 +103,44 @@ describe("P7-05 deploy drain / maintenance panel", () => {
     await waitFor(() => expect(screen.queryByTestId("maintenance-action-dialog")).toBeNull());
     expect(within(panel).getByText("Draining")).toBeInTheDocument();
     expect(within(panel).getByText(/planned deploy window/)).toBeInTheDocument();
+  });
+
+  it("keeps maintenance on hold when the last lease ends before the delivery write", async () => {
+    const user = userEvent.setup();
+    const pending = fixtureDeployDrain({ active: true, revision: 3, started_at: NOW });
+    const waitDeployDrain = vi.fn()
+      .mockResolvedValueOnce(actionCall(pending))
+      .mockResolvedValueOnce(actionCall({ ...pending, timed_out: true, timed_out_at: NOW }));
+    renderOverview(createFakeApi({
+      getDeployDrain: vi.fn().mockResolvedValue(pending),
+      waitDeployDrain,
+    }));
+    const panel = await screen.findByTestId("maintenance-drain");
+    const wait = async () => {
+      await user.click(await within(panel).findByRole("button", { name: "Wait for drain" }));
+      const dialog = await screen.findByTestId("maintenance-action-dialog");
+      await user.click(within(dialog).getByRole("button", { name: "Wait" }));
+      return within(dialog).findByTestId("maintenance-receipt");
+    };
+    const close = async () => {
+      await user.click(screen.getByRole("button", { name: "Close" }));
+      await waitFor(() => expect(screen.queryByTestId("maintenance-action-dialog")).toBeNull());
+    };
+    const waiting = await wait();
+    expect(waiting).toHaveTextContent("Active leases: 0");
+    expect(waiting).toHaveTextContent("Drain state: Draining");
+    expect(waiting).toHaveTextContent(/Wait for the server to confirm/);
+    expect(waiting).not.toHaveClass("bg-success-bg");
+    await close();
+    expect(panel).toHaveTextContent(/Wait for the server to confirm/);
+    const timeout = await wait();
+    expect(timeout).toHaveClass("bg-warning-bg");
+    expect(timeout).toHaveTextContent("Drain state: Timed out");
+    expect(timeout).toHaveTextContent(/Postpone maintenance/);
+    expect(timeout).not.toHaveTextContent(/active leases remaining/i);
+    await close();
+    expect(panel).toHaveTextContent(/Postpone maintenance/);
+    expect(panel).not.toHaveTextContent(/Wait for the server to confirm/);
   });
 
   it("sends the typed reason when the start note is empty", async () => {
@@ -128,6 +169,57 @@ describe("P7-05 deploy drain / maintenance panel", () => {
     await user.click(within(dialog).getByRole("button", { name: "Start drain" }));
     await waitFor(() => expect(startDeployDrain).toHaveBeenCalledTimes(1));
     expect(startDeployDrain.mock.calls[0]?.[0]).toEqual({ reason: "maintenance" });
+  });
+
+  it("discards a late wait receipt for a different maintenance window", async () => {
+    const user = userEvent.setup();
+    const active = fixtureDeployDrain({ active: true, revision: 3, started_at: NOW });
+    const getDeployDrain = vi.fn().mockResolvedValueOnce(active).mockResolvedValue({
+      ...active, revision: 5, reason: "separate maintenance",
+    });
+    const waitDeployDrain = vi.fn().mockResolvedValue(
+      actionCall({ ...active, revision: 5, drained: true, drained_at: NOW }),
+    );
+    renderOverview(createFakeApi({ getDeployDrain, waitDeployDrain }));
+    const panel = await screen.findByTestId("maintenance-drain");
+    await user.click(await within(panel).findByRole("button", { name: "Wait for drain" }));
+    const dialog = await screen.findByTestId("maintenance-action-dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Wait" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(/maintenance window changed/i);
+    expect(within(dialog).queryByTestId("maintenance-receipt")).toBeNull();
+    expect(within(dialog).getByRole("button", { name: "Wait" })).toBeDisabled();
+    await user.click(within(dialog).getByRole("button", {name: "Cancel"}));
+    expect(await within(panel).findByText(/separate maintenance/i)).toBeVisible();
+    expect(panel).toHaveTextContent("Revision: 5");
+    expect(panel).not.toHaveTextContent("Drained");
+  });
+
+  it("requires a fresh confirmation after another operator replaces the maintenance window", async () => {
+    const user = userEvent.setup();
+    const getDeployDrain = vi.fn()
+      .mockResolvedValueOnce(fixtureDeployDrain({ active: true, revision: 6 }))
+      .mockResolvedValue(fixtureDeployDrain({ active: true, revision: 8, reason: "new deployment" }));
+    const resumeDeployDrain = vi.fn()
+      .mockRejectedValueOnce(new OpsApiError(409, { code: "revision_conflict", message: "Conflict" }))
+      .mockResolvedValue(actionCall(fixtureDeployDrain({ active: false, revision: 9 })));
+    renderOverview(createFakeApi({ getDeployDrain, resumeDeployDrain }));
+    const panel = await screen.findByTestId("maintenance-drain");
+    const resume = async () => {
+      await user.click(await within(panel).findByRole("button", { name: "Resume drain" }));
+      const dialog = await screen.findByTestId("maintenance-action-dialog");
+      await user.click(within(dialog).getByRole("button", { name: "Resume drain" }));
+      return within(dialog);
+    };
+    const first = await resume();
+    expect(await first.findByRole("alert")).toHaveTextContent(/maintenance window changed/i);
+    expect(first.getByRole("button", { name: "Resume drain" })).toBeDisabled();
+    expect(first.queryByTestId("maintenance-receipt")).toBeNull();
+    await user.click(first.getByRole("button", { name: "Cancel" }));
+    expect(await within(panel).findByText(/new deployment/)).toBeVisible();
+    const second = await resume();
+    expect(await second.findByTestId("maintenance-receipt")).toHaveTextContent("Revision: 9");
+    expect(resumeDeployDrain.mock.calls.map(([options]) => options.expectedRevision)).toEqual([6, 8]);
+    expect(panel).toHaveTextContent("Inactive");
   });
 
   it("waits, resumes and aborts with confirmations, timeout validation and receipts", async () => {
@@ -203,6 +295,7 @@ describe("P7-05 deploy drain / maintenance panel", () => {
     await waitFor(() => expect(waitDeployDrain).toHaveBeenCalledTimes(1));
     expect(waitDeployDrain.mock.calls[0]?.[0]).toEqual({ timeout_ms: 1000 });
     expect(waitDeployDrain.mock.calls[0]?.[1]?.idempotencyKey).toBeTruthy();
+    expect(waitDeployDrain.mock.calls[0]?.[1]?.expectedRevision).toBe(2);
     let receipt = await within(dialog).findByTestId("maintenance-receipt");
     expect(receipt).toHaveTextContent("Deploy drain wait finished");
     expect(receipt).toHaveTextContent("Drain state: Drained");
@@ -218,6 +311,7 @@ describe("P7-05 deploy drain / maintenance panel", () => {
     await user.click(within(dialog).getByRole("button", { name: "Resume drain" }));
     await waitFor(() => expect(resumeDeployDrain).toHaveBeenCalledTimes(1));
     expect(resumeDeployDrain.mock.calls[0]?.[0]?.idempotencyKey).toBeTruthy();
+    expect(resumeDeployDrain.mock.calls[0]?.[0]?.expectedRevision).toBe(2);
     receipt = await within(dialog).findByTestId("maintenance-receipt");
     expect(receipt).toHaveTextContent("Deploy drain resumed");
     expect(receipt).toHaveTextContent("Drain state: Inactive");
@@ -233,6 +327,7 @@ describe("P7-05 deploy drain / maintenance panel", () => {
     await user.click(within(dialog).getByRole("button", { name: "Abort drain" }));
     await waitFor(() => expect(abortDeployDrain).toHaveBeenCalledTimes(1));
     expect(abortDeployDrain.mock.calls[0]?.[0]?.idempotencyKey).toBeTruthy();
+    expect(abortDeployDrain.mock.calls[0]?.[0]?.expectedRevision).toBe(3);
     receipt = await within(dialog).findByTestId("maintenance-receipt");
     expect(receipt).toHaveTextContent("Deploy drain aborted");
   });

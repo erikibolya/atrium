@@ -33,6 +33,198 @@ fn idem_headers(session: &p2_07_support::Session, key: &str) -> HeaderMap {
     headers
 }
 
+async fn desktop_capture(app: &p2_07_support::TestApp) -> (p2_07_support::Session, String) {
+    let owner = seed_account(&app.pool, "capture@example.test", "owner").await;
+    let project = seed_project(&app.pool, "capture-recovery", owner).await;
+    let session = login(app, "capture@example.test").await;
+    let mut metadata = screenshot_metadata(320, 200, vec![]);
+    metadata["source"] = json!("desktop");
+    metadata["source_client"] = json!("desktop");
+    let upload = upload_capture(
+        app,
+        project,
+        &session.mutation_headers(),
+        &metadata,
+        Some(&png_bytes(320, 200, 0)),
+        None,
+        None,
+        "screen.png",
+        Some("image/png"),
+    )
+    .await;
+    assert_eq!(upload.status, StatusCode::OK, "{}", upload.text);
+    (
+        session,
+        upload.body["capture"]["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn capture_task_reply_uses_the_inserted_link_even_if_another_request_has_a_later_timestamp() {
+    let Some(db) = migrated_test_db_or_skip("capture_link_order").await else {
+        return;
+    };
+    init_default_visual_config();
+    let clock = std::sync::Arc::new(atrium_server::auth::ManualClock::new(
+        time::OffsetDateTime::now_utc(),
+    ));
+    let app = p2_07_support::TestApp::with_clock(&db, 1024 * 1024, clock.clone());
+    let (session, capture) = desktop_capture(&app).await;
+    let path = format!("/api/v1/captures/{capture}/task");
+    // A request timestamp is taken before the transaction, so commit order can differ.
+    clock.advance(time::Duration::minutes(2));
+    let other = send_json(
+        &app,
+        Method::POST,
+        &path,
+        idem_headers(&session, "a"),
+        Some(&json!({"title":"Other request"})),
+    )
+    .await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.text);
+    clock.advance(time::Duration::minutes(-1));
+    for replay in [false, true] {
+        if replay {
+            // Pre-fix servers could have stored the other link for a valid task and round.
+            sqlx::query("UPDATE visual_idempotency_keys SET response_body=jsonb_set(response_body,'{link}',$1)
+                         WHERE idempotency_key='b'")
+                .bind(&other.body["link"]).execute(&app.pool).await.unwrap();
+        }
+        let response = send_json(
+            &app,
+            Method::POST,
+            &path,
+            idem_headers(&session, "b"),
+            Some(&json!({"title":"Separate request"})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        assert_eq!(
+            response.header("x-atrium-idempotent-replay") == Some("true"),
+            replay
+        );
+        assert_ne!(other.body["task"]["id"], response.body["task"]["id"]);
+        assert_eq!(
+            response.body["task"]["id"],
+            response.body["link"]["task_id"]
+        );
+        assert_eq!(
+            response.body["round"]["id"],
+            response.body["link"]["round_id"]
+        );
+        assert_eq!(response.body["link"]["capture_id"], capture);
+    }
+    assert_eq!(count_rows(&app.pool, "visual_task_links").await, 2);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn capture_task_expired_desktop_request_cannot_queue_a_second_task() {
+    let Some(db) = migrated_test_db_or_skip("capture_task_expiry").await else {
+        return;
+    };
+    init_default_visual_config();
+    let clock = std::sync::Arc::new(atrium_server::auth::ManualClock::new(
+        time::OffsetDateTime::now_utc(),
+    ));
+    let app = p2_07_support::TestApp::with_clock(&db, 1024 * 1024, clock.clone());
+    let (session, capture) = desktop_capture(&app).await;
+    let path = format!("/api/v1/captures/{capture}/task");
+    let key = format!("desktop-task:{capture}");
+    let body = json!({"title":"Only once", "kind":"implementation", "role_key":"orchestrator", "queue":true});
+    let submit = || {
+        send_json(
+            &app,
+            Method::POST,
+            &path,
+            idem_headers(&session, &key),
+            Some(&body),
+        )
+    };
+    let (first, second) = tokio::join!(submit(), submit());
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text);
+    assert_eq!(first.body, second.body);
+    assert_ne!(
+        first.header("x-atrium-idempotent-replay"),
+        second.header("x-atrium-idempotent-replay")
+    );
+    clock.advance(time::Duration::hours(24));
+    let reopened = login(&app, "capture@example.test").await;
+    let late = send_json(
+        &app,
+        Method::POST,
+        &path,
+        idem_headers(&reopened, &key),
+        Some(&body),
+    )
+    .await;
+    late.assert_error(StatusCode::CONFLICT, "idempotency_conflict");
+    assert!(!late.text.contains("Only once"));
+    // Losing the expired cache entry must not remove the protection.
+    sqlx::query("DELETE FROM visual_idempotency_keys WHERE idempotency_key=$1")
+        .bind(&key)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let changed = send_json(
+        &app,
+        Method::POST,
+        &path,
+        idem_headers(&reopened, &key),
+        Some(&json!({"title":"Changed title"})),
+    )
+    .await;
+    changed.assert_error(StatusCode::CONFLICT, "idempotency_conflict");
+    assert_eq!(count_rows(&app.pool, "visual_task_links").await, 1);
+    assert_eq!(count_rows(&app.pool, "tasks").await, 1);
+    assert_eq!(count_rows(&app.pool, "worker_commands").await, 1);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn capture_task_cached_receipt_does_not_restore_a_deleted_task() {
+    let Some(db) = migrated_test_db_or_skip("capture_task_deleted").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let (session, capture) = desktop_capture(&app).await;
+    let path = format!("/api/v1/captures/{capture}/task");
+    let key = format!("desktop-task:{capture}");
+    let body = json!({"title":"Removed item"});
+    let first = send_json(
+        &app,
+        Method::POST,
+        &path,
+        idem_headers(&session, &key),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    let id = first.body["task"]["id"].as_str().unwrap();
+    let deleted = p2_07_support::send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/tasks/{id}"),
+        session.mutation_headers(),
+        None,
+    )
+    .await;
+    assert!(deleted.status.is_success(), "{}", deleted.text);
+    let replay = send_json(
+        &app,
+        Method::POST,
+        &path,
+        idem_headers(&session, &key),
+        Some(&body),
+    )
+    .await;
+    replay.assert_error(StatusCode::NOT_FOUND, "not_found");
+    assert!(!replay.text.contains("Removed item"));
+    assert_eq!(count_rows(&app.pool, "tasks").await, 1);
+    db.cleanup().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn capture_queue_request_respects_membership_approval() {
     let Some(db) = migrated_test_db_or_skip("capture_approval").await else {
@@ -56,11 +248,14 @@ async fn capture_queue_request_respects_membership_approval() {
     assert_eq!(changed.body["task_approver_id"], owner.to_string());
     let user = login(&app, "member@example.test").await;
     let shot = png_bytes(320, 200, 0);
+    let mut metadata = screenshot_metadata(320, 200, vec![]);
+    metadata["source"] = json!("desktop");
+    metadata["source_client"] = json!("desktop");
     let upload = upload_capture(
         &app,
         project,
         &user.mutation_headers(),
-        &screenshot_metadata(320, 200, vec![]),
+        &metadata,
         Some(&shot),
         None,
         None,
@@ -69,10 +264,31 @@ async fn capture_queue_request_respects_membership_approval() {
     )
     .await;
     let id = upload.body["capture"]["id"].as_str().unwrap();
-    for _ in 0..2 {
-        let response=send_json(&app,Method::POST,&format!("/api/v1/captures/{id}/task"),idem_headers(&user,"hold-capture"),Some(&json!({"title":"Fix this screen","queue":true,"kind":"implementation","role_key":"orchestrator"}))).await;
+    for replay in [false, true] {
+        let response = send_json(
+            &app, Method::POST, &format!("/api/v1/captures/{id}/task"),
+            idem_headers(&user, &format!("desktop-task:{id}")),
+            Some(&json!({"title":"Fix this screen","queue":true,"kind":"implementation","role_key":"orchestrator"})),
+        ).await;
         assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        assert_eq!(
+            response.header("x-atrium-idempotent-replay") == Some("true"),
+            replay
+        );
         assert_eq!(response.body["task"]["status"], "backlog");
+        let task = &response.body["task"];
+        let round = &response.body["round"];
+        let link = &response.body["link"];
+        assert_eq!(task["project_id"], project.to_string());
+        assert_eq!(round["status"], "submitted");
+        assert_eq!(link["kind"], "created_task");
+        assert_eq!(link["round_id"], round["id"]);
+        assert_ne!(round["id"], upload.body["round"]["id"]);
+        for record in [round, link] {
+            assert_eq!(record["project_id"], task["project_id"]);
+            assert_eq!(record["task_id"], task["id"]);
+            assert_eq!(record["capture_id"], id);
+        }
     }
     let counts:(i64,i64)=sqlx::query_as("SELECT count(t.id), count(c.id) FROM tasks t LEFT JOIN worker_commands c ON c.task_id=t.id WHERE t.project_id=$1 AND t.pending_approver_id=$2").bind(project).bind(owner).fetch_one(&app.pool).await.unwrap();
     assert_eq!(counts, (1, 0));
@@ -355,6 +571,10 @@ async fn create_task_from_capture_and_attach_rounds() {
     )
     .await;
     assert_eq!(attach2.status, StatusCode::OK, "{}", attach2.text);
+    assert_eq!(attach2.body["project_id"], project.to_string());
+    assert_eq!(attach2.body["task_id"], existing_task.to_string());
+    assert_eq!(attach2.body["capture_id"], third_capture_id);
+    assert_eq!(attach2.body["status"], "submitted");
     assert_eq!(attach2.body["round_number"], 2);
     assert_eq!(attach2.body["previous_round_id"], attach1.body["id"]);
     let rounds = send_json(
@@ -1280,6 +1500,979 @@ async fn capture_conversation_and_reviewed_intake() {
 }
 
 #[tokio::test]
+async fn shared_claim_defers_a_busy_visual_prompt_without_charging_an_attempt() {
+    let Some(db) = migrated_test_db_or_skip("shared_visual_prompt").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let pool = &app.pool;
+    let (session, capture) = desktop_capture(&app).await;
+    let (owner, project): (Uuid, Uuid) =
+        sqlx::query_as("SELECT created_by_account_id,project_id FROM visual_captures WHERE id=$1")
+            .bind(Uuid::parse_str(&capture).unwrap())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let first = send_json(
+        &app,Method::POST,&format!("/api/v1/captures/{capture}/task"),
+        idem_headers(&session,"visual-prompt"),
+        Some(&json!({"title":"Reviewed screenshot","queue":true,"kind":"implementation","role_key":"programmer"}))
+    ).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    let task: Uuid = serde_json::from_value(first.body["task"]["id"].clone()).unwrap();
+    sqlx::query("UPDATE worker_commands SET priority=10 WHERE task_id=$1")
+        .bind(task)
+        .execute(pool)
+        .await
+        .unwrap();
+    let other = seed_project(pool, "plain-prompt", owner).await;
+    let plain = create_task(
+        pool,
+        other,
+        owner,
+        atrium_core::TaskKind::Implementation,
+        "Plain assignment",
+    )
+    .await;
+    queue_task(pool, plain, owner).await;
+    let worker = seed_worker(pool, "prompt-reader").await;
+    sqlx::query("UPDATE workers SET capacity_slots=2 WHERE id=$1")
+        .bind(worker)
+        .execute(pool)
+        .await
+        .unwrap();
+    let token = create_bound_worker_token(
+        pool,
+        owner,
+        &[project, other],
+        Some(worker),
+        &["worker:claim"],
+    )
+    .await;
+    let claim = async || {
+        let response = send_json(&app,Method::POST,"/api/v1/worker/commands/claim",bearer_headers(&token),
+            Some(&json!({"worker_id":worker,"available_slots":1,"supported_kinds":["run_task"],"wait_ms":0}))).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        response.body["command"]["task_id"].clone()
+    };
+    let mut editing = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE visual_annotations IN ACCESS EXCLUSIVE MODE")
+        .execute(editing.as_mut())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), claim())
+            .await
+            .expect("shared worker stuck on capture notes"),
+        json!(plain)
+    );
+    let held: bool = sqlx::query_scalar(
+        "SELECT t.status='ready' AND t.attempts_used=0 AND t.infra_attempts=0 AND c.status='queued'
+             AND c.run_id IS NULL AND c.lease_id IS NULL AND b.status='active' AND b.run_id IS NULL
+             AND NOT EXISTS(SELECT FROM runs WHERE task_id=t.id)
+         FROM tasks t JOIN worker_commands c ON c.task_id=t.id JOIN budget_reservations b ON b.task_id=t.id
+         WHERE t.id=$1"
+    ).bind(task).fetch_one(editing.as_mut()).await.unwrap();
+    assert!(held);
+    editing.rollback().await.unwrap();
+    assert_eq!(claim().await, json!(task));
+    let saved:bool = sqlx::query_scalar(
+        "SELECT t.attempts_used=1 AND r.agent_prompt_sha256 IS NOT NULL AND r.reviewer_prompt_sha256 IS NOT NULL
+           FROM tasks t JOIN runs r ON r.task_id=t.id WHERE t.id=$1"
+    ).bind(task).fetch_one(pool).await.unwrap();
+    assert!(saved);
+    db.cleanup().await.unwrap();
+}
+
+struct PrivateChat {
+    app: p2_07_support::TestApp,
+    clock: std::sync::Arc<atrium_server::auth::ManualClock>,
+    owner: Uuid,
+    author: Uuid,
+    project: Uuid,
+    user: p2_07_support::Session,
+    capture: String,
+    image: Vec<u8>,
+    worker: Uuid,
+    token: String,
+}
+
+impl PrivateChat {
+    async fn create(db: &support::db::TestDatabase) -> Self {
+        init_default_visual_config();
+        let clock = std::sync::Arc::new(atrium_server::auth::ManualClock::new(
+            time::OffsetDateTime::now_utc(),
+        ));
+        let app = p2_07_support::TestApp::with_clock(db, 1024 * 1024, clock.clone());
+        let pool = &app.pool;
+        let owner = seed_account(pool, "scope-admin@example.test", "owner").await;
+        let author = seed_account(pool, "scope-author@example.test", "member").await;
+        let project = seed_project(pool, "private-chat", owner).await;
+        add_membership(pool, project, author, "member", owner).await;
+        let user = login(&app, "scope-author@example.test").await;
+        let image = png_bytes(320, 200, 1);
+        let upload = upload_capture(
+            &app,
+            project,
+            &user.mutation_headers(),
+            &screenshot_metadata(320, 200, vec![]),
+            Some(&image),
+            None,
+            None,
+            "private.png",
+            Some("image/png"),
+        )
+        .await;
+        assert_eq!(upload.status, StatusCode::OK, "{}", upload.text);
+        let capture = upload.body["capture"]["id"].as_str().unwrap().to_owned();
+        let worker = seed_worker(pool, "current-chat").await;
+        let token = create_bound_worker_token(
+            pool,
+            owner,
+            &[project],
+            Some(worker),
+            &[
+                "worker:claim",
+                "worker:execute",
+                "worker:result",
+                "worker:heartbeat",
+            ],
+        )
+        .await;
+        Self {
+            app,
+            clock,
+            owner,
+            author,
+            project,
+            user,
+            capture,
+            image,
+            worker,
+            token,
+        }
+    }
+
+    async fn ask(&self) -> Uuid {
+        let url = format!(
+            "/api/v1/projects/{}/captures/{}/conversation",
+            self.project, self.capture
+        );
+        let response = send_json(
+            &self.app,
+            Method::POST,
+            &url,
+            self.user.mutation_headers(),
+            Some(&json!({"question":"Private context", "request_id":new_id(), "draft":false})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        let turn = response.body["turns"].as_array().unwrap().last().unwrap();
+        Uuid::parse_str(turn["turn_id"].as_str().unwrap()).unwrap()
+    }
+
+    async fn claim(&self) -> serde_json::Value {
+        let result = send_json(
+            &self.app,
+            Method::POST,
+            "/api/v1/worker/capture-chat/claim",
+            bearer_headers(&self.token),
+            Some(&json!({"worker_id":self.worker})),
+        )
+        .await;
+        assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+        result.body
+    }
+
+    async fn wait_for_worker(&self, change: WorkerChange) -> serde_json::Value {
+        let pool = &self.app.pool;
+        let mut control = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM workers WHERE id=$1 FOR NO KEY UPDATE")
+            .bind(self.worker)
+            .fetch_one(control.as_mut())
+            .await
+            .unwrap();
+        let pending = self.claim();
+        tokio::pin!(pending);
+        tokio::select! {
+            _=&mut pending => panic!("worker capacity was not checked under lock"),
+            ()=support::db::wait_for_lock_wait(pool,"FROM workers",Some(false),"capture worker lock") => {}
+        }
+        match change {
+            WorkerChange::Drain => {
+                let service = atrium_server::supervisor::SupervisorService::new(pool.clone());
+                service
+                    .start_deploy_drain(self.app.state.auth().now(), None, None, Some(self.owner))
+                    .await
+                    .unwrap();
+            }
+            WorkerChange::Rotate(fresh) => {
+                let id: Uuid = sqlx::query_scalar("SELECT id FROM agent_tokens WHERE worker_id=$1")
+                    .bind(self.worker)
+                    .fetch_one(control.as_mut())
+                    .await
+                    .unwrap();
+                TokenRepository::replace_agent_token_secret_in_tx(
+                    &mut control,
+                    id,
+                    &fresh.token_hash,
+                    &fresh.token_prefix,
+                    self.app.state.auth().now(),
+                )
+                .await
+                .unwrap();
+            }
+            WorkerChange::RemoveExecution => {
+                sqlx::query(
+                    "UPDATE agent_tokens SET scopes=ARRAY['worker:claim'] WHERE worker_id=$1",
+                )
+                .bind(self.worker)
+                .execute(control.as_mut())
+                .await
+                .unwrap();
+            }
+        }
+        control.commit().await.unwrap();
+        pending.await
+    }
+
+    async fn deliver(&self, job: &serde_json::Value) -> p2_07_support::TestResponse {
+        send_json(&self.app, Method::POST,"/api/v1/worker/capture-chat/result",
+            bearer_headers(&self.token), Some(&json!({
+                "worker_id":self.worker,"command_id":job["command_id"],"lease_id":job["lease_id"],"lease_token":job["lease_token"],
+                "reply":{"answer":"Must be discarded"},"unsupported_image":false,
+                "usage":{"tokens_in":20,"tokens_out":5,"cost_micros":3,"cost_complete":true,"tokens_complete":true}
+            }))).await
+    }
+
+    async fn finish(&self, job: &serde_json::Value) {
+        let response = self.deliver(job).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    }
+
+    async fn heartbeat(&self, job: &serde_json::Value) -> serde_json::Value {
+        let response = send_json(
+            &self.app, Method::POST,"/api/v1/worker/heartbeat",bearer_headers(&self.token),
+            Some(&json!({"worker_id":self.worker,"status":"busy",
+                "active_leases":[{"command_id":job["command_id"], "lease_id":job["lease_id"], "progress":0.0,
+                    "started_at":"2026-12-15T13:00:00.000Z"}],
+                "load":{"used_slots":1,"capacity_slots":1}, "version":"0.2.0",
+                "build_commit":"capture-test","capabilities_digest":"sha256:fixture"})),
+        ).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        response.body["cancel_requested"].clone()
+    }
+
+    async fn assert_billed_without_reply(&self, id: Uuid) {
+        let saved: (String, bool, i64, i64) = sqlx::query_as(
+            "SELECT c.status,t.answer IS NULL AND t.failure IS NOT DISTINCT FROM 'unavailable',
+                     count(l.id),sum(l.tokens_in+l.tokens_out)::bigint FROM capture_turns t
+              JOIN worker_commands c ON c.id=t.command_id JOIN spend_ledger l ON l.capture_command_id=c.id
+              WHERE c.id=$1 GROUP BY c.status,t.answer,t.failure")
+            .bind(id).fetch_one(&self.app.pool).await.unwrap();
+        assert_eq!(saved, ("failed".into(), true, 1, 25));
+    }
+}
+
+enum WorkerChange {
+    Drain,
+    Rotate(atrium_server::tokens::GeneratedToken),
+    RemoveExecution,
+}
+
+#[tokio::test]
+async fn capture_stops_private_work_and_only_bills_once_when_the_author_loses_access() {
+    let Some(db) = migrated_test_db_or_skip("chat_access_result").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    let first = chat.ask().await;
+    let job = chat.claim().await;
+    assert_chat_image(&job, &chat.capture, &chat.image);
+    assert_eq!(chat.heartbeat(&job).await, json!([]));
+    sqlx::query(
+        "UPDATE project_memberships SET role='viewer' WHERE account_id=$1 AND project_id=$2",
+    )
+    .bind(chat.author)
+    .bind(chat.project)
+    .execute(pool)
+    .await
+    .unwrap();
+    let requested = chat.heartbeat(&job).await;
+    for _ in 0..2 {
+        chat.finish(&job).await;
+    }
+    assert_eq!(requested, json!([first]));
+    chat.assert_billed_without_reply(first).await;
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_heartbeat_rechecks_worker_permissions_after_waiting() {
+    let Some(db) = migrated_test_db_or_skip("chat_heartbeat_access").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    let id = chat.ask().await;
+    let job = chat.claim().await;
+    let mut edit = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM workers WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(chat.worker)
+        .fetch_one(edit.as_mut())
+        .await
+        .unwrap();
+    let pending = chat.heartbeat(&job);
+    tokio::pin!(pending);
+    tokio::select! {
+        _=&mut pending => panic!("worker heartbeat must wait for the worker"),
+        ()=support::db::wait_for_lock_wait(pool,"FROM workers",Some(false),"capture heartbeat") => {}
+    }
+    sqlx::query(
+        "UPDATE agent_tokens SET scopes=array_remove(scopes,'worker:execute') WHERE worker_id=$1",
+    )
+    .bind(chat.worker)
+    .execute(edit.as_mut())
+    .await
+    .unwrap();
+    edit.commit().await.unwrap();
+    assert_eq!(pending.await, json!([id]));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_delayed_result_needs_current_project_access_even_for_billing() {
+    let Some(db) = migrated_test_db_or_skip("chat_delayed_project").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    let id = chat.ask().await;
+    let job = chat.claim().await;
+    let mut edit = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM projects WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(chat.project)
+        .fetch_one(edit.as_mut())
+        .await
+        .unwrap();
+    let pending = chat.deliver(&job);
+    tokio::pin!(pending);
+    tokio::select! {
+        _=&mut pending => panic!("billing must wait for the project"),
+        ()=support::db::wait_for_lock_wait(pool,"FROM projects",Some(false),"capture accounting") => {}
+    }
+    let token: Uuid = sqlx::query_scalar(
+        "DELETE FROM agent_token_projects WHERE project_id=$1 RETURNING token_id",
+    )
+    .bind(chat.project)
+    .fetch_one(edit.as_mut())
+    .await
+    .unwrap();
+    edit.commit().await.unwrap();
+    pending
+        .await
+        .assert_error(StatusCode::CONFLICT, "lease_lost");
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT c.status='running' AND c.result IS NULL AND t.answer IS NULL AND r.status='active'
+            FROM worker_commands c JOIN capture_turns t ON c.id=t.command_id
+            JOIN budget_reservations r ON r.capture_command_id=c.id WHERE c.id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(untouched);
+    assert_eq!(count_rows(pool, "spend_ledger").await, 0);
+    sqlx::query("INSERT INTO agent_token_projects(token_id,project_id) VALUES($1,$2)")
+        .bind(token)
+        .bind(chat.project)
+        .execute(pool)
+        .await
+        .unwrap();
+    chat.clock.advance(time::Duration::minutes(3));
+    chat.finish(&job).await;
+    chat.assert_billed_without_reply(id).await;
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_result_expiring_while_the_author_is_locked_only_records_usage() {
+    let Some(db) = migrated_test_db_or_skip("chat_result_deadline").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    let id = chat.ask().await;
+    let job = chat.claim().await;
+    let mut edit = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(chat.author)
+        .fetch_one(edit.as_mut())
+        .await
+        .unwrap();
+    let pending = chat.finish(&job);
+    tokio::pin!(pending);
+    tokio::select! {
+        ()=&mut pending => panic!("turn author must be locked"),
+        ()=support::db::wait_for_lock_wait(pool,"JOIN accounts a",Some(false),"author verification") => {}
+    }
+    chat.clock.advance(time::Duration::minutes(3));
+    edit.rollback().await.unwrap();
+    pending.await;
+    chat.finish(&job).await;
+    chat.assert_billed_without_reply(id).await;
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_cannot_publish_after_the_lease_expires_during_the_answer_write() {
+    delayed_capture_answer(false).await;
+}
+
+#[tokio::test]
+async fn capture_cannot_charge_after_the_token_expires_during_the_answer_write() {
+    delayed_capture_answer(true).await;
+}
+
+async fn delayed_capture_answer(expire_token: bool) {
+    let Some(db) = migrated_test_db_or_skip("chat_delayed_answer").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    let id = chat.ask().await;
+    let job = chat.claim().await;
+    if expire_token {
+        sqlx::query("UPDATE agent_tokens SET expires_at=$2 WHERE worker_id=$1")
+            .bind(chat.worker)
+            .bind(chat.clock.current() + time::Duration::seconds(5))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE capture_turns IN SHARE MODE")
+        .execute(blocker.as_mut())
+        .await
+        .unwrap();
+    let pending = chat.deliver(&job);
+    tokio::pin!(pending);
+    tokio::select! {
+        reply=&mut pending => panic!("missing answer write: {}",reply.status),
+        ()=support::db::wait_for_lock_wait(pool,"UPDATE capture_turns",None,"write private answer") => {}
+    }
+    chat.clock
+        .advance(time::Duration::seconds(if expire_token { 5 } else { 120 }));
+    blocker.rollback().await.unwrap();
+    let reply = pending.await;
+    if expire_token {
+        reply.assert_error(StatusCode::CONFLICT, "lease_lost");
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT c.status='running' AND c.result IS NULL AND t.answer IS NULL AND t.failure IS NULL
+                   AND b.status='active' AND b.spend_entry_id IS NULL AND NOT EXISTS(SELECT FROM spend_ledger)
+             FROM worker_commands c JOIN capture_turns t ON c.id=t.command_id
+             JOIN budget_reservations b ON b.capture_command_id=c.id WHERE c.id=$1"
+        ).bind(id).fetch_one(pool).await.unwrap();
+        assert!(untouched, "expired token changed private data or usage");
+        sqlx::query("UPDATE agent_tokens SET expires_at=NULL WHERE worker_id=$1")
+            .bind(chat.worker)
+            .execute(pool)
+            .await
+            .unwrap();
+        chat.clock.advance(time::Duration::minutes(2));
+    } else {
+        assert_eq!(reply.status, StatusCode::OK);
+        chat.assert_billed_without_reply(id).await;
+    }
+    chat.finish(&job).await;
+    chat.finish(&job).await;
+    chat.assert_billed_without_reply(id).await;
+    let released: bool = sqlx::query_scalar(
+        "SELECT status='released' AND released_reason='expired' AND spend_entry_id IS NOT NULL
+           FROM budget_reservations WHERE capture_command_id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(released, "late usage overwrote expiry history");
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_receipt_survives_removal_of_the_private_transcript() {
+    let Some(db) = migrated_test_db_or_skip("chat_removed_transcript").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    let id = chat.ask().await;
+    let job = chat.claim().await;
+    sqlx::query("DELETE FROM capture_conversations WHERE account_id=$1")
+        .bind(chat.author)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(chat.heartbeat(&job).await, json!([id]));
+    for _ in 0..2 {
+        chat.finish(&job).await;
+    }
+    assert_eq!(count_rows(pool, "capture_turns").await, 0);
+    let billed: (String, bool, i64, i64) = sqlx::query_as(
+        "SELECT c.status,c.result ? 'receipt' AND NOT c.result::text LIKE '%discarded%',
+                count(l.id), sum(l.tokens_in+l.tokens_out)::bigint FROM worker_commands c
+           JOIN spend_ledger l ON l.capture_command_id=c.id
+          WHERE c.id=$1 GROUP BY c.status,c.result",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(billed, ("failed".into(), true, 1, 25));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_result_rechecks_execution_scope_after_waiting_for_the_command() {
+    let Some(db) = migrated_test_db_or_skip("chat_result_access").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    let id = chat.ask().await;
+    let job = chat.claim().await;
+    assert_chat_image(&job, &chat.capture, &chat.image);
+    let mut edit = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM worker_commands WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(edit.as_mut())
+        .await
+        .unwrap();
+    let pending = chat.finish(&job);
+    tokio::pin!(pending);
+    tokio::select! {
+        ()=&mut pending => panic!("result needs to lock the command"),
+        ()=support::db::wait_for_lock_wait(pool,"JOIN worker_commands c",Some(false),"capture result lock") => {}
+    }
+    sqlx::query(
+        "UPDATE agent_tokens SET scopes=array_remove(scopes,'worker:execute') WHERE worker_id=$1",
+    )
+    .bind(chat.worker)
+    .execute(edit.as_mut())
+    .await
+    .unwrap();
+    edit.commit().await.unwrap();
+    pending.await;
+    chat.finish(&job).await;
+    chat.assert_billed_without_reply(id).await;
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_delayed_capture_cannot_outlive_its_authorization() {
+    let Some(db) = migrated_test_db_or_skip("chat_recheck_expiry").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    let id = chat.ask().await;
+    for boundary in ["token", "loop", "retention", "drain"] {
+        let expires = chat.app.state.auth().now() + time::Duration::seconds(5);
+        sqlx::query("UPDATE agent_tokens SET expires_at=$2 WHERE worker_id=$1")
+            .bind(chat.worker)
+            .bind((boundary == "token").then_some(expires))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO project_loops(project_id,state,deadline_at) VALUES($1,'active',$2)
+                  ON CONFLICT(project_id) DO UPDATE SET deadline_at=$2",
+        )
+        .bind(chat.project)
+        .bind((boundary == "loop").then_some(expires))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE artifacts SET retention_until=$2 WHERE project_id=$1")
+            .bind(chat.project)
+            .bind((boundary == "retention").then_some(expires))
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut editing = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM artifacts WHERE project_id=$1 FOR UPDATE")
+            .bind(chat.project)
+            .fetch_one(editing.as_mut())
+            .await
+            .unwrap();
+        let pending = chat.claim();
+        tokio::pin!(pending);
+        tokio::select! {
+            _=&mut pending => panic!("capture did not lock the media row"),
+            ()=support::db::wait_for_lock_wait(pool,"JOIN artifacts a",Some(false),"capture media") => {}
+        }
+        chat.clock.advance(time::Duration::seconds(6));
+        if boundary == "drain" {
+            atrium_server::supervisor::SupervisorService::new(pool.clone())
+                .start_deploy_drain(chat.app.state.auth().now(), None, None, Some(chat.owner))
+                .await
+                .unwrap();
+        }
+        editing.rollback().await.unwrap();
+        assert!(
+            pending.await.is_null(),
+            "capture crossed the {boundary} boundary"
+        );
+        let held: bool = sqlx::query_scalar(
+            "SELECT c.status='queued' AND c.attempt=0 AND c.worker_id IS NULL AND t.failure IS NULL
+                   AND NOT EXISTS(SELECT FROM budget_reservations WHERE capture_command_id=c.id)
+               FROM worker_commands c JOIN capture_turns t ON t.command_id=c.id WHERE c.id=$1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(held, "a concurrent {boundary} change consumed the claim");
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_claim_checks_the_origin_and_type_of_the_image() {
+    let Some(db) = migrated_test_db_or_skip("chat_image").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    let mut id = chat.ask().await;
+    let media: Uuid =
+        sqlx::query_scalar("SELECT media_artifact_id FROM visual_captures WHERE id=$1")
+            .bind(Uuid::parse_str(&chat.capture).unwrap())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    for (uploader, mime, kind) in [
+        (chat.owner, "image/png", "capture_media"),
+        (chat.author, "image/webp", "capture_media"),
+        (chat.author, "image/png", "capture_trace"),
+    ] {
+        sqlx::query("UPDATE artifacts SET uploaded_by=$1,mime=$2,kind=$3 WHERE id=$4")
+            .bind(uploader)
+            .bind(mime)
+            .bind(kind)
+            .bind(media)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(
+            chat.claim().await.is_null(),
+            "worker received an invalid {kind} source"
+        );
+        let held: bool = sqlx::query_scalar(
+                "SELECT c.status='failed' AND c.worker_id IS NULL AND c.attempt=0 AND t.failure='unsupported_image'
+                 FROM worker_commands c JOIN capture_turns t ON t.command_id=c.id WHERE c.id=$1")
+                .bind(id).fetch_one(pool).await.unwrap();
+        assert!(held);
+        assert_eq!(count_rows(pool, "budget_reservations").await, 0);
+        id = chat.ask().await;
+    }
+    sqlx::query("UPDATE artifacts SET kind='capture_media' WHERE id=$1")
+        .bind(media)
+        .execute(pool)
+        .await
+        .unwrap();
+    let job = chat.claim().await;
+    assert_eq!(job["command_id"], json!(id));
+    assert_chat_image(&job, &chat.capture, &chat.image);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_requires_a_live_heartbeat_through_delivery_of_the_private_image() {
+    let Some(db) = migrated_test_db_or_skip("chat_heartbeat_deadline").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let id = chat.ask().await;
+    let pool = &chat.app.pool;
+    sqlx::query("UPDATE workers SET last_heartbeat_at=$2 WHERE id=$1")
+        .bind(chat.worker)
+        .bind(chat.clock.current() - time::Duration::seconds(297))
+        .execute(pool)
+        .await
+        .unwrap();
+    let late = support::db::during_write(pool, "budget_reservations", chat.claim(), async {
+        chat.clock.advance(time::Duration::seconds(3));
+    })
+    .await;
+    assert!(
+        late.is_null(),
+        "worker became stale while funding the private turn"
+    );
+    assert!(
+        chat.claim().await.is_null(),
+        "private claim needs a heartbeat even before the next sweep"
+    );
+    let clean: bool = sqlx::query_scalar(
+        "SELECT status='queued' AND attempt=0 AND lease_id IS NULL AND worker_id IS NULL
+           AND NOT EXISTS(SELECT FROM budget_reservations WHERE capture_command_id=$1)
+           AND NOT EXISTS(SELECT FROM spend_ledger WHERE capture_command_id=$1)
+         FROM worker_commands WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(clean);
+    let response = send_json(
+        &chat.app,
+        Method::POST,
+        "/api/v1/worker/heartbeat",
+        bearer_headers(&chat.token),
+        Some(
+            &json!({"worker_id":chat.worker,"status":"idle","active_leases":[],
+            "load":{"used_slots":0,"capacity_slots":1},"version":"0.2.0",
+            "build_commit":"capture-test","capabilities_digest":"sha256:fixture"}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    let job = chat.claim().await;
+    assert_eq!(job["command_id"], json!(id));
+    assert_chat_image(&job, &chat.capture, &chat.image);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stale_worker_cannot_claim_a_private_image() {
+    let Some(db) = migrated_test_db_or_skip("chat_stale_worker").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    chat.ask().await;
+    for (status, stale) in [("idle", true), ("draining", false), ("updating", false)] {
+        sqlx::query("UPDATE workers SET status=$2,stale_build=$3 WHERE id=$1")
+            .bind(chat.worker)
+            .bind(status)
+            .bind(stale)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(
+            chat.claim().await.is_null(),
+            "{status} worker (stale: {stale}) received the screenshot"
+        );
+        assert_eq!(count_rows(pool, "budget_reservations").await, 0);
+    }
+    sqlx::query("UPDATE workers SET stale_build=false,status='idle' WHERE id=$1")
+        .bind(chat.worker)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_chat_image(&chat.claim().await, &chat.capture, &chat.image);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_claim_observes_a_drain_started_while_waiting_for_the_worker() {
+    let Some(db) = migrated_test_db_or_skip("chat_worker_drain").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    chat.ask().await;
+    let response = chat.wait_for_worker(WorkerChange::Drain).await;
+    assert!(
+        response.is_null(),
+        "private capture sent during deploy drain"
+    );
+    assert_eq!(count_rows(pool, "budget_reservations").await, 0);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_claim_cannot_use_an_old_credential_after_rotation() {
+    let Some(db) = migrated_test_db_or_skip("chat_worker_rotation").await else {
+        return;
+    };
+    let mut chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    chat.ask().await;
+    let fresh = generate_token(TokenKind::Agent).unwrap();
+    let new_token = fresh.token.clone();
+    let response = chat.wait_for_worker(WorkerChange::Rotate(fresh)).await;
+    assert!(
+        response.is_null(),
+        "private capture sent after rotating the credential"
+    );
+    assert_eq!(count_rows(pool, "budget_reservations").await, 0);
+    chat.token = new_token;
+    assert_chat_image(&chat.claim().await, &chat.capture, &chat.image);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_claim_rechecks_the_uploader_and_worker_before_reading_private_context() {
+    let Some(db) = migrated_test_db_or_skip("chat_current_access").await else {
+        return;
+    };
+    let chat = PrivateChat::create(&db).await;
+    let pool = &chat.app.pool;
+    let first = chat.ask().await;
+    sqlx::query("DELETE FROM project_memberships WHERE account_id=$1 AND project_id=$2")
+        .bind(chat.author)
+        .bind(chat.project)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        chat.claim().await.is_null(),
+        "former member's prompt was dispatched"
+    );
+    assert_eq!(count_rows(pool, "budget_reservations").await, 0);
+    add_membership(pool, chat.project, chat.author, "member", chat.owner).await;
+    assert!(
+        chat.claim().await.is_null(),
+        "restoring access repeated a private request"
+    );
+    let failed: bool = sqlx::query_scalar(
+        "SELECT c.status='failed' AND c.attempt=0 AND c.worker_id IS NULL AND t.failure='unavailable'
+           FROM worker_commands c JOIN capture_turns t ON t.command_id=c.id WHERE c.id=$1"
+    ).bind(first).fetch_one(pool).await.unwrap();
+    assert!(failed);
+    let second = chat.ask().await;
+    let response = chat.wait_for_worker(WorkerChange::RemoveExecution).await;
+    assert!(
+        response.is_null(),
+        "worker lost the right to receive a private capture"
+    );
+    assert_eq!(count_rows(pool, "budget_reservations").await, 0);
+    sqlx::query("UPDATE agent_tokens SET scopes=ARRAY['worker:claim','worker:execute','worker:result'] WHERE worker_id=$1")
+        .bind(chat.worker).execute(pool).await.unwrap();
+    let job = chat.claim().await;
+    assert_eq!(job["command_id"], json!(second));
+    assert_chat_image(&job, &chat.capture, &chat.image);
+    assert_eq!(job["context"]["history"].as_array().unwrap().len(), 1);
+    assert_eq!(count_rows(pool, "budget_reservations").await, 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_capture_claim_skips_price_and_scope_edits_before_sending_a_private_image() {
+    let Some(db) = migrated_test_db_or_skip("capture_shared_worker").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "shared-chat@example.test", "owner").await;
+    let a = seed_project(pool, "shared-chat-a", owner).await;
+    let b = seed_project(pool, "shared-chat-b", owner).await;
+    let user = login(&app, "shared-chat@example.test").await;
+    let worker = seed_worker(pool, "shared-chat").await;
+    sqlx::query("UPDATE workers SET capacity_slots=8 WHERE id=$1")
+        .bind(worker)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO project_loops (project_id,state) VALUES ($1,'active') ON CONFLICT DO NOTHING",
+    )
+    .bind(a)
+    .execute(pool)
+    .await
+    .unwrap();
+    let token = create_bound_worker_token(
+        pool,
+        owner,
+        &[a, b],
+        Some(worker),
+        &["worker:claim", "worker:execute", "worker:result"],
+    )
+    .await;
+    let ask = async |project, pad| {
+        let bytes = png_bytes(320, 200, pad);
+        let upload = upload_capture(
+            &app,
+            project,
+            &user.mutation_headers(),
+            &screenshot_metadata(320, 200, vec![]),
+            Some(&bytes),
+            None,
+            None,
+            "chat.png",
+            Some("image/png"),
+        )
+        .await;
+        assert_eq!(upload.status, StatusCode::OK, "{}", upload.text);
+        let capture = upload.body["capture"]["id"].as_str().unwrap();
+        let response = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/projects/{project}/captures/{capture}/conversation"),
+            user.mutation_headers(),
+            Some(&json!({"question":"Explain", "request_id":new_id(), "draft":false})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        let turn = Uuid::parse_str(response.body["turns"][0]["turn_id"].as_str().unwrap()).unwrap();
+        (turn, capture.to_owned(), bytes)
+    };
+    let claim = async || {
+        let response = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/worker/capture-chat/claim",
+            bearer_headers(&token),
+            Some(&json!({"worker_id":worker})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        response.body
+    };
+    let (first, original, original_bytes) = ask(a, 0).await;
+    let locks = [
+        "SELECT id FROM projects WHERE id=$1 FOR NO KEY UPDATE",
+        "SELECT project_id FROM project_loops WHERE project_id=$1 FOR UPDATE",
+        "SELECT id FROM artifacts WHERE project_id=$1 FOR UPDATE",
+        "SELECT id FROM visual_captures WHERE project_id=$1 FOR UPDATE",
+        "SELECT command_id FROM capture_turns WHERE command_id IN (SELECT id FROM worker_commands WHERE project_id=$1) FOR UPDATE",
+    ];
+    for (i, lock) in locks.into_iter().enumerate() {
+        let (second, capture, bytes) = ask(b, i + 1).await;
+        let mut editing = pool.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(lock))
+            .bind(a)
+            .fetch_one(editing.as_mut())
+            .await
+            .unwrap();
+        let job = tokio::time::timeout(std::time::Duration::from_secs(3), claim())
+            .await
+            .unwrap_or_else(|_| panic!("capture worker stalled on {lock}"));
+        assert_eq!(job["command_id"], json!(second), "worker raced {lock}");
+        assert_chat_image(&job, &capture, &bytes);
+        let unchanged: bool = sqlx::query_scalar(
+            "SELECT c.status='queued' AND c.attempt=0 AND c.worker_id IS NULL AND t.failure IS NULL
+                 AND NOT EXISTS (SELECT FROM budget_reservations WHERE capture_command_id=c.id)
+             FROM worker_commands c JOIN capture_turns t ON t.command_id=c.id WHERE c.id=$1",
+        )
+        .bind(first)
+        .fetch_one(editing.as_mut())
+        .await
+        .unwrap();
+        assert!(unchanged);
+        editing.rollback().await.unwrap();
+    }
+    let job = claim().await;
+    assert_eq!(job["command_id"], json!(first));
+    assert_chat_image(&job, &original, &original_bytes);
+    assert_eq!(count_rows(pool, "budget_reservations").await, 6);
+    assert!(claim().await.is_null());
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn capture_claim_obeys_operator_scope_before_reserving_or_sending_the_image() {
     let Some(db) = migrated_test_db_or_skip("capture_scope").await else {
         return;
@@ -1386,9 +2579,37 @@ async fn capture_claim_obeys_operator_scope_before_reserving_or_sending_the_imag
     .unwrap();
     assert_eq!(state, ("queued".to_owned(), 0, true, 0));
     transition("pause", json!({"expected_revision":3})).await;
+    let study = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/design/studies"),
+        user.mutation_headers(),
+        Some(&json!({"title":"Preview","brief":"Keep chat on hold."})),
+    )
+    .await;
+    assert_eq!(study.status, StatusCode::OK, "{}", study.text);
+    transition("resume",json!({
+        "expected_revision":4,"deadline_at":deadline,
+        "only_generation":{"job_id":study.body["generation_job_id"],"study_revision":study.body["revision"]}
+    })).await;
+    assert!(
+        claim().await.is_null(),
+        "preview selection dispatched a private image"
+    );
+    let held: bool = sqlx::query_scalar(
+        "SELECT status='queued' AND attempt=0 AND worker_id IS NULL AND
+         NOT EXISTS (SELECT FROM budget_reservations WHERE capture_command_id=$1)
+         FROM worker_commands WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(held);
+    transition("pause", json!({"expected_revision":5})).await;
     transition(
         "resume",
-        json!({"expected_revision":4,"resume_all_tasks":true}),
+        json!({"expected_revision":6,"resume_all_tasks":true,"deadline_at":deadline}),
     )
     .await;
     let mut operator = pool.begin().await.unwrap();
@@ -1896,6 +3117,16 @@ async fn capture_budget_competes_with_tasks_and_fences_late_usage() {
             // A legacy stored expiry can exceed the server's one-TTL ceiling.
             sqlx::query("UPDATE worker_commands SET lease_expires_at=started_at+interval '1 hour' WHERE id=$1::text::uuid")
                 .bind(&turn).execute(pool).await.unwrap();
+            support::db::assert_busy_expiry_deferred(
+                pool,
+                Uuid::parse_str(&turn).unwrap(),
+                OffsetDateTime::now_utc() + atrium_server::queue::DEFAULT_LEASE_TTL,
+                &[
+                    "SELECT id FROM worker_commands WHERE id=$1 FOR UPDATE",
+                    "SELECT id FROM budget_reservations WHERE capture_command_id=$1 FOR UPDATE",
+                ],
+            )
+            .await;
             for _ in 0..2 {
                 queue
                     .recover_expired(

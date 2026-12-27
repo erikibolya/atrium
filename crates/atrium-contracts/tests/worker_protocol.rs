@@ -1212,6 +1212,43 @@ fn worker_hardware_profile_is_additive_and_bounded() {
 }
 
 #[test]
+fn worker_reports_reject_ambiguous_or_unbounded_renderer_capabilities() {
+    let fixture: RegisterRequest =
+        serde_json::from_str(include_str!("fixtures/worker_register_request.json")).unwrap();
+    let mut heartbeat: HeartbeatRequest = serde_json::from_value(json!({
+        "worker_id": WORKER_ID, "status": "idle", "active_leases": [],
+        "load": { "used_slots": 0, "capacity_slots": 2 },
+        "version": "0.1.0", "build_commit": "abc1234",
+        "capabilities_digest": "sha256:fixture"
+    }))
+    .unwrap();
+    for (version, protocols, duplicate) in [
+        ("0.1.0", vec![1], true),
+        ("unknown", vec![1], false),
+        ("0.1.0", vec![1, 0], false),
+        ("0.1.0", vec![1, 1], false),
+        ("0.1.0", (1..=200).collect(), false),
+    ] {
+        let mut bad = fixture.clone();
+        let renderers = &mut bad.capabilities.renderers;
+        if duplicate {
+            renderers[1].name = renderers[0].name;
+        }
+        renderers[1].adapter_version = version.to_owned();
+        renderers[1].protocol_versions = protocols;
+        heartbeat.capabilities = Some(bad.capabilities.clone());
+        for result in [bad.validate(), heartbeat.validate()] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .iter()
+                    .any(|issue| issue.path.starts_with("/capabilities/renderers/1"))
+            );
+        }
+    }
+}
+
+#[test]
 fn worker_opencode_live_probe_is_additive_and_bounded() {
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/worker_register_request.json")).unwrap();

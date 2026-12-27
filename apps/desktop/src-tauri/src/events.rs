@@ -20,6 +20,7 @@ use tauri::ipc::Channel;
 
 use crate::api::{auth_headers, error_from_response, ApiErrorPayload};
 use crate::auth::StoredCredential;
+use crate::identity::{account_changed, AccountScope};
 use crate::security::resolve_api_url;
 
 /// Maximum SSE stream id length.
@@ -36,7 +37,7 @@ pub enum SseStreamMessage {
     },
     /// Raw UTF-8 text chunk exactly as received from the upstream stream.
     Chunk {
-        /// Text fragment (may split lines, fields or UTF-8 sequences from adjacent chunks).
+        /// Valid UTF-8 fragment (may split lines or fields).
         data: String,
     },
     /// Upstream stream ended normally/abruptly.
@@ -184,15 +185,33 @@ where
         return status;
     }
     let mut stream = response.bytes_stream();
+    // HTTP chunk boundaries can fall inside a multibyte code point. Keep the
+    // unfinished bytes until the next chunk; never substitute characters in JSON.
+    let mut pending = Vec::new();
     while let Some(item) = stream.next().await {
         match item {
             Ok(bytes) => {
-                let data = String::from_utf8_lossy(&bytes).into_owned();
-                if !sink(SseStreamMessage::Chunk { data }) {
+                pending.extend_from_slice(&bytes);
+                let valid = match std::str::from_utf8(&pending) {
+                    Ok(text) => text,
+                    Err(error) if error.error_len().is_none() => {
+                        std::str::from_utf8(&pending[..error.valid_up_to()])
+                            .expect("validated UTF-8 prefix")
+                    }
+                    Err(_) => break,
+                };
+                let count = valid.len();
+                if count > 0
+                    && !sink(SseStreamMessage::Chunk {
+                        data: valid.to_owned(),
+                    })
+                {
                     return status;
                 }
+                pending.drain(..count);
             }
             Err(_) => {
+                pending.clear();
                 let _ = sink(SseStreamMessage::Error {
                     error: ApiErrorPayload::new(
                         "stream_error",
@@ -203,6 +222,12 @@ where
                 break;
             }
         }
+    }
+    if !pending.is_empty() {
+        let _ = sink(SseStreamMessage::Error {
+            error: ApiErrorPayload::new("stream_error", "The event stream returned invalid UTF-8.")
+                .with_retryable(true),
+        });
     }
     let _ = sink(SseStreamMessage::Closed { status });
     status
@@ -276,11 +301,16 @@ impl StreamRegistry {
         }
     }
 
-    /// Cancels one stream by id; returns true when it was active.
-    pub fn cancel(&self, stream_id: &str) -> bool {
+    /// Cancel only the subscription acknowledged by the opening command.
+    pub fn cancel(&self, stream_id: &str, profile_id: &str, generation: u64) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
+        if !guard.get(stream_id).is_some_and(|(active, stream)| {
+            *active == generation && stream.profile_id == profile_id
+        }) {
+            return false;
+        }
         if let Some((_, handle)) = guard.remove(stream_id) {
             handle.abort.abort();
             true
@@ -337,24 +367,18 @@ impl StreamRegistry {
 /// `state` is the app-managed `BackendState`; the upstream request is awaited here so HTTP errors
 /// (401/403/404/410) surface as typed invoke errors before the channel starts.
 #[tauri::command]
-pub async fn events_open(
-    app: tauri::AppHandle,
+pub async fn events_open<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: tauri::State<'_, crate::BackendState>,
+    owner: AccountScope,
     request: SseOpenRequest,
     on_event: Channel<SseStreamMessage>,
-) -> Result<(), ApiErrorPayload> {
+) -> Result<u64, ApiErrorPayload> {
     validate_stream_id(&request.stream_id)?;
-    let profile = state
-        .settings()
-        .profile(&request.profile_id)
-        .cloned()
-        .ok_or_else(|| {
-            ApiErrorPayload::new("profile_not_found", "Server profile was not found.")
-        })?;
-    let credential = state
-        .credentials()
-        .get(&profile.id)?
-        .ok_or_else(|| ApiErrorPayload::new("auth_required", "Sign in to open live streams."))?;
+    if request.profile_id != owner.profile_id {
+        return Err(account_changed());
+    }
+    let (profile, credential) = state.authorize_account(&owner)?;
     let response = match open_sse(
         state.api().stream_http(),
         &profile.server_url,
@@ -367,11 +391,16 @@ pub async fn events_open(
         Ok(response) => response,
         Err(error) => {
             if error.status == Some(401) {
-                crate::handle_revocation(&app, &state, &profile.id);
+                if !crate::handle_revocation(&app, &state, &profile, &credential) {
+                    return Err(account_changed());
+                }
+            } else {
+                drop(state.recheck_account(&owner, &credential)?);
             }
             return Err(error);
         }
     };
+    let _active = state.recheck_account(&owner, &credential)?;
     let stream_id = request.stream_id.clone();
     let profile_id = profile.id.clone();
     let registry = Arc::clone(state.streams());
@@ -391,19 +420,32 @@ pub async fn events_open(
         let _ = spawn_handle.await;
         registry_for_finish.finish(&stream_id, generation);
     });
-    Ok(())
+    Ok(generation)
 }
 
 /// Tauri command: cancel one open SSE stream.
 #[tauri::command]
-pub fn events_close(state: tauri::State<'_, crate::BackendState>, stream_id: String) -> bool {
-    state.streams().cancel(&stream_id)
+pub fn events_close(
+    state: tauri::State<'_, crate::BackendState>,
+    owner: AccountScope,
+    stream_id: String,
+    generation: u64,
+) -> Result<bool, ApiErrorPayload> {
+    state.with_account(&owner, || {
+        state
+            .streams()
+            .cancel(&stream_id, &owner.profile_id, generation)
+    })
 }
 
-/// Tauri command: cancel every open SSE stream (logout/profile switch).
+/// Tauri command: close the current owner's subscriptions. Logout and switching
+/// profiles also cancel them natively, before publishing the identity change.
 #[tauri::command]
-pub fn events_close_all(state: tauri::State<'_, crate::BackendState>) -> usize {
-    state.streams().cancel_all()
+pub fn events_close_all(
+    state: tauri::State<'_, crate::BackendState>,
+    owner: AccountScope,
+) -> Result<usize, ApiErrorPayload> {
+    state.with_account(&owner, || state.streams().cancel_profile(&owner.profile_id))
 }
 
 #[cfg(test)]
@@ -564,6 +606,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sse_keeps_czech_labels_and_unicode_split_between_http_chunks() {
+        let frame = "id: 42\ndata: {\"title\":\"Příliš žluťoučký 🚀\"}\n\n";
+        let chunks = frame.bytes().map(|b| Ok::<_, std::io::Error>(vec![b]));
+        let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+        let response = reqwest::Response::from(tauri::http::Response::new(body));
+        let mut forwarded = String::new();
+        forward_sse(response, |message| {
+            if let SseStreamMessage::Chunk { data } = message {
+                forwarded.push_str(&data);
+            }
+            true
+        })
+        .await;
+        assert_eq!(forwarded, frame);
+    }
+
+    #[tokio::test]
     async fn sse_proxy_maps_upstream_errors_typed() {
         let (base, _captured) = spawn_sse_server(
             "401 Unauthorized",
@@ -620,7 +679,7 @@ mod tests {
         assert_eq!(registry.cancel_profile("profile-1"), 2);
         assert_eq!(registry.len(), 1);
         registry.finish("project:a", gen_a);
-        assert!(!registry.cancel("project:a"));
+        assert!(!registry.cancel("project:a", "profile-1", gen_a));
         assert_eq!(registry.cancel_profile("profile-2"), 1);
         assert!(registry.is_empty());
         runtime.block_on(async {

@@ -166,13 +166,15 @@ export interface ActivityRailItem {
 
 export const ACTIVITY_RAIL_STORAGE_KEY = "atrium.activity-rail.expanded";
 
-function readExpandedPreference(storageKey: string): boolean {
-  if (typeof window === "undefined") return false;
+function readExpandedPreference(storageKey: string): boolean | undefined {
+  if (typeof window === "undefined") return undefined;
   try {
-    return window.localStorage.getItem(storageKey) === "true";
+    const stored = window.localStorage.getItem(storageKey);
+    if (stored === "true" || stored === "false") return stored === "true";
   } catch {
-    return false;
+    // The host can still supply an appropriate layout for this window.
   }
+  return undefined;
 }
 
 function writeExpandedPreference(storageKey: string, expanded: boolean): void {
@@ -192,7 +194,7 @@ export interface ActivityRailProps extends Omit<React.HTMLAttributes<HTMLElement
   footer?: React.ReactNode;
   /** Controlled expanded state. Omit to use persisted uncontrolled state. */
   expanded?: boolean;
-  /** Initial expanded state when no stored preference exists. Defaults to collapsed. */
+  /** Responsive default until the user chooses a layout. Defaults to collapsed. */
   defaultExpanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
   storageKey?: string;
@@ -219,16 +221,14 @@ export function ActivityRail({
   ...props
 }: ActivityRailProps) {
   const controlled = expanded !== undefined;
-  const [uncontrolledExpanded, setUncontrolledExpanded] = React.useState(() =>
-    expanded ?? defaultExpanded ?? readExpandedPreference(storageKey),
-  );
-  const isExpanded = controlled ? expanded : uncontrolledExpanded;
+  const [preference, setPreference] = React.useState(() => readExpandedPreference(storageKey));
+  const isExpanded = expanded ?? preference ?? defaultExpanded ?? false;
   const generatedId = React.useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const itemsId = `activity-rail-items-${generatedId}`;
 
   const toggleExpanded = () => {
     const next = !isExpanded;
-    if (!controlled) setUncontrolledExpanded(next);
+    if (!controlled) setPreference(next);
     writeExpandedPreference(storageKey, next);
     onExpandedChange?.(next);
   };
@@ -277,7 +277,7 @@ export function ActivityRail({
                       className={cn(
                         "relative inline-flex h-8 items-center rounded-sm text-secondary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:pointer-events-none disabled:opacity-40 [&_svg]:size-4",
                         isExpanded
-                          ? "min-w-0 flex-1 justify-start gap-2 px-2"
+                          ? "h-9 min-w-0 flex-1 justify-start gap-2 px-2"
                           : "w-8 justify-center",
                         active && "bg-selected text-primary",
                       )}
@@ -293,7 +293,7 @@ export function ActivityRail({
                       {isExpanded ? (
                         <span
                           data-slot="activity-rail-label"
-                          className="min-w-0 flex-1 truncate text-left text-xs font-medium"
+                          className="min-w-0 flex-1 truncate text-left text-sm font-medium"
                         >
                           {item.label}
                         </span>

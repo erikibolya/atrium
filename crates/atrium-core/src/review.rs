@@ -622,13 +622,23 @@ impl ReviewFeedbackPolicy {
         )
     }
 
+    /// An uncertain merge needs an interactive check of the target branch.
+    /// It does not count towards the lifetime limit on reviewer rejections.
+    pub const MERGE_RECONCILIATION_REQUIRED: &'static str = "merge_reconciliation_required";
+
+    /// Reasons requiring evidence from a human before a new attempt.
+    #[must_use]
+    pub fn requires_evidence(reason: Option<&str>) -> bool {
+        matches!(
+            reason,
+            Some("external_dependency" | Self::MERGE_RECONCILIATION_REQUIRED)
+        )
+    }
+
     /// These blocks require explicit guidance even with remaining budget.
     #[must_use]
     pub fn requires_guidance(reason: Option<&str>) -> bool {
-        matches!(
-            reason,
-            Some("external_dependency" | "scope_budget_escalation")
-        )
+        Self::requires_evidence(reason) || reason == Some("scope_budget_escalation")
     }
 
     /// A reserved finding category or an explicit sentence requesting owner evidence.

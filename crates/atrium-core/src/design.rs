@@ -657,6 +657,70 @@ pub fn sanitize_design_text(input: &str, max_chars: usize) -> String {
     bound_text(&redacted, max_chars)
 }
 
+/// Extracts the user text from a historical Capture brief. The generated
+/// section can include multiline pins from a different round or a video.
+/// Only the verified selection supplies annotations. These markers never
+/// identify a source for lookup or grant permission to read one.
+#[must_use]
+pub fn designer_brief(text: &str, title: &str) -> String {
+    use crate::knowledge::is_canonical_uuid_v7;
+
+    let text = text.trim();
+    if !text.contains("Visual intake capture ")
+        && !text.contains("Approved capture documentation (turn ")
+    {
+        return text.to_owned();
+    }
+    let mut lines = text.lines();
+    let mut kept = Vec::new();
+    while let Some(line) = lines.next() {
+        if let Some((capture, round)) = line
+            .trim()
+            .strip_prefix("Visual intake capture ")
+            .and_then(|value| value.strip_suffix(")."))
+            .and_then(|value| value.split_once(" (round "))
+            && is_canonical_uuid_v7(capture)
+            && is_canonical_uuid_v7(round)
+        {
+            // A partial automatic description may end in the middle of a pin.
+            // Do not interpret that tail as a separately authored instruction.
+            let end = format!("), round {round}.");
+            let mut remaining = lines.clone();
+            let mut after = None;
+            while let Some(candidate) = remaining.next() {
+                if candidate
+                    .trim()
+                    .strip_prefix("Evidence artifacts: media ")
+                    .and_then(|value| value.strip_suffix(&end))
+                    .and_then(|value| value.split_once(" (sha256 "))
+                    .is_some_and(|(media, _)| is_canonical_uuid_v7(media))
+                {
+                    after = Some(remaining.clone());
+                }
+            }
+            let Some(after) = after else { break };
+            lines = after;
+            continue;
+        }
+        if line
+            .trim()
+            .strip_prefix("Approved capture documentation (turn ")
+            .and_then(|value| value.strip_suffix("):"))
+            .is_some_and(is_canonical_uuid_v7)
+        {
+            kept.push("Approved capture documentation:");
+        } else {
+            kept.push(line);
+        }
+    }
+    let cleaned = kept.join("\n");
+    if cleaned.trim().is_empty() {
+        title.trim().to_owned()
+    } else {
+        cleaned.trim().to_owned()
+    }
+}
+
 /// Validates a comment body.
 ///
 /// # Errors
@@ -1196,7 +1260,9 @@ pub fn map_render_error_reason(code: &str) -> FailureReason {
         }
         "artifact_io_failed" | "hash_mismatch" => FailureReason::ArtifactIoFailed,
         "build_failed" => FailureReason::VerifyFailed,
-        "config_invalid" | "validation_failed" => FailureReason::ConfigurationFailed,
+        "config_invalid" | "validation_failed" | "capture_unavailable" => {
+            FailureReason::ConfigurationFailed
+        }
         "worker_offline" => FailureReason::WorkerOffline,
         _ => FailureReason::RendererEnvironmentFailed,
     }
@@ -1249,6 +1315,7 @@ pub fn classify_render_failure(
             | "build_failed"
             | "config_invalid"
             | "validation_failed"
+            | "capture_unavailable"
             | "renderer_stale_build"
             | "lease_expired"
             | "lease_lost"
@@ -1416,6 +1483,10 @@ pub fn map_generation_error_reason(code: &str) -> FailureReason {
             FailureReason::Infrastructure
         }
         "opencode_config_invalid"
+        | "designer_model_required"
+        | "generation_plan_invalid"
+        | "generation_plan_unreadable"
+        | "generation_payload_too_large"
         | "config_invalid"
         | "validation_failed"
         | "model_unavailable"
@@ -1469,6 +1540,10 @@ pub fn classify_generation_failure(
             | "opencode_cancelled"
             | "opencode_interrupted"
             | "opencode_config_invalid"
+            | "designer_model_required"
+            | "generation_plan_invalid"
+            | "generation_plan_unreadable"
+            | "generation_payload_too_large"
             | "model_unavailable"
             | "model_provider_substituted"
             | "model_identity_substituted"
@@ -1588,9 +1663,28 @@ pub struct HandoffReferenceInput {
     pub missing: bool,
 }
 
+/// Machine-generated reference lines at the end of a handoff description.
+/// On repair the server only replaces an intact, previously generated suffix.
+#[must_use]
+pub fn handoff_reference_lines(references: &[HandoffReferenceInput]) -> String {
+    let mut lines = String::new();
+    for reference in references {
+        let _ = writeln!(
+            lines,
+            "Reference ({}): artifact {} {}",
+            reference.role,
+            reference.artifact_id,
+            reference.sha256.as_deref().unwrap_or("(hash unavailable)")
+        );
+    }
+    lines
+}
+
 /// Input to the pure implementation handoff planner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplementationHandoffInput {
+    /// Persistent study identifier, independent of the display title.
+    pub study_id: String,
     /// Study title (untrusted, redacted/capped).
     pub study_title: String,
     /// Approved study brief.
@@ -1679,7 +1773,7 @@ pub fn plan_implementation_handoff(
 
     let mut description = format!(
         "Implement the human-approved Design Studio variant.\n\nStudy: {study_title}\nVariant: {variant_name} ({})\nStudy id: {}\nVariant id: {}\n\nApproved brief:\n{brief_text}\n",
-        input.variant_id, input.study_title, input.variant_id
+        input.variant_id, input.study_id, input.variant_id
     );
     if let Some(viewport) = input.viewport_summary.as_deref() {
         let _ = writeln!(description, "Viewport: {viewport}");
@@ -1690,25 +1784,20 @@ pub fn plan_implementation_handoff(
     if let Some(theme) = input.theme.as_deref() {
         let _ = writeln!(description, "Theme: {theme}");
     }
-    for reference in &input.references {
-        let _ = writeln!(
-            description,
-            "Reference ({}): artifact {} {}",
-            reference.role,
-            reference.artifact_id,
-            reference.sha256.as_deref().unwrap_or("(hash unavailable)")
-        );
-    }
+    description.push_str(&handoff_reference_lines(&input.references));
     let description = bound_text(&description, 16_000);
 
-    let pending_rebuild =
-        input.references.is_empty() || input.references.iter().any(|reference| reference.missing);
+    let pending_rebuild = !input
+        .references
+        .iter()
+        .any(|reference| reference.role == "preview")
+        || input.references.iter().any(|reference| reference.missing);
     let mut acceptance = String::from(
         "Implement the approved design variant in the project codebase. Normal verify and review gates apply; visual/design evidence never bypasses verify/review and no design branch is auto-merged. Keep references to the approved variant artifacts available as design references.\n",
     );
     if pending_rebuild {
         acceptance.push_str(
-            "One or more approved design reference artifacts are missing; P4-07 rebuild/recovery must restore them (recorded as pending_rebuild) before treating the references as complete.\n",
+            "If any design reference is missing (pending_rebuild), restore all required artifacts before starting work.\n",
         );
     }
     let acceptance_criteria = bound_text(&acceptance, 16_000);
@@ -1867,6 +1956,33 @@ pub fn is_valid_brief_link_screen(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn designer_brief_discards_the_automatic_block_and_preserves_surrounding_edits() {
+        let id = "0197425f-d520-7111-b222-123456789abc";
+        let header = format!("Visual intake capture {id} (round {id}).");
+        let end = format!(
+            "Evidence artifacts: media {id} (sha256 sha256:{}), round {id}.",
+            "e".repeat(64)
+        );
+        let block = format!("{header}\nAnnotation 1 (pin): private\n{end}\nstill private\n{end}");
+        assert_eq!(designer_brief(&block, "Home page"), "Home page");
+        let edited = format!(
+            "Original request\n{block}\nApproved capture documentation (turn {id}):\nHuman revision"
+        );
+        assert_eq!(
+            designer_brief(&edited, "Home page"),
+            "Original request\nApproved capture documentation:\nHuman revision"
+        );
+        assert_eq!(
+            designer_brief(&format!("{header}\nSource URL: private\ncut…"), "Home page"),
+            "Home page"
+        );
+        let plain =
+            "Visual intake capture example\nSummary: edited\nAnnotation 1 (pin): human text";
+        assert_eq!(designer_brief(plain, "Home page"), plain);
+        assert_eq!(designer_brief("", "Home page"), "");
+    }
 
     fn actor_session() -> DesignDecisionActor {
         DesignDecisionActor::session(Uuid::nil(), true)
@@ -2460,6 +2576,7 @@ mod tests {
     #[test]
     fn handoff_plan_requires_approval_and_never_enqueues_merge() {
         let input = ImplementationHandoffInput {
+            study_id: "study-1".to_owned(),
             study_title: "Checkout".to_owned(),
             study_brief: Some("Cleaner checkout".to_owned()),
             study_state: DesignStudyState::Approved,
@@ -2485,6 +2602,14 @@ mod tests {
         assert!(!plan.enqueue_merge);
         assert!(plan.design_never_automerge);
         assert!(!plan.pending_rebuild);
+        assert!(plan.description.contains("Study id: study-1\n"));
+        let mut no_preview = input.clone();
+        no_preview.references[0].role = "screenshot".to_owned();
+        assert!(
+            plan_implementation_handoff(&no_preview)
+                .unwrap()
+                .pending_rebuild
+        );
         assert!(plan.title.contains("Implement design variant"));
 
         let mut bad = input.clone();

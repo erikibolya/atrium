@@ -2876,6 +2876,13 @@
                 ],
                 "description": "Account designated to approve this submission before queueing."
               },
+              "pending_dependency_count": {
+                "default": 0,
+                "description": "Direct prerequisites of this task, excluding children and hidden teams.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "priority": {
                 "description": "Root priority.",
                 "format": "int32",
@@ -2980,6 +2987,13 @@
                   }
                 ],
                 "description": "Account designated to approve this submission before queueing."
+              },
+              "pending_dependency_count": {
+                "default": 0,
+                "description": "Direct prerequisites visible to this reader whose status is not `done`.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               },
               "priority": {
                 "description": "Child priority.",
@@ -10810,6 +10824,11 @@
                 "$ref": "#/$defs/FailureClass",
                 "description": "Failure class."
               },
+              "merge_reconciliation_required": {
+                "default": false,
+                "description": "An issued merge failed without a confirmed Git outcome. Check the target\nbranch for the approved commit before starting another implementation.",
+                "type": "boolean"
+              },
               "message": {
                 "description": "Short bounded/redacted diagnostic message.",
                 "type": [
@@ -11873,6 +11892,17 @@
                   "null"
                 ]
               },
+              "agent_released_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When a suspended review released its agent. The original assignment\nand model remain visible in history even after a merge resumes."
+              },
               "agent_team_id": {
                 "description": "Resolved team scope used for the recorded task-role model.",
                 "type": [
@@ -11972,6 +12002,17 @@
                   "string",
                   "null"
                 ]
+              },
+              "merge_evidence_held_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Since when a merge retry is held pending verification of its original review inputs."
               },
               "project_id": {
                 "$ref": "#/$defs/ProjectId",

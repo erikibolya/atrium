@@ -43,8 +43,13 @@ wait reasons in the Hub.
   non-model-call rows), while replaying one reservation under a changed source label resolves to
   its original row and is rejected as a conflict without adding spend. Cross-path reconciliation
   works in both delivery orders: a generic run-phase delivery arriving either before or after the
-  matching model-call settlement reuses the existing row/key (or conflicts on differing amounts)
-  so one ledger row, spend event and audit entry remain with unchanged totals after replay.
+  matching model-call settlement reuses the existing row/key so one ledger row, spend event
+  and audit entry remain with unchanged totals after replay. There is only one generic identity
+  per run, attempt and source. If keyed usage arrived first, different generic usage requires
+  another unlinked reservation on this exact run covering that phase. A task-only reservation,
+  a different run, or a reservation for the other phase cannot authorize it. Late usage can
+  attach to an unlinked, expired or cancelled reservation without reopening it. Any conflicting
+  redelivery of the generic identity or a confirmed reservation is still rejected.
   Reservations settled under a reservation key link to their ledger row
   (`0072_budget_reservation_spend_link.sql`) for active, consumed, and already
   released/cancelled/expired rows (released status, reason and timestamp are preserved). A newly
@@ -103,6 +108,46 @@ wait reasons in the Hub.
   completeness.
 - Hub budget status exposes remaining cost/token budget, per-task remaining balances, unknown
   counters and the active waiting reason in EN/CS.
+
+## Admission, contention and recovery
+
+- The server locks a command before its project, task, run and reservations
+  when those rows already exist. Price changes and settlement use the same
+  project lock. A path holding a later lock must defer or return a conflict
+  if it cannot acquire an earlier lock immediately.
+- Reuse a live whole-run estimate while the amount, tokens and both
+  completeness flags match. Keep the old row and allocate a new key after
+  repricing. Recheck project, daily and task limits before issuing a lease.
+  A claim or a replay of a prepared commit requires an existing live
+  estimate. Fresh scheduling can replace an expired one.
+- A first lease and its renewals extend shorter live reservations. Leave
+  later or unlimited reservations intact. Keep each Designer attempt tied
+  to its own command even when an older result arrives after a retry.
+  Late usage requires the original lease, project, task (if any), issued
+  `design.generate:{job}:attempt:{n}` command and matching
+  `design-generate:{job}:command:{command}` reservation. A released row
+  can prove attribution. Settlement keeps it released, leaves the current
+  retry alone and adds at most one charge for the original command.
+- Migration `0096` records `dependency_deferred_at` only when the server
+  releases a queued dependent's live estimate for its prerequisites.
+  Preserve the command, payload, queue epoch and verification pin. Exclude
+  the suspended command from claims and capacity until its prerequisites
+  finish and a new estimate passes the gate.
+- Settle the original worker receipt before validating an orchestrator plan
+  or audit report. Invalid reports still cost what the provider billed.
+  When children exceed the remaining budget, retain the approved plan,
+  edges and children. A project or daily wait leaves the child Ready. A
+  task limit blocks it. Issue commands only for funded children.
+- A shared worker can skip a busy candidate and claim another project.
+  Expiry recovery uses the same fixed clock for all pages, ordered by
+  deadline and command ID. Lock contention (`55P03`) rolls back the
+  individual candidate, including audit and refund changes. Other database
+  failures abort the operation. Capture chat never retries paid inference
+  automatically after lease loss.
+
+See the [queue regression inventory](../TESTING.md#queue-admission-and-recovery)
+for the PostgreSQL tests and [prepared verification](verify-existing.md) for
+operator recovery.
 
 ## Tests
 

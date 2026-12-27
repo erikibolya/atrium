@@ -353,6 +353,18 @@ pub async fn apply_feedback_gate_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     context: FeedbackGateApplyContext,
 ) -> Result<FeedbackGateOutcome, QueueError> {
+    // The standalone feedback adapter has neither the active worker lease nor
+    // an artifact store. Linked implementations use the completion/review
+    // handlers, which authenticate the actor and check the run fingerprint.
+    let task = crate::queue::tx::lock_admission_task(tx, context.task_id, None).await?;
+    if task.design_handoff_id.is_some()
+        || crate::design::handoff::broken_link(tx, task.id).await?
+        || crate::visual::evidence::required(tx.as_mut(), task.id).await?
+    {
+        return Err(QueueError::Conflict(
+            "Submit feedback on Design and Capture tasks through the run review or worker result.",
+        ));
+    }
     let classifier_text = context
         .failure_feedback
         .as_deref()

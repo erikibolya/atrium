@@ -40,6 +40,72 @@ fn session_json_headers(session: &p2_07_support::Session) -> HeaderMap {
 }
 
 #[tokio::test]
+async fn desktop_receipt_matches_the_authenticated_upload_on_first_submit_and_replay() {
+    use sha2::{Digest, Sha256};
+    let Some(db) = migrated_test_db_or_skip("desktop_receipt").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let (owner, project, session) = setup(&app).await;
+    let shot = png_bytes(320, 200, 0);
+    let digest = format!("sha256:{:x}", Sha256::digest(&shot));
+    let mut metadata = screenshot_metadata(320, 200, vec![]);
+    metadata["source"] = json!("desktop");
+    metadata["source_client"] = json!("desktop");
+    let mut first = None;
+    for replay in [false, true] {
+        let response = upload_capture(
+            &app,
+            project,
+            &session.mutation_headers(),
+            &metadata,
+            Some(&shot),
+            None,
+            Some("desktop-capture:0193b7a2-5c1e-7f30-9a44-2b8f1c6d9d01"),
+            "capture.png",
+            Some("image/png"),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        assert_eq!(
+            response.header("x-atrium-idempotent-replay") == Some("true"),
+            replay
+        );
+        let capture = &response.body["capture"];
+        let round = &response.body["round"];
+        for record in [capture, round] {
+            assert_eq!(
+                Uuid::parse_str(record["id"].as_str().unwrap())
+                    .unwrap()
+                    .get_version_num(),
+                7
+            );
+            assert_eq!(record["project_id"], project.to_string());
+            assert_eq!(record.get("task_id"), Some(&Value::Null));
+            assert_eq!(record["created_by"], json!({"kind":"user", "id":owner}));
+            assert_eq!(record["status"], "submitted");
+            assert_eq!(record["round_number"], 1);
+        }
+        assert_eq!(capture["source"], "desktop");
+        assert_eq!(capture["kind"], "screenshot");
+        assert_eq!(capture["media"]["mime"], "image/png");
+        assert_eq!(capture["media"]["size_bytes"], shot.len());
+        assert_eq!(capture["media"]["sha256"], digest);
+        assert_eq!(capture["round_id"], round["id"]);
+        assert_eq!(round["capture_id"], capture["id"]);
+        assert_eq!(round["submitted_at"].as_str().unwrap().len(), 24);
+        if replay {
+            assert_eq!(first.as_ref(), Some(&response.body));
+        } else {
+            first = Some(response.body);
+        }
+    }
+    assert_eq!(count_rows(&app.pool, "visual_captures").await, 1);
+    assert_eq!(count_rows(&app.pool, "visual_rounds").await, 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn screenshot_trace_and_video_upload_roundtrip_security() {
     let Some(db) =
         migrated_test_db_or_skip("screenshot_trace_and_video_upload_roundtrip_security").await

@@ -17,6 +17,23 @@ export type DeploymentStatus =
   | "rolled_back";
 export type CandidateStatus = "draft" | "frozen" | "promoted" | "superseded";
 
+export interface PushObservationView {
+  environment_id: string;
+  environment_name: string;
+  commit_sha: string;
+  stage: "push_ci" | "publish" | "activation" | "readiness" | "confirmed" | "superseded";
+  reason?: string | null;
+  run_id?: number | null;
+  run_attempt?: number | null;
+  external_run_url?: string | null;
+  image_digest?: string | null;
+  updated_at: string;
+}
+
+export function observesPush(environment: EnvironmentView): boolean {
+  return Object.hasOwn(environment.provider_config ?? {}, "observe_push");
+}
+
 export interface EnvironmentDeploymentView {
   id: string;
   project_id: string;
@@ -66,6 +83,9 @@ export interface EnvironmentView {
   updated_at: string;
   last_deployment?: EnvironmentDeploymentView | null;
   current_deployment?: EnvironmentDeploymentView | null;
+  pending_alpha?: boolean;
+  unresolved_dispatch?: boolean;
+  push_observation?: PushObservationView | null;
 }
 
 export interface EnvironmentCandidateTaskView {
@@ -93,6 +113,8 @@ export interface EnvironmentCandidateView {
     tree_sha?: string | null;
     artifact_digest?: string | null;
     request_digest?: string | null;
+    base_commit?: string | null;
+    verified_ancestors?: string[];
   };
   created_by: string;
   created_at: string;
@@ -141,6 +163,7 @@ export interface TaskDeploymentSummaryView {
   task_status: string;
   deployed: boolean;
   deployments: TaskDeploymentView[];
+  push_observations?: PushObservationView[];
   checkout_sync_needs_attention: boolean;
   checkout_sync_message?: string | null;
   checkout_sync_status?: string | null;
@@ -190,6 +213,9 @@ export interface TriggerDeploymentInput {
 export interface CreateCandidateInput {
   name: string;
   task_ids: string[];
+  /** Revisions follow the submitted task order, before server-side sorting. */
+  expected_task_revisions?: number[];
+  expected_revision?: number;
   tests_passed: boolean;
   test_summary: string;
   conflicts?: string[];

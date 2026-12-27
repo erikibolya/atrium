@@ -15,16 +15,34 @@ use serde::{Deserialize, Serialize};
 /// Maximum typed confirmation length accepted by permanent delete requests.
 pub const MAX_PERMANENT_DELETE_CONFIRMATION_CHARS: usize = 200;
 
-fn push_expected_revision(issues: &mut Vec<ValidationIssue>, expected: Option<u64>) {
+fn push_expected_revision(issues: &mut Vec<ValidationIssue>, path: &str, expected: Option<u64>) {
     if let Some(value) = expected
         && !(1..=i64::MAX as u64).contains(&value)
     {
         issues.push(ValidationIssue::body(
-            "/expected_revision",
+            path,
             "out_of_range",
             "Must be a positive revision.",
         ));
     }
+}
+
+/// Successful soft deletion of a project. No repository cleanup is requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeleteProjectResponse {
+    /// The project is no longer visible.
+    pub deleted: bool,
+    /// Project removed from the project list.
+    pub project_id: ProjectId,
+}
+
+/// Successful soft deletion of a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeleteTaskResponse {
+    /// The task is no longer visible.
+    pub deleted: bool,
+    /// Task removed from the board.
+    pub task_id: TaskId,
 }
 
 /// `POST /api/v1/projects/{project_id}/permanent-delete` request body.
@@ -36,6 +54,10 @@ pub struct PermanentDeleteProjectRequest {
     /// Replacement project when deleting the last active project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_project_id: Option<ProjectId>,
+    /// Revision of the selected replacement before activation. A replay checks
+    /// the original receipt even if the replacement has been edited since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_replacement_revision: Option<u64>,
     /// Optional expected project revision (`If-Match` alternative).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<u64>,
@@ -50,7 +72,19 @@ impl Validate for PermanentDeleteProjectRequest {
             self.confirmation.trim(),
             MAX_PERMANENT_DELETE_CONFIRMATION_CHARS,
         );
-        push_expected_revision(&mut issues, self.expected_revision);
+        push_expected_revision(&mut issues, "/expected_revision", self.expected_revision);
+        push_expected_revision(
+            &mut issues,
+            "/expected_replacement_revision",
+            self.expected_replacement_revision,
+        );
+        if self.expected_replacement_revision.is_some() && self.replacement_project_id.is_none() {
+            issues.push(ValidationIssue::body(
+                "/replacement_project_id",
+                "required",
+                "Select a replacement project when providing its revision.",
+            ));
+        }
         issues
     }
 }
@@ -75,7 +109,7 @@ impl Validate for PermanentDeleteTaskRequest {
             self.confirmation.trim(),
             MAX_PERMANENT_DELETE_CONFIRMATION_CHARS,
         );
-        push_expected_revision(&mut issues, self.expected_revision);
+        push_expected_revision(&mut issues, "/expected_revision", self.expected_revision);
         issues
     }
 }

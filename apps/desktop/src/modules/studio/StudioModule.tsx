@@ -9,6 +9,7 @@ import {
   type CustomThemeInput,
 } from "@atrium/ui";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
+import { WorkspaceHeader } from "../WorkspaceHeader";
 import { useStudioI18n, StudioI18nProvider } from "./i18n";
 import { deriveStudioPermissions, principalHasScope } from "./permissions";
 import { StudyDetail } from "./StudyDetail";
@@ -158,12 +159,10 @@ function StudioShell({
   const injectedSession = runtime?.session;
   const injectedProjects = runtime?.projects;
 
-  const [session, setSession] = React.useState<StudioSessionView | null | undefined>(
-    injectedSession !== undefined ? injectedSession : undefined,
-  );
-  const [projects, setProjects] = React.useState<StudioProjectView[] | undefined>(
-    injectedProjects,
-  );
+  const [loadedSession, setSession] = React.useState<StudioSessionView | null>();
+  const [loadedProjects, setProjects] = React.useState<StudioProjectView[]>();
+  const session = injectedSession === undefined ? loadedSession : injectedSession;
+  const projects = injectedProjects ?? loadedProjects;
   const [loading, setLoading] = React.useState(
     injectedSession === undefined || injectedProjects === undefined,
   );
@@ -172,14 +171,13 @@ function StudioShell({
   const [selectedProjectId, setSelectedProjectId] = React.useState<string | undefined>(
     initialProjectId,
   );
-  const [selectedStudyId, setSelectedStudyId] = React.useState<string | undefined>(initialStudyId);
+  const [studyId, setSelectedStudyId] = React.useState<string | undefined>(initialStudyId);
   const [notice, setNotice] = React.useState<Notice | null>(null);
   // Keep unsent text in this window only. Study details replace the list, so
   // the list itself cannot own a draft after a user dismisses the dialog.
   const [drafts, setDrafts] = React.useState(() => new Map<string, StudyDraft>());
 
   React.useEffect(() => {
-    resetForRuntime();
     setBootstrapError(null);
     let cancelled = false;
 
@@ -187,8 +185,6 @@ function StudioShell({
       const needsSession = injectedSession === undefined;
       const needsProjects = injectedProjects === undefined;
       if (!needsSession && !needsProjects) {
-        setSession(injectedSession ?? null);
-        setProjects(injectedProjects ?? []);
         setLoading(false);
         return;
       }
@@ -227,52 +223,47 @@ function StudioShell({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, injectedSession, injectedProjects, reloadKey]);
 
-  function resetForRuntime() {
-    setNotice(null);
-    if (injectedSession !== undefined) setSession(injectedSession);
-    else setSession(undefined);
-    if (injectedProjects !== undefined) setProjects(injectedProjects);
-    else setProjects(undefined);
-    setSelectedStudyId(initialStudyId);
-  }
-
   const projectList = projects ?? [];
+  // The shell resolves the window's route after both project lists arrive.
+  // Until then a default here would fetch another project's studies.
+  const selectedProject = projectList.find(project => project.id === selectedProjectId) ??
+    (runtime?.projectSelectionInShell ? undefined :
+      projectList.find(project => project.status === "active") ?? projectList[0]);
+  // Apply new permissions and visibility in this render. Never ask a fallback
+  // project for the old study while waiting for the selection effect.
+  const switching = !!selectedProjectId && selectedProjectId !== selectedProject?.id;
+  const selectedStudyId = switching ? undefined : studyId;
 
   React.useEffect(() => {
     if (initialStudyId) setSelectedStudyId(initialStudyId);
   }, [initialStudyId]);
 
-  const previousInitialProjectRef = React.useRef(initialProjectId);
   React.useEffect(() => {
-    if (previousInitialProjectRef.current === initialProjectId) return;
-    previousInitialProjectRef.current = initialProjectId;
-    if (initialProjectId && projectList.some((project) => project.id === initialProjectId)) {
-      setSelectedProjectId(initialProjectId);
+    if (!projects || loading) return;
+    if (switching) {
+      setSelectedStudyId(undefined);
+      setNotice(null);
     }
-  }, [initialProjectId, projectList]);
+    setSelectedProjectId(selectedProject?.id);
+  }, [projects, loading, switching, selectedProject?.id]);
 
-  React.useEffect(() => {
-    setSelectedProjectId((previous) => {
-      const candidates = [previous, initialProjectId].filter((id): id is string => Boolean(id));
-      for (const candidate of candidates) {
-        if (projectList.some((project) => project.id === candidate)) return candidate;
-      }
-      const active = projectList.find((project) => project.status === "active");
-      return active?.id ?? projectList[0]?.id;
-    });
-  }, [projectList, initialProjectId]);
-
-  const selectedProject =
-    projectList.find((project) => project.id === selectedProjectId) ?? projectList[0];
   const permissions = React.useMemo(
     () => deriveStudioPermissions(session, selectedProject),
     [session, selectedProject],
   );
   const draftKey = JSON.stringify([session?.account.id, session?.principal.kind, selectedProject?.id]);
-  const draft = permissions.canWriteDesign ? drafts.get(draftKey) : undefined;
+  const draft = permissions.designRead ? drafts.get(draftKey) : undefined;
+  React.useEffect(() => {
+    if (loading || !projects || !drafts.size) return;
+    const readable = new Set(projects.filter(project => deriveStudioPermissions(session, project).designRead)
+      .map(project => JSON.stringify([session?.account.id, session?.principal.kind, project.id])));
+    setDrafts(previous => {
+      if ([...previous.keys()].every(key => readable.has(key))) return previous;
+      return new Map([...previous].filter(([key]) => readable.has(key)));
+    });
+  }, [session, projects, loading, drafts.size]);
   const dirty = Boolean(draft);
   const onDirtyChange = runtime?.onDraftDirtyChange;
   React.useEffect(() => {
@@ -308,15 +299,23 @@ function StudioShell({
         className,
       )}
     >
-      <header className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-3 py-1">
-        <span
-          data-slot="studio-brand-mark"
-          className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm bg-brand text-on-brand"
-        >
-          <PenTool className="size-3" aria-hidden="true" />
-        </span>
-        <h1 className="shrink-0 text-sm font-semibold text-primary">{t("studio.title")}</h1>
-        <div className="flex min-w-0 items-center gap-1.5">
+      <WorkspaceHeader
+        workspace="design"
+        icon={PenTool}
+        heading={t("studio.title")}
+        description={runtime?.projectSelectionInShell ? t("studio.subtitle") : undefined}
+        actions={runtime?.connectionSlot !== undefined ? runtime.connectionSlot : (
+          <span
+            data-connection="online"
+            title={t("studio.connection")}
+            className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-bg px-1.5 py-0.5 text-sm text-success"
+          >
+            <span aria-hidden="true" className="size-1.5 rounded-full bg-success" />
+            {t("studio.connection.online")}
+          </span>
+        )}
+      >
+        {!runtime?.projectSelectionInShell && <div className="flex min-w-0 items-center gap-1.5">
           <FolderGit2 className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
           <label htmlFor="studio-project-switcher" className="sr-only">
             {t("studio.project.label")}
@@ -349,25 +348,13 @@ function StudioShell({
               </option>
             ))}
           </Select>
-          {selectedProject?.status === "archived" ? (
-            <Badge variant="warning" data-project-archived="true">
-              {t("studio.project.archived")}
-            </Badge>
-          ) : null}
-        </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          {runtime?.connectionSlot ?? (
-            <span
-              data-connection="online"
-              title={t("studio.connection")}
-              className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-bg px-1.5 py-0.5 text-sm text-success"
-            >
-              <span aria-hidden="true" className="size-1.5 rounded-full bg-success" />
-              {t("studio.connection.online")}
-            </span>
-          )}
-        </div>
-      </header>
+        </div>}
+        {selectedProject?.status === "archived" ? (
+          <Badge variant="warning" data-project-archived="true">
+            {t("studio.project.archived")}
+          </Badge>
+        ) : null}
+      </WorkspaceHeader>
 
       {notice && notice.studyId === selectedStudyId ? (
         <div
@@ -478,18 +465,19 @@ function StudioShell({
             <p className="text-xs text-secondary">
               {session.principal.kind === "pat" && !principalHasScope(session, "design:read")
                 ? t("common.error.scope")
-                : t("studio.session.humanOnlyBody")}
+                : t("studio.session.projectAccess")}
             </p>
           </div>
         </div>
       ) : selectedStudyId ? (
         <StudyDetail
-          key={`${selectedProject.id}:${selectedStudyId}`}
+          key={`${selectedProject.id}:${selectedStudyId}:${permissions.canReadHandoff}`}
           api={api}
           project={selectedProject}
           studyId={selectedStudyId}
           initialVariantId={selectedStudyId === initialStudyId ? initialVariantId : undefined}
           openLinkedBrief={runtime?.openBrief}
+          configureDesigner={runtime?.configureDesigner}
           permissions={permissions}
           locale={locale}
           onBack={() => {
@@ -513,7 +501,7 @@ function StudioShell({
         />
       ) : (
         <StudyListView
-          key={`${draftKey}:${permissions.canWriteDesign}`}
+          key={draftKey}
           api={api}
           project={selectedProject}
           permissions={permissions}

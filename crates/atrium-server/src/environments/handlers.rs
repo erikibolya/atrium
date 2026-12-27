@@ -29,10 +29,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
 use crate::AppState;
-use crate::api::access::{authorize_project, require_actor};
+use crate::api::access::{MutationCredential, authorize_project, require_project_actor};
 use crate::api::http::{
-    json_ok, parse_if_match, parse_path_uuid, parse_query_pairs, parse_query_u32, read_json_body,
-    read_json_body_or_default, reject_unknown_query, single_query_value,
+    invalid_query_value, json_ok, parse_if_match, parse_path_uuid, parse_query_pairs,
+    parse_query_u64, read_json_body, read_json_body_or_default, reject_unknown_query,
+    single_query_value,
 };
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
@@ -130,7 +131,14 @@ fn parse_environment_id(raw: &str) -> crate::error::ApiResult<uuid::Uuid> {
 fn parse_optional_expected_revision(request: &Request) -> crate::error::ApiResult<Option<u64>> {
     let params = parse_query_pairs(request.uri());
     reject_unknown_query(&params, &["expected_revision"])?;
-    parse_query_u32(&params, "expected_revision").map(|value| value.map(u64::from))
+    let revision = parse_query_u64(&params, "expected_revision")?;
+    if revision.is_some_and(|n| n == 0 || i64::try_from(n).is_err()) {
+        return Err(invalid_query_value(
+            "expected_revision",
+            "Must be a positive signed 64-bit integer.",
+        ));
+    }
+    Ok(revision)
 }
 
 async fn list_environments(
@@ -138,7 +146,7 @@ async fn list_environments(
     principal: Principal,
     Path(project_id): Path<String>,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     authorize_project(
         &state,
@@ -160,7 +168,7 @@ async fn create_environment(
     Path(project_id): Path<String>,
     request: Request,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     authorize_project(
         &state,
@@ -170,8 +178,9 @@ async fn create_environment(
         &["environment:manage"],
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: CreateEnvironmentRequest = read_json_body(request).await?;
-    let environment = service::create_environment(&state, &actor, project_id, &body)
+    let environment = service::create_environment(&state, &actor, project_id, &body, &credential)
         .await
         .map_err(map)?;
     let revision = environment.revision;
@@ -183,7 +192,7 @@ async fn get_environment(
     principal: Principal,
     Path((project_id, environment_id)): Path<(String, String)>,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     authorize_project(
@@ -207,7 +216,7 @@ async fn update_environment(
     Path((project_id, environment_id)): Path<(String, String)>,
     request: Request,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     authorize_project(
@@ -219,14 +228,22 @@ async fn update_environment(
     )
     .await?;
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: UpdateEnvironmentRequest = read_json_body(request).await?;
     if let Err(issues) = body.validate() {
         return Err(crate::api::http::validation_failed_error(issues));
     }
-    let environment =
-        service::update_environment(&state, &actor, project_id, environment_id, &body, if_match)
-            .await
-            .map_err(map)?;
+    let environment = service::update_environment(
+        &state,
+        &actor,
+        project_id,
+        environment_id,
+        &body,
+        if_match,
+        &credential,
+    )
+    .await
+    .map_err(map)?;
     let revision = environment.revision;
     json_ok(&environment, Some(revision))
 }
@@ -237,7 +254,7 @@ async fn delete_environment(
     Path((project_id, environment_id)): Path<(String, String)>,
     request: Request,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     authorize_project(
@@ -249,9 +266,19 @@ async fn delete_environment(
     )
     .await?;
     let expected = parse_optional_expected_revision(&request)?;
-    service::delete_environment(&state, &actor, project_id, environment_id, expected)
-        .await
-        .map_err(map)?;
+    let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
+    service::delete_environment(
+        &state,
+        &actor,
+        project_id,
+        environment_id,
+        expected,
+        if_match,
+        &credential,
+    )
+    .await
+    .map_err(map)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -260,7 +287,7 @@ async fn list_deployments(
     principal: Principal,
     Path((project_id, environment_id)): Path<(String, String)>,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     authorize_project(
@@ -282,7 +309,7 @@ async fn list_deployment_events(
     principal: Principal,
     Path((project_id, environment_id)): Path<(String, String)>,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     authorize_project(
@@ -305,7 +332,7 @@ async fn trigger_deployment(
     Path((project_id, environment_id)): Path<(String, String)>,
     request: Request,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     authorize_project(
@@ -348,15 +375,22 @@ async fn authorize_deployment_lane_operation(
     let Some((status, role)) = project_access else {
         return Err(crate::error::ApiError::not_found());
     };
-    let environment_record = service::get_environment(state, project_id, environment_id)
-        .await
-        .map_err(map)?;
-    let capability =
-        if environment_record.kind == atrium_contracts::environments::EnvironmentKind::Production {
-            Capability::EnvironmentApprove
-        } else {
-            Capability::EnvironmentDeploy
-        };
+    // The full environment view needs more queries and pool connections.
+    // Only the lane matters here. The service rechecks it under the row lock.
+    let production: bool = sqlx::query_scalar(
+        "SELECT kind='production' FROM environments WHERE project_id=$1 AND id=$2",
+    )
+    .bind(project_id)
+    .bind(environment_id)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|error| crate::api::http::database_error(&error))?
+    .ok_or_else(crate::error::ApiError::not_found)?;
+    let capability = if production {
+        Capability::EnvironmentApprove
+    } else {
+        Capability::EnvironmentDeploy
+    };
     let scopes: &[&str] = if capability == Capability::EnvironmentApprove {
         &["environment:approve"]
     } else {
@@ -374,17 +408,24 @@ async fn refresh_deployment(
     State(state): State<AppState>,
     principal: Principal,
     Path((project_id, environment_id, deployment_id)): Path<(String, String, String)>,
+    headers: HeaderMap,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     let deployment_id = parse_path_uuid(&deployment_id)?;
     authorize_deployment_lane_operation(&state, &principal, &actor, project_id, environment_id)
         .await?;
-    let deployment =
-        service::refresh_deployment(&state, &actor, project_id, environment_id, deployment_id)
-            .await
-            .map_err(map)?;
+    let deployment = service::refresh_deployment(
+        &state,
+        &actor,
+        project_id,
+        environment_id,
+        deployment_id,
+        &headers,
+    )
+    .await
+    .map_err(map)?;
     json_ok(&deployment, None)
 }
 
@@ -394,12 +435,13 @@ async fn cancel_deployment(
     Path((project_id, environment_id, deployment_id)): Path<(String, String, String)>,
     request: Request,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     let deployment_id = parse_path_uuid(&deployment_id)?;
     authorize_deployment_lane_operation(&state, &principal, &actor, project_id, environment_id)
         .await?;
+    let headers = request.headers().clone();
     let body: CancelDeploymentRequest = read_json_body_or_default(request).await?;
     let deployment = service::cancel_deployment(
         &state,
@@ -408,6 +450,7 @@ async fn cancel_deployment(
         environment_id,
         deployment_id,
         &body,
+        &headers,
     )
     .await
     .map_err(map)?;
@@ -420,7 +463,7 @@ async fn rollback_deployment(
     Path((project_id, environment_id)): Path<(String, String)>,
     request: Request,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     // Rollback on production is a protected operation requiring approve rights.
@@ -444,7 +487,7 @@ async fn deploy_production(
     request: Request,
 ) -> crate::error::ApiResult<Response> {
     let _ = &context;
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     authorize_project(
@@ -462,17 +505,10 @@ async fn deploy_production(
     }
     let headers = request.headers().clone();
     let body: ProductionDeployRequest = read_json_body(request).await?;
-    let (deployment, replayed) = service::deploy_production(
-        &state,
-        &actor,
-        &principal,
-        project_id,
-        environment_id,
-        &body,
-        &headers,
-    )
-    .await
-    .map_err(map)?;
+    let (deployment, replayed) =
+        service::deploy_production(&state, &actor, project_id, environment_id, &body, &headers)
+            .await
+            .map_err(map)?;
     let response = json_ok(&deployment, None)?;
     Ok(with_replay_header(response, replayed))
 }
@@ -482,7 +518,7 @@ async fn production_target(
     principal: Principal,
     Path((project_id, environment_id)): Path<(String, String)>,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     authorize_project(
@@ -504,7 +540,7 @@ async fn list_candidates(
     principal: Principal,
     Path(project_id): Path<String>,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     authorize_project(
         &state,
@@ -526,7 +562,7 @@ async fn create_candidate(
     Path(project_id): Path<String>,
     request: Request,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     authorize_project(
         &state,
@@ -536,10 +572,12 @@ async fn create_candidate(
         &["environment:deploy"],
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: CreateCandidateRequest = read_json_body(request).await?;
-    let (candidate, replayed) = service::create_candidate(&state, &actor, project_id, &body)
-        .await
-        .map_err(map)?;
+    let (candidate, replayed) =
+        service::create_candidate(&state, &actor, project_id, &body, &credential)
+            .await
+            .map_err(map)?;
     let response = json_ok(&candidate, Some(1))?;
     Ok(with_replay_header(response, replayed))
 }
@@ -550,7 +588,7 @@ async fn promote_candidate(
     Path((project_id, environment_id, candidate_id)): Path<(String, String, String)>,
     request: Request,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let environment_id = parse_environment_id(&environment_id)?;
     let candidate_id = parse_path_uuid(&candidate_id)?;
@@ -587,7 +625,7 @@ async fn list_secret_bindings(
     principal: Principal,
     Path(project_id): Path<String>,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     authorize_project(
         &state,
@@ -609,7 +647,7 @@ async fn create_secret_binding(
     Path(project_id): Path<String>,
     request: Request,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     authorize_project(
         &state,
@@ -622,8 +660,9 @@ async fn create_secret_binding(
     if !crate::authz::AccessPolicy::is_global_admin(actor.global_role) {
         return Err(crate::api::http::forbidden_error());
     }
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: CreateEnvironmentSecretBindingRequest = read_json_body(request).await?;
-    let binding = service::create_secret_binding(&state, &actor, project_id, &body)
+    let binding = service::create_secret_binding(&state, &actor, project_id, &body, &credential)
         .await
         .map_err(map)?;
     json_ok(&binding, Some(1))
@@ -633,8 +672,9 @@ async fn delete_secret_binding(
     State(state): State<AppState>,
     principal: Principal,
     Path((project_id, binding_id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let binding_id = parse_path_uuid(&binding_id)?;
     authorize_project(
@@ -648,7 +688,8 @@ async fn delete_secret_binding(
     if !crate::authz::AccessPolicy::is_global_admin(actor.global_role) {
         return Err(crate::api::http::forbidden_error());
     }
-    service::delete_secret_binding(&state, &actor, project_id, binding_id)
+    let credential = MutationCredential::new(&principal, &headers)?;
+    service::delete_secret_binding(&state, &actor, project_id, binding_id, &credential)
         .await
         .map_err(map)?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -659,7 +700,7 @@ async fn task_deployment_summary(
     principal: Principal,
     Path(task_id): Path<String>,
 ) -> crate::error::ApiResult<Response> {
-    let actor = require_actor(&principal)?;
+    let actor = require_project_actor(&principal)?;
     let task_id = parse_path_uuid(&task_id)?;
     // Load task's project and apply the shared capability/visibility matrix.
     let project_id: Option<uuid::Uuid> =
@@ -679,7 +720,7 @@ async fn task_deployment_summary(
         ENVIRONMENT_READ_SCOPES,
     )
     .await?;
-    let view = service::task_deployment_summary(&state, task_id)
+    let view = service::task_deployment_summary(&state, project_id, task_id)
         .await
         .map_err(map)?;
     json_ok(&view, None)

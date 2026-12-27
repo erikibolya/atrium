@@ -6,6 +6,9 @@ import { PIN_RADIUS_FRACTION } from "@atrium/annotations";
 import {
   CaptureModule,
   annotationColorHex,
+  buildOfflineBundle,
+  serializeOfflineBundle,
+  redactDesktopDraft,
   captureDesignStudyDeepLink,
   type CaptureCreateDesignStudyRequest,
   type CaptureProvider,
@@ -196,7 +199,10 @@ describe("P5-05 Capture window setup, status and provider states", () => {
     expect(screen.getByTestId("capture-video-unavailable")).toHaveTextContent(
       "Video recording is unavailable in this build.",
     );
-    expect(screen.getByTestId("capture-capture-button")).toBeDisabled();
+    expect(screen.queryByTestId("capture-capture-button")).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Capture mode" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("capture-import-button")).toBeEnabled();
+    expect(provider.calls.captureSnapshot).toHaveLength(0);
     expect(screen.getByTestId("capture-offline-banner")).toHaveTextContent(
       "You are offline. Captures stay in local drafts and upload after reconnecting.",
     );
@@ -204,13 +210,13 @@ describe("P5-05 Capture window setup, status and provider states", () => {
       "Sign in to upload captures. Drafts and offline export still work.",
     );
     expect(screen.getByTestId("capture-drafts-empty")).toHaveTextContent(
-      "No local drafts. Capture something to get started.",
+      "No local drafts. Import a screenshot to get started.",
     );
     expect(screen.getByTestId("pairing-slot")).toHaveTextContent("Pairing owned by P6-05");
     expect(screen.getByTestId("capture-status-connection")).toHaveTextContent("Offline");
     expect(screen.getByTestId("capture-status-auth")).toHaveTextContent("Sign in required");
     expect(screen.getByTestId("capture-drafts-panel")).toHaveClass("border-subtle");
-    expect(screen.getByTestId("capture-inspector")).toHaveClass("border-subtle");
+    expect(screen.queryByTestId("capture-inspector")).toBeNull();
     expect(provider.calls.capabilities).toBe(1);
     expect(provider.calls.listSources).toBe(0);
 
@@ -306,6 +312,86 @@ describe("P5-05 Capture window setup, status and provider states", () => {
 });
 
 describe("P5-05 Capture flows: screen, window, region and video seam", () => {
+  it("only offers available modes and still captures when the provider supports screens alone", async () => {
+    const provider = createFakeProvider({ regions: false, windows: false, videoAvailable: false });
+    renderModule({ provider });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    expect(screen.queryByRole("button", { name: "Region" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Window" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("capture-import-button")).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Capture screen" }));
+    expect(await screen.findByTestId("capture-frozen-image")).toHaveAttribute("src", PNG_DATA_URL);
+    expect(provider.calls.captureSnapshot).toEqual([{ mode: "screen", source_id: "screen-1" }]);
+  });
+
+  it.each([{ mode: "screen" as const }, { source_id: "other-window" }, { source_id: null }])(
+    "rejects a snapshot that does not match the requested window: %j", async snapshot => {
+      const { provider, storage } = renderModule({ provider: createFakeProvider({ snapshot }) });
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: "Window" }));
+      await screen.findByRole("button", { name: /Checkout — Browser/, pressed: true });
+      await user.click(screen.getByRole("button", { name: "Capture window" }));
+      expect(provider.calls.captureSnapshot).toEqual([{ mode: "window", source_id: "window-7" }]);
+      expect(screen.queryByTestId("capture-editor")).toBeNull();
+      expect(await screen.findByRole("alert")).toHaveTextContent("Select the source again");
+      expect(await storage.list()).toEqual([]);
+    },
+  );
+
+  it("clears the old preview and disables capture while a different provider is loading", async () => {
+    const first = createFakeProvider();
+    const props = { api: createFakeApi(), runtime: makeRuntime(), storage: createFakeStorage() };
+    const view = renderModule({ ...props, provider: first });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await user.click(screen.getByRole("button", { name: "Region" }));
+    expect(await screen.findByTestId("capture-region-preview")).toHaveAttribute("src", PNG_DATA_URL);
+    const next = createFakeProvider({
+      regions: false, windows: false, sources: [
+        { id: "screen-1", kind: "screen", title: "Work display", primary: true,
+          scale_factor: 1, bounds: { x: 0, y: 0, width: 1200, height: 900 } },
+      ], thumbnailError: apiError(0, "capture_failed"),
+    });
+    let resume!: () => void;
+    const ready = new Promise<void>(resolve => { resume = resolve; });
+    const capabilities = next.capabilities;
+    next.capabilities = async () => { await ready; return capabilities(); };
+    view.rerender(<CaptureModule {...props} provider={next} />);
+    expect(screen.getByTestId("capture-capture-button")).toBeDisabled();
+    expect(screen.queryByTestId("capture-region-preview")).toBeNull();
+    await act(async () => resume());
+    const source = await screen.findByRole("button", { name: /Work display/, pressed: true });
+    expect(within(source).queryByRole("img")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Region" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Capture screen" }));
+    expect(await screen.findByTestId("capture-frozen-image")).toHaveAttribute("src", PNG_DATA_URL);
+    expect(next.calls.captureSnapshot).toEqual([{ mode: "screen", source_id: "screen-1" }]);
+    expect(first.calls.captureSnapshot).toEqual([]);
+  });
+
+  it("ignores an old provider's screenshot after the source list changes", async () => {
+    const first = createFakeProvider();
+    const props = { api: createFakeApi(), runtime: makeRuntime(), storage: createFakeStorage() };
+    const view = renderModule({ ...props, provider: first });
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const capture = first.captureSnapshot;
+    first.captureSnapshot = async request => { await pending; return capture(request); };
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Capture screen" }));
+    const next = createFakeProvider();
+    view.rerender(<CaptureModule {...props} provider={next} />);
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await act(async () => release());
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+    expect(await props.storage.list()).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Capture screen" }));
+    expect(await screen.findByTestId("capture-frozen-image")).toHaveAttribute("src", PNG_DATA_URL);
+    expect(next.calls.captureSnapshot).toHaveLength(1);
+  });
+
   it("captures a screen and window with the injectable provider", async () => {
     const provider = createFakeProvider();
     const { api } = renderModule({ provider });
@@ -323,6 +409,7 @@ describe("P5-05 Capture flows: screen, window, region and video seam", () => {
 
     // New capture -> window mode -> select window source -> capture.
     await user.click(screen.getByRole("button", { name: "New capture" }));
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
     await screen.findByTestId("capture-setup");
     await user.click(screen.getByRole("button", { name: "Window" }));
     const windowSource = await screen.findByRole("button", { name: /Checkout — Browser/ });
@@ -401,6 +488,8 @@ describe("P5-05 Capture flows: screen, window, region and video seam", () => {
     await waitFor(() => expect(provider.calls.cancelVideo).toBe(1));
     expect(screen.queryByTestId("capture-recording-status")).not.toBeInTheDocument();
 
+    expect(screen.getByTestId("capture-video-start")).toBeDisabled();
+    await user.click(screen.getByRole("checkbox", { name: "I confirm I want to record the selected source." }));
     await user.click(screen.getByTestId("capture-video-start"));
     await waitFor(() => expect(provider.calls.startVideo).toHaveLength(2));
     await user.click(screen.getByRole("button", { name: "Stop recording" }));
@@ -408,6 +497,198 @@ describe("P5-05 Capture flows: screen, window, region and video seam", () => {
     expect(provider.calls.stopVideo).toBe(1);
     expect(screen.getByTestId("capture-notice")).toHaveTextContent("Recording finished.");
     expect(screen.getByTestId("capture-editor")).toHaveTextContent("video/webm");
+  });
+
+  it("discards a drag in progress when changing the region source", async () => {
+    const provider = createFakeProvider({ sources: ["first", "second"].map((id, i) => ({
+      id, title: `Display ${i + 1}`, kind: "screen" as const, primary: i === 0,
+      scale_factor: 1, bounds: { x: 0, y: 0, width: 800, height: 600 },
+    })) });
+    renderModule({ provider });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await user.click(screen.getByRole("button", { name: "Region" }));
+    const picker = await screen.findByTestId("capture-region-picker");
+    mockRect(picker, { left: 0, top: 0, width: 400, height: 300 });
+    fireEvent.pointerDown(picker, { clientX: 50, clientY: 40, button: 0, pointerId: 1 });
+    fireEvent.pointerMove(picker, { clientX: 150, clientY: 140, pointerId: 1 });
+    expect(screen.getByTestId("capture-region-selection")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /Display 2/ }));
+    fireEvent.pointerUp(picker, { clientX: 150, clientY: 140, pointerId: 1 });
+    expect(screen.queryByTestId("capture-region-selection")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Capture region" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Drag a non-empty region first.");
+    expect(provider.calls.captureSnapshot).toEqual([]);
+  });
+
+  it("never captures a previous region after a cancelled or empty replacement", async () => {
+    const { provider } = renderModule();
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await user.click(screen.getByRole("button", { name: "Region" }));
+    const picker = await screen.findByTestId("capture-region-picker");
+    mockRect(picker, { left: 0, top: 0, width: 400, height: 300 });
+    const start = { clientX: 50, clientY: 40, button: 0, pointerId: 1 };
+    for (const end of [fireEvent.pointerCancel, fireEvent.pointerUp]) {
+      fireEvent.pointerDown(picker, start);
+      fireEvent.pointerUp(picker, { clientX: 150, clientY: 140, pointerId: 1 });
+      expect(screen.getByTestId("capture-region-selection")).toBeVisible();
+      fireEvent.pointerDown(picker, start);
+      end(picker, start);
+      expect(screen.queryByTestId("capture-region-selection")).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Capture region" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Drag a non-empty region first.");
+      expect(provider.calls.captureSnapshot).toEqual([]);
+    }
+  });
+
+  it("binds video consent to the selected source and never records a whole display from region mode", async () => {
+    const { provider } = renderModule();
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    const consent = () => screen.getByRole("checkbox", { name: /record the selected source/ });
+    await user.click(consent());
+    await user.click(screen.getByRole("button", { name: "Window" }));
+    await screen.findByRole("button", { name: /Checkout — Browser/ });
+    expect(consent()).not.toBeChecked();
+    expect(screen.getByTestId("capture-video-start")).toBeDisabled();
+    await user.click(consent());
+    await user.click(screen.getByRole("button", { name: "Region" }));
+    await screen.findByTestId("capture-region-picker");
+    expect(screen.queryByTestId("capture-video-start")).toBeNull();
+    expect(provider.calls.startVideo).toEqual([]);
+  });
+
+  it("keeps the original source and recording controls until stop, then saves that source", async () => {
+    const storage = createFakeStorage([makeDraft()]);
+    const { provider } = renderModule({ storage });
+    const user = userEvent.setup();
+    await within(screen.getByTestId("capture-setup")).findByRole("button", { name: /Display 1/ });
+    expect(await screen.findByRole("button", { name: /Restore:/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Window" }));
+    await screen.findByRole("button", { name: /Checkout — Browser/ });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    const status = await screen.findByTestId("capture-recording-status");
+    expect(status).toHaveTextContent("Checkout — Browser");
+    for (const name of [/Delete draft:/, "Export offline bundle", "Import offline bundle"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    for (const button of [
+      screen.queryByRole("button", { name: "Screen" }),
+      screen.queryByRole("button", { name: /Restore:/ }),
+      screen.queryByTestId("capture-import-button"),
+      screen.queryByTestId("capture-capture-button"),
+    ]) {
+      if (button) expect(button).toBeDisabled();
+    }
+    expect(screen.getByTestId("capture-module")).toHaveAttribute("data-update-pending", "true");
+    await user.click(screen.getByRole("button", { name: "Stop recording" }));
+    expect(await screen.findByTestId("capture-editor")).toHaveTextContent("video/webm");
+    expect(screen.getByRole("button", { name: "Import offline bundle" })).toBeEnabled();
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByText("Draft saved locally.");
+    expect(storage.snapshot().find(draft => draft.kind === "video")).toMatchObject({
+      capture_mode: "window", capture_source_id: "window-7", capture_source_name: "Checkout — Browser",
+      project_id: PROJECT_ID, upload_state: "local",
+    });
+    expect(provider.calls.captureSnapshot).toEqual([]);
+    expect(provider.calls.stopVideo).toBe(1);
+    expect(provider.calls.cancelVideo).toBe(0);
+  });
+
+  it("does not cancel another window's recording when start is rejected", async () => {
+    const provider = createFakeProvider({ videoError: apiError(0, "video_already_recording", { status: null }) });
+    const { unmount } = renderModule({ provider });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    expect(await screen.findByTestId("capture-video-error")).toHaveTextContent(
+      "A recording is already in progress. Stop it in the window where you started it.",
+    );
+    expect(screen.getByTestId("capture-import-button")).toBeEnabled();
+    unmount();
+    expect(provider.calls.cancelVideo).toBe(0);
+    expect(provider.calls.stopVideo).toBe(0);
+  });
+
+  it.each(["active", "starting"] as const)("cancels the owned %s recording when Capture is unmounted", async phase => {
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { release = resolve; });
+    const provider = createFakeProvider();
+    const start = provider.startVideo;
+    provider.startVideo = async request => { const id = await start(request); await started; return id; };
+    const { unmount } = renderModule({ provider });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    expect(provider.calls.startVideo).toHaveLength(1);
+    if (phase === "active") {
+      await act(async () => release());
+      await screen.findByTestId("capture-recording-indicator");
+    }
+    unmount();
+    if (phase === "starting") {
+      expect(provider.calls.cancelVideo).toBe(0);
+      await act(async () => release());
+    }
+    await waitFor(() => expect(provider.calls.cancelVideo).toBe(1));
+    expect(provider.calls.stopVideo).toBe(0);
+  });
+
+  it("does not hide recording controls after an unconfirmed cancel or stop", async () => {
+    const { provider } = renderModule();
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    vi.spyOn(provider, "cancelVideo").mockRejectedValueOnce(new Error("lost reply"));
+    vi.spyOn(provider, "stopVideo").mockRejectedValueOnce(new Error("lost reply"));
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    for (const label of ["Cancel recording", "Stop recording"]) {
+      await user.click(screen.getByRole("button", { name: label }));
+      expect(await screen.findByTestId("capture-video-error")).toBeVisible();
+      expect(screen.getByTestId("capture-recording-indicator")).toBeVisible();
+    }
+    await user.click(screen.getByRole("button", { name: "Cancel recording" }));
+    expect(screen.queryByTestId("capture-recording-status")).toBeNull();
+    expect(screen.queryByTestId("capture-video-error")).toBeNull();
+    expect(screen.getByTestId("capture-import-button")).toBeEnabled();
+  });
+
+  it("releases controls only for a confirmed stop when video validation fails", async () => {
+    const { provider, storage } = renderModule();
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    const error = { code: "invalid_capture", message: "Invalid video" };
+    vi.spyOn(provider, "stopVideo").mockRejectedValueOnce(error)
+      .mockRejectedValueOnce({ ...error, recording_ended: true });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    await user.click(await screen.findByRole("button", { name: "Stop recording" }));
+    expect(screen.getByTestId("capture-video-error")).toHaveTextContent("Could not confirm");
+    await user.click(screen.getByRole("button", { name: "Stop recording" }));
+    expect(screen.queryByTestId("capture-recording-indicator")).toBeNull();
+    expect(screen.getByTestId("capture-video-error")).toHaveTextContent("Recording stopped");
+    expect(screen.getByTestId("capture-import-button")).toBeEnabled();
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+    expect(await storage.list()).toEqual([]);
+  });
+
+  it("releases the owned recorder when a pending stop fails after unmount", async () => {
+    const { provider, unmount } = renderModule();
+    const user = userEvent.setup();
+    let fail!: (reason: unknown) => void;
+    vi.spyOn(provider, "stopVideo").mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    await user.click(await screen.findByRole("button", { name: "Stop recording" }));
+    unmount();
+    expect(provider.calls.cancelVideo).toBe(0);
+    await act(async () => fail(new Error("lost reply")));
+    expect(provider.calls.cancelVideo).toBe(1);
   });
 });
 
@@ -590,6 +871,340 @@ describe("P5-05 annotation editor UI, geometry, notes, keyboard and CS localizat
 });
 
 describe("P5-05 drafts, upload queue and one-step create actions", () => {
+  it("restores the latest saved version after another window changes the draft", async () => {
+    const storage = createFakeStorage([makeDraft({ summary: "First" })]);
+    const { api } = renderModule({ storage });
+    const restore = await screen.findByRole("button", { name: /Restore:/ });
+    const newer = makeDraft({ summary: "Second" });
+    storage.seed([newer]);
+    await userEvent.setup().click(restore);
+    await waitFor(() => expect(screen.getByLabelText("Summary")).toHaveValue("Second"));
+    expect(storage.snapshot()).toEqual([newer]);
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("keeps the editor when restoring another window's deleted draft", async () => {
+    const original = makeDraft({ summary: "Keep me" });
+    const storage = createFakeStorage([original, makeDraft({ draft_id: DRAFT_ID_2, page_title: "Removed" })]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    const summary = await screen.findByLabelText("Summary");
+    fireEvent.change(summary, { target: { value: "Latest edit" } });
+    const remove = (await storage.load(DRAFT_ID_2))!;
+    await storage.delete(DRAFT_ID_2, remove.revision);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Restore: Removed" }));
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Restore: Removed" })).toBeNull());
+    expect(screen.getByLabelText("Summary")).toHaveValue("Latest edit");
+    expect(screen.getByRole("alert")).toHaveTextContent("This draft was deleted in another window.");
+    expect(storage.snapshot()).toEqual([original]);
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("does not submit to the earlier destination if the project changes during reservation", async () => {
+    const storage = createFakeStorage([makeDraft({ summary: "Original version" })]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    await screen.findByLabelText("Summary");
+    let finish!: () => void;
+    const ready = new Promise<void>(resolve => { finish = resolve; });
+    const save = storage.save.bind(storage);
+    const writes = vi.spyOn(storage, "save").mockImplementationOnce(save)
+      .mockImplementationOnce(async (...args) => {
+        await ready;
+        return save(...args);
+      });
+    await user.click(screen.getByTestId("capture-create-task"));
+    await waitFor(() => expect(writes).toHaveBeenCalledTimes(2));
+    await user.selectOptions(document.getElementById("capture-project")!, "");
+    await act(async () => finish());
+    expect(api.calls.upload).toEqual([]);
+    expect(api.calls.createTask).toEqual([]);
+    expect(storage.snapshot()[0]?.upload_state).toBe("local");
+    expect(document.getElementById("capture-project")).toHaveValue("");
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await waitFor(() => expect(storage.snapshot()[0]).toMatchObject({ project_id: null, upload_state: "local" }));
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it.each(["text", "project"])("withdraws a send when %s changes before the queued render", async field => {
+    const storage = createFakeStorage([makeDraft({ summary: "Original version" })]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    const summary = await screen.findByLabelText("Summary");
+    const project = document.getElementById("capture-project")!;
+    const save = storage.save.bind(storage);
+    let rendered: string | null = null;
+    let edited!: () => void;
+    const changed = new Promise<void>(resolve => { edited = resolve; });
+    vi.spyOn(storage, "save").mockImplementation(async (draft, revision) => {
+      if (draft.upload_state === "uploading") {
+        rendered = screen.getByTestId("capture-status-badge").textContent;
+        if (field === "text") fireEvent.change(summary, { target: { value: "Just edited" } });
+        else fireEvent.change(project, { target: { value: "" } });
+        edited();
+      }
+      return save(draft, revision);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("capture-create-task"));
+      await changed;
+    });
+    expect(rendered).toBe("Local draft");
+    expect(api.calls.upload).toEqual([]);
+    expect(api.calls.createTask).toEqual([]);
+    expect(storage.snapshot()[0]?.upload_state).toBe("local");
+    fireEvent.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByText("Draft saved locally.");
+    expect(storage.snapshot()[0]).toMatchObject(field === "text"
+      ? { summary: "Just edited" } : { project_id: null });
+  });
+
+  it("keeps edits made after confirming a slow delete as a new unsaved capture", async () => {
+    const original = makeDraft({ summary: "First" });
+    const storage = createFakeStorage([original]);
+    const onDirtyChange = vi.fn();
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID, onDirtyChange });
+    const user = userEvent.setup();
+    const summary = await screen.findByLabelText("Summary");
+    let release!: () => void;
+    const delay = new Promise<void>(resolve => { release = resolve; });
+    const remove = storage.delete.bind(storage);
+    const deleting = vi.spyOn(storage, "delete").mockImplementationOnce(async (...args) => {
+      await delay;
+      return remove(...args);
+    });
+    await user.click(screen.getByRole("button", { name: /Delete draft:/ }));
+    await user.click(await screen.findByRole("button", { name: "Delete draft" }));
+    expect(deleting).toHaveBeenCalledTimes(1);
+    fireEvent.change(summary, { target: { value: "Newer notes" } });
+    await act(async () => release());
+    expect(storage.snapshot()).toEqual([]);
+    expect(screen.getByLabelText("Summary")).toHaveValue("Newer notes");
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByText("Draft saved locally.");
+    expect(storage.snapshot()).toMatchObject([{ summary: "Newer notes", upload_state: "local", receipt: null }]);
+    expect(storage.snapshot()[0]?.draft_id).not.toBe(original.draft_id);
+    expect(storage.snapshot()[0]?.idempotency_key).not.toBe(original.idempotency_key);
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("warns about partial imports and keeps the remaining local copy accessible", async () => {
+    const storage = createFakeStorage();
+    const { api } = renderModule({ storage });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Import offline bundle" }));
+    const bundle = serializeOfflineBundle(buildOfflineBundle([
+      makeDraft({ summary: "First" }), makeDraft({ draft_id: DRAFT_ID_2, summary: "Second" }),
+    ]));
+    fireEvent.change(await screen.findByLabelText("Bundle JSON"), { target: { value: bundle } });
+    const save = storage.save.bind(storage);
+    vi.spyOn(storage, "save").mockImplementationOnce(save).mockRejectedValueOnce(new Error("disk full"));
+    vi.spyOn(storage, "delete").mockRejectedValueOnce(new Error("locked"));
+    await user.click(screen.getByRole("button", { name: "Import bundle" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByRole("alert")).toHaveTextContent(/some copies may remain/i);
+    expect(dialog.getByLabelText("Bundle JSON")).toHaveValue(bundle);
+    expect(storage.snapshot()).toMatchObject([{ summary: "First", upload_state: "local", receipt: null }]);
+    await user.click(dialog.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: /Restore:/ }));
+    expect(await screen.findByLabelText("Summary")).toHaveValue("First");
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("preserves both windows' edits when saving a stale draft as a copy", async () => {
+    const storage = createFakeStorage([makeDraft({ summary: "First" })]);
+    const { api } = renderModule({ storage, accountId: "alice", initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    const summary = await screen.findByLabelText("Summary");
+    const remote = makeDraft({ summary: "Saved in other window" });
+    storage.seed([remote]);
+    fireEvent.change(summary, { target: { value: "In this editor" } });
+    await user.click(screen.getByTestId("capture-save-draft"));
+    const copy = await screen.findByRole("button", { name: "Save a copy" });
+    expect(screen.getByLabelText("Summary")).toHaveValue("In this editor");
+    expect(storage.snapshot()[0]).toEqual(remote);
+    await user.click(copy);
+    await waitFor(() => expect(screen.getByTestId("capture-header-drafts")).toHaveTextContent("2"));
+    expect(screen.getByTestId("capture-notice")).toHaveTextContent("Editing created a new local draft.");
+    expect(screen.queryByText(/changed in another window/)).toBeNull();
+    await waitFor(() => expect(storage.snapshot()).toHaveLength(2));
+    const saved = storage.snapshot().find(item => item.draft_id !== DRAFT_ID)!;
+    expect(saved).toMatchObject({ summary: "In this editor", upload_state: "local", receipt: null });
+    expect(saved.idempotency_key).not.toBe(remote.idempotency_key);
+    const original = document.querySelector(`[data-draft-id="${DRAFT_ID}"]`)!;
+    await user.click(within(original as HTMLElement).getByRole("button", { name: /Restore/ }));
+    expect(screen.getByLabelText("Summary")).toHaveValue("Saved in other window");
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("retries saving a receipt locally, then lets the user create one task", async () => {
+    const storage = createFakeStorage([makeDraft()]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    await screen.findByLabelText("Summary");
+    const save = storage.save.bind(storage);
+    vi.spyOn(storage, "save").mockImplementationOnce(save).mockImplementationOnce(save)
+      .mockRejectedValueOnce(new Error("disk full"));
+    await user.click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-error")).toHaveTextContent("Local draft storage failed.");
+    expect(storage.snapshot()[0]?.upload_state).toBe("uploading");
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Retry storage" }));
+    await waitFor(() => expect(storage.snapshot()[0]?.receipt).toEqual(defaultReceipt()));
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toEqual([]);
+    await user.click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-result")).toHaveTextContent(TASK_ID);
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toHaveLength(1);
+  });
+
+  it("uses the same task request after losing the response and reopening the uploaded draft", async () => {
+    const storage = createFakeStorage([makeDraft({ summary: "Check the header" })]);
+    const api = createFakeApi();
+    const real = api.createTaskFromCapture;
+    vi.spyOn(api, "createTaskFromCapture").mockImplementationOnce(async input => {
+      await real(input);
+      throw apiError(0, "network_error", { status: null, retryable: true });
+    });
+    const user = userEvent.setup();
+    const props = { api, storage, initialDraftId: DRAFT_ID, accountId: "alice" };
+    const first = renderModule(props);
+    await user.click(await screen.findByTestId("capture-create-task"));
+    await screen.findByTestId("capture-action-error");
+    expect(storage.snapshot()[0]?.receipt).toEqual(defaultReceipt());
+    first.unmount();
+    renderModule(props);
+    await user.click(await screen.findByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-result")).toHaveTextContent(TASK_ID);
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toHaveLength(2);
+    expect(api.calls.createTask[1]).toEqual(api.calls.createTask[0]);
+  });
+
+  it("keeps a failed delete in the list and the dirty editor open until deletion succeeds", async () => {
+    const saved = makeDraft({ summary: "Stored notes" });
+    const storage = createFakeStorage([saved]);
+    const onDirtyChange = vi.fn();
+    renderModule({ storage, initialDraftId: DRAFT_ID, onDirtyChange });
+    const user = userEvent.setup();
+    const summary = await screen.findByLabelText("Summary");
+    fireEvent.change(summary, { target: { value: "Notes in progress" } });
+    vi.spyOn(storage, "delete").mockRejectedValueOnce(new Error("locked"));
+    const remove = async () => {
+      await user.click(screen.getByRole("button", { name: /Delete draft:/ }));
+      await user.click(await screen.findByRole("button", { name: "Delete draft" }));
+    };
+    await remove();
+    expect(await screen.findByText("Local draft storage failed.")).toBeVisible();
+    expect(screen.getByLabelText("Summary")).toHaveValue("Notes in progress");
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(storage.snapshot()).toEqual([saved]);
+    await remove();
+    await waitFor(() => expect(screen.queryByTestId("capture-editor")).toBeNull());
+    expect(screen.getByTestId("capture-drafts-empty")).toBeVisible();
+    expect(storage.snapshot()).toEqual([]);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("does not submit a task when the upload marker cannot be saved and offers a local retry", async () => {
+    const saved = makeDraft({ summary: "Stored notes" });
+    const storage = createFakeStorage([saved]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    await screen.findByLabelText("Summary");
+    const save = storage.save.bind(storage);
+    vi.spyOn(storage, "save").mockImplementationOnce(save).mockRejectedValueOnce(new Error("locked"));
+    await user.click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-error")).toHaveTextContent("Local draft storage failed.");
+    expect(storage.snapshot()[0]?.upload_state).toBe("queued");
+    expect(api.calls.upload).toEqual([]);
+    expect(api.calls.createTask).toEqual([]);
+    expect(screen.getByLabelText("Summary")).toHaveValue("Stored notes");
+    await user.click(screen.getByRole("button", { name: "Retry storage" }));
+    await waitFor(() => expect(storage.snapshot()[0]?.upload_state).toBe("uploaded"));
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toEqual([]);
+    await user.click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-result")).toHaveTextContent(TASK_ID);
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask).toHaveLength(1);
+  });
+
+  it("keeps the in-progress text and original receipt separate while a send is pending", async () => {
+    let finish!: () => void;
+    const sent = new Promise<void>(resolve => { finish = resolve; });
+    const api = createFakeApi({ async upload() { await sent; return { receipt: defaultReceipt() }; } });
+    const storage = createFakeStorage([makeDraft({ summary: "Original version" })]);
+    renderModule({ storage, api, accountId: "alice", initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    const summary = await screen.findByLabelText("Summary");
+    await user.click(screen.getByTestId("capture-create-task"));
+    await waitFor(() => expect(api.calls.upload).toHaveLength(1));
+    fireEvent.change(summary, { target: { value: "Separate notes" } });
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await waitFor(() => expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Local"));
+    await act(async () => finish());
+    await waitFor(() => expect(storage.snapshot().find(item => item.draft_id === DRAFT_ID)?.receipt).toEqual(defaultReceipt()));
+    expect(api.calls.createTask).toEqual([]);
+    expect(screen.getByLabelText("Summary")).toHaveValue("Separate notes");
+    expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Local");
+    expect(storage.snapshot().find(item => item.draft_id !== DRAFT_ID)).toMatchObject({
+      summary: "Separate notes", receipt: null, upload_state: "local",
+    });
+  });
+
+  it("editing while enqueue is pending prevents a later automatic submission", async () => {
+    const storage = createFakeStorage([makeDraft({ summary: "Original version" })]);
+    const { api } = renderModule({ storage, accountId: "alice", initialDraftId: DRAFT_ID });
+    const user = userEvent.setup();
+    const summary = await screen.findByLabelText("Summary");
+    let finish!: () => void;
+    const ready = new Promise<void>(resolve => { finish = resolve; });
+    const save = storage.save.bind(storage);
+    const pending = vi.spyOn(storage, "save").mockImplementationOnce(async (...args) => {
+      await ready;
+      return save(...args);
+    });
+    await user.click(screen.getByTestId("capture-create-task"));
+    await waitFor(() => expect(pending).toHaveBeenCalledTimes(1));
+    fireEvent.change(summary, { target: { value: "Keep this private" } });
+    await act(async () => finish());
+    expect(api.calls.upload).toEqual([]);
+    expect(api.calls.createTask).toEqual([]);
+    expect(storage.snapshot()[0]?.upload_state).toBe("local");
+    expect(screen.getByLabelText("Summary")).toHaveValue("Keep this private");
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await waitFor(() => expect(storage.snapshot()[0]).toMatchObject({ summary: "Keep this private", upload_state: "local" }));
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("keeps a valid bundle available on a storage failure and never overwrites an earlier capture", async () => {
+    const original = makeDraft({ summary: "Original", upload_state: "uploaded", receipt: defaultReceipt() });
+    const storage = createFakeStorage([original]);
+    const { api } = renderModule({ storage, initialDraftId: DRAFT_ID });
+    await screen.findByLabelText("Summary");
+    const user = userEvent.setup();
+    const bundle = serializeOfflineBundle(buildOfflineBundle([makeDraft({ summary: "Other version" })]));
+    await user.click(screen.getByRole("button", { name: "Import offline bundle" }));
+    fireEvent.change(await screen.findByLabelText("Bundle JSON"), { target: { value: bundle } });
+    vi.spyOn(storage, "save").mockRejectedValueOnce(new Error("disk full"));
+    await user.click(screen.getByRole("button", { name: "Import bundle" }));
+    expect(within(await screen.findByRole("dialog")).getByRole("alert")).toHaveTextContent("Local draft storage failed.");
+    expect(screen.getByLabelText("Bundle JSON")).toHaveValue(bundle);
+    expect(storage.snapshot()).toEqual([original]);
+    await user.click(screen.getByRole("button", { name: "Import bundle" }));
+    expect(await screen.findByTestId("capture-notice")).toHaveTextContent("Imported 1 draft(s).");
+    expect(screen.getByLabelText("Summary")).toHaveValue("Original");
+    expect(storage.snapshot()).toContainEqual(original);
+    const other = storage.snapshot().find(item => item.draft_id !== DRAFT_ID)!;
+    expect(other).toMatchObject({ summary: "Other version", upload_state: "local", receipt: null });
+    expect(other.idempotency_key).not.toBe(original.idempotency_key);
+    expect(api.calls.upload).toEqual([]);
+  });
+
   it("reports a held capture instead of a successful dispatch", async () => {
     const api = createFakeApi({ createTask: async input => ({
       capture_id: input.capture_id, task_id: TASK_ID, task_title: input.request.title,
@@ -831,7 +1446,7 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
       expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Uploaded"),
     );
     expect(api.calls.upload).toHaveLength(2);
-    expect(screen.getByTestId("capture-status-queue")).toHaveTextContent("0 queued · 0 failed");
+    expect(screen.getByTestId("capture-header-queue")).toHaveTextContent("0 queued · 0 failed");
     await user.click(screen.getByTestId("capture-create-task"));
     expect(await screen.findByTestId("capture-action-result")).toHaveTextContent(TASK_ID);
     expect(api.calls.createTask).toHaveLength(1);
@@ -906,6 +1521,21 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
     );
     expect(offline.api.calls.upload).toHaveLength(0);
     expect(offline.api.calls.createTask).toHaveLength(0);
+    expect(await offline.storage.list()).toMatchObject([{ upload_state: "local", project_id: PROJECT_ID }]);
+  });
+
+  it("shows a visible warning instead of producing an incomplete offline export", async () => {
+    const drafts = Array.from({ length: 51 }, (_, n) =>
+      makeDraft({ draft_id: `${DRAFT_ID.slice(0, -3)}${String(n).padStart(3, "0")}` }));
+    const storage = createFakeStorage(drafts);
+    const downloadBundle = vi.fn();
+    renderModule({ storage, downloadBundle });
+    await screen.findByText("51 drafts");
+    fireEvent.click(screen.getByRole("button", { name: "Export offline bundle" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent(/too large/i);
+    expect(downloadBundle).not.toHaveBeenCalled();
+    expect(storage.snapshot()).toEqual(drafts);
   });
 
   it("exports and imports redacted offline bundles through the dialog without native file dialogs", async () => {
@@ -918,7 +1548,7 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
       summary: "Bearer supersecretvalue and atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz",
       upload_state: "local",
     });
-    const storage = createFakeStorage([draft]);
+    const storage = createFakeStorage([redactDesktopDraft(draft)]);
     const downloadBundle = vi.fn();
     renderModule({ provider, api, runtime, storage, downloadBundle });
     const user = userEvent.setup();
@@ -964,8 +1594,10 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
     await waitFor(() =>
       expect(screen.getByTestId("capture-notice")).toHaveTextContent("Imported 1 draft(s)."),
     );
-    const imported = storage.snapshot()[0]!;
+    expect(storage.snapshot()).toContainEqual(redactDesktopDraft(draft));
+    const imported = storage.snapshot().find(item => item.draft_id !== draft.draft_id)!;
     expect(imported.upload_state).toBe("local");
+    expect(imported.summary).toContain("Imported");
     expect(imported.summary).not.toContain("importsecret");
     expect(imported.summary).toContain("[REDACTED]");
     expect(JSON.stringify(storage.snapshot())).not.toContain("atr_pat_TEST_");
@@ -1028,9 +1660,10 @@ describe("P9 Capture → design study auto-generation and deep link", () => {
     const storage = createFakeStorage([uploadedDraft()]);
     let restore!: () => void;
     const loading = new Promise<void>((resolve) => { restore = resolve; });
+    const list = storage.list.bind(storage);
     vi.spyOn(storage, "list").mockImplementationOnce(async () => {
       await loading;
-      return storage.snapshot();
+      return list();
     });
     const onOpenDesignStudy = vi.fn();
     const createDesignStudy = vi.fn(async (request: CaptureCreateDesignStudyRequest) => ({
@@ -1054,9 +1687,9 @@ describe("P9 Capture → design study auto-generation and deep link", () => {
       onOpenDesignStudy,
     });
 
-    const action = await screen.findByTestId("capture-create-study");
-    expect(action).toBeDisabled();
-    await user.click(action);
+    expect(await screen.findByText("Loading local drafts…")).toBeVisible();
+    expect(screen.queryByTestId("capture-inspector")).toBeNull();
+    expect(screen.queryByTestId("capture-create-study")).toBeNull();
     expect(createDesignStudy).not.toHaveBeenCalled();
     await act(async () => { restore(); await loading; });
     expect(await screen.findByLabelText("Summary")).toHaveValue("Fix the overlapping checkout button");

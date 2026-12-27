@@ -33,6 +33,7 @@ import { version as desktopVersion } from "../../../package.json";
 export interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onAccountChange: (apply: () => void) => void;
   permissionState?: string;
   modelDefaultsApi: ModelDefaultsApi;
 }
@@ -86,6 +87,7 @@ function Toggle({
 export function SettingsDialog({
   open,
   onOpenChange,
+  onAccountChange,
   permissionState = "unavailable",
   modelDefaultsApi,
 }: SettingsDialogProps) {
@@ -178,7 +180,7 @@ export function SettingsDialog({
 
   const handleSignOut = (revoke: boolean) => {
     onOpenChange(false);
-    void auth.logout(revoke);
+    onAccountChange(() => void auth.logout(revoke));
   };
 
   const saveNotifications = async (next: NotificationPreferences) => {
@@ -238,14 +240,23 @@ export function SettingsDialog({
     }
   };
 
-  const handleRemoveProfile = async () => {
-    if (!removeTarget) return;
-    const target = removeTarget;
-    setRemoveTarget(null);
+  const removeProfile = async (id: string) => {
     try {
-      await auth.removeProfile(target.id);
+      await auth.removeProfile(id);
     } catch {
       toast({ title: t("settings.saveFailed"), variant: "danger" });
+    }
+  };
+
+  const handleRemoveProfile = () => {
+    if (!removeTarget) return;
+    const { id } = removeTarget;
+    setRemoveTarget(null);
+    if (id === auth.activeProfileId) {
+      onOpenChange(false);
+      onAccountChange(() => void removeProfile(id));
+    } else {
+      void removeProfile(id);
     }
   };
 
@@ -536,7 +547,7 @@ export function SettingsDialog({
               ) : (
                 <ul role="list" className="space-y-1.5">
                   {auth.profiles.map((profile) => {
-                    const active = profile.id === settings.active_profile_id;
+                    const active = profile.id === auth.activeProfileId;
                     return (
                       <li
                         key={profile.id}
@@ -556,7 +567,10 @@ export function SettingsDialog({
                           <Button
                             variant="secondary"
                             size="xs"
-                            onClick={() => void handleSetActive(profile.id)}
+                            onClick={() => {
+                              onOpenChange(false);
+                              onAccountChange(() => void handleSetActive(profile.id));
+                            }}
                           >
                             {t("settings.profiles.activate")}
                           </Button>

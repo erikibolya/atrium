@@ -2,6 +2,7 @@
  * Capture provider adapters: real Tauri Rust commands (`capture_*`) and a fail-closed
  * unavailable provider for preview/non-Tauri hosts. Tests inject their own fake provider.
  */
+import { isUuid } from "../../lib/auth/validation";
 import { CaptureApiError, toCaptureApiError } from "./errors";
 import type { CaptureInvoke } from "./storage";
 import type {
@@ -61,7 +62,7 @@ function unavailableProvider(reason: string): CaptureProvider {
     async captureThumbnail(_request: CaptureThumbnailRequest): Promise<CaptureThumbnail> {
       throw error();
     },
-    async startVideo(_request: CaptureVideoStartRequest): Promise<void> {
+    async startVideo(_request: CaptureVideoStartRequest): Promise<string> {
       throw videoError();
     },
     async stopVideo(): Promise<CaptureVideoResult> {
@@ -82,6 +83,10 @@ export function createUnavailableCaptureProvider(
 
 /** Tauri Rust-backed capture provider (Windows-first backend; fail-closed when unavailable). */
 export function createTauriCaptureProvider(invoke: CaptureInvoke): CaptureProvider {
+  const invalidRecording = () => new CaptureApiError({
+    code: "invalid_capture",
+    message: "Invalid recording response.",
+  });
   const call = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
     try {
       return (await invoke(command, args)) as T;
@@ -113,7 +118,7 @@ export function createTauriCaptureProvider(invoke: CaptureInvoke): CaptureProvid
       });
     },
     async startVideo(request: CaptureVideoStartRequest) {
-      await call<unknown>("capture_video_start", {
+      const status = await call<{ recording: boolean; recording_id: unknown }>("capture_video_start", {
         request: {
           source_id: request.source_id,
           consent: request.consent,
@@ -123,12 +128,17 @@ export function createTauriCaptureProvider(invoke: CaptureInvoke): CaptureProvid
           fps: request.fps ?? null,
         },
       });
+      if (status?.recording !== true || !isUuid(status.recording_id)) throw invalidRecording();
+      return status.recording_id;
     },
-    stopVideo() {
-      return call<CaptureVideoResult>("capture_video_stop");
+    async stopVideo(recordingId) {
+      const video = await call<CaptureVideoResult>("capture_video_stop", { recordingId });
+      if (typeof video?.media_data_url !== "string") throw invalidRecording();
+      return video;
     },
-    async cancelVideo() {
-      await call<unknown>("capture_video_cancel");
+    async cancelVideo(recordingId) {
+      const status = await call<{ recording: boolean; recording_id: unknown }>("capture_video_cancel", { recordingId });
+      if (status?.recording !== false || status.recording_id !== null) throw invalidRecording();
     },
   };
 }

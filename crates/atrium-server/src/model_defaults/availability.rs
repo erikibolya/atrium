@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::api::http::{database_error, internal_error, timestamp_from_datetime};
 use crate::audit::{AuditActor, AuditOutcome, AuditRecord, AuditRepository};
 use crate::error::{ApiError, ApiResult};
+use crate::queue::QueueError;
 use crate::visual::{NewNotification, create_notification_in_tx};
 
 /// Input for recording or refreshing one active model availability pause.
@@ -126,7 +127,7 @@ pub(crate) async fn resolve_role_name_in_tx(
     project_id: Uuid,
     team_id: Option<Uuid>,
     role_key: &str,
-) -> ApiResult<String> {
+) -> Result<String, QueueError> {
     let name: Option<String> = sqlx::query_scalar(
         "SELECT name FROM roles \
          WHERE project_id = $1 AND key = $2 AND status = 'active' \
@@ -138,8 +139,7 @@ pub(crate) async fn resolve_role_name_in_tx(
     .bind(role_key)
     .bind(team_id)
     .fetch_optional(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
+    .await?;
     Ok(name
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
@@ -222,7 +222,7 @@ pub(crate) async fn record_model_pause_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &ModelPauseInput<'_>,
     now: OffsetDateTime,
-) -> ApiResult<Uuid> {
+) -> Result<Uuid, QueueError> {
     let role_name =
         resolve_role_name_in_tx(tx, input.project_id, input.team_id, input.role_key).await?;
     let required_model = input
@@ -244,25 +244,14 @@ pub(crate) async fn record_model_pause_in_tx(
     .bind(input.command_id)
     .bind(input.worker_id)
     .fetch_optional(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
+    .await?;
 
     if let Some(row) = existing {
-        let existing_id: Uuid = row
-            .try_get("id")
-            .map_err(|error| internal_error("model pause id decode failed", &error))?;
-        let existing_role: String = row
-            .try_get("role_key")
-            .map_err(|error| internal_error("model pause role decode failed", &error))?;
-        let existing_reason: String = row
-            .try_get("reason")
-            .map_err(|error| internal_error("model pause reason decode failed", &error))?;
-        let existing_model: String = row
-            .try_get("required_model")
-            .map_err(|error| internal_error("model pause model decode failed", &error))?;
-        let existing_reviewer: String = row
-            .try_get("reviewer_model")
-            .map_err(|error| internal_error("model pause reviewer decode failed", &error))?;
+        let existing_id: Uuid = row.try_get("id")?;
+        let existing_role: String = row.try_get("role_key")?;
+        let existing_reason: String = row.try_get("reason")?;
+        let existing_model: String = row.try_get("required_model")?;
+        let existing_reviewer: String = row.try_get("reviewer_model")?;
         let matches = existing_role == input.role_key
             && existing_reason == input.reason.as_str()
             && existing_model == required_model.unwrap_or("")
@@ -280,8 +269,7 @@ pub(crate) async fn record_model_pause_in_tx(
             .bind(input.agent_id)
             .bind(now)
             .execute(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
+            .await?;
             return Ok(existing_id);
         }
         sqlx::query(
@@ -293,8 +281,7 @@ pub(crate) async fn record_model_pause_in_tx(
         .bind(now)
         .bind(input.worker_id)
         .execute(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
+        .await?;
     }
 
     let pause_id = Uuid::now_v7();
@@ -319,8 +306,7 @@ pub(crate) async fn record_model_pause_in_tx(
     .bind(input.reason.as_str())
     .bind(now)
     .execute(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
+    .await?;
 
     let recipients: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT DISTINCT a.id, \
@@ -335,8 +321,7 @@ pub(crate) async fn record_model_pause_in_tx(
     )
     .bind(input.project_id)
     .fetch_all(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
+    .await?;
     for (account_id, locale) in recipients {
         let (title, summary) = model_notification_text(
             &locale,
@@ -386,9 +371,7 @@ pub(crate) async fn record_model_pause_in_tx(
         "reviewer_model": reviewer_model,
         "reason": input.reason.as_str(),
     }));
-    AuditRepository::record_in_tx(tx, &record)
-        .await
-        .map_err(|error| internal_error("model availability audit failed", &error))?;
+    AuditRepository::record_in_tx(tx, &record).await?;
     Ok(pause_id)
 }
 
@@ -403,7 +386,7 @@ pub(crate) async fn resolve_command_pauses_in_tx(
     command_id: Uuid,
     actor: AuditActor,
     now: OffsetDateTime,
-) -> ApiResult<u64> {
+) -> Result<u64, QueueError> {
     let rows = sqlx::query(
         "UPDATE model_availability_pauses \
          SET status = 'resolved', resolved_at = $2, updated_at = $2 \
@@ -414,37 +397,18 @@ pub(crate) async fn resolve_command_pauses_in_tx(
     .bind(command_id)
     .bind(now)
     .fetch_all(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
+    .await?;
     let resolved = u64::try_from(rows.len()).unwrap_or(0);
     for row in rows {
-        let id: Uuid = row
-            .try_get("id")
-            .map_err(|error| internal_error("model pause id decode failed", &error))?;
-        let project_id: Uuid = row
-            .try_get("project_id")
-            .map_err(|error| internal_error("model pause project decode failed", &error))?;
-        let task_id: Uuid = row
-            .try_get("task_id")
-            .map_err(|error| internal_error("model pause task decode failed", &error))?;
-        let role_key: String = row
-            .try_get("role_key")
-            .map_err(|error| internal_error("model pause role decode failed", &error))?;
-        let role_name: String = row
-            .try_get("role_name")
-            .map_err(|error| internal_error("model pause role name decode failed", &error))?;
-        let worker_id: Option<Uuid> = row
-            .try_get("worker_id")
-            .map_err(|error| internal_error("model pause worker decode failed", &error))?;
-        let worker_name: String = row
-            .try_get("worker_name")
-            .map_err(|error| internal_error("model pause worker name decode failed", &error))?;
-        let required_model: Option<String> = row
-            .try_get("required_model")
-            .map_err(|error| internal_error("model pause model decode failed", &error))?;
-        let reason: String = row
-            .try_get("reason")
-            .map_err(|error| internal_error("model pause reason decode failed", &error))?;
+        let id: Uuid = row.try_get("id")?;
+        let project_id: Uuid = row.try_get("project_id")?;
+        let task_id: Uuid = row.try_get("task_id")?;
+        let role_key: String = row.try_get("role_key")?;
+        let role_name: String = row.try_get("role_name")?;
+        let worker_id: Option<Uuid> = row.try_get("worker_id")?;
+        let worker_name: String = row.try_get("worker_name")?;
+        let required_model: Option<String> = row.try_get("required_model")?;
+        let reason: String = row.try_get("reason")?;
         let record = AuditRecord::custom(actor.clone(), "model.availability.resolved")
             .with_outcome(AuditOutcome::Success)
             .with_project_id(project_id)
@@ -460,11 +424,7 @@ pub(crate) async fn resolve_command_pauses_in_tx(
                 "required_model": required_model,
                 "reason": reason,
             }));
-        AuditRepository::record_in_tx(tx, &record)
-            .await
-            .map_err(|error| {
-                internal_error("model availability resolution audit failed", &error)
-            })?;
+        AuditRepository::record_in_tx(tx, &record).await?;
     }
     Ok(resolved)
 }

@@ -44,6 +44,9 @@ fn board_snapshot_fixture_round_trips_and_counts_match_cards() {
     assert_eq!(goal.children[0].status, TaskStatus::Running);
     assert!(!goal.children[0].needs_attention);
     assert_eq!(goal.children[1].status, TaskStatus::Blocked);
+    assert_eq!(goal.pending_dependency_count, 0);
+    assert_eq!(goal.children[1].pending_dependency_count, 1);
+    assert_eq!(snapshot.items[1].pending_dependency_count, 2);
     assert!(goal.children[1].needs_attention);
     assert_eq!(
         goal.children[1].needs_attention_reason.as_deref(),
@@ -57,6 +60,23 @@ fn board_snapshot_fixture_round_trips_and_counts_match_cards() {
     );
 
     assert_eq!(serde_json::to_value(&snapshot).unwrap(), fixture);
+}
+
+#[test]
+fn older_snapshots_without_prerequisite_counts_are_still_readable() {
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("fixtures/board_snapshot.json")).unwrap();
+    fixture["items"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("pending_dependency_count");
+    fixture["items"][0]["children"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("pending_dependency_count");
+    let snapshot: BoardSnapshotView = serde_json::from_value(fixture).unwrap();
+    assert_eq!(snapshot.items[1].pending_dependency_count, 0);
+    assert_eq!(snapshot.items[0].children[1].pending_dependency_count, 0);
 }
 
 #[test]

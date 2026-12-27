@@ -227,7 +227,7 @@ pub struct SupervisorStateSnapshot {
 pub struct DeployDrainStatus {
     /// True while deploy-wide drain is active (new claims/enqueues stopped).
     pub active: bool,
-    /// True when active leases reached zero during the active drain.
+    /// True once leases and in-flight automatic delivery transactions have drained.
     pub drained: bool,
     /// True when the bounded timeout elapsed before active leases drained.
     pub timed_out: bool,
@@ -235,7 +235,7 @@ pub struct DeployDrainStatus {
     pub revision: u64,
     /// Drain start time, when active/last active.
     pub started_at: Option<OffsetDateTime>,
-    /// Time active leases reached zero.
+    /// Time the drain completed.
     pub drained_at: Option<OffsetDateTime>,
     /// Time the bounded timeout elapsed.
     pub timed_out_at: Option<OffsetDateTime>,

@@ -805,7 +805,7 @@ impl MetricsService {
             &resolved.buckets,
         )
         .await?;
-        let (_, workers, _) = self.load_workers_in_tx(tx.as_mut(), now_ms).await?;
+        let (_, workers, _) = self.load_workers_in_tx(tx.as_mut(), now).await?;
         let queue = load_queue_health_in_tx(tx.as_mut(), now_ms, now, &tasks.by_status).await?;
         let projects = load_project_summaries_in_tx(tx.as_mut()).await?;
         Ok(OpsMetricsView {
@@ -850,8 +850,7 @@ impl MetricsService {
         let now_ms = clock_millis(now);
         let server_time = timestamp_from_millis(now_ms)?;
         let as_of_seq = global_seq_in_tx(tx.as_mut()).await?;
-        let (expected_commit, summary, workers) =
-            self.load_workers_in_tx(tx.as_mut(), now_ms).await?;
+        let (expected_commit, summary, workers) = self.load_workers_in_tx(tx.as_mut(), now).await?;
         Ok(OpsWorkersView {
             server_time,
             as_of: server_time,
@@ -913,35 +912,36 @@ impl MetricsService {
     async fn load_workers_in_tx(
         &self,
         conn: &mut PgConnection,
-        now_ms: i64,
+        now: OffsetDateTime,
     ) -> ApiResult<(
         Option<String>,
         WorkerHealthSummaryView,
         Vec<WorkerHealthView>,
     )> {
+        let now_ms = clock_millis(now);
         let rows = sqlx::query(WORKER_ROWS_SQL)
             .fetch_all(&mut *conn)
             .await
             .map_err(|error| database_error(&error))?;
         let lease_rows = sqlx::query(
-            "SELECT worker_id, COUNT(*)::bigint AS active_leases \
-             FROM worker_commands \
-             WHERE status IN ('claimed', 'running') \
-               AND command_lease_deadline(lease_expires_at, lease_renewed_at, $2) > $1 \
-               AND worker_id IS NOT NULL \
-             GROUP BY worker_id",
+            "SELECT worker_id, count(*) AS active_leases,
+                    count(*) FILTER(WHERE uses_slot) AS used_slots
+             FROM live_worker_leases($1,$2) WHERE worker_id IS NOT NULL GROUP BY worker_id",
         )
-        .bind(datetime_from_unix_millis(now_ms)?)
+        .bind(now)
         .bind(crate::queue::DEFAULT_LEASE_TTL)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
-        let mut active_by_worker: BTreeMap<Uuid, u64> = BTreeMap::new();
+        let mut active_by_worker = BTreeMap::new();
         for row in &lease_rows {
             let worker_id: Uuid = row
                 .try_get("worker_id")
                 .map_err(|error| database_error(&error))?;
-            active_by_worker.insert(worker_id, row_u64(row, "active_leases")?);
+            active_by_worker.insert(
+                worker_id,
+                (row_u64(row, "active_leases")?, row_u64(row, "used_slots")?),
+            );
         }
         let offline_after_ms = i64::try_from(self.worker_offline_after.whole_milliseconds())
             .unwrap_or(i64::MAX)
@@ -994,7 +994,8 @@ impl MetricsService {
             let recommended_capacity_slots = recommended_capacity_raw
                 .and_then(|value| u32::try_from(value).ok())
                 .map_or(capacity_slots, u64::from);
-            let active_leases = active_by_worker.get(&id).copied().unwrap_or(0);
+            let (active_leases, used_slots) =
+                active_by_worker.get(&id).copied().unwrap_or_default();
             let fact = WorkerHealthFact {
                 status: stored_status,
                 revoked: revoked_at.is_some(),
@@ -1002,6 +1003,7 @@ impl MetricsService {
                 registered_at_ms: clock_millis(registered_at),
                 stale_build,
                 capacity_slots,
+                used_slots,
                 active_leases,
             };
             let effective = effective_worker_status(&fact, now_ms, offline_after_ms);
@@ -1052,7 +1054,7 @@ impl MetricsService {
                 build_capacity_slots,
                 capacity_override,
                 build_capacity_override,
-                used_slots: active_leases,
+                used_slots,
                 active_leases,
             };
             summary_inputs.push((effective, fact));
@@ -1084,11 +1086,6 @@ fn resolve_window(query: &MetricsQuery, now_ms: i64) -> ApiResult<ResolvedMetric
 
 fn timestamp_from_millis(ms: i64) -> ApiResult<Timestamp> {
     Timestamp::from_unix_millis(ms).map_err(|_| ApiError::internal_error())
-}
-
-fn datetime_from_unix_millis(ms: i64) -> ApiResult<OffsetDateTime> {
-    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
-        .map_err(|_| ApiError::internal_error())
 }
 
 fn datetime_millis(value: OffsetDateTime) -> i64 {

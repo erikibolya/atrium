@@ -122,8 +122,11 @@ impl From<QueueError> for BudgetError {
 }
 
 impl From<crate::audit::AuditError> for BudgetError {
-    fn from(_: crate::audit::AuditError) -> Self {
-        Self::Internal("budget audit write failed")
+    fn from(error: crate::audit::AuditError) -> Self {
+        match error {
+            crate::audit::AuditError::Database(db) => Self::Database(db),
+            _ => Self::Internal("budget audit write failed"),
+        }
     }
 }
 

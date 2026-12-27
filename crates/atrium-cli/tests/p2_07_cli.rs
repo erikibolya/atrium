@@ -14,6 +14,7 @@ use atrium_server::artifacts::{ArtifactConfig, ArtifactStore};
 use atrium_server::auth::{AuthConfig, PasswordHasher, SystemClock};
 use atrium_server::build_router;
 use atrium_server::config::{DATABASE_URL_ENV, ServerConfig};
+use atrium_server::environments::EnvironmentProviderRegistry;
 use atrium_server::queue::{
     AppendWorkerEventsRequest, ClaimContext, CommandKind, QueueService, UpdateRunInput,
     WorkerEventInput,
@@ -174,6 +175,84 @@ fn remove_if_exists(path: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verifier_uses_the_deployed_commit_and_demands_the_whole_local_history() {
+    use axum::{
+        Json, Router,
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    let project = Uuid::now_v7();
+    let task = Uuid::now_v7();
+    let version = Uuid::now_v7();
+    let deployment = Uuid::now_v7();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let service = json!({"environment":"alpha","operation":"ledger.read","import":false});
+    let queue = json!({"items":[{"task_id":task,"version":version,"revision":3,"reason":"goal_external_dependency",
+        "build_commit":"b".repeat(40),"required_commits":["a".repeat(40)],
+        "checks":[{"key":"read","service":service,"fresh":false,"current":false,
+            "deployment_id":deployment,"deployment_commit":"c".repeat(40)}]}]});
+    let (sender, mut reports) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let mut app = Router::new()
+        .route(
+            &format!("/api/v1/projects/{project}/acceptance"),
+            get(move || async move { Json(queue) }),
+        )
+        .route(
+            &format!("/api/v1/tasks/{task}/acceptance"),
+            post(move |Json(report): Json<Value>| async move {
+                sender.send(report).unwrap();
+                Json(json!({"status":"blocked","revision":4}))
+            }),
+        );
+    for (name, commit, history) in [
+        ("old", "b", vec!["a".repeat(40)]),
+        ("missing", "c", vec!["a".repeat(40)]),
+        ("complete", "c", vec!["a".repeat(40), "b".repeat(40)]),
+    ] {
+        app=app.route(&format!("/{name}"),get(move |headers:HeaderMap| async move {
+            assert!(!headers.contains_key("authorization"));
+            Json(json!({"result":"passed","value":2,"deployment_id":deployment,"build_commit":commit.repeat(40),
+                "data_at_ms":OffsetDateTime::now_utc().unix_timestamp_nanos()/1_000_000,"included_commits":history}))
+        }));
+    }
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (name, expected) in [
+        ("old", "stale"),
+        ("missing", "stale"),
+        ("complete", "passed"),
+    ] {
+        let config=write_temp("push-verifier",json!({"project":project,"checks":[
+            {"version":version,"key":"read","service":service,"target":format!("{base}/{name}"),"expected":2}
+        ]}).to_string().as_bytes());
+        let result = run_cli(
+            &[
+                "--json",
+                "--server",
+                &base,
+                "acceptance",
+                "verify",
+                "--config",
+                config.to_str().unwrap(),
+            ],
+            &[("ATRIUM_TOKEN", "fixture-only")],
+            None,
+        );
+        remove_if_exists(&config);
+        assert!(result.success(), "{}", result.stderr);
+        let report = reports.try_recv().unwrap();
+        assert_eq!(report["result"], expected, "{name}");
+        assert_eq!(report["deployment_id"], json!(deployment));
+        assert_eq!(report["build_commit"], "c".repeat(40));
+        assert_eq!(
+            report["included_commits"],
+            json!(["a".repeat(40), "b".repeat(40)])
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_prototype_seeds_and_drives_api_without_leaking_secrets() {
     let db = match TestDatabase::create_migrated().await {
         Ok(db) => db,
@@ -190,6 +269,7 @@ async fn cli_prototype_seeds_and_drives_api_without_leaking_secrets() {
     let auth_config =
         AuthConfig::from_server_config(&config).with_password_hasher(PasswordHasher::testing());
     let state = AppState::with_auth(db.pool.clone(), config, auth_config, Arc::new(SystemClock))
+        .with_environment_providers(EnvironmentProviderRegistry::with_fake())
         .with_artifact_store(ArtifactStore::new(ArtifactConfig::new(
             artifact_root.clone(),
             4096,
@@ -266,7 +346,7 @@ async fn cli_prototype_seeds_and_drives_api_without_leaking_secrets() {
             "--name",
             "cli-pat",
             "--scopes",
-            "project:read,project:write,task:read,task:write,task:queue,run:read,run:cancel,artifact:read,artifact:write,events:read,task:review",
+            "project:read,project:write,task:read,task:write,task:queue,run:read,run:cancel,artifact:read,artifact:write,events:read,task:review,environment:manage,environment:deploy",
             "--projects",
             &project_id_string,
             "--login-email",
@@ -790,7 +870,7 @@ async fn cli_prototype_seeds_and_drives_api_without_leaking_secrets() {
         .await
         .unwrap();
     assert_eq!(cancelled_status, "cancelled");
-    check_acceptance_verifier(&db.pool, &base_url, project_id).await;
+    check_acceptance_verifier(&db.pool, &base_url, project_id, &pat).await;
 
     server.abort();
     remove_if_exists(&token_file);
@@ -800,7 +880,53 @@ async fn cli_prototype_seeds_and_drives_api_without_leaking_secrets() {
     db.cleanup().await;
 }
 
-async fn check_acceptance_verifier(pool: &PgPool, base: &str, project: Uuid) {
+// Use the operator's project token for deployment. The separate verifier token
+// cannot create its own evidence. The test registry has no external transport.
+async fn deploy_alpha(base: &str, project: Uuid, operator: &str, commit: &str) -> Uuid {
+    let client = &reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let post = |url: String, body: Value| async move {
+        let response = client
+            .post(url)
+            .bearer_auth(operator)
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        serde_json::from_slice::<Value>(&response.bytes().await.unwrap()).unwrap()
+    };
+    let environments = format!("{base}/api/v1/projects/{project}/environments");
+    let created = post(
+        environments.clone(),
+        json!({"name":"Alpha","slug":"alpha","kind":"alpha","deploy_policy":"manual",
+               "provider_config":{"provider":"fake","fake_outcome":"succeed"}}),
+    )
+    .await;
+    let env = created["id"].as_str().unwrap();
+    let deployments = format!("{environments}/{env}/deployments");
+    let started = post(
+        deployments.clone(),
+        json!({"source_type":"commit","commit_sha":commit,"expected_revision":created["revision"]}),
+    )
+    .await;
+    let id = Uuid::parse_str(started["id"].as_str().unwrap()).unwrap();
+    assert_eq!(started["status"], "building");
+    assert!(started["confirmed_commit_sha"].is_null());
+    let confirmed = post(format!("{deployments}/{id}/refresh"), json!({})).await;
+    assert_eq!(confirmed["id"], json!(id));
+    assert_eq!(confirmed["status"], "succeeded");
+    assert_eq!(confirmed["confirmed_commit_sha"], commit);
+    id
+}
+
+async fn check_acceptance_verifier(pool: &PgPool, base: &str, project: Uuid, operator: &str) {
     use axum::{
         Json, Router,
         http::{HeaderMap, StatusCode},
@@ -809,8 +935,6 @@ async fn check_acceptance_verifier(pool: &PgPool, base: &str, project: Uuid) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let task = Uuid::now_v7();
     let version = Uuid::now_v7();
-    let env = Uuid::now_v7();
-    let deploy = Uuid::now_v7();
     let commit = "b".repeat(40);
     let service = json!({"environment":"alpha","operation":"ledger.read","import":true});
     let checks = json!([
@@ -829,50 +953,7 @@ async fn check_acceptance_verifier(pool: &PgPool, base: &str, project: Uuid) {
         build_commit,requested_at,requested_revision,required_commits)
         VALUES ($1,$2,$3,'{}',$4,'{}',now(),$5,now(),1,$6)")
         .bind(version).bind(task).bind(project).bind(checks).bind(&commit).bind(vec!["a".repeat(40)]).execute(pool).await.unwrap();
-    sqlx::query(
-        "INSERT INTO environments(id,project_id,name,slug,kind,provider_config)
-         VALUES($1,$2,'Alpha','alpha','alpha','{\"provider\":\"fake\"}')",
-    )
-    .bind(env)
-    .bind(project)
-    .execute(pool)
-    .await
-    .unwrap();
-    let handle = json!({"provider":"fake", "deployment_id":deploy, "environment_id":env,
-                        "commit_sha":commit, "run_id":"cli-test-run", "dispatched":true});
-    sqlx::query(
-        "INSERT INTO environment_deployments
-            (id,project_id,environment_id,source_type,commit_sha,confirmed_commit_sha,status,
-             idempotency_key,provider_handle,provider_status)
-         VALUES($1,$2,$3,'commit',$4,$4,'succeeded','acceptance-test',$5,'confirmed_success')",
-    )
-    .bind(deploy)
-    .bind(project)
-    .bind(env)
-    .bind(&commit)
-    .bind(&handle)
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO environment_deployment_events
-            (project_id,environment_id,deployment_id,event_type,actor_id,payload)
-         VALUES($1,$2,$3,'provider_dispatched','system',
-             jsonb_build_object('dispatch_identity', $4::jsonb || jsonb_build_object('version',1,'handle',$4)))",
-    )
-    .bind(project)
-    .bind(env)
-    .bind(deploy)
-    .bind(handle)
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE environments SET current_deployment_id=$1 WHERE id=$2")
-        .bind(deploy)
-        .bind(env)
-        .execute(pool)
-        .await
-        .unwrap();
+    let deploy = deploy_alpha(base, project, operator, &commit).await;
 
     let file = write_temp("test-verifier", b"");
     let file_name = file.to_str().unwrap();
@@ -979,13 +1060,25 @@ async fn check_acceptance_verifier(pool: &PgPool, base: &str, project: Uuid) {
         .route("/empty",get(move || async move {
             Json(json!({"result":"passed","deployment_id":deploy,"build_commit":"b".repeat(40),"records":[]}))
         }));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let services = services.layer(axum::middleware::map_request(
+        move |request: axum::extract::Request| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move { request }
+        },
+    ));
     let probe = tokio::spawn(async move { axum::serve(listener, services).await.unwrap() });
     let config=write_temp("test-acceptance",json!({"project":project,"checks":[
         {"version":version,"key":"layout","target":format!("http://{addr}/layout"),"expected":"PDF"},
         {"version":version,"key":"import","service":service,"target":format!("http://{addr}/target"),
          "source":format!("http://{addr}/source"),"test_import":format!("http://{addr}/sync")}
     ]}).to_string().as_bytes());
-    for (status, count) in [("blocked", 0), ("done", 2), ("done", 2)] {
+    for (status, count, reported, accepted) in [
+        ("blocked", 0, 2, 0), // local pass and offline source
+        ("done", 2, 1, 1),    // retry only the import
+        ("done", 2, 0, 0),    // completed plans leave the verifier queue
+    ] {
         let run = run_cli(
             &[
                 "--json",
@@ -1003,6 +1096,11 @@ async fn check_acceptance_verifier(pool: &PgPool, base: &str, project: Uuid) {
         );
         assert!(run.success(), "{}", run.stderr);
         assert!(!run.stdout.contains("private-id") && !run.stderr.contains("private-id"));
+        assert_eq!(
+            run.json(),
+            json!({"reported":reported,"accepted":accepted}),
+            "verifier must observe the confirmed deployment before accepting the import"
+        );
         let actual: (String, i32, i32) =
             sqlx::query_as("SELECT status,attempts_used,infra_attempts FROM tasks WHERE id=$1")
                 .bind(task)
@@ -1029,6 +1127,8 @@ async fn check_acceptance_verifier(pool: &PgPool, base: &str, project: Uuid) {
         ["passed", "offline", "passed"]
     );
     assert_eq!(reports[2].1["matched_count"], 2);
+    assert_eq!(reports[2].1["deployment_id"], json!(deploy));
+    assert_eq!(reports[2].1["build_commit"], commit);
     assert!(!reports[2].1.to_string().contains("private-id"));
     // Independent versions, each with a fresh allowance. Neither preloaded data,
     // a skipped assertion nor a mismatched deployment may trigger a write.
@@ -1100,6 +1200,41 @@ async fn check_acceptance_verifier(pool: &PgPool, base: &str, project: Uuid) {
             None,
         )
     };
+    // Keep the successful status, SHA and provider handle intact. A request
+    // that no longer matches its audit must suppress even the initial read.
+    let snapshot: Value = sqlx::query_scalar(
+        "SELECT snapshot FROM environment_deployments WHERE id=$1 AND status='succeeded'",
+    )
+    .bind(deploy)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(snapshot["environment_revision"].is_number());
+    sqlx::query(
+        "UPDATE environment_deployments SET snapshot=snapshot-'environment_revision' WHERE id=$1",
+    )
+    .bind(deploy)
+    .execute(pool)
+    .await
+    .unwrap();
+    let before = requests.load(Ordering::SeqCst);
+    let held = verify();
+    assert!(held.success(), "{}", held.stderr);
+    assert_eq!(held.json(), json!({"reported":0,"accepted":0}));
+    assert_eq!(requests.load(Ordering::SeqCst), before);
+    let held_reports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM goal_acceptance_reports WHERE version=ANY($1)")
+            .bind(cases.iter().map(|case| case.0).collect::<Vec<_>>())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(held_reports, 0);
+    sqlx::query("UPDATE environment_deployments SET snapshot=$2 WHERE id=$1")
+        .bind(deploy)
+        .bind(snapshot)
+        .execute(pool)
+        .await
+        .unwrap();
     let result = verify();
     assert!(result.success(), "{}", result.stderr);
     assert_eq!(result.json(), json!({"reported":8,"accepted":0}));

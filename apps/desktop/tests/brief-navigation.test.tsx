@@ -1,4 +1,5 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
+import { flushSync } from "react-dom";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../src/app/App";
@@ -27,12 +28,12 @@ async function openBrief(seed: Partial<brief.BriefDocumentView> = {}) {
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
     // Hub downloads in another window. Brief can still receive a link before native preparation.
     if (deepLink) {
-      await act(async () => fake.emit("atrium://deep-link", { window: "brief" }));
+      await act(async () => flushSync(() => fake.emit("atrium://deep-link", { window: "brief" })));
     }
-    await act(async () => fake.emit("atrium://prepare-update", id));
+    await act(async () => flushSync(() => fake.emit("atrium://prepare-update", id)));
     expect(ready).toHaveBeenCalledWith(id, allowed);
     expect(ready).not.toHaveBeenCalledWith(id, !allowed);
-    await act(async () => fake.emit("atrium://finish-update", id));
+    await act(async () => flushSync(() => fake.emit("atrium://finish-update", id)));
     hidden.mockRestore();
     visibility.mockRestore();
     expect(document.querySelector('[data-brief-module] [data-update-pending="true"]') !== null).toBe(!allowed);
@@ -44,6 +45,7 @@ it("keeps hidden feedback when a Brief deep link arrives before restart preparat
   const { api, user, click, checkHidden } = await openBrief({ status: "in_review" });
   const feedback = "Recheck the invoice";
   await user.type(await screen.findByLabelText(/Feedback \(required/), feedback);
+  await user.tab();
   await checkHidden("during-download", false, true);
   await click("Keep editing");
   expect(screen.getByDisplayValue(feedback)).toBeVisible();

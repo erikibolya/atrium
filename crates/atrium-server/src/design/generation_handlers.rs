@@ -15,6 +15,7 @@ use crate::design::generation::{
     retry_generation,
 };
 use crate::design::handlers::{idempotency_key_header, with_replay_header};
+use crate::design::mutation::StudyMutation;
 use crate::error::ApiResult;
 use atrium_contracts::design::{DesignJobActionRequest, RequestDesignGenerationRequest};
 use atrium_contracts::validation::ValidationIssue;
@@ -116,22 +117,14 @@ async fn request_generation_handler(
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let study_id = parse_path_uuid(&study_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::DesignWrite,
-        &["design:write"],
-    )
-    .await?;
+    let write = StudyMutation::Edit
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     let if_match = parse_if_match(request.headers())?;
     let idempotency_key = idempotency_key_header(request.headers())?;
     let body: RequestDesignGenerationRequest = read_json_body_or_default(request).await?;
     let response = request_generation(
-        &state,
-        &actor,
-        &context,
-        project_id,
+        &write,
         study_id,
         &body,
         idempotency_key.as_deref(),
@@ -155,28 +148,27 @@ async fn retry_generation_handler(
     let project_id = parse_path_uuid(&project_id)?;
     let study_id = parse_path_uuid(&study_id)?;
     let job_id = parse_path_uuid(&job_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::DesignWrite,
-        &["design:write"],
-    )
-    .await?;
+    let write = StudyMutation::Edit
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     let if_match = parse_if_match(request.headers())?;
+    let key = idempotency_key_header(request.headers())?;
     let body: DesignJobActionRequest = read_json_body_or_default(request).await?;
     let response = retry_generation(
-        &state,
-        &actor,
-        &context,
-        project_id,
+        &write,
         study_id,
         job_id,
-        body.expected_revision,
-        if_match,
+        &super::retry::RetryRequest {
+            expected_revision: body.expected_revision,
+            if_match,
+            key,
+        },
     )
     .await?;
-    json_ok(&response, Some(response.study.revision))
+    Ok(with_replay_header(
+        json_ok(&response, Some(response.study.revision))?,
+        response.replayed,
+    ))
 }
 
 async fn cancel_generation_handler(
@@ -190,26 +182,12 @@ async fn cancel_generation_handler(
     let project_id = parse_path_uuid(&project_id)?;
     let study_id = parse_path_uuid(&study_id)?;
     let job_id = parse_path_uuid(&job_id)?;
-    authorize_project(
-        &state,
-        &actor,
-        project_id,
-        Capability::DesignWrite,
-        &["design:write"],
-    )
-    .await?;
+    let write = StudyMutation::Edit
+        .authorize(&state, &actor, &context, project_id, request.headers())
+        .await?;
     let if_match = parse_if_match(request.headers())?;
     let body: DesignJobActionRequest = read_json_body_or_default(request).await?;
-    let response = cancel_generation(
-        &state,
-        &actor,
-        &context,
-        project_id,
-        study_id,
-        job_id,
-        body.expected_revision,
-        if_match,
-    )
-    .await?;
+    let response =
+        cancel_generation(&write, study_id, job_id, body.expected_revision, if_match).await?;
     json_ok(&response, Some(response.study.revision))
 }

@@ -613,6 +613,8 @@ fn project_route_requirement(method: &Method, segments: &[&str]) -> (Capability,
                 (Capability::DesignRead, "design:read")
             } else if last.contains("decision") || last.contains("decide") {
                 (Capability::DesignDecide, "design:decide")
+            } else if matches!(last, "rebuild" | "recovery-scan") {
+                (Capability::DesignRebuild, "design:write")
             } else {
                 (Capability::DesignWrite, "design:write")
             }
@@ -1006,6 +1008,15 @@ mod tests {
             project_route_requirement(&Method::POST, &["design", "studies", "id", "decisions"]),
             (Capability::DesignDecide, "design:decide")
         );
+        for route in [
+            &["design", "variants", "id", "rebuild"][..],
+            &["design", "previews", "recovery-scan"][..],
+        ] {
+            assert_eq!(
+                project_route_requirement(&Method::POST, route),
+                (Capability::DesignRebuild, "design:write")
+            );
+        }
         assert_eq!(
             project_route_requirement(&Method::GET, &["briefs", "id"]),
             (Capability::TaskRead, "task:read")

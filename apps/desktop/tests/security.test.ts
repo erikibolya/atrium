@@ -180,9 +180,12 @@ describe("Tauri bridge IPC mapping", () => {
     await bridge.profileSetActive("profile-1");
     await bridge.authStatus("profile-1");
     await bridge.authStatus();
-    await bridge.authLoginPat("profile-1", "atr_pat_TEST_0123456789abcdef");
-    await bridge.authLoginPassword("profile-1", "erik@example.test", "secret");
-    await bridge.authLogout("profile-1", true);
+    const serverUrl = "https://work.example.test";
+    const owner = { profileId: "profile-1", serverUrl, accountId: "account-a" };
+    await bridge.authLoginPat("profile-1", "atr_pat_TEST_0123456789abcdef", serverUrl);
+    await bridge.authLoginPassword("profile-1", "erik@example.test", "secret", serverUrl);
+    await bridge.authLogout("profile-1", true, owner);
+    await bridge.eventsCloseAll(owner);
     await bridge.apiRequest("profile-1", {
       method: "POST",
       path: "/api/v1/tasks/0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01/queue",
@@ -214,14 +217,17 @@ describe("Tauri bridge IPC mapping", () => {
     expect(find("auth_status", 1)).toEqual({ profileId: null });
     expect(find("auth_login_pat")).toEqual({
       profileId: "profile-1",
+      serverUrl,
       token: "atr_pat_TEST_0123456789abcdef",
     });
     expect(find("auth_login_password")).toEqual({
       profileId: "profile-1",
+      serverUrl,
       email: "erik@example.test",
       password: "secret",
     });
-    expect(find("auth_logout")).toEqual({ profileId: "profile-1", revoke: true });
+    expect(find("auth_logout")).toEqual({ profileId: "profile-1", revoke: true, owner });
+    expect(find("events_close_all")).toEqual({ owner });
     expect(find("api_request")).toEqual({
       profileId: "profile-1",
       request: {
@@ -252,7 +258,8 @@ describe("Tauri bridge IPC mapping", () => {
 
   it("streams events over a Tauri Channel and closes via events_close", async () => {
     const { bridge, calls, channels, setResult } = setupBridge();
-    setResult((command) => (command === "events_open" ? null : undefined));
+    setResult((command) => (command === "events_open" ? 9 : undefined));
+    const owner = { profileId: "profile-1", serverUrl: "https://work.example.test", accountId: "account-a" };
     const received: unknown[] = [];
     const close = await bridge.eventsOpen(
       {
@@ -262,8 +269,10 @@ describe("Tauri bridge IPC mapping", () => {
         last_event_id: 7,
       },
       (message) => received.push(message),
+      owner,
     );
     expect(findEventsOpenArgs(calls)).toEqual({
+      owner,
       request: {
         stream_id: "sse:account:profile-1:1",
         profile_id: "profile-1",
@@ -283,20 +292,40 @@ describe("Tauri bridge IPC mapping", () => {
     close();
     close();
     expect(calls.filter((call) => call.command === "events_close")).toEqual([
-      { command: "events_close", args: { streamId: "sse:account:profile-1:1" } },
+      { command: "events_close", args: { streamId: "sse:account:profile-1:1", owner, generation: 9 } },
     ]);
+  });
+
+  it.each([0, 7])("retains the conditional revision %i on its way to the Rust proxy", async (revision) => {
+    const { bridge, calls } = setupBridge();
+    const request = {
+      method: "PATCH",
+      path: "/api/v1/projects/p/design/studies/s",
+      if_match_revision: revision,
+      body: { title: "Revised" },
+    };
+    await bridge.apiRequest("profile-1", Object.assign({}, request, { headers: { "If-Match": "*" } }));
+    expect(calls[0]?.args?.request).toEqual(request);
   });
 
   it("forwards a Studio idempotency key without exposing arbitrary headers", async () => {
     const { bridge, calls } = setupBridge();
+    const owner = { profileId: "profile-1", accountId: "account-a", serverUrl: "https://work.example.test" };
     const request = {
       method: "POST",
       path: "/api/v1/projects/p/design/studies",
       idempotency_key: "desktop-design_study:abc-123",
       body: { title: "Billing", brief: "Billing page" },
     };
-    await bridge.apiRequest(undefined, Object.assign({}, request, { headers: { "X-Test": "ignored" } }));
-    expect(calls[0]?.args).toEqual({ profileId: null, request });
+    await bridge.apiRequest(owner.profileId, Object.assign({}, request, { headers: { "X-Test": "ignored" } }), owner);
+    expect(calls[0]?.args).toEqual({ profileId: owner.profileId, owner, request });
+    const close = await bridge.eventsOpen(
+      { stream_id: "sse:1", profile_id: owner.profileId, path: "/api/v1/me/events" },
+      () => undefined,
+      owner,
+    );
+    expect(findEventsOpenArgs(calls)?.owner).toEqual(owner);
+    close();
   });
 
   it("normalizes Tauri command rejection payloads into typed AtriumApiError instances", async () => {
@@ -311,6 +340,7 @@ describe("Tauri bridge IPC mapping", () => {
       bridge.eventsOpen(
         { stream_id: "sse:1", profile_id: "profile-1", path: "/api/v1/me/events" },
         () => undefined,
+        { profileId: "profile-1", serverUrl: "https://work.example.test", accountId: "account-a" },
       ),
     ).rejects.toBeInstanceOf(AtriumApiError);
     expect(toAtriumApiError({ code: "auth_required", message: "Sign in." })).toBeInstanceOf(AtriumApiError);

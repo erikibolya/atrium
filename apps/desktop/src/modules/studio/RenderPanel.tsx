@@ -21,6 +21,7 @@ import {
   writeDeniedMessage,
 } from "./helpers";
 import { useStudioI18n } from "./i18n";
+import { useJobKey } from "./useJobKey";
 import type { StudioPermissions } from "./permissions";
 import type {
   DesignRenderJobView,
@@ -39,6 +40,7 @@ export interface RenderPanelProps {
   projectId: string;
   studyId: string;
   study: DesignStudyDetailView;
+  availability?: DesignStudyDetailView["render_availability"];
   rounds: DesignRoundView[];
   jobs: DesignRenderJobView[];
   permissions: StudioPermissions;
@@ -72,6 +74,7 @@ export function RenderPanel({
   projectId,
   studyId,
   study,
+  availability = study.render_availability,
   rounds,
   jobs,
   permissions,
@@ -83,7 +86,8 @@ export function RenderPanel({
 }: RenderPanelProps) {
   const i18n = useStudioI18n();
   const { t } = i18n;
-  const [requestOpen, setRequestOpen] = React.useState(false);
+  const [requestRevision, setRequestRevision] = React.useState<number | null>(null);
+  const jobKey = useJobKey();
   const [adapter, setAdapter] = React.useState<RendererAdapter>("static-html");
   const [sourceRef, setSourceRef] = React.useState(defaultBranch ?? "dev");
   const [sourceCommit, setSourceCommit] = React.useState("");
@@ -104,8 +108,29 @@ export function RenderPanel({
   );
   const latestJob = sortedJobs[0];
   const activeJob = sortedJobs.find((job) => job.state === "queued" || job.state === "running");
-  const briefApproved =
-    Boolean(study.brief_approved_by) && Boolean(study.brief && study.brief.trim());
+  const briefApproved = Boolean(study.brief_approved_by && study.brief_approved_at && study.brief?.trim());
+  const activeRound = rounds.find(round => round.id === study.active_round_id);
+  const requestAllowed = briefApproved && !activeJob && Boolean(activeRound) &&
+    activeRound?.state !== "ready" && activeRound?.state !== "superseded" &&
+    (study.state === "brief_approved" || study.state === "generating" || study.state === "revision_requested");
+  const retryAllowed = requestAllowed && study.state === "brief_approved" &&
+    latestJob?.state === "failed" && latestJob.retryable && latestJob.round_id === activeRound?.id &&
+    activeRound?.state === "failed" && activeRound.brief_snapshot === study.brief;
+  const generating = study.state === "generating" || study.generation_state === "queued" ||
+    study.generation_state === "running";
+  const renderBarrier = (target: RendererAdapter) => {
+    if (!availability) return null;
+    if (availability.gate) return t(`studio.render.gate.${availability.gate}` as const);
+    return availability.adapters.includes(target)
+      ? null
+      : t("studio.render.unavailable", { adapter: adapterLabel(target) });
+  };
+  const requestBarrier = requestRevision !== null && requestRevision !== study.revision
+    ? t("studio.render.changed") : renderBarrier(adapter);
+  const jobBarrier = latestJob && renderBarrier(latestJob.adapter);
+  const progress = latestJob?.state === "queued" && jobBarrier
+    ? jobBarrier
+    : latestJob && t(`studio.render.progress.${latestJob.state}` as const);
 
   const openRequestDialog = () => {
     setSourceRef(defaultBranch ?? "dev");
@@ -113,7 +138,7 @@ export function RenderPanel({
     setAdapter("static-html");
     setValidationError(null);
     setRequestError(null);
-    setRequestOpen(true);
+    setRequestRevision(study.revision);
   };
 
   const toggleViewport = (id: RenderViewportId) => {
@@ -141,6 +166,7 @@ export function RenderPanel({
     });
 
   const submitRequest = async () => {
+    if (requesting || retryingId || requestBarrier || !requestAllowed || !permissions.canWriteDesign) return;
     const variants = buildVariants();
     if (variants.length === 0) {
       setValidationError(t("studio.brief.viewportsRequired"));
@@ -152,25 +178,19 @@ export function RenderPanel({
       setValidationError(t("studio.render.sourceHint"));
       return;
     }
-    if (requesting) return;
     setValidationError(null);
     setRequestError(null);
     setRequesting(true);
     try {
-      const response = await api.requestRender(
-        projectId,
-        studyId,
-        {
-          adapter,
-          adapter_config: {},
-          variants,
-          ...(commit ? { source_commit: commit } : {}),
-          ...(ref ? { source_ref: ref } : {}),
-        },
-        study.revision,
-      );
+      const input = {
+        adapter, adapter_config: {}, variants,
+        ...(commit ? { source_commit: commit } : {}),
+        ...(ref ? { source_ref: ref } : {}),
+      };
+      const response = await api.requestRender(projectId, studyId, input, study.revision,
+        jobKey(projectId, studyId, study.revision, input));
       onRenderQueued(response);
-      setRequestOpen(false);
+      setRequestRevision(null);
     } catch (error) {
       setRequestError(error);
     } finally {
@@ -179,11 +199,12 @@ export function RenderPanel({
   };
 
   const retryJob = async (job: DesignRenderJobView) => {
-    if (retryingId) return;
+    if (retryingId || requesting || !retryAllowed || renderBarrier(job.adapter) || !permissions.canWriteDesign) return;
     setRetryError(null);
     setRetryingId(job.id);
     try {
-      const response = await api.retryRender(projectId, studyId, job.id, study.revision);
+      const response = await api.retryRender(projectId, studyId, job.id, study.revision,
+        jobKey(projectId, studyId, study.revision, job.id));
       onRenderRetried(response);
     } catch (error) {
       setRetryError(error);
@@ -205,7 +226,7 @@ export function RenderPanel({
               variant="secondary"
               size="xs"
               onClick={openRequestDialog}
-              disabled={!briefApproved || Boolean(activeJob)}
+              disabled={!requestAllowed || Boolean(retryingId) || requesting}
               data-render-request="true"
               title={!briefApproved ? t("studio.render.noBriefApproved") : undefined}
               className="motion-reduce:transition-none"
@@ -217,6 +238,8 @@ export function RenderPanel({
         </div>
         {!briefApproved ? (
           <p className="text-xs text-muted">{t("studio.render.noBriefApproved")}</p>
+        ) : !requestAllowed && !activeJob ? (
+          <p className="text-xs text-muted">{t("studio.render.inactive")}</p>
         ) : null}
         {!permissions.canWriteDesign ? (
           <p className="rounded-sm border border-subtle bg-panel-raised px-2 py-1 text-xs text-secondary">
@@ -261,7 +284,7 @@ export function RenderPanel({
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-valuenow={latestJob.state === "failed" ? undefined : progressPercent(latestJob.state)}
-                aria-valuetext={t(`studio.render.progress.${latestJob.state}` as const)}
+                aria-valuetext={progress}
                 data-render-progress={latestJob.state}
                 className="h-1.5 w-full overflow-hidden rounded-full bg-subtle"
               >
@@ -280,7 +303,7 @@ export function RenderPanel({
                 />
               </div>
               <p className="text-xs text-secondary">
-                {t(`studio.render.progress.${latestJob.state}` as const)}
+                {progress}
                 {latestJob.state === "running" || latestJob.state === "queued" ? (
                   <Clock className="ml-1 inline size-3 text-muted" aria-hidden="true" />
                 ) : null}
@@ -346,23 +369,27 @@ export function RenderPanel({
                     <span className="font-mono">{latestJob.failure_code}</span>
                   </span>
                 ) : null}
-                {latestJob.failure_message ? (
+                {latestJob.failure_code === "sandbox_unavailable" ? (
+                  <span>{t("studio.render.sandbox")}</span>
+                ) : latestJob.failure_message && latestJob.failure_code !== "capture_unavailable" ? (
                   <span className="whitespace-pre-wrap break-words text-secondary">
                     {latestJob.failure_message}
                   </span>
                 ) : null}
                 <span className="text-secondary">
-                  {latestJob.failure_class === "infrastructure"
-                    ? t("studio.render.failureInfra")
+                  {latestJob.failure_code === "capture_unavailable" ? t("studio.captureUnavailable")
+                    : latestJob.failure_class === "configuration" ? t("studio.render.failureConfig")
+                    : latestJob.failure_class === "infrastructure" ? t("studio.render.failureInfra")
                     : t("studio.render.failureTask")}
                 </span>
+                {retryAllowed && jobBarrier ? <span>{jobBarrier}</span> : null}
                 <div className="flex items-center gap-1.5 pt-0.5">
-                  {latestJob.retryable ? (
+                  {retryAllowed ? (
                     permissions.canWriteDesign ? (
                       <Button
                         variant="secondary"
                         size="xs"
-                        disabled={retryingId === latestJob.id}
+                        disabled={requesting || retryingId === latestJob.id || Boolean(jobBarrier)}
                         onClick={() => void retryJob(latestJob)}
                         data-render-retry="true"
                         className="motion-reduce:transition-none"
@@ -424,13 +451,16 @@ export function RenderPanel({
 
       {rounds.length === 0 ? <p className="text-xs text-muted">{t("studio.study.noRounds")}</p> : null}
 
-      <Dialog open={requestOpen} onOpenChange={setRequestOpen}>
-        <DialogContent className="max-w-lg">
+      <Dialog open={requestRevision !== null} onOpenChange={open => { if (!open && !requesting) setRequestRevision(null); }}>
+        <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{t("studio.render.requestTitle")}</DialogTitle>
             <DialogDescription>{t("studio.render.requestDesc")}</DialogDescription>
           </DialogHeader>
           <div className="grid gap-2">
+            {generating ? (
+              <p className="text-sm text-warning">{t("studio.render.replacesGeneration")}</p>
+            ) : null}
             <label className="grid gap-1 text-xs text-secondary" htmlFor="studio-render-adapter">
               {t("studio.render.adapter")}
               <Select
@@ -445,6 +475,7 @@ export function RenderPanel({
                 ))}
               </Select>
             </label>
+            {requestBarrier ? <p role="status" className="text-sm text-warning">{requestBarrier}</p> : null}
             <div className="grid grid-cols-2 gap-2">
               <label className="grid gap-1 text-xs text-secondary" htmlFor="studio-render-ref">
                 {t("studio.render.sourceRef")}
@@ -519,7 +550,7 @@ export function RenderPanel({
           <DialogFooter>
             <Button
               variant="secondary"
-              onClick={() => setRequestOpen(false)}
+              onClick={() => setRequestRevision(null)}
               disabled={requesting}
               className="motion-reduce:transition-none"
             >
@@ -528,7 +559,7 @@ export function RenderPanel({
             <Button
               variant="primary"
               onClick={() => void submitRequest()}
-              disabled={requesting}
+              disabled={requesting || Boolean(retryingId) || Boolean(requestBarrier) || !requestAllowed || !permissions.canWriteDesign}
               className="motion-reduce:transition-none"
             >
               {requesting ? t("studio.render.requesting") : t("studio.render.requestSubmit")}

@@ -10,6 +10,15 @@
 
 #[path = "p2_07_support/mod.rs"]
 mod p207;
+use p207 as p2_07_support;
+#[path = "p5_02_support/mod.rs"]
+mod capture;
+#[path = "p4_07_support/decisions.rs"]
+mod decisions;
+#[path = "p4_07_support/evidence.rs"]
+mod evidence;
+#[path = "p4_07_support/handoff.rs"]
+mod handoff;
 #[path = "p4_06_support/mod.rs"]
 mod p406;
 #[path = "p4_07_support/mod.rs"]
@@ -596,6 +605,1188 @@ async fn rebuild_manual_idempotency_auth_provenance_handoff_and_immutable_histor
     archived.assert_error(StatusCode::CONFLICT, "conflict");
 
     db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn rebuild_rechecks_manager_access_after_waiting_for_the_study() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_manager_demotion").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>Keep this variant</body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let mut editing = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM design_studies WHERE id=$1 FOR UPDATE")
+        .bind(rendered.study_id)
+        .fetch_one(editing.as_mut())
+        .await
+        .unwrap();
+    let request = send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id);
+    let demote = async {
+        support::db::wait_for_lock_wait(
+            &app.pool,
+            "design_studies",
+            Some(false),
+            "pending rebuild",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE project_memberships SET role='member' WHERE project_id=$1 AND account_id=$2",
+        )
+        .bind(project)
+        .bind(manager)
+        .execute(editing.as_mut())
+        .await
+        .unwrap();
+        editing.commit().await.unwrap();
+    };
+    let (denied, ()) = tokio::join!(request, demote);
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 0);
+    assert_eq!(worker_command_count_for_project(&app, project).await, 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_blocks_competing_generation_and_cannot_be_replayed_as_a_manual_render() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_study_slot").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>Keep this variant</body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let rebuild = send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id).await;
+    assert_eq!(rebuild.status, StatusCode::OK, "{}", rebuild.text);
+    let study = rendered.study_id;
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM design_studies WHERE id=$1")
+        .bind(study)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let generate = async || {
+        send_json(
+            &app,
+            Method::POST,
+            &p406::study_child_url(project, study, "/generations"),
+            member.mutation_headers(),
+            Some(&json!({"expected_revision":revision})),
+        )
+        .await
+    };
+    assert_eq!(generate().await.status, StatusCode::CONFLICT);
+    let manual = p406::request_render(
+        &app,
+        member.mutation_headers(),
+        project,
+        study,
+        &p406::render_request(
+            vec![p406::sample_variant("desktop", "Desktop 1440", 1440, 900)],
+            "dev",
+        ),
+        Some("manual-while-rebuilding"),
+    )
+    .await;
+    assert_eq!(manual.status, StatusCode::CONFLICT);
+    let command = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+    assert_eq!(generate().await.status, StatusCode::CONFLICT);
+    let failed = fail_rebuild_command(
+        &app,
+        &rendered.token,
+        rendered.worker_id,
+        &command,
+        "sandbox_start_failed",
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::OK, "{}", failed.text);
+    let detail = send_json(
+        &app,
+        Method::GET,
+        &p406::study_url(project, study),
+        member.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(detail.body["state"], "variants_ready");
+    assert_eq!(detail.body["revision"], revision);
+    assert_eq!(worker_command_count_for_project(&app, project).await, 2);
+    let now_allowed = generate().await;
+    assert_eq!(now_allowed.status, StatusCode::OK, "{}", now_allowed.text);
+    assert_eq!(now_allowed.body["study"]["state"], "generating");
+    assert_eq!(now_allowed.body["study"]["revision"], revision + 1);
+    let another = send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id).await;
+    assert_eq!(another.status, StatusCode::CONFLICT, "{}", another.text);
+    assert_eq!(worker_command_count_for_project(&app, project).await, 2);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_never_dispatches_a_damaged_original_or_oversized_command() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_corrupt_source").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    for (index, kind) in [
+        "too_large",
+        "different_source",
+        "unreadable",
+        "manifest",
+        "wrong_round",
+        "wrong_request",
+        "no_manifest",
+        "route",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rendered = render_one_variant(
+            &app,
+            manager,
+            &member,
+            project,
+            format!("<html><body>{kind}</body></html>").as_bytes(),
+        )
+        .await;
+        soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+        if kind == "wrong_round" {
+            sqlx::query("UPDATE design_rounds SET round_number=3 WHERE study_id=$1")
+                .bind(rendered.study_id)
+                .execute(&app.pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO design_rounds(id,study_id,round_number,brief_snapshot)
+              VALUES(gen_random_uuid(),$1,2,'Different round')",
+            )
+            .bind(rendered.study_id)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        }
+        let query = match kind {
+            "wrong_round" => {
+                "UPDATE design_render_jobs j SET round_id=(SELECT id FROM design_rounds WHERE study_id=j.study_id AND round_number=2) WHERE id=$1"
+            }
+            "manifest" => "UPDATE design_render_jobs SET result_manifest='{}' WHERE id=$1",
+            "wrong_request" => {
+                "UPDATE design_render_jobs SET request_id=gen_random_uuid() WHERE id=$1"
+            }
+            "no_manifest" => "UPDATE design_render_jobs SET result_manifest=NULL WHERE id=$1",
+            "route" => "UPDATE design_variants SET route='/other' WHERE render_job_id=$1",
+            "different_source" => "UPDATE design_render_jobs SET source_ref='other' WHERE id=$1",
+            "too_large" => {
+                "UPDATE design_render_jobs SET adapter_config=jsonb_build_object('options',array_fill(0,ARRAY[21800])) WHERE id=$1"
+            }
+            _ => "UPDATE design_render_jobs SET variants='[{}]' WHERE id=$1",
+        };
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(rendered.design_job_id)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let rebuild =
+            send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id).await;
+        assert_eq!(rebuild.status, StatusCode::OK, "{kind}: {}", rebuild.text);
+        assert_eq!(rebuild.body["job"]["state"], "unrecoverable", "{kind}");
+        assert_eq!(rebuild.body["job"]["failure_class"], "configuration");
+        assert_eq!(rebuild.body["job"]["failure_code"], "config_invalid");
+        assert_eq!(rebuild.body["job"]["attempt"], 0);
+        assert_eq!(
+            worker_command_count_for_project(&app, project).await,
+            i64::try_from(index + 1).unwrap()
+        );
+        assert_eq!(design_job_count_for_study(&app, rendered.study_id).await, 1);
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_requires_its_capture_for_request_replay_and_dispatch() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_capture_required").await else {
+        return;
+    };
+    let app = capture::default_app(&db);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>Screenshot</body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let upload = capture::upload_capture(
+        &app,
+        project,
+        &admin.mutation_headers(),
+        &capture::screenshot_metadata(320, 200, vec![]),
+        Some(&capture::png_bytes(320, 200, 0)),
+        None,
+        None,
+        "required.png",
+        Some("image/png"),
+    )
+    .await;
+    let source = &upload.body["capture"];
+    let asset: Uuid = serde_json::from_value(source["media"]["artifact_id"].clone()).unwrap();
+    sqlx::query("UPDATE design_studies SET source_capture_id=$2,source_round_id=$3 WHERE id=$1")
+        .bind(rendered.study_id)
+        .bind(serde_json::from_value::<Uuid>(source["id"].clone()).unwrap())
+        .bind(serde_json::from_value::<Uuid>(source["round_id"].clone()).unwrap())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let post = async |headers| {
+        send_rebuild(
+            &app,
+            with_idem(headers, "screenshot-rebuild"),
+            project,
+            rendered.variant_id,
+        )
+        .await
+    };
+    let pat = create_pat(
+        &app.pool,
+        manager,
+        &[project],
+        &["design:write", "design:read", "artifact:read"],
+        false,
+        "missing-capture",
+    )
+    .await;
+    post(bearer_headers(&pat))
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+    let first = post(admin.mutation_headers()).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    soft_delete_artifact(&app, asset).await;
+    post(admin.mutation_headers())
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "not_found");
+    let decision = send_json(
+        &app,
+        Method::POST,
+        &p406::study_child_url(project, rendered.study_id, "/decisions"),
+        member.mutation_headers(),
+        Some(&json!({"decision":"approve_variant","variant_id":rendered.variant_id})),
+    )
+    .await;
+    decision.assert_error(StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(capture::count_rows(&app.pool, "design_handoffs").await, 0);
+    send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id)
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "not_found");
+    let claim=send_json(&app,Method::POST,"/api/v1/worker/claim",p406::worker_headers(&rendered.token),
+        Some(&json!({"worker_id":rendered.worker_id,"available_slots":1,"supported_kinds":["design.render"],"wait_ms":0}))).await;
+    assert_eq!(claim.status, StatusCode::NO_CONTENT);
+    let closed:bool=sqlx::query_scalar("SELECT r.state='unrecoverable' AND r.failure_code='capture_unavailable'
+            AND r.failure_class='configuration' AND NOT r.retryable AND j.task_attempts=0 AND j.infrastructure_attempts=0
+            AND s.state='variants_ready' AND c.status='cancelled' AND c.worker_id IS NULL
+            FROM preview_rebuild_jobs r JOIN design_studies s ON s.id=r.study_id
+            JOIN design_render_jobs j ON j.id=r.design_render_job_id JOIN worker_commands c ON c.id=r.command_id")
+        .fetch_one(&app.pool).await.unwrap();
+    assert!(closed);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_rejects_an_obsolete_or_unapproved_brief_before_dispatch() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_stale_brief").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    for mutation in [
+        "UPDATE design_studies SET brief='Later brief' WHERE id=$1",
+        "UPDATE design_studies SET brief_approved_at=NULL,brief_approved_by=NULL WHERE id=$1",
+        "UPDATE design_rounds SET state='rendering' WHERE study_id=$1",
+    ] {
+        let rendered = render_one_variant(
+            &app,
+            manager,
+            &member,
+            project,
+            b"<html><body>Prior brief</body></html>",
+        )
+        .await;
+        sqlx::query(sqlx::AssertSqlSafe(mutation))
+            .bind(rendered.study_id)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let response =
+            send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id).await;
+        assert_eq!(
+            response.status,
+            StatusCode::CONFLICT,
+            "{mutation}: {}",
+            response.text
+        );
+        assert_eq!(preview_job_count(&app, rendered.variant_id).await, 0);
+        assert_eq!(design_job_count_for_study(&app, rendered.study_id).await, 1);
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_rechecks_round_and_brief_before_claim_and_before_replacing_a_variant() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_obsolete_result").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    for after_claim in [false, true] {
+        let rendered = render_one_variant(
+            &app,
+            manager,
+            &member,
+            project,
+            b"<html><body>Prior</body></html>",
+        )
+        .await;
+        let response =
+            send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        let command = if after_claim {
+            Some(p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await)
+        } else {
+            None
+        };
+        sqlx::query("UPDATE design_rounds SET brief_snapshot='Earlier brief' WHERE study_id=$1")
+            .bind(rendered.study_id)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        if let Some(command) = command {
+            let result = complete_rebuild_with_preview(
+                &app,
+                &rendered.token,
+                rendered.worker_id,
+                &command,
+                b"<html><body>Obsolete</body></html>",
+            )
+            .await;
+            assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+        } else {
+            let claim=send_json(&app,Method::POST,"/api/v1/worker/claim",p406::worker_headers(&rendered.token),
+                Some(&json!({"worker_id":rendered.worker_id,"available_slots":1,"supported_kinds":["design.render"],"wait_ms":0}))).await;
+            assert_eq!(claim.status, StatusCode::NO_CONTENT);
+        }
+        let unchanged:bool=sqlx::query_scalar(
+            "SELECT v.revision=1 AND v.preview_artifact_id=$2 AND b.state='cancelled'
+                AND NOT b.retryable AND j.task_attempts=0 AND j.infrastructure_attempts=0 AND c.status='cancelled'
+             FROM design_variants v JOIN preview_rebuild_jobs b ON b.variant_id=v.id
+             JOIN design_render_jobs j ON j.id=b.design_render_job_id JOIN worker_commands c ON c.id=b.command_id
+             WHERE v.id=$1")
+            .bind(rendered.variant_id).bind(rendered.preview_artifact_id).fetch_one(&app.pool).await.unwrap();
+        assert!(unchanged);
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_preserves_legacy_receipts_and_refuses_a_stale_round() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_legacy_keys").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, owner, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>First round</body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let post = async |headers| {
+        send_rebuild(
+            &app,
+            with_idem(headers, "legacy-key"),
+            project,
+            rendered.variant_id,
+        )
+        .await
+    };
+    let initial = post(admin.mutation_headers()).await;
+    assert_eq!(initial.status, StatusCode::OK, "{}", initial.text);
+    let command = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+    let failed = fail_rebuild_command(
+        &app,
+        &rendered.token,
+        rendered.worker_id,
+        &command,
+        "sandbox_start_failed",
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::OK, "{}", failed.text);
+    // Reproduce a pre-migration submission; 0093 must recover the historical
+    // request hash, including its original account, on repeated upgrades.
+    sqlx::query("DELETE FROM preview_rebuild_idempotency_keys")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sqlx::raw_sql(include_str!(
+            "../migrations/0093_design_action_receipts.sql"
+        ))
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    }
+    let replay = post(admin.mutation_headers()).await;
+    assert_eq!(replay.body["replayed"], true, "{}", replay.text);
+    assert_eq!(replay.body["job"]["id"], initial.body["job"]["id"]);
+    assert_eq!(replay.body["job"]["state"], "failed");
+    post(owner.mutation_headers())
+        .await
+        .assert_error(StatusCode::CONFLICT, "idempotency_conflict");
+    let pat = create_pat(
+        &app.pool,
+        manager,
+        &[project],
+        &["design:write"],
+        false,
+        "legacy-write",
+    )
+    .await;
+    post(bearer_headers(&pat))
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+    sqlx::query(
+        "INSERT INTO design_rounds(id,study_id,round_number,brief_snapshot)
+              VALUES(gen_random_uuid(),$1,2,'Later round')",
+    )
+    .bind(rendered.study_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let later = send_rebuild(
+        &app,
+        with_idem(admin.mutation_headers(), "later"),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    assert_eq!(later.status, StatusCode::CONFLICT, "{}", later.text);
+    assert_eq!(worker_command_count_for_project(&app, project).await, 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM preview_rebuild_idempotency_keys")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap(),
+        1
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_replay_checks_if_match_and_keeps_each_retry_receipt() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_action_identity").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>Retry</body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM design_studies WHERE id=$1")
+        .bind(rendered.study_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let post = async |key: &str, expected: i64| {
+        send_rebuild(
+            &app,
+            with_idem(
+                p406::with_if_match(admin.mutation_headers(), &expected.to_string()),
+                key,
+            ),
+            project,
+            rendered.variant_id,
+        )
+        .await
+    };
+    for (number, key) in [(1, "original"), (2, "retry")] {
+        let accepted = post(key, revision).await;
+        assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.text);
+        assert_eq!(accepted.body["job"]["attempt"], number);
+        assert_eq!(accepted.body["job"]["state"], "queued");
+        let command = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+        p406::check_attempt_binding(&app, &rendered.token, rendered.worker_id, &command).await;
+        let failed = fail_rebuild_command(
+            &app,
+            &rendered.token,
+            rendered.worker_id,
+            &command,
+            "sandbox_start_failed",
+        )
+        .await;
+        assert_eq!(failed.status, StatusCode::OK, "{}", failed.text);
+        let replay = post(key, revision).await;
+        assert_eq!(replay.status, StatusCode::OK, "{}", replay.text);
+        assert_eq!(replay.body["replayed"], true);
+        assert_eq!(replay.body["job"]["attempt"], number);
+        assert_eq!(replay.body["job"]["state"], "failed");
+        post(key, revision + 1)
+            .await
+            .assert_error(StatusCode::CONFLICT, "idempotency_conflict");
+    }
+    let replay = post("original", revision).await;
+    assert_eq!(replay.body["replayed"], true);
+    assert_eq!(replay.body["job"]["state"], "failed");
+    let pat = create_pat(
+        &app.pool,
+        manager,
+        &[project],
+        &["design:write"],
+        false,
+        "rebuild-write",
+    )
+    .await;
+    let headers = with_idem(
+        p406::with_if_match(bearer_headers(&pat), &revision.to_string()),
+        "original",
+    );
+    send_rebuild(&app, headers, project, rendered.variant_id)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+    assert_eq!(worker_command_count_for_project(&app, project).await, 3);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_with_a_displaced_command_never_exposes_or_cancels_the_other_preview() {
+    check_rebuild_binding("command", RebuildStage::Claim).await;
+}
+
+#[tokio::test]
+async fn rebuild_with_a_displaced_render_job_never_claims_another_study() {
+    check_rebuild_binding("render", RebuildStage::Claim).await;
+}
+
+#[tokio::test]
+async fn rebuild_with_a_displaced_render_command_stops_only_its_original_attempt() {
+    check_rebuild_binding("render_command", RebuildStage::Claim).await;
+}
+
+#[tokio::test]
+async fn rebuild_losing_both_links_cannot_be_redispatched_as_a_new_request() {
+    check_rebuild_binding("missing", RebuildStage::Claim).await;
+}
+
+#[tokio::test]
+async fn running_rebuild_with_lost_links_rejects_renewal_and_preserves_approval_on_expiry() {
+    check_rebuild_binding("missing", RebuildStage::Expiry).await;
+}
+
+#[tokio::test]
+async fn running_rebuild_with_displaced_render_settles_only_its_original_result() {
+    check_rebuild_binding("render_command", RebuildStage::Result).await;
+}
+
+enum RebuildStage {
+    Claim,
+    Result,
+    Expiry,
+}
+
+async fn check_rebuild_binding(damage: &str, stage: RebuildStage) {
+    let Some(db) = migrated_test_db_or_skip("rebuild_displaced").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let original = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>First</body></html>",
+    )
+    .await;
+    let neighbour = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>Second</body></html>",
+    )
+    .await;
+    let decision = approve_variant_decision(
+        &app,
+        &member,
+        project,
+        original.study_id,
+        original.variant_id,
+    )
+    .await;
+    for (variant, key) in [(&original, "own"), (&neighbour, "other")] {
+        soft_delete_artifact(&app, variant.preview_artifact_id).await;
+        let response = send_rebuild(
+            &app,
+            with_idem(admin.mutation_headers(), key),
+            project,
+            variant.variant_id,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    }
+    let (own, render, foreign, other_render): (Uuid, Uuid, Uuid, Uuid) = sqlx::query_as(
+        "SELECT a.command_id,a.design_render_job_id,b.command_id,b.design_render_job_id
+           FROM preview_rebuild_jobs a JOIN preview_rebuild_jobs b ON b.variant_id=$2
+           WHERE a.variant_id=$1",
+    )
+    .bind(original.variant_id)
+    .bind(neighbour.variant_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let leased = if matches!(stage, RebuildStage::Claim) {
+        None
+    } else {
+        let command = p406::claim_design_render(&app, &original.token, original.worker_id).await;
+        assert_eq!(command["command_id"], json!(own));
+        Some(command)
+    };
+    let (update, target, displaced) = match damage {
+        "command" => (
+            "UPDATE preview_rebuild_jobs SET command_id=$2 WHERE variant_id=$1",
+            original.variant_id,
+            foreign,
+        ),
+        "render" => (
+            "UPDATE preview_rebuild_jobs SET design_render_job_id=$2 WHERE variant_id=$1",
+            original.variant_id,
+            other_render,
+        ),
+        "missing" => (
+            "UPDATE preview_rebuild_jobs SET design_render_job_id=NULL,command_id=NULL
+             WHERE variant_id=$1 AND command_id<>$2",
+            original.variant_id,
+            foreign,
+        ),
+        _ => (
+            "UPDATE design_render_jobs SET command_id=$2 WHERE id=$1",
+            render,
+            foreign,
+        ),
+    };
+    sqlx::query(sqlx::AssertSqlSafe(update))
+        .bind(target)
+        .bind(displaced)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let descriptor = send_json(
+        &app,
+        Method::GET,
+        &p407::preview_descriptor_url(original.variant_id),
+        member.read_headers(),
+        None,
+    )
+    .await;
+    let replay = send_rebuild(
+        &app,
+        with_idem(admin.mutation_headers(), "own"),
+        project,
+        original.variant_id,
+    )
+    .await;
+    if damage == "missing" {
+        // A missing renderer used to turn this join into a terminal
+        // preflight failure, detaching the already queued render.
+        sqlx::query("UPDATE workers SET last_heartbeat_at=now()-interval '1 day'")
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    }
+    let joined = send_rebuild(
+        &app,
+        with_idem(admin.mutation_headers(), "fresh"),
+        project,
+        original.variant_id,
+    )
+    .await;
+    if damage == "missing" {
+        sqlx::query("UPDATE workers SET last_heartbeat_at=now()")
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        assert_eq!(joined.status, StatusCode::CONFLICT);
+    }
+    if let Some(command) = &leased {
+        let snapshot = async || {
+            sqlx::query_scalar::<_, Value>(
+                "SELECT jsonb_build_array(a.state,a.design_render_job_id,a.command_id,
+                        r.command_id,r.state,c.lease_expires_at,c.lease_renewed_at,c.status,
+                        c.result IS NULL,b.command_id,b.design_render_job_id,b.state,d.status)
+                 FROM preview_rebuild_jobs a JOIN preview_rebuild_jobs b ON b.variant_id=$2
+                 JOIN design_render_jobs r ON r.id=$3 JOIN worker_commands c ON c.id=$4
+                 JOIN worker_commands d ON d.id=$5 WHERE a.variant_id=$1",
+            )
+            .bind(original.variant_id)
+            .bind(neighbour.variant_id)
+            .bind(render)
+            .bind(own)
+            .bind(foreign)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap()
+        };
+        let before = snapshot().await;
+        p406::assert_lease_inactive(&app, &original.token, original.worker_id, command).await;
+        assert_eq!(snapshot().await, before);
+        let expired = matches!(stage, RebuildStage::Expiry);
+        if expired {
+            let queue = atrium_server::queue::QueueService::new(app.pool.clone());
+            // Expire only this lease. The worker's current heartbeat must
+            // still allow it to pick up the neighbouring study.
+            sqlx::query(
+                "UPDATE worker_commands SET lease_expires_at=now()-interval '1 second' WHERE id=$1",
+            )
+            .bind(own)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+            let now = OffsetDateTime::now_utc();
+            for _ in 0..2 {
+                let report = queue.recover_expired(now).await.unwrap();
+                assert_eq!(report.workers_marked_offline, Vec::<Uuid>::new());
+            }
+        }
+        for replayed in [false, true] {
+            let failed = fail_rebuild_command(
+                &app,
+                &original.token,
+                original.worker_id,
+                command,
+                "sandbox_start_failed",
+            )
+            .await;
+            if expired {
+                failed.assert_error(StatusCode::CONFLICT, "lease_lost");
+            } else {
+                assert_eq!(failed.status, StatusCode::OK, "{}", failed.text);
+                assert_eq!(
+                    failed.header("x-atrium-idempotent-replay"),
+                    replayed.then_some("true")
+                );
+            }
+        }
+    }
+    let command = p406::claim_design_render(&app, &original.token, original.worker_id).await;
+    assert_eq!(command["command_id"], json!(foreign));
+    let safe: bool = sqlx::query_scalar(
+        "SELECT a.state='unrecoverable' AND a.failure_class='configuration' AND NOT a.retryable
+             AND a.design_render_job_id=$3 AND a.command_id=$4 AND a.attempt=1
+             AND j.state='failed' AND j.attempt=CASE WHEN $8 THEN 1 ELSE 0 END AND j.command_id=$4
+             AND j.task_attempts=0 AND j.infrastructure_attempts=0
+             AND c.status=CASE WHEN $8 THEN 'failed' ELSE 'cancelled' END AND (c.lease_id IS NOT NULL)=$8
+             AND v.state='approved' AND EXISTS (SELECT FROM design_decisions WHERE id=$9 AND variant_id=v.id)
+             AND jsonb_array_length(a.attempt_history)=1
+             AND v.preview_artifact_id=$5 AND b.design_render_job_id=$6 AND b.command_id=$7
+             AND b.state='running' AND d.status='running' AND b.attempt=1
+             AND (SELECT count(*) FROM preview_rebuild_idempotency_keys)=2
+             AND (SELECT count(*) FROM events WHERE type='preview.rebuild.failed'
+                  AND payload->>'rebuild_job_id'=a.id::text AND payload->>'command_id'=$4::uuid::text)=1
+           FROM preview_rebuild_jobs a JOIN preview_rebuild_jobs b ON b.variant_id=$2
+           JOIN design_render_jobs j ON j.id=$3 JOIN worker_commands c ON c.id=$4
+           JOIN design_variants v ON v.id=a.variant_id JOIN worker_commands d ON d.id=$7
+           WHERE a.variant_id=$1",
+    ).bind(original.variant_id).bind(neighbour.variant_id).bind(render).bind(own)
+        .bind(original.preview_artifact_id).bind(other_render).bind(foreign)
+        .bind(leased.is_some()).bind(decision)
+        .fetch_one(&app.pool).await.unwrap();
+    assert!(
+        safe,
+        "A damaged rebuild must release just the original attempt: {damage}"
+    );
+    assert_eq!(descriptor.status, StatusCode::OK);
+    assert!(descriptor.body["latest_rebuild"].is_null());
+    for response in [replay, joined] {
+        assert_eq!(response.status, StatusCode::CONFLICT);
+        assert!(!response.text.contains(&displaced.to_string()));
+    }
+    let after = send_rebuild(
+        &app,
+        with_idem(admin.mutation_headers(), "own"),
+        project,
+        original.variant_id,
+    )
+    .await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.text);
+    assert_eq!(after.body["job"]["state"], "unrecoverable");
+    assert_eq!(after.body["job"]["command_id"], json!(own));
+    assert_eq!(after.body["job"]["design_render_job_id"], json!(render));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_retry_requires_the_previous_render_and_command_before_consuming_an_attempt() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_retry_binding").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>First</body></html>",
+    )
+    .await;
+    let variant = rendered.variant_id;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let post = async |key: &str| {
+        send_rebuild(
+            &app,
+            with_idem(admin.mutation_headers(), key),
+            project,
+            variant,
+        )
+        .await
+    };
+    let first = post("original").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    let command = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+    let failed = fail_rebuild_command(
+        &app,
+        &rendered.token,
+        rendered.worker_id,
+        &command,
+        "sandbox_start_failed",
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::OK, "{}", failed.text);
+    let command_id: Uuid = serde_json::from_value(command["command_id"].clone()).unwrap();
+    let render: Uuid =
+        serde_json::from_value(first.body["job"]["design_render_job_id"].clone()).unwrap();
+    for (job, id) in [(None, Some(command_id)), (Some(render), None), (None, None)] {
+        sqlx::query(
+            "UPDATE preview_rebuild_jobs SET design_render_job_id=$2,command_id=$3 WHERE variant_id=$1",
+        )
+        .bind(variant)
+        .bind(job)
+        .bind(id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+        for key in ["original", "retry"] {
+            let rejected = post(key).await;
+            assert_eq!(rejected.status, StatusCode::CONFLICT, "{key}");
+        }
+        let unchanged: bool = sqlx::query_scalar(
+            "SELECT state='failed' AND attempt=1 AND retryable AND jsonb_array_length(attempt_history)=1
+               AND (SELECT count(*) FROM preview_rebuild_idempotency_keys)=1
+               AND (SELECT count(*) FROM worker_commands)=2
+               AND (SELECT count(*) FROM design_render_jobs)=2
+             FROM preview_rebuild_jobs WHERE variant_id=$1",
+        ).bind(variant).fetch_one(&app.pool).await.unwrap();
+        assert!(unchanged);
+    }
+    sqlx::query(
+        "UPDATE preview_rebuild_jobs SET design_render_job_id=$2,command_id=$3 WHERE variant_id=$1",
+    )
+    .bind(variant)
+    .bind(render)
+    .bind(command_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    // A renderer going offline after the first real attempt does not erase
+    // that dispatch or spend another attempt when preflight fails.
+    sqlx::query("UPDATE workers SET last_heartbeat_at=now()-interval '1 day'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let unavailable = post("offline").await;
+    assert_eq!(unavailable.status, StatusCode::OK, "{}", unavailable.text);
+    assert_eq!(
+        unavailable.body["job"]["failure_code"],
+        "renderer_unavailable"
+    );
+    assert_eq!(unavailable.body["job"]["attempt"], 1);
+    assert_eq!(unavailable.body["job"]["command_id"], json!(command_id));
+    assert_eq!(
+        unavailable.body["job"]["design_render_job_id"],
+        json!(render)
+    );
+    sqlx::query("UPDATE workers SET last_heartbeat_at=now()")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let retry = post("retry").await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text);
+    assert_eq!(retry.body["job"]["attempt"], 2);
+    assert_ne!(retry.body["job"]["command_id"], command["command_id"]);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_does_not_issue_a_lease_from_a_different_render_attempt() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_wrong_job_attempt").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>Keep the original</body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let accepted = send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id).await;
+    assert_eq!(accepted.status, StatusCode::OK);
+    sqlx::query("UPDATE design_render_jobs SET attempt=8 WHERE state='queued' AND study_id=$1")
+        .bind(rendered.study_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let claim=send_json(&app,Method::POST,"/api/v1/worker/claim",p406::worker_headers(&rendered.token),
+        Some(&json!({"worker_id":rendered.worker_id,"available_slots":1,"supported_kinds":["design.render"],"wait_ms":0}))).await;
+    assert_eq!(claim.status, StatusCode::NO_CONTENT);
+    let rejected: bool = sqlx::query_scalar(
+        "SELECT r.state='unrecoverable' AND r.failure_class='configuration' AND NOT r.retryable
+          AND c.status='cancelled' AND c.attempt=0 AND c.lease_id IS NULL
+          AND v.preview_artifact_id=$2 AND v.state='ready'
+         FROM preview_rebuild_jobs r JOIN worker_commands c ON c.id=r.command_id
+           JOIN design_variants v ON v.id=r.variant_id WHERE r.variant_id=$1",
+    )
+    .bind(rendered.variant_id)
+    .bind(rendered.preview_artifact_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(rejected);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_without_artifacts_fails_the_command_and_keeps_its_exact_receipt() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_result_receipt").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>Missing</body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let rebuild = send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id).await;
+    assert_eq!(rebuild.status, StatusCode::OK, "{}", rebuild.text);
+    let command = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+    let path = "variants/desktop/index.html";
+    let missing = b"<!doctype html><html><body>Never uploaded</body></html>";
+    let result = p406::design_render_result(
+        command["payload"]["request_id"].as_str().unwrap(),
+        "dev",
+        vec![p406::manifest_variant(
+            "desktop",
+            "Desktop 1440",
+            1440,
+            900,
+            path,
+            None,
+            &[path],
+        )],
+        vec![p406::manifest_artifact(
+            path,
+            "preview_html",
+            "text/html",
+            &p406::sha256_prefixed(missing),
+            missing.len(),
+            Some("desktop"),
+        )],
+    );
+    for replay in [false, true] {
+        let response = p406::send_command_result(
+            &app,
+            &rendered.token,
+            rendered.worker_id,
+            &command,
+            "succeeded",
+            Some(result.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        assert_eq!(
+            response.header("x-atrium-idempotent-replay"),
+            replay.then_some("true")
+        );
+    }
+    let outcome:(String,String,String,i32)=sqlx::query_as(
+        "SELECT c.status,c.result->>'status',b.failure_code,jsonb_array_length(b.attempt_history)
+         FROM preview_rebuild_jobs b JOIN worker_commands c ON b.command_id=c.id WHERE b.variant_id=$1")
+        .bind(rendered.variant_id).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(
+        outcome,
+        (
+            "failed".into(),
+            "succeeded".into(),
+            "artifact_io_failed".into(),
+            1
+        )
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_rejects_a_mutated_lease_payload_without_altering_the_approved_variant() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_corrupt_lease").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>Approved</body></html>",
+    )
+    .await;
+    approve_variant_decision(
+        &app,
+        &member,
+        project,
+        rendered.study_id,
+        rendered.variant_id,
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let rebuild = send_rebuild(&app, admin.mutation_headers(), project, rendered.variant_id).await;
+    assert_eq!(rebuild.status, StatusCode::OK, "{}", rebuild.text);
+    let command = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+    sqlx::query("UPDATE worker_commands SET payload=payload||'{\"source_ref\":\"other\"}' WHERE status='running'")
+        .execute(&app.pool).await.unwrap();
+    let failed = fail_rebuild_command(
+        &app,
+        &rendered.token,
+        rendered.worker_id,
+        &command,
+        "sandbox_start_failed",
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::OK, "{}", failed.text);
+    let status:(String,String,String,String,bool,Uuid)=sqlx::query_as(
+        "SELECT s.state,v.state,b.state,b.failure_class,b.retryable,v.preview_artifact_id FROM design_studies s
+         JOIN design_variants v ON v.study_id=s.id JOIN preview_rebuild_jobs b ON b.variant_id=v.id WHERE s.id=$1")
+        .bind(rendered.study_id).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(
+        status,
+        (
+            "approved".into(),
+            "approved".into(),
+            "unrecoverable".into(),
+            "configuration".into(),
+            false,
+            rendered.preview_artifact_id
+        )
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_does_not_dispatch_to_a_worker_with_an_expired_heartbeat() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_expired_worker").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, admin, member, ..) =
+        p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member,
+        project,
+        b"<html><body>Check worker</body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    sqlx::query("UPDATE workers SET last_heartbeat_at=now()-interval '1 day' WHERE id=$1")
+        .bind(rendered.worker_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let original = || with_idem(admin.mutation_headers(), "missing-renderer");
+    let rebuild = send_rebuild(&app, original(), project, rendered.variant_id).await;
+    assert_eq!(rebuild.status, StatusCode::OK, "{}", rebuild.text);
+    assert_eq!(rebuild.body["job"]["failure_code"], "renderer_unavailable");
+    assert_eq!(worker_command_count_for_project(&app, project).await, 1);
+    assert_eq!(design_job_count_for_study(&app, rendered.study_id).await, 1);
+    sqlx::query("UPDATE workers SET last_heartbeat_at=now() WHERE id=$1")
+        .bind(rendered.worker_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let replay = send_rebuild(&app, original(), project, rendered.variant_id).await;
+    assert_eq!(replay.body["replayed"], true);
+    assert_eq!(replay.body["job"]["id"], rebuild.body["job"]["id"]);
+    assert_eq!(worker_command_count_for_project(&app, project).await, 1);
+    let retry = send_rebuild(
+        &app,
+        with_idem(admin.mutation_headers(), "renderer-returned"),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text);
+    assert_eq!(retry.body["job"]["state"], "queued");
+    assert_eq!(retry.body["job"]["attempt"], 1);
+    assert_eq!(worker_command_count_for_project(&app, project).await, 2);
+    let command = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+    assert_eq!(command["command_id"], retry.body["job"]["command_id"]);
+    let running = preview_rebuild_row(&app, rendered.variant_id).await;
+    assert_eq!(running.get::<String, _>("state"), "running");
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]
@@ -1226,6 +2417,7 @@ async fn rebuild_skips_superseded_and_rejected_domain_references() {
         project,
         rendered.study_id,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::RequestRevision,
             variant_id: Some(
                 atrium_contracts::ids::DesignVariantId::parse(&rendered.variant_id.to_string())

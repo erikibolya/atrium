@@ -117,16 +117,17 @@ async fn next_run_reservation_key_in_tx(
     task_id: Uuid,
     revision: u64,
     now: OffsetDateTime,
+    estimate: &RunBudgetEstimate,
 ) -> Result<String, BudgetError> {
     let base = format!("run-estimate:{task_id}:rev:{revision}");
-    let revision_pattern = format!("{base}%");
+    let revision_pattern = format!("{base}:n%");
     let task_pattern = format!("run-estimate:{task_id}:rev:%");
-    let active: Option<String> = sqlx::query_scalar(
-        "SELECT reservation_key FROM budget_reservations \
+    let active = sqlx::query(
+        "SELECT reservation_key,cost_micros,tokens,cost_known,tokens_known FROM budget_reservations \
          WHERE project_id = $1 AND task_id = $2 AND phase = 'run' AND status = 'active' \
-           AND run_id IS NULL AND reservation_key LIKE $3 \
+           AND run_id IS NULL AND design_generation_job_id IS NULL AND reservation_key LIKE $3 \
            AND (expires_at IS NULL OR expires_at > $4) \
-         ORDER BY created_at DESC, id DESC LIMIT 1",
+         ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE",
     )
     .bind(project_id)
     .bind(task_id)
@@ -134,15 +135,28 @@ async fn next_run_reservation_key_in_tx(
     .bind(now)
     .fetch_optional(tx.as_mut())
     .await?;
-    if let Some(active) = active {
-        return Ok(active);
+    if let Some(row) = active {
+        let key: String = row.try_get("reservation_key")?;
+        let amount = estimate.reservation_amount();
+        if i64::try_from(amount.cost_micros).ok() == Some(row.try_get("cost_micros")?)
+            && i64::try_from(amount.total_tokens()).ok() == Some(row.try_get("tokens")?)
+            && estimate.cost_known == row.try_get::<bool, _>("cost_known")?
+            && estimate.tokens_known == row.try_get::<bool, _>("tokens_known")?
+        {
+            return Ok(key);
+        }
+        // The project changed its prices or token estimates while the command
+        // was queued. Keep the old receipt immutable and use a new key. The
+        // replacement must pass today's gate, including both model phases.
+        release_reservation_in_tx(tx, &key, "released", now).await?;
     }
     let existing = sqlx::query_scalar::<_, i64>(
         "SELECT count(*)::bigint FROM budget_reservations \
-         WHERE project_id = $1 AND task_id = $2 AND reservation_key LIKE $3",
+         WHERE project_id = $1 AND task_id = $2 AND (reservation_key=$3 OR reservation_key LIKE $4)",
     )
     .bind(project_id)
     .bind(task_id)
+    .bind(&base)
     .bind(&revision_pattern)
     .fetch_one(tx.as_mut())
     .await?;
@@ -151,6 +165,14 @@ async fn next_run_reservation_key_in_tx(
     } else {
         Ok(format!("{base}:n{existing}"))
     }
+}
+
+/// Record the original deadline before a reprice or extension changes the
+/// stored reservation. A transaction delayed by a row lock cannot buy itself
+/// more time by extending a hold after it expired.
+#[derive(Clone, Copy)]
+pub(crate) struct ClaimHold {
+    pub(crate) expires_at: Option<OffsetDateTime>,
 }
 
 /// Validates that a queued `run_task` may start under its active whole-run reservation.
@@ -173,9 +195,20 @@ pub async fn run_reservation_valid_for_claim_in_tx(
     _revision: u64,
     now: OffsetDateTime,
 ) -> Result<bool, BudgetError> {
+    Ok(run_claim_hold_in_tx(tx, project_id, task_id, now)
+        .await?
+        .is_some())
+}
+
+pub(crate) async fn run_claim_hold_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    task_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<Option<ClaimHold>, BudgetError> {
     let pattern = format!("run-estimate:{task_id}:rev:%");
-    let rows: Vec<(Uuid, String, Option<OffsetDateTime>)> = sqlx::query_as(
-        "SELECT id, reservation_key, expires_at FROM budget_reservations \
+    let rows: Vec<(Uuid, OffsetDateTime, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT id, created_at, expires_at FROM budget_reservations \
          WHERE project_id = $1 AND task_id = $2 AND phase = 'run' AND status = 'active' \
            AND run_id IS NULL \
            AND reservation_key LIKE $3 \
@@ -186,9 +219,12 @@ pub async fn run_reservation_valid_for_claim_in_tx(
     .bind(&pattern)
     .fetch_all(tx.as_mut())
     .await?;
-    let valid = rows
-        .iter()
-        .any(|(_, _, expires_at)| expires_at.is_none_or(|expires_at| expires_at > now));
+    // Same ordering as pending_run_reservation_in_tx. Lock rows in id order.
+    let hold = rows
+        .into_iter()
+        .filter(|(_, _, expires_at)| expires_at.is_none_or(|expires_at| expires_at > now))
+        .max_by_key(|(id, created_at, _)| (*created_at, *id))
+        .map(|(_, _, expires_at)| ClaimHold { expires_at });
     // Release expired rows even when another reserved row keeps the claim valid, so mixed-expiry
     // rows never linger as active capacity candidates for later renewal.
     sqlx::query(
@@ -204,7 +240,7 @@ pub async fn run_reservation_valid_for_claim_in_tx(
     .bind(now)
     .execute(tx.as_mut())
     .await?;
-    Ok(valid)
+    Ok(hold)
 }
 
 /// Lock the same pending admission for model escalation and concrete run binding.
@@ -290,6 +326,21 @@ pub async fn run_phase_reservation_valid_in_tx(
     phase: &str,
     now: OffsetDateTime,
 ) -> Result<bool, BudgetError> {
+    Ok(
+        run_phase_hold_in_tx(tx, project_id, task_id, run_id, phase, now)
+            .await?
+            .is_some(),
+    )
+}
+
+pub(crate) async fn run_phase_hold_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    task_id: Uuid,
+    run_id: Uuid,
+    phase: &str,
+    now: OffsetDateTime,
+) -> Result<Option<ClaimHold>, BudgetError> {
     if !matches!(phase, "agent" | "reviewer") {
         return Err(BudgetError::Validation("Unsupported model call phase."));
     }
@@ -320,10 +371,15 @@ pub async fn run_phase_reservation_valid_in_tx(
     .bind(run_id)
     .fetch_all(tx.as_mut())
     .await?;
-    let valid = rows.iter().any(|(_, row_phase, expires_at)| {
-        (row_phase == "run" || row_phase == phase)
-            && expires_at.is_none_or(|expires_at| expires_at > now)
-    });
+    // Renewal covers every matching live row. Track the earliest finite
+    // deadline so none can lapse during the wait and then be extended.
+    let hold = rows
+        .into_iter()
+        .filter(|(_, row_phase, expires_at)| {
+            (row_phase == "run" || row_phase == phase) && expires_at.is_none_or(|end| end > now)
+        })
+        .min_by_key(|(_, _, end)| (end.is_none(), *end))
+        .map(|(_, _, expires_at)| ClaimHold { expires_at });
     // Release expired rows even when another reserved row keeps this phase valid, so a mixed
     // expiry set never leaves an expired row active for renewal to extend.
     sqlx::query(
@@ -338,7 +394,7 @@ pub async fn run_phase_reservation_valid_in_tx(
     .bind(now)
     .execute(tx.as_mut())
     .await?;
-    Ok(valid)
+    Ok(hold)
 }
 
 /// Validates that a named model-call reservation is still active and unexpired.
@@ -405,6 +461,9 @@ pub async fn estimate_and_reserve_run_in_tx(
     let task_id = request.task_id.ok_or(BudgetError::Validation(
         "Run budget reservation requires a task id.",
     ))?;
+    // Both the settings and the choice of a pending estimate must be read
+    // under the same serialization lock as the gate and any settlement.
+    lock_project_budget_serialization_in_tx(tx, request.project_id).await?;
     let revision: Option<i64> =
         sqlx::query_scalar("SELECT revision FROM tasks WHERE id = $1 AND project_id = $2")
             .bind(task_id)
@@ -416,28 +475,29 @@ pub async fn estimate_and_reserve_run_in_tx(
     };
     let revision = u64::try_from(revision).map_err(|_| BudgetError::CorruptRow)?;
     let estimate = estimate_run_in_tx(tx, request.project_id, task_id).await?;
-    let key =
-        next_run_reservation_key_in_tx(tx, request.project_id, task_id, revision, request.now)
-            .await?;
-    let mut reservation_request = request.clone();
-    reservation_request.reservation = estimate.reservation_amount();
-    reservation_request.reservation_cost_known = estimate.cost_known;
-    reservation_request.reservation_tokens_known = estimate.tokens_known;
-    reservation_request.reservation_phase = "run";
-    reservation_request.reservation_run_id = request.reservation_run_id;
-    reservation_request.reservation_key = Some(key);
+    let key = next_run_reservation_key_in_tx(
+        tx,
+        request.project_id,
+        task_id,
+        revision,
+        request.now,
+        &estimate,
+    )
+    .await?;
+    let reservation_request =
+        request
+            .clone()
+            .with_run_estimate(&estimate, request.reservation_run_id, Some(key));
     let outcome = Box::pin(gate_and_reserve_in_tx(tx, &reservation_request)).await?;
     Ok((outcome, estimate))
 }
 
 /// Ensures a queued run admission has an active whole-run reservation for the current revision.
 ///
-/// All queue admission paths call this before inserting a `run_task` command. When an active
-/// unexpired reservation already covers the current task revision (for example the supervisor
-/// reserved just before enqueueing, or an idempotent replay), it is reused without re-evaluating
-/// the gate. Otherwise the deterministic whole-run estimate is evaluated against the project/day/
-/// task limits and an atomic reservation is acquired. Wait/block decisions have already been
-/// persisted (wait row/events/task block) by the shared gate in the caller's transaction.
+/// Admission and claim use the same project/day/task limits. Repeating an admission reuses
+/// an unchanged estimate, including across metadata-only task revisions. A changed price,
+/// token estimate or completeness flag requires a fresh reservation. Claimants must also
+/// check the original admission for expiry before calling this function.
 ///
 /// # Errors
 ///
@@ -448,32 +508,6 @@ pub async fn ensure_run_admission_reservation_in_tx(
     task_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<BudgetGateDecision, BudgetError> {
-    let exists: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = $1 AND project_id = $2")
-            .bind(task_id)
-            .bind(project_id)
-            .fetch_optional(tx.as_mut())
-            .await?;
-    if exists.is_none() {
-        return Err(BudgetError::NotFound("task"));
-    }
-    let pattern = format!("run-estimate:{task_id}:rev:%");
-    let active: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM budget_reservations \
-         WHERE project_id = $1 AND task_id = $2 AND phase = 'run' AND status = 'active' \
-           AND run_id IS NULL AND reservation_key LIKE $3 \
-           AND (expires_at IS NULL OR expires_at > $4) \
-         ORDER BY created_at DESC, id DESC LIMIT 1",
-    )
-    .bind(project_id)
-    .bind(task_id)
-    .bind(&pattern)
-    .bind(now)
-    .fetch_optional(tx.as_mut())
-    .await?;
-    if active.is_some() {
-        return Ok(BudgetGateDecision::Allow);
-    }
     let request = GateRequest::new(project_id, now)
         .with_task(task_id)
         .with_actor(crate::budgets::BudgetActor::system());
@@ -542,6 +576,7 @@ pub async fn reserve_design_generation_in_tx(
             ));
         }
     }
+    lock_project_budget_serialization_in_tx(tx, project_id).await?;
     let estimate = estimate_design_generation_in_tx(tx, project_id).await?;
     let key = design_generation_reservation_key(design_generation_job_id, command_id);
     let mut gate_request = GateRequest::new(project_id, now)
@@ -552,6 +587,33 @@ pub async fn reserve_design_generation_in_tx(
     gate_request.task_id = task_id;
     let outcome = gate_and_reserve_in_tx(tx, &gate_request).await?;
     Ok((outcome, estimate))
+}
+
+/// Reuse the locked command's exact reservation. A changed estimate needs a
+/// new command key, even when it would now be cheaper. Only dispatch may
+/// create that key. Running leases retain their original admission.
+pub(crate) async fn admit_design_claim_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    job_id: Uuid,
+    task_id: Option<Uuid>,
+    command_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<Option<ClaimHold>, BudgetError> {
+    lock_project_budget_serialization_in_tx(tx, project_id).await?;
+    let Some(hold) = design_claim_hold_in_tx(tx, project_id, job_id, command_id, now).await? else {
+        return Ok(None);
+    };
+    // The active key cannot disappear between the validity check and gate.
+    // A mismatch leaves the old receipt intact for later reconciliation.
+    match reserve_design_generation_in_tx(tx, project_id, job_id, task_id, command_id, now).await {
+        Ok((gate, _)) if gate.evaluation.is_allowed() => return Ok(Some(hold)),
+        Ok(_) | Err(BudgetError::IdempotencyConflict(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let key = design_generation_reservation_key(job_id, command_id);
+    release_reservation_in_tx(tx, &key, "released", now).await?;
+    Ok(None)
 }
 
 /// Extends one active design generation reservation to cover a claimed/renewed command lease.
@@ -602,6 +664,20 @@ pub async fn design_generation_reservation_valid_for_claim_in_tx(
     command_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<bool, BudgetError> {
+    Ok(
+        design_claim_hold_in_tx(tx, project_id, design_generation_job_id, command_id, now)
+            .await?
+            .is_some(),
+    )
+}
+
+pub(crate) async fn design_claim_hold_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    design_generation_job_id: Uuid,
+    command_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<Option<ClaimHold>, BudgetError> {
     let key = design_generation_reservation_key(design_generation_job_id, command_id);
     // Lock every active reservation for the job before deciding expiry. Competing gate admissions
     // release expired reservations after locking the project; locking the matching rows here makes
@@ -616,11 +692,14 @@ pub async fn design_generation_reservation_valid_for_claim_in_tx(
     .bind(design_generation_job_id)
     .fetch_all(tx.as_mut())
     .await?;
-    let valid = rows.iter().any(|(_, row_key, row_phase, expires_at)| {
-        row_key == &key
-            && row_phase == "design"
-            && expires_at.is_none_or(|expires_at| expires_at > now)
-    });
+    let hold = rows
+        .into_iter()
+        .find(|(_, row_key, row_phase, expires_at)| {
+            row_key == &key
+                && row_phase == "design"
+                && expires_at.is_none_or(|expires_at| expires_at > now)
+        })
+        .map(|(_, _, _, expires_at)| ClaimHold { expires_at });
     // Release expired rows even when the matching reservation is still valid, so mixed-expiry
     // rows cannot stay active and be extended by a later claim/renewal.
     sqlx::query(
@@ -634,7 +713,7 @@ pub async fn design_generation_reservation_valid_for_claim_in_tx(
     .bind(now)
     .execute(tx.as_mut())
     .await?;
-    Ok(valid)
+    Ok(hold)
 }
 
 /// Releases all active reservations for one design generation job with a valid release reason.
@@ -733,6 +812,7 @@ pub async fn reserve_model_call_in_tx(
             ));
         }
     }
+    lock_project_budget_serialization_in_tx(tx, request.project_id).await?;
     let estimate = match &request.estimate {
         Some(estimate) => *estimate,
         None => estimate_call_in_tx(tx, request.project_id, request.task_id, request.phase).await?,

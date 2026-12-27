@@ -8,9 +8,9 @@
 //! Capabilities stay `core:default` only: custom app commands do not need plugin permissions.
 
 use serde_json::Value;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Runtime, State, WebviewWindow};
 
-use super::drafts::DraftSummaryView;
+use super::drafts::{DraftSummaryView, SavedDraftView, StudyOperation, StudyRequestView};
 use super::error::CaptureResult;
 use super::hotkey::HotkeyStatus;
 use super::media::{
@@ -19,6 +19,7 @@ use super::media::{
 };
 use super::upload::{self, UploadRequest};
 use super::{media::CaptureVideoResultView, CaptureState};
+use crate::identity::AccountScope;
 use crate::BackendState;
 
 #[tauri::command]
@@ -52,27 +53,34 @@ pub fn capture_thumbnail(
 }
 
 #[tauri::command]
-pub fn capture_video_start(
+pub fn capture_video_start<R: Runtime>(
+    window: WebviewWindow<R>,
     state: State<'_, CaptureState>,
     desktop: State<'_, BackendState>,
     request: VideoStartRequest,
 ) -> CaptureResult<VideoStatusView> {
     let _work = desktop.updates.begin_work()?;
-    state.video_start(&request)
+    state.video_start(window.label(), &request)
 }
 
 #[tauri::command]
-pub fn capture_video_stop(
+pub fn capture_video_stop<R: Runtime>(
+    window: WebviewWindow<R>,
     state: State<'_, CaptureState>,
     desktop: State<'_, BackendState>,
+    recording_id: String,
 ) -> CaptureResult<CaptureVideoResultView> {
     let _work = desktop.updates.begin_work()?;
-    state.video_stop()
+    state.video_stop(window.label(), &recording_id)
 }
 
 #[tauri::command]
-pub fn capture_video_cancel(state: State<'_, CaptureState>) -> CaptureResult<VideoStatusView> {
-    state.video_cancel()
+pub fn capture_video_cancel<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, CaptureState>,
+    recording_id: String,
+) -> CaptureResult<VideoStatusView> {
+    state.video_cancel(window.label(), &recording_id)
 }
 
 #[tauri::command]
@@ -93,55 +101,119 @@ pub fn capture_hotkey_unregister(state: State<'_, CaptureState>) -> CaptureResul
     state.hotkey_unregister()
 }
 
-#[tauri::command]
-pub fn capture_draft_save(
+#[tauri::command(async)]
+pub fn capture_draft_save<R: Runtime>(
+    window: WebviewWindow<R>,
     state: State<'_, CaptureState>,
     desktop: State<'_, BackendState>,
+    owner: AccountScope,
     draft: Value,
+    expected_revision: Option<String>,
 ) -> CaptureResult<DraftSummaryView> {
     let _work = desktop.updates.begin_work()?;
-    state.save_draft(draft)
+    state.account_drafts(&desktop, &owner)?.save_revision(
+        window.label(),
+        draft,
+        expected_revision.as_deref(),
+    )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn capture_draft_load(
     state: State<'_, CaptureState>,
+    desktop: State<'_, BackendState>,
+    owner: AccountScope,
     draft_id: String,
-) -> CaptureResult<Option<Value>> {
-    state.load_draft(&draft_id)
+) -> CaptureResult<Option<SavedDraftView>> {
+    let result = state
+        .account_drafts(&desktop, &owner)?
+        .load_revision(&draft_id)?;
+    desktop.authorize_account(&owner)?;
+    Ok(result)
 }
 
-#[tauri::command]
-pub fn capture_draft_list(state: State<'_, CaptureState>) -> CaptureResult<Vec<DraftSummaryView>> {
-    state.list_drafts()
-}
-
-#[tauri::command]
-pub fn capture_draft_delete(
+#[tauri::command(async)]
+pub fn capture_draft_list(
     state: State<'_, CaptureState>,
     desktop: State<'_, BackendState>,
+    owner: AccountScope,
+) -> CaptureResult<Vec<DraftSummaryView>> {
+    let result = state.account_drafts(&desktop, &owner)?.list_drafts()?;
+    desktop.authorize_account(&owner)?;
+    Ok(result)
+}
+
+#[tauri::command(async)]
+pub fn capture_draft_study(
+    state: State<'_, CaptureState>,
+    desktop: State<'_, BackendState>,
+    owner: AccountScope,
     draft_id: String,
+    capture_id: String,
+    expected_revision: String,
+    operation: StudyOperation,
+) -> CaptureResult<StudyRequestView> {
+    let _work = desktop.updates.begin_work()?;
+    let request = state.account_drafts(&desktop, &owner)?.study_request(
+        &draft_id,
+        &capture_id,
+        &expected_revision,
+        operation,
+        super::unix_ms_now(),
+    )?;
+    desktop.authorize_account(&owner)?;
+    Ok(request)
+}
+
+#[tauri::command(async)]
+pub fn capture_draft_delete<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, CaptureState>,
+    desktop: State<'_, BackendState>,
+    owner: AccountScope,
+    draft_id: String,
+    expected_revision: Option<String>,
 ) -> CaptureResult<()> {
     let _work = desktop.updates.begin_work()?;
-    state.delete_draft(&draft_id)
+    state.account_drafts(&desktop, &owner)?.delete_draft(
+        window.label(),
+        &draft_id,
+        expected_revision.as_deref(),
+    )
 }
 
 #[tauri::command]
-pub async fn capture_upload(
-    app: AppHandle,
+pub async fn capture_upload<R: Runtime>(
+    window: WebviewWindow<R>,
+    capture: State<'_, CaptureState>,
     state: State<'_, BackendState>,
-    profile_id: Option<String>,
+    owner: AccountScope,
+    draft_id: String,
+    expected_revision: String,
     request: UploadRequest,
 ) -> CaptureResult<Value> {
+    use tauri::Manager;
     let _work = state.updates.begin_work()?;
-    upload::perform_upload(Some(&app), &state, profile_id.as_deref(), request).await
+    let store = capture.account_drafts(&state, &owner)?;
+    let envelope = upload::build_upload_envelope(&request)?;
+    let mut reservation = store.begin_upload(
+        window.label(),
+        &draft_id,
+        &expected_revision,
+        &request,
+        &envelope,
+    )?;
+    drop(request);
+    let upload = upload::send_upload(Some(window.app_handle()), &state, &owner, envelope).await?;
+    reservation.confirm(upload.receipt);
+    Ok(upload.body)
 }
 
 #[tauri::command]
 pub async fn capture_conversation(
     app: AppHandle,
     state: State<'_, BackendState>,
-    profile_id: Option<String>,
+    owner: AccountScope,
     project_id: String,
     capture_id: String,
     request: Option<Value>,
@@ -150,7 +222,7 @@ pub async fn capture_conversation(
     upload::conversation(
         Some(&app),
         &state,
-        profile_id.as_deref(),
+        &owner,
         &project_id,
         &capture_id,
         request.as_ref(),
@@ -162,7 +234,7 @@ pub async fn capture_conversation(
 pub async fn capture_intake_create_task(
     app: AppHandle,
     state: State<'_, BackendState>,
-    profile_id: Option<String>,
+    owner: AccountScope,
     capture_id: String,
     idempotency_key: String,
     request: Value,
@@ -171,7 +243,7 @@ pub async fn capture_intake_create_task(
     upload::perform_create_task(
         Some(&app),
         &state,
-        profile_id.as_deref(),
+        &owner,
         &capture_id,
         &idempotency_key,
         &request,
@@ -183,7 +255,7 @@ pub async fn capture_intake_create_task(
 pub async fn capture_intake_attach(
     app: AppHandle,
     state: State<'_, BackendState>,
-    profile_id: Option<String>,
+    owner: AccountScope,
     capture_id: String,
     idempotency_key: String,
     request: Value,
@@ -192,7 +264,7 @@ pub async fn capture_intake_attach(
     upload::perform_attach_capture(
         Some(&app),
         &state,
-        profile_id.as_deref(),
+        &owner,
         &capture_id,
         &idempotency_key,
         &request,

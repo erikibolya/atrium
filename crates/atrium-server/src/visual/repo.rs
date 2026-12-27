@@ -25,8 +25,13 @@ use sqlx::{PgConnection, Postgres, QueryBuilder, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::api::http::{database_error, timestamp_from_datetime};
+use crate::api::access::Actor;
+use crate::api::http::{
+    CursorPosition, database_error, datetime_micros, lock_error, timestamp_from_datetime,
+};
+use crate::authz::AccessPolicy;
 use crate::error::{ApiError, ApiResult};
+use crate::queue::QueueError;
 
 const CAPTURE_COLUMNS: &str = concat!(
     "c.id, c.project_id, COALESCE(c.task_id, link.task_id) AS task_id, ",
@@ -338,7 +343,7 @@ fn parse_round_kind(raw: &str) -> ApiResult<RoundKind> {
     }
 }
 
-fn parse_round_artifact_kind(raw: &str) -> ApiResult<RoundArtifactKind> {
+pub(super) fn parse_round_artifact_kind(raw: &str) -> ApiResult<RoundArtifactKind> {
     match raw {
         "annotated_png" => Ok(RoundArtifactKind::AnnotatedPng),
         "screenshot" => Ok(RoundArtifactKind::Screenshot),
@@ -350,7 +355,7 @@ fn parse_round_artifact_kind(raw: &str) -> ApiResult<RoundArtifactKind> {
     }
 }
 
-fn round_artifact_kind_str(kind: RoundArtifactKind) -> &'static str {
+pub(super) fn round_artifact_kind_str(kind: RoundArtifactKind) -> &'static str {
     match kind {
         RoundArtifactKind::AnnotatedPng => "annotated_png",
         RoundArtifactKind::Screenshot => "screenshot",
@@ -369,17 +374,19 @@ fn round_artifact_kind_str(kind: RoundArtifactKind) -> &'static str {
 pub async fn load_capture_row(
     connection: &mut PgConnection,
     capture_id: Uuid,
-) -> ApiResult<Option<CaptureRow>> {
+) -> Result<Option<CaptureRow>, QueueError> {
     let sql = format!("SELECT {CAPTURE_COLUMNS}{CAPTURE_FROM} WHERE c.id = $1");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(capture_id)
         .fetch_optional(&mut *connection)
-        .await
-        .map_err(|error| database_error(&error))?;
-    row.as_ref().map(map_capture_row).transpose()
+        .await?;
+    row.as_ref()
+        .map(map_capture_row)
+        .transpose()
+        .map_err(|_| QueueError::CorruptRow("capture"))
 }
 
-fn map_round_row(row: &PgRow) -> ApiResult<RoundRow> {
+pub(super) fn map_round_row(row: &PgRow) -> ApiResult<RoundRow> {
     let kind_raw: String = row
         .try_get("kind")
         .map_err(|_| ApiError::internal_error())?;
@@ -447,7 +454,7 @@ pub async fn load_round_row(
     row.as_ref().map(map_round_row).transpose()
 }
 
-fn map_annotation_row(row: &PgRow) -> ApiResult<Annotation> {
+pub(super) fn map_annotation_row(row: &PgRow) -> ApiResult<Annotation> {
     let id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
     let shape_type: String = row
         .try_get("shape_type")
@@ -514,7 +521,7 @@ fn map_annotation_row(row: &PgRow) -> ApiResult<Annotation> {
 pub async fn load_annotations_for_capture(
     connection: &mut PgConnection,
     capture_id: Uuid,
-) -> ApiResult<Vec<Annotation>> {
+) -> Result<Vec<Annotation>, QueueError> {
     let rows = sqlx::query(
         "SELECT id, shape_type, geometry, style, time_at_ms, time_start_ms, time_end_ms, note, \
          author_kind, author_id, created_at FROM visual_annotations \
@@ -522,9 +529,12 @@ pub async fn load_annotations_for_capture(
     )
     .bind(capture_id)
     .fetch_all(&mut *connection)
-    .await
-    .map_err(|error| database_error(&error))?;
-    rows.iter().map(map_annotation_row).collect()
+    .await?;
+    rows.iter()
+        .map(|row| {
+            map_annotation_row(row).map_err(|_| QueueError::CorruptRow("capture annotation"))
+        })
+        .collect()
 }
 
 fn parse_derived_kind(raw: &str) -> ApiResult<DerivedArtifactKind> {
@@ -631,6 +641,26 @@ pub async fn capture_view_from_row(
     row: &CaptureRow,
 ) -> ApiResult<CaptureView> {
     let annotations = load_annotations_for_capture(&mut *connection, row.id).await?;
+    let capture = visual_capture(row, annotations)?;
+    let derivation = load_derived_summary(&mut *connection, Some(row.id), None).await?;
+    let source_client = row
+        .source_client
+        .clone()
+        .or_else(|| row.round_source_client.clone());
+    Ok(CaptureView {
+        capture,
+        status: CaptureStatus::Submitted,
+        round_kind: row.round_kind,
+        round_number: row.round_number,
+        source_client,
+        derivation,
+    })
+}
+
+pub(super) fn visual_capture(
+    row: &CaptureRow,
+    annotations: Vec<Annotation>,
+) -> ApiResult<VisualCapture> {
     let media = CaptureMedia {
         artifact_id: ArtifactId::from_uuid(row.media_artifact_id),
         sha256: Sha256Hash::parse(&row.media_sha256).map_err(|_| ApiError::internal_error())?,
@@ -642,7 +672,7 @@ pub async fn capture_view_from_row(
         fps: row.fps,
         frame_count: row.frame_count,
     };
-    let capture = VisualCapture {
+    Ok(VisualCapture {
         schema_version: CAPTURE_SCHEMA_VERSION,
         id: CaptureId::from_uuid(row.id),
         project_id: ProjectId::from_uuid(row.project_id),
@@ -660,19 +690,6 @@ pub async fn capture_view_from_row(
         annotations,
         trace_artifact_id: row.trace_artifact_id.map(ArtifactId::from_uuid),
         summary: row.summary.clone(),
-    };
-    let derivation = load_derived_summary(&mut *connection, Some(row.id), None).await?;
-    let source_client = row
-        .source_client
-        .clone()
-        .or_else(|| row.round_source_client.clone());
-    Ok(CaptureView {
-        capture,
-        status: CaptureStatus::Submitted,
-        round_kind: row.round_kind,
-        round_number: row.round_number,
-        source_client,
-        derivation,
     })
 }
 
@@ -790,7 +807,22 @@ pub async fn round_view_from_row(
     let artifacts = load_round_artifacts(&mut *connection, row.id).await?;
     let confirmation = load_latest_confirmation(&mut *connection, row.id).await?;
     let derivation = load_derived_summary(&mut *connection, None, Some(row.id)).await?;
-    let round = VisualRound {
+    let round = visual_round(row, artifacts)?;
+    Ok(RoundView {
+        round,
+        status: RoundStatus::Submitted,
+        source_client: row.source_client.clone(),
+        submitted_at: Some(timestamp_from_datetime(row.submitted_at)?),
+        derivation,
+        confirmation,
+    })
+}
+
+pub(super) fn visual_round(
+    row: &RoundRow,
+    artifacts: Vec<RoundArtifact>,
+) -> ApiResult<VisualRound> {
+    Ok(VisualRound {
         schema_version: CAPTURE_SCHEMA_VERSION,
         id: RoundId::from_uuid(row.id),
         project_id: ProjectId::from_uuid(row.project_id),
@@ -804,14 +836,6 @@ pub async fn round_view_from_row(
         created_by: actor_ref(&row.created_by_kind, &row.created_by_id)?,
         summary: row.summary.clone(),
         artifacts,
-    };
-    Ok(RoundView {
-        round,
-        status: RoundStatus::Submitted,
-        source_client: row.source_client.clone(),
-        submitted_at: Some(timestamp_from_datetime(row.submitted_at)?),
-        derivation,
-        confirmation,
     })
 }
 
@@ -830,6 +854,22 @@ pub async fn load_round_view(
     Ok(Some(round_view_from_row(connection, &row).await?))
 }
 
+// The API displays milliseconds. Construct keyset cursors from the original
+// PostgreSQL ordering pair or items in the same millisecond can disappear.
+fn next_position(rows: &[PgRow], limit: usize) -> ApiResult<Option<CursorPosition>> {
+    if rows.len() <= limit || limit == 0 {
+        return Ok(None);
+    }
+    let row = &rows[limit - 1];
+    let at = row
+        .try_get("created_at")
+        .map_err(|_| ApiError::internal_error())?;
+    Ok(Some(CursorPosition {
+        key: datetime_micros(at)?,
+        id: row.try_get("id").map_err(|_| ApiError::internal_error())?,
+    }))
+}
+
 /// Lists rounds for a task ordered newest-first with keyset cursor.
 ///
 /// # Errors
@@ -841,7 +881,7 @@ pub async fn list_round_views_for_task(
     kind: Option<RoundKind>,
     before: Option<(OffsetDateTime, Uuid)>,
     limit: u32,
-) -> ApiResult<(Vec<RoundView>, bool)> {
+) -> ApiResult<(Vec<RoundView>, Option<CursorPosition>)> {
     let mut builder = QueryBuilder::<Postgres>::new("SELECT ");
     builder.push(ROUND_COLUMNS);
     builder.push(" FROM visual_rounds WHERE task_id = ");
@@ -870,13 +910,13 @@ pub async fn list_round_views_for_task(
         .await
         .map_err(|error| database_error(&error))?;
     let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
-    let has_more = rows.len() > page_len;
+    let next = next_position(&rows, page_len)?;
     let mut views = Vec::with_capacity(rows.len().min(page_len));
     for row in rows.iter().take(page_len) {
         let record = map_round_row(row)?;
         views.push(round_view_from_row(&mut *connection, &record).await?);
     }
-    Ok((views, has_more))
+    Ok((views, next))
 }
 
 /// Lists capture views for a project with optional filters and keyset cursor.
@@ -897,7 +937,7 @@ pub async fn list_capture_views(
     created_before: Option<OffsetDateTime>,
     before: Option<(OffsetDateTime, Uuid)>,
     limit: u32,
-) -> ApiResult<(Vec<CaptureView>, bool)> {
+) -> ApiResult<(Vec<CaptureView>, Option<CursorPosition>)> {
     let mut builder = QueryBuilder::<Postgres>::new("SELECT ");
     builder.push(CAPTURE_COLUMNS);
     builder.push(CAPTURE_FROM);
@@ -957,13 +997,13 @@ pub async fn list_capture_views(
         .await
         .map_err(|error| database_error(&error))?;
     let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
-    let has_more = rows.len() > page_len;
+    let next = next_position(&rows, page_len)?;
     let mut views = Vec::with_capacity(rows.len().min(page_len));
     for row in rows.iter().take(page_len) {
         let record = map_capture_row(row)?;
         views.push(capture_view_from_row(&mut *connection, &record).await?);
     }
-    Ok((views, has_more))
+    Ok((views, next))
 }
 
 /// Inserts one artifact metadata row inside a transaction.
@@ -986,12 +1026,13 @@ pub async fn insert_artifact_in_tx(
     storage_key: &str,
     kind: &str,
     created_at: OffsetDateTime,
+    retention_until: Option<OffsetDateTime>,
 ) -> ApiResult<()> {
     let size = i64::try_from(size_bytes).map_err(|_| ApiError::internal_error())?;
     sqlx::query(
         "INSERT INTO artifacts (id, project_id, task_id, run_id, uploaded_by, filename, mime, \
-         size_bytes, sha256, storage_key, kind, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+         size_bytes, sha256, storage_key, kind, created_at, updated_at, retention_until) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13)",
     )
     .bind(id)
     .bind(project_id)
@@ -1005,6 +1046,7 @@ pub async fn insert_artifact_in_tx(
     .bind(storage_key)
     .bind(kind)
     .bind(created_at)
+    .bind(retention_until)
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -1347,6 +1389,7 @@ pub async fn insert_task_link_in_tx(
     task_id: Uuid,
     capture_id: Uuid,
     round_id: Uuid,
+    source_round_id: Uuid,
     kind: IntakeLinkKind,
     created_by_account_id: Option<Uuid>,
     created_at: OffsetDateTime,
@@ -1357,7 +1400,7 @@ pub async fn insert_task_link_in_tx(
     };
     sqlx::query(
         "INSERT INTO visual_task_links (id, project_id, task_id, capture_id, round_id, kind, \
-         created_by_account_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         created_by_account_id, created_at, source_round_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(id)
     .bind(project_id)
@@ -1367,64 +1410,74 @@ pub async fn insert_task_link_in_tx(
     .bind(kind_str)
     .bind(created_by_account_id)
     .bind(created_at)
+    .bind(source_round_id)
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
     Ok(())
 }
 
-/// Loads the latest task link for a capture, if any.
-///
-/// # Errors
-///
-/// Returns database/internal errors.
-pub async fn load_latest_task_link(
+/// A capture can have several tasks. Use the unique task/round pair, even on
+/// replay of an old response whose link was selected by request timestamp.
+pub(super) async fn load_task_link(
     connection: &mut PgConnection,
     capture_id: Uuid,
+    account_id: Uuid,
+    task_id: Uuid,
+    round_id: Uuid,
+    source_round_id: Uuid,
+    kind: IntakeLinkKind,
 ) -> ApiResult<Option<IntakeTaskLinkView>> {
-    let row = sqlx::query(
-        "SELECT project_id, task_id, capture_id, round_id, kind, created_at \
-         FROM visual_task_links WHERE capture_id = $1 \
-         ORDER BY created_at DESC, id DESC LIMIT 1",
+    let row: Option<(Uuid, OffsetDateTime)> = sqlx::query_as(
+        "SELECT l.project_id, l.created_at FROM visual_task_links l
+         JOIN tasks t ON t.id=l.task_id AND t.project_id=l.project_id AND t.deleted_at IS NULL
+         WHERE l.capture_id=$1 AND l.created_by_account_id=$2 AND l.task_id=$3
+           AND l.round_id=$4 AND l.kind=$5
+           AND (l.source_round_id=$6 OR (l.source_round_id IS NULL AND EXISTS(
+               SELECT FROM visual_captures c WHERE c.id=l.capture_id AND c.project_id=l.project_id
+                 AND c.round_id=$6))) FOR SHARE OF t,l",
     )
     .bind(capture_id)
+    .bind(account_id)
+    .bind(task_id)
+    .bind(round_id)
+    .bind(match kind {
+        IntakeLinkKind::CreatedTask => "created_task",
+        IntakeLinkKind::Attached => "attached",
+    })
+    .bind(source_round_id)
     .fetch_optional(&mut *connection)
     .await
     .map_err(|error| database_error(&error))?;
-    let Some(row) = row else {
+    let Some((project_id, created_at)) = row else {
         return Ok(None);
     };
-    let kind_raw: String = row
-        .try_get("kind")
-        .map_err(|_| ApiError::internal_error())?;
-    let kind = match kind_raw.as_str() {
-        "created_task" => IntakeLinkKind::CreatedTask,
-        "attached" => IntakeLinkKind::Attached,
-        _ => return Err(ApiError::internal_error()),
-    };
     Ok(Some(IntakeTaskLinkView {
-        project_id: ProjectId::from_uuid(
-            row.try_get("project_id")
-                .map_err(|_| ApiError::internal_error())?,
-        ),
-        task_id: TaskId::from_uuid(
-            row.try_get("task_id")
-                .map_err(|_| ApiError::internal_error())?,
-        ),
-        capture_id: CaptureId::from_uuid(
-            row.try_get("capture_id")
-                .map_err(|_| ApiError::internal_error())?,
-        ),
-        round_id: RoundId::from_uuid(
-            row.try_get("round_id")
-                .map_err(|_| ApiError::internal_error())?,
-        ),
+        project_id: ProjectId::from_uuid(project_id),
+        task_id: TaskId::from_uuid(task_id),
+        capture_id: CaptureId::from_uuid(capture_id),
+        round_id: RoundId::from_uuid(round_id),
         kind,
-        created_at: timestamp_from_datetime(
-            row.try_get("created_at")
-                .map_err(|_| ApiError::internal_error())?,
-        )?,
+        created_at: timestamp_from_datetime(created_at)?,
     }))
+}
+
+/// A soft-deleted task still counts as a previous intake. Attachments and
+/// other authors' links do not consume this account's one-step action.
+pub(super) async fn has_created_task(
+    connection: &mut PgConnection,
+    capture_id: Uuid,
+    account_id: Uuid,
+) -> ApiResult<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM visual_task_links
+         WHERE capture_id=$1 AND created_by_account_id=$2 AND kind='created_task')",
+    )
+    .bind(capture_id)
+    .bind(account_id)
+    .fetch_one(connection)
+    .await
+    .map_err(|error| database_error(&error))
 }
 
 /// Idempotency start outcome.
@@ -1832,7 +1885,7 @@ pub async fn list_comments(
     target_id: Uuid,
     before: Option<(OffsetDateTime, Uuid)>,
     limit: u32,
-) -> ApiResult<(Vec<CommentView>, bool)> {
+) -> ApiResult<(Vec<CommentView>, Option<CursorPosition>)> {
     let mut builder = QueryBuilder::<Postgres>::new(COMMENT_SELECT);
     builder
         .push(" WHERE c.project_id = ")
@@ -1857,12 +1910,12 @@ pub async fn list_comments(
         .await
         .map_err(|error| database_error(&error))?;
     let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
-    let has_more = rows.len() > page_len;
+    let next = next_position(&rows, page_len)?;
     let mut items = Vec::with_capacity(rows.len().min(page_len));
     for row in rows.iter().take(page_len) {
         items.push(map_comment_view(row)?);
     }
-    Ok((items, has_more))
+    Ok((items, next))
 }
 
 /// Inserts a comment row inside a transaction.
@@ -1971,7 +2024,7 @@ pub async fn insert_notification_in_tx(
     payload: &Value,
     dedupe_key: Option<&str>,
     created_at: OffsetDateTime,
-) -> ApiResult<Option<NotificationView>> {
+) -> Result<Option<NotificationView>, QueueError> {
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO notifications (id, account_id, project_id, task_id, run_id, round_id, \
          capture_id, kind, title, summary, payload, dedupe_key, created_at) \
@@ -1992,8 +2045,7 @@ pub async fn insert_notification_in_tx(
     .bind(dedupe_key)
     .bind(created_at)
     .fetch_optional(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
+    .await?;
     if inserted.is_none() {
         return Ok(None);
     }
@@ -2009,7 +2061,8 @@ pub async fn insert_notification_in_tx(
         title: title.to_owned(),
         summary: summary.to_owned(),
         read_at: None,
-        created_at: timestamp_from_datetime(created_at)?,
+        created_at: timestamp_from_datetime(created_at)
+            .map_err(|_| QueueError::Internal("notification timestamp"))?,
     }))
 }
 
@@ -2067,23 +2120,49 @@ fn map_notification_row(row: &PgRow) -> ApiResult<NotificationView> {
     })
 }
 
+// Apply visibility before counting, paging or marking any row. For writes
+// protect the project and membership until the credential check and commit.
+// A detached project notification must not become an account-wide message.
+fn notification_scope(sql: &mut QueryBuilder<Postgres>, actor: &Actor<'_>, writing: bool) {
+    sql.push(" WHERE n.account_id=").push_bind(actor.account_id)
+        .push(" AND ((n.project_id IS NULL AND n.payload->>'project_id' IS NULL
+                 AND n.task_id IS NULL AND n.run_id IS NULL AND n.capture_id IS NULL AND n.round_id IS NULL)
+              OR EXISTS(SELECT FROM projects p WHERE p.id=n.project_id AND p.deleted_at IS NULL");
+    if let Some(grants) = actor.principal.allowed_project_ids() {
+        sql.push(" AND p.id=ANY(").push_bind(grants).push(")");
+    }
+    if !AccessPolicy::is_global_admin(actor.global_role) {
+        sql.push(
+            " AND EXISTS(SELECT FROM project_memberships m
+                  WHERE m.project_id=p.id AND m.account_id=n.account_id",
+        );
+        if writing {
+            sql.push(" FOR SHARE NOWAIT");
+        }
+        sql.push(")");
+    }
+    if writing {
+        sql.push(" FOR SHARE NOWAIT");
+    }
+    sql.push("))");
+}
+
 /// Lists notifications for one account newest-first.
 ///
 /// # Errors
 ///
 /// Returns database/internal errors.
-pub async fn list_notifications(
+pub(super) async fn list_notifications(
     connection: &mut PgConnection,
-    account_id: Uuid,
+    actor: &Actor<'_>,
     unread_only: bool,
     before: Option<(OffsetDateTime, Uuid)>,
     limit: u32,
-) -> ApiResult<(Vec<NotificationView>, bool)> {
+) -> ApiResult<(Vec<NotificationView>, Option<CursorPosition>)> {
     let mut builder = QueryBuilder::<Postgres>::new("SELECT ");
     builder.push(NOTIFICATION_COLUMNS);
-    builder
-        .push(" FROM notifications WHERE account_id = ")
-        .push_bind(account_id);
+    builder.push(" FROM notifications n");
+    notification_scope(&mut builder, actor, false);
     if unread_only {
         builder.push(" AND read_at IS NULL");
     }
@@ -2103,34 +2182,12 @@ pub async fn list_notifications(
         .await
         .map_err(|error| database_error(&error))?;
     let page_len = usize::try_from(limit).unwrap_or(usize::MAX);
-    let has_more = rows.len() > page_len;
+    let next = next_position(&rows, page_len)?;
     let mut items = Vec::with_capacity(rows.len().min(page_len));
     for row in rows.iter().take(page_len) {
         items.push(map_notification_row(row)?);
     }
-    Ok((items, has_more))
-}
-
-/// Loads one account notification.
-///
-/// # Errors
-///
-/// Returns database/internal errors.
-pub async fn load_notification(
-    connection: &mut PgConnection,
-    notification_id: Uuid,
-    account_id: Uuid,
-) -> ApiResult<Option<NotificationView>> {
-    let sql = format!(
-        "SELECT {NOTIFICATION_COLUMNS} FROM notifications WHERE id = $1 AND account_id = $2"
-    );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(notification_id)
-        .bind(account_id)
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(|error| database_error(&error))?;
-    row.as_ref().map(map_notification_row).transpose()
+    Ok((items, next))
 }
 
 /// Unread count for one account.
@@ -2138,17 +2195,18 @@ pub async fn load_notification(
 /// # Errors
 ///
 /// Returns database/internal errors.
-pub async fn unread_notification_count(
+pub(super) async fn unread_notification_count(
     connection: &mut PgConnection,
-    account_id: Uuid,
+    actor: &Actor<'_>,
 ) -> ApiResult<u64> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM notifications WHERE account_id = $1 AND read_at IS NULL",
-    )
-    .bind(account_id)
-    .fetch_one(&mut *connection)
-    .await
-    .map_err(|error| database_error(&error))?;
+    let mut sql = QueryBuilder::<Postgres>::new("SELECT count(*) FROM notifications n");
+    notification_scope(&mut sql, actor, false);
+    let count: i64 = sql
+        .push(" AND read_at IS NULL")
+        .build_query_scalar()
+        .fetch_one(connection)
+        .await
+        .map_err(|error| database_error(&error))?;
     u64_from_i64(count, "notification count")
 }
 
@@ -2157,26 +2215,26 @@ pub async fn unread_notification_count(
 /// # Errors
 ///
 /// Returns database/internal errors.
-pub async fn mark_notification_read(
+pub(super) async fn mark_notification_read(
     connection: &mut PgConnection,
     notification_id: Uuid,
-    account_id: Uuid,
+    actor: &Actor<'_>,
     now: OffsetDateTime,
 ) -> ApiResult<Option<NotificationView>> {
-    let updated: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE notifications SET read_at = COALESCE(read_at, $1) \
-         WHERE id = $2 AND account_id = $3 RETURNING id",
-    )
-    .bind(now)
-    .bind(notification_id)
-    .bind(account_id)
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(|error| database_error(&error))?;
-    if updated.is_none() {
-        return Ok(None);
-    }
-    load_notification(connection, notification_id, account_id).await
+    let mut sql =
+        QueryBuilder::<Postgres>::new("UPDATE notifications n SET read_at=COALESCE(read_at,");
+    sql.push_bind(now).push(")");
+    notification_scope(&mut sql, actor, true);
+    let row = sql
+        .push(" AND n.id=")
+        .push_bind(notification_id)
+        .push(" RETURNING ")
+        .push(NOTIFICATION_COLUMNS)
+        .build()
+        .fetch_optional(connection)
+        .await
+        .map_err(|e| lock_error(&e))?;
+    row.as_ref().map(map_notification_row).transpose()
 }
 
 /// Marks all unread notifications read for one account.
@@ -2184,22 +2242,24 @@ pub async fn mark_notification_read(
 /// # Errors
 ///
 /// Returns database/internal errors.
-pub async fn mark_all_notifications_read(
+pub(super) async fn mark_all_notifications_read(
     connection: &mut PgConnection,
-    account_id: Uuid,
+    actor: &Actor<'_>,
     up_to: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> ApiResult<u64> {
-    let result = sqlx::query(
-        "UPDATE notifications SET read_at = $1 WHERE account_id = $2 AND read_at IS NULL \
-         AND ($3::timestamptz IS NULL OR created_at <= $3)",
-    )
-    .bind(now)
-    .bind(account_id)
-    .bind(up_to)
-    .execute(&mut *connection)
-    .await
-    .map_err(|error| database_error(&error))?;
+    let mut sql = QueryBuilder::<Postgres>::new("UPDATE notifications n SET read_at=");
+    sql.push_bind(now);
+    notification_scope(&mut sql, actor, true);
+    sql.push(" AND read_at IS NULL");
+    if let Some(up_to) = up_to {
+        sql.push(" AND created_at<=").push_bind(up_to);
+    }
+    let result = sql
+        .build()
+        .execute(connection)
+        .await
+        .map_err(|e| lock_error(&e))?;
     Ok(result.rows_affected())
 }
 
@@ -2211,7 +2271,7 @@ pub async fn mark_all_notifications_read(
 pub async fn load_rounds_for_task(
     connection: &mut PgConnection,
     task_id: Uuid,
-) -> ApiResult<Vec<RoundRow>> {
+) -> Result<Vec<RoundRow>, QueueError> {
     let sql = format!(
         "SELECT {ROUND_COLUMNS} FROM visual_rounds WHERE task_id = $1 \
          ORDER BY round_number ASC, created_at ASC, id ASC"
@@ -2219,9 +2279,10 @@ pub async fn load_rounds_for_task(
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(task_id)
         .fetch_all(&mut *connection)
-        .await
-        .map_err(|error| database_error(&error))?;
-    rows.iter().map(map_round_row).collect()
+        .await?;
+    rows.iter()
+        .map(|row| map_round_row(row).map_err(|_| QueueError::CorruptRow("visual round")))
+        .collect()
 }
 
 /// Returns the latest round number and id for a task (if any), locking the task row first when
@@ -2261,12 +2322,13 @@ pub async fn lock_task_row(
     connection: &mut PgConnection,
     task_id: Uuid,
 ) -> ApiResult<Option<Uuid>> {
-    let project_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 FOR UPDATE")
-            .bind(task_id)
-            .fetch_optional(&mut *connection)
-            .await
-            .map_err(|error| database_error(&error))?;
+    let project_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|error| database_error(&error))?;
     Ok(project_id)
 }
 

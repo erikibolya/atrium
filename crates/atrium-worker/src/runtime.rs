@@ -45,7 +45,7 @@ use atrium_contracts::worker::{
 };
 use atrium_core::redaction::RedactionConfig;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
@@ -59,7 +59,7 @@ use crate::config::{ConfigError, WorkerConfig, WorkerRuntimeKind, build_commit, 
 use crate::exec::{CancelToken, CommandRunner, ExecPolicy};
 use crate::opencode::OpenCodeConfig;
 use crate::protocol::timestamp_now;
-use crate::update::bridge::{UpdateJobOutcome, WorkerUpdateBridge};
+use crate::update::bridge::{UpdateJobOutcome, UpdatePhase, WorkerUpdateBridge};
 use crate::update::delete_cleanup_bridge::{DeleteCleanupJobOutcome, WorkerDeleteCleanupBridge};
 use crate::update::sync::{CheckoutSyncPolicy, CheckoutSyncService};
 use crate::update::sync_bridge::{CheckoutSyncJobOutcome, WorkerCheckoutSyncBridge};
@@ -104,7 +104,6 @@ pub enum CommandCancelReason {
 #[derive(Clone)]
 pub struct Cancellation {
     token: CancelToken,
-    sender: Arc<watch::Sender<bool>>,
     reason: Arc<StdMutex<Option<CommandCancelReason>>>,
 }
 
@@ -118,10 +117,8 @@ impl Cancellation {
     /// Creates a fresh, not-yet-cancelled token.
     #[must_use]
     pub fn new() -> Self {
-        let (sender, _receiver) = watch::channel(false);
         Self {
             token: CancelToken::new(),
-            sender: Arc::new(sender),
             reason: Arc::new(StdMutex::new(None)),
         }
     }
@@ -134,7 +131,6 @@ impl Cancellation {
             *slot = Some(reason);
         }
         self.token.cancel();
-        let _ = self.sender.send_replace(true);
     }
 
     /// Returns true once cancellation has been requested.
@@ -151,15 +147,7 @@ impl Cancellation {
 
     /// Waits until cancellation is requested.
     pub async fn cancelled(&self) {
-        let mut receiver = self.sender.subscribe();
-        if self.is_cancelled() {
-            return;
-        }
-        while receiver.changed().await.is_ok() {
-            if *receiver.borrow() {
-                return;
-            }
-        }
+        self.token.cancelled().await;
     }
 
     /// Returns an execution-runner compatible cancellation token.
@@ -809,6 +797,7 @@ enum FatalKind {
     Auth,
     ProtocolUnsupported,
     Revoked,
+    UpdateRejected,
 }
 
 /// Runtime errors with fixed, secret-free messages.
@@ -856,6 +845,9 @@ struct SharedState {
     active: StdMutex<HashMap<CommandId, ActiveCommand>>,
     fatal: StdMutex<Option<FatalKind>>,
     claiming_allowed: AtomicBool,
+    // Cover the gap between a side lane starting a claim and its lease
+    // becoming visible. Git and workspace cleanup have no command slot.
+    background_work: tokio::sync::RwLock<()>,
 }
 
 impl SharedState {
@@ -1161,7 +1153,9 @@ impl WorkerRuntime {
                 "worker build is stale relative to the server expected commit"
             );
         }
-        state.set_claiming_allowed(claiming_allowed && self.services.disk_allows_build());
+        state.set_claiming_allowed(
+            self.updates.is_none() && claiming_allowed && self.services.disk_allows_build(),
+        );
 
         let checkout_sync_bridge = match &self.checkout_sync_policy {
             Some(policy) => match CheckoutSyncService::new(&self.services, policy.clone()) {
@@ -1219,7 +1213,9 @@ impl WorkerRuntime {
                         ()=shutdown.cancelled()=>break,
                         ()=tokio::time::sleep(poll_interval.max(Duration::from_secs(2)))=>{}
                     }
-                    if state.claiming_allowed()
+                    let _permit = state.background_work.read().await;
+                    if !shutdown.is_cancelled()
+                        && state.claiming_allowed()
                         && state.active_count()
                             < services.capacity_control().effective_capacity() as usize
                     {
@@ -1251,6 +1247,7 @@ impl WorkerRuntime {
         let mut active_tasks: JoinSet<()> = JoinSet::new();
         let mut next_update_poll = tokio::time::Instant::now();
         let mut update_poll_enabled = self.updates.is_some();
+        let mut update_phase = UpdatePhase::Claim;
         let mut restart_exit_code: Option<i32> = None;
         let mut sweeps = JoinSet::new();
         let mut last_sweep = tokio::time::Instant::now();
@@ -1274,10 +1271,12 @@ impl WorkerRuntime {
             }
             previous = pressure;
             if pending_sweep
+                && update_phase != UpdatePhase::Terminal
                 && self.config.build_cleanup_enabled()
                 && sweeps.is_empty()
                 && active_tasks.is_empty()
                 && active_count == 0
+                && let Ok(_exclusive) = state.background_work.try_write()
             {
                 // No new work may race with an executor scratch sweep. Keep the
                 // heartbeat and control plane responsive during large deletions.
@@ -1291,47 +1290,79 @@ impl WorkerRuntime {
             let disk_ready = pressure < DiskPressure::Stop
                 && sweeps.is_empty()
                 && !(pending_sweep && low && self.config.build_cleanup_enabled());
-            state.set_claiming_allowed(claiming_allowed && disk_ready);
-            if update_poll_enabled
-                && disk_ready
-                && active_count == 0
+            let update_ready = update_poll_enabled
+                && (disk_ready || update_phase == UpdatePhase::Terminal)
+                && active_count == 0;
+            if update_ready
                 && tokio::time::Instant::now() >= next_update_poll
                 && let Some(updates) = &self.updates
             {
-                match updates
-                    .claim_and_execute(&self.client, worker_id, timestamp_now())
-                    .await
-                {
-                    Ok(UpdateJobOutcome::NoJob) => {
-                        next_update_poll = tokio::time::Instant::now() + poll_interval;
-                    }
+                // Never wait on an in-flight checkout here: heartbeats must
+                // continue until that lane has delivered its original result.
+                let Ok(_exclusive) = state.background_work.try_write() else {
+                    next_update_poll = tokio::time::Instant::now() + poll_interval;
+                    continue;
+                };
+                state.set_claiming_allowed(false);
+                let result = updates.poll(&self.client, worker_id, timestamp_now()).await;
+                next_update_poll = tokio::time::Instant::now() + poll_interval;
+                match result {
+                    Ok(UpdateJobOutcome::NoJob) => update_phase = UpdatePhase::Claim,
                     Ok(UpdateJobOutcome::Executed {
                         job_id,
                         succeeded,
                         restart_exit_code: exit_code,
                     }) => {
-                        next_update_poll = tokio::time::Instant::now() + poll_interval;
                         if succeeded {
                             info!(worker_id = %worker_id, update_job_id = %job_id, "worker update installed; requesting restart handoff");
                             restart_exit_code = exit_code.or(Some(0));
                             break;
                         }
+                        update_phase = UpdatePhase::Claim;
                         warn!(worker_id = %worker_id, update_job_id = %job_id, "worker update job failed; failure reported to server");
                     }
-                    Err(error) if error.is_auth_failure() => {
+                    Err((UpdatePhase::Claim, error))
+                        if error.is_auth_failure() && update_phase == UpdatePhase::Claim =>
+                    {
                         warn!(
                             error = %safe_error(&error),
                             "update job polling is not authorized by the worker token; disabling update polling"
                         );
                         update_poll_enabled = false;
                     }
-                    Err(error) => {
+                    Err((phase, error)) => {
+                        if phase != UpdatePhase::Claim {
+                            update_phase = phase;
+                        }
+                        if error.is_auth_failure()
+                            || error.is_protocol_unsupported()
+                            || (phase == UpdatePhase::Terminal
+                                && !error.is_retryable()
+                                && error != ClientError::Decode)
+                        {
+                            warn!(error = %safe_error(&error), "worker update delivery rejected; stopping worker");
+                            state.set_fatal(if error.is_auth_failure() {
+                                FatalKind::Auth
+                            } else if error.is_protocol_unsupported() {
+                                FatalKind::ProtocolUnsupported
+                            } else {
+                                FatalKind::UpdateRejected
+                            });
+                            break;
+                        }
                         warn!(error = %safe_error(&error), "update job poll failed; backing off");
-                        next_update_poll = tokio::time::Instant::now() + poll_interval;
+                        if let Some(ms) = error.retry_after_ms() {
+                            next_update_poll = tokio::time::Instant::now()
+                                + poll_interval.max(Duration::from_millis(ms).min(MAX_BACKOFF));
+                        }
                     }
                 }
             }
-            let claim_enabled = claiming_allowed
+            // A committed terminal POST can make the server say Run while
+            // this process is still waiting for its restart receipt.
+            let can_work = claiming_allowed && update_phase == UpdatePhase::Claim;
+            state.set_claiming_allowed(can_work && disk_ready);
+            let claim_enabled = can_work
                 && shutdown.reason() != Some(CommandCancelReason::Shutdown)
                 && active_count < self.services.capacity_control().effective_capacity() as usize;
             if claim_enabled && !disk_ready {
@@ -1363,7 +1394,7 @@ impl WorkerRuntime {
                     ClaimLoopAction::Stop => break,
                 }
             }
-            let claim_enabled = claiming_allowed
+            let claim_enabled = can_work
                 && shutdown.reason() != Some(CommandCancelReason::Shutdown)
                 && state.active_count()
                     < self.services.capacity_control().effective_capacity() as usize;
@@ -1393,6 +1424,7 @@ impl WorkerRuntime {
                         HeartbeatAction::Stop => break,
                     }
                 }
+                () = tokio::time::sleep_until(next_update_poll), if update_ready => {}
                 () = tokio::time::sleep_until(next_claim), if claim_enabled => {
                     claim_backoff = claim_backoff.min(MAX_BACKOFF);
                     let _ = claim_backoff;
@@ -1400,6 +1432,7 @@ impl WorkerRuntime {
             }
         }
 
+        state.set_claiming_allowed(false);
         state.cancel_all(CommandCancelReason::Shutdown);
         shutdown.cancel(CommandCancelReason::Shutdown);
         while sweeps.join_next().await.is_some() {}
@@ -1480,6 +1513,9 @@ impl WorkerRuntime {
                 FatalKind::Auth => Err(RuntimeError::Auth(detail)),
                 FatalKind::ProtocolUnsupported => Err(RuntimeError::ProtocolUnsupported(detail)),
                 FatalKind::Revoked => Err(RuntimeError::Revoked),
+                FatalKind::UpdateRejected => Err(RuntimeError::Transport(
+                    "update receipt rejected".to_owned(),
+                )),
             };
         }
         if shutdown.is_cancelled() && shutdown.reason() != Some(CommandCancelReason::Shutdown) {
@@ -1851,6 +1887,7 @@ async fn run_checkout_sync_loop(
         if shutdown.is_cancelled() || state.fatal().is_some() {
             break;
         }
+        let _permit = state.background_work.read().await;
         if !state.claiming_allowed() || state.active_count() != 0 {
             next_poll = tokio::time::Instant::now() + poll_interval;
             continue;
@@ -1952,6 +1989,7 @@ async fn run_delete_cleanup_loop(
         if shutdown.is_cancelled() || state.fatal().is_some() {
             break;
         }
+        let _permit = state.background_work.read().await;
         if !state.claiming_allowed() || state.active_count() != 0 {
             next_poll = tokio::time::Instant::now() + poll_interval;
             continue;
@@ -3213,6 +3251,17 @@ fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
         shell: Some(if cfg!(windows) { "cmd" } else { "sh" }.to_owned()),
         labels: {
             let mut labels = config.capability_tags().to_vec();
+            // Managed login picks a provider profile before starting OpenCode. A
+            // catalogue alone does not select a model. Advertise the constraint,
+            // never the user's profile, credentials or configured default.
+            if config.openai_oauth
+                && config.opencode_default_model().is_none()
+                && !labels
+                    .iter()
+                    .any(|label| label == "explicit-model-required-v1")
+            {
+                labels.push("explicit-model-required-v1".to_owned());
+            }
             for label in [
                 "verify-existing-v1",
                 "design-model-v1",

@@ -24,9 +24,8 @@ use atrium_contracts::ops::{
 };
 use atrium_contracts::projects::ProjectStatus;
 use atrium_contracts::time::Timestamp;
-use atrium_contracts::updates::PlatformExpectation;
 use atrium_contracts::validation::Validate;
-use atrium_contracts::worker::{ToolchainInfo, WorkerCapabilities, WorkerDesiredState};
+use atrium_contracts::worker::{ToolchainInfo, WorkerCapabilities};
 use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
@@ -46,7 +45,6 @@ use crate::observability::alerts::{
 };
 use crate::observability::version::{runtime_view, version_view};
 use crate::queue::{WorkerStatus, parse_failure_class, parse_failure_reason, parse_run_status};
-use crate::supervisor::{SupervisorError, deploy_drain_active};
 use crate::updates::StaleBuildService;
 use crate::updates::UpdateJobService;
 
@@ -436,35 +434,20 @@ impl ObservabilityService {
         };
         let extra = load_worker_extra_in_tx(tx.as_mut(), worker_id).await?;
         let allowlist = load_worker_project_allowlist_in_tx(tx.as_mut(), worker_id).await?;
-        tx.commit().await.map_err(|error| database_error(&error))?;
-
-        let deploy_draining = deploy_drain_active(&self.pool).await.map_err(|error| {
-            supervisor_error("deploy drain lookup failed", &error);
-            ApiError::internal_error()
-        })?;
         let stored_status =
             WorkerStatus::parse(&extra.stored_status).ok_or_else(ApiError::internal_error)?;
-        let external = if health.revoked_at.is_some() || deploy_draining {
-            WorkerDesiredState::Drain
-        } else {
-            match stored_status {
-                WorkerStatus::Draining => WorkerDesiredState::Drain,
-                WorkerStatus::Updating => WorkerDesiredState::Update,
-                WorkerStatus::Idle
-                | WorkerStatus::Busy
-                | WorkerStatus::Degraded
-                | WorkerStatus::Offline => WorkerDesiredState::Run,
-            }
-        };
-        let decision = UpdateJobService::new(self.pool.clone())
-            .heartbeat_state(worker_id, Some(external), now)
+        let decision = UpdateJobService::control_in_tx(
+            &mut tx,
+            worker_id,
+            stored_status,
+            health.revoked_at.is_some(),
+            now,
+        )
+        .await?;
+        let build_status = StaleBuildService::persisted_status_on(tx.as_mut(), worker_id)
             .await
             .map_err(crate::updates::UpdateError::into_api_error)?;
-        let build_status =
-            StaleBuildService::new(self.pool.clone(), PlatformExpectation::default())
-                .persisted_status(worker_id)
-                .await
-                .map_err(crate::updates::UpdateError::into_api_error)?;
+        tx.commit().await.map_err(|error| database_error(&error))?;
         Ok(OpsWorkerDetailView {
             server_time: now_ts,
             as_of: now_ts,
@@ -481,13 +464,6 @@ impl ObservabilityService {
             build_status,
         })
     }
-}
-
-fn supervisor_error(context: &'static str, error: &SupervisorError) {
-    tracing::warn!(
-        error = %crate::audit::redact_log_message(&error.to_string()),
-        "{context}"
-    );
 }
 
 fn build_readiness(

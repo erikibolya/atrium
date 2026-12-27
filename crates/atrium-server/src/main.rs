@@ -33,6 +33,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let environment_reconcile_task =
         atrium_server::environments::spawn_reconciliation_loop(state.clone());
+    let checkout_sync_reconcile_task =
+        atrium_server::updates::spawn_checkout_sync_reconcile_loop(state.clone());
     let serve_result = axum::serve(
         listener,
         build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -49,6 +51,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         handle.abort();
     }
     if let Some(handle) = environment_reconcile_task {
+        handle.abort();
+    }
+    if let Some(handle) = checkout_sync_reconcile_task {
         handle.abort();
     }
     serve_result?;

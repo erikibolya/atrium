@@ -616,7 +616,8 @@ pub async fn apply_schedules_in_tx(
         let open_now: bool = row.try_get("open_now")?;
         let loop_row = sqlx::query(
             "SELECT state, revision, paused_by_schedule, \
-             only_task_id IS NOT NULL AND (deadline_at IS NULL OR deadline_at <= $2) AS scope_expired \
+             (only_task_id IS NOT NULL OR only_generation_job_id IS NOT NULL) \
+               AND (deadline_at IS NULL OR deadline_at <= $2) AS scope_expired \
              FROM project_loops \
              WHERE project_id = $1 FOR UPDATE",
         )
@@ -645,7 +646,7 @@ pub async fn apply_schedules_in_tx(
                 now,
                 &ProjectLoopTransitionOptions {
                     stop_reason: Some(ProjectLoopStopReason::Deadline),
-                    stop_detail: Some("The selected task's deadline was reached.".into()),
+                    stop_detail: Some("The selection's deadline was reached.".into()),
                     ..ProjectLoopTransitionOptions::default()
                 },
             )

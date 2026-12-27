@@ -159,6 +159,7 @@ export {
   defaultCaptureDesignStudyTitle,
   buildCaptureDesignStudyBrief,
   captureDesignStudyDeepLink,
+  createCaptureDesignStudy,
 } from "./design-study";
 
 export { createTauriCaptureModuleDefaults } from "./tauri-native";

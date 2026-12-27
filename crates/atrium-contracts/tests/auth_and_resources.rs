@@ -933,6 +933,8 @@ fn run_review_artifact_loop_audit_health_dtos() {
         base_commit: Some("9f2c1ab".to_owned()),
         head_commit: None,
         merge_commit: None,
+        merge_evidence_held_at: None,
+        agent_released_at: None,
         verify_command: Some("cargo test".to_owned()),
         verify_exit_code: None,
         verify_output: None,
@@ -1029,10 +1031,20 @@ fn run_review_artifact_loop_audit_health_dtos() {
             reason: FailureReason::VerifyFailed,
             message: Some("verify failed".to_owned()),
             provider_auth_required: false,
+            merge_reconciliation_required: false,
         }),
         artifacts: Vec::new(),
     };
     assert_roundtrip(&evidence);
+    let mut legacy = serde_json::to_value(&evidence).unwrap();
+    legacy["failure"]
+        .as_object_mut()
+        .unwrap()
+        .remove("merge_reconciliation_required");
+    assert_eq!(
+        serde_json::from_value::<RunEvidenceView>(legacy).unwrap(),
+        evidence
+    );
     let detail = RunDetailView { run, evidence };
     assert_roundtrip(&detail);
 
@@ -1102,6 +1114,7 @@ fn run_review_artifact_loop_audit_health_dtos() {
     let loop_view = ProjectLoopView {
         project_id: id(PROJECT_ID),
         only_task_id: Some(id(TASK_ID)),
+        only_generation_job_id: None,
         state: ProjectLoopState::Active,
         counts: LoopCounts {
             queued: 1,
@@ -1123,6 +1136,7 @@ fn run_review_artifact_loop_audit_health_dtos() {
     assert_roundtrip(&loop_view);
     let stopped_loop_view = ProjectLoopView {
         only_task_id: None,
+        only_generation_job_id: Some(id(TASK_ID)),
         pause_detail: None,
         pause_reason: None,
         project_id: id(PROJECT_ID),
@@ -1140,6 +1154,7 @@ fn run_review_artifact_loop_audit_health_dtos() {
     assert_roundtrip(&stopped_loop_view);
     assert_roundtrip(&LoopActionRequest {
         only_task_id: Some(id(TASK_ID)),
+        only_generation: None,
         verify_existing: Some(atrium_contracts::tasks::VerifyExistingRequest {
             expected_revision: 3,
             commit_sha: "b".repeat(64),
@@ -1149,6 +1164,16 @@ fn run_review_artifact_loop_audit_health_dtos() {
         expected_revision: Some(1),
         deadline_at: Some(ts("2026-12-15T20:00:00.000Z")),
     });
+    assert_roundtrip(&LoopActionRequest {
+        only_generation: Some(atrium_contracts::ops::GenerationSelection {
+            job_id: id(TASK_ID),
+            study_revision: 3,
+        }),
+        expected_revision: Some(5),
+        deadline_at: Some(ts("2026-12-15T20:00:00.000Z")),
+        ..LoopActionRequest::default()
+    });
+    assert!(serde_json::from_str::<LoopActionRequest>(r#"{"only_generation":null}"#).is_err());
     let stop_request = LoopStopRequest {
         expected_revision: Some(2),
         reason: Some(ProjectLoopStopReason::StoppedByHuman),

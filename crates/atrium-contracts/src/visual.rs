@@ -886,6 +886,13 @@ pub struct CreateTaskFromCaptureRequest {
 impl Validate for CreateTaskFromCaptureRequest {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
+        if self.queue && self.kind == Some(TaskKind::DesignStudy) {
+            issues.push(ValidationIssue::body(
+                "/queue",
+                "invalid_value",
+                "A design study starts as a draft. Request generation in Design Studio.",
+            ));
+        }
         let title = self.title.trim();
         if title.is_empty() {
             issues.push(ValidationIssue::body(

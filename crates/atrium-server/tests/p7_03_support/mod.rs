@@ -50,6 +50,21 @@ impl TestApp {
         now: OffsetDateTime,
         providers: EnvironmentProviderRegistry,
     ) -> Self {
+        Self::new_with_providers_and_gitea(
+            db,
+            now,
+            providers,
+            atrium_server::updates::GiteaPullRequestClient::default(),
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_providers_and_gitea(
+        db: &TestDatabase,
+        now: OffsetDateTime,
+        providers: EnvironmentProviderRegistry,
+        gitea_pull_requests: atrium_server::updates::GiteaPullRequestClient,
+    ) -> Self {
         let pool = db.pool().clone();
         let config = ServerConfig::from_lookup(|name| {
             (name == DATABASE_URL_ENV).then(|| db.url().to_owned())
@@ -64,7 +79,9 @@ impl TestApp {
             AppState::with_auth(pool.clone(), config, auth_config, dyn_clock).with_artifact_store(
                 ArtifactStore::new(ArtifactConfig::new(artifact_root.clone(), 1024 * 1024)),
             );
-        let state = state.with_environment_providers(providers);
+        let state = state
+            .with_environment_providers(providers)
+            .with_gitea_pull_requests(gitea_pull_requests);
         let router = build_router(state.clone());
         Self {
             router,
@@ -448,17 +465,24 @@ pub async fn create_agent_token(
 }
 
 pub async fn seed_worker(pool: &PgPool, key: &str) -> Uuid {
+    seed_worker_at(pool, key, OffsetDateTime::now_utc(), &["run_task"]).await
+}
+
+pub async fn seed_worker_at(pool: &PgPool, key: &str, now: OffsetDateTime, kinds: &[&str]) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO workers (id, worker_key, name, version, platform, status, \
-         capabilities, capacity_slots, last_heartbeat_at) \
-         VALUES ($1, $2, $3, '0.1.0', 'linux', 'idle', \
-                 '{\"command_kinds\":[\"run_task\"],\"sandboxes\":[\"process\"],\"toolchains\":[],\"renderers\":[],\"opencode\":{\"version\":\"0.1.0\"}}'::jsonb, \
-                 2, now())",
+         capabilities, capacity_slots, registered_at, last_heartbeat_at) \
+         VALUES ($1, $2, $3, '0.1.0', 'linux', 'idle', $4, 2, $5, $5)",
     )
     .bind(id)
     .bind(key)
     .bind(format!("Worker {key}"))
+    .bind(
+        serde_json::json!({"command_kinds":kinds,"sandboxes":["process"],"toolchains":[],
+        "renderers":[],"opencode":{"version":"0.1.0"}}),
+    )
+    .bind(now)
     .execute(pool)
     .await
     .expect("insert worker");

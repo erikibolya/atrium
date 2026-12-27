@@ -27,6 +27,69 @@ function memoryCache(initial?: AccountPreferencesView): PreferencesCache {
 }
 
 describe("Hub module board projection (contract board_snapshot fixture)", () => {
+  it("places each tab's summary before empty results, including filtered approvals and attention", async () => {
+    const user = userEvent.setup({ delay: null });
+    const submitted = makeTask({ status: "backlog", pending_approver_id: "owner", title: "Check wording" });
+    const api = createFakeHubApi({ state: {
+      projectTasks: [submitted],
+      needsAttention: { count: 1, items: [
+        { task_id: submitted.id, title: "Review wording", reasons: ["blocked"], priority: 2 },
+      ] },
+    } });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    const board = await screen.findByRole("region", { name: "Board" });
+    await user.click(await screen.findByRole("tab", { name: "Approvals" }));
+    await screen.findByText("Check wording");
+    const search = screen.getByLabelText("Search tasks");
+    await user.type(search, "absent");
+    for (const tab of ["approvals", "attention", "done", "failed", "in_progress", "backlog", "queued"]) {
+      await user.click(board.querySelector<HTMLElement>(`[data-board-tab="${tab}"]`)!);
+      const empty = await within(board).findByText("No matching tasks.");
+      const summary = board.querySelector(`[data-board-summary="${tab}"]`);
+      expect(summary).toBeVisible();
+      expect(summary!.compareDocumentPosition(empty) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(board.querySelector("[data-board-shown]")).toHaveAttribute("data-board-shown", "0");
+    }
+    await user.click(screen.getByRole("tab", { name: /^Needs attention/ }));
+    await user.clear(search);
+    expect(await screen.findByText("Review wording")).toBeVisible();
+    await user.type(screen.getByLabelText("Priority"), "9");
+    expect(await screen.findByText("No matching tasks.")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+    expect(await screen.findByText("Review wording")).toBeVisible();
+    expect(api.state.projectTasks).toEqual([submitted]);
+  });
+
+  it("returns from a task to the same tab, search and priority without leaking filters to another project", async () => {
+    const user = userEvent.setup({ delay: null });
+    const board = loadBoardFixture();
+    const card = board.items.find(item => item.tab === "queued")!;
+    board.items = [{ ...card, tab: "failed", status: "blocked", priority: 12 }];
+    const otherId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e91";
+    const api = createFakeHubApi({ state: {
+      board, projects: [makeProject(), makeProject({ id: otherId, name: "Another site" })],
+    } });
+    const cache = memoryCache();
+    const view = (project: string) => <HubModule api={api} preferencesCache={cache}
+      selectedProjectId={project} onSelectProject={() => {}} />;
+    const page = render(view(PROJECT_ID));
+    await user.click(await screen.findByRole("tab", { name: "Blocked: 1" }));
+    await user.type(screen.getByLabelText("Search tasks"), "receipt");
+    await user.type(screen.getByLabelText("Priority"), "12");
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await user.click(await screen.findByRole("button", { name: "Back to board" }));
+    expect(await screen.findByLabelText("Search tasks")).toHaveValue("receipt");
+    expect(screen.getByLabelText("Priority")).toHaveValue("12");
+    expect(await screen.findByRole("tab", { name: "Blocked: 1" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText("Add receipt PDF export")).toBeVisible();
+    page.rerender(view(otherId));
+    await waitFor(() => expect(screen.getByLabelText("Search tasks")).toHaveValue(""));
+    expect(screen.getByLabelText("Priority")).toHaveValue("");
+    expect(screen.getByRole("tab", { name: /^Queued/ })).toHaveAttribute("aria-selected", "true");
+    expect(api.calls.some(c => c.method === "getBoard" && c.args[0] === otherId &&
+      (c.args[1] as { q: string }).q === "receipt")).toBe(false);
+  });
+
   it.each([
     ["en", "New task", "Save to backlog", "Queued", "Search tasks", "Queue task", "Back to board"],
     ["cs", "Nový úkol", "Uložit bez spuštění", "Fronta", "Hledat úkoly", "Zařadit úkol", "Zpět na tabuli"],
@@ -102,6 +165,54 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     expect(screen.getByText("Missing input")).toBeVisible();
   });
 
+  it.each([
+    ["en", "Waiting for 2 tasks", "Waiting for 1 task", /^In progress/],
+    ["cs", "Čeká na 2 úkoly", "Čeká na 1 úkol", /^Probíhá/],
+  ] as const)("explains pending work on queued cards and nested tasks without raising an alert (%s)", async (locale, rootWait, childWait, tab) => {
+    const user = userEvent.setup({ delay: null });
+    const board = loadBoardFixture();
+    const task = board.items.find(item => item.tab === "queued")!;
+    const goal = board.items.find(item => item.is_goal)!;
+    const child = goal.children[0]!;
+    Object.assign(task, { status: "ready", pending_dependency_count: 2 });
+    Object.assign(child, { status: "ready", pending_dependency_count: 1 });
+    const api = createFakeHubApi({ state: { board, preferences: makePreferences({ locale, revision: 1 }) } });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    expect(await screen.findByText(rootWait)).toBeVisible();
+    expect(screen.getByText(rootWait).closest("[data-board-card]")).toHaveAttribute("data-tab", "queued");
+    expect(screen.queryByRole("alert")).toBeNull();
+    await user.click(screen.getByRole("tab", { name: tab }));
+    expect((await screen.findByText(childWait)).closest("[data-board-child]")).toHaveAttribute("data-board-child", child.id);
+    expect(api.state.board.items.find(item => item.id === task.id)?.status).toBe("ready");
+    expect(api.calls.some(call => call.method === "listProjectTasks")).toBe(false);
+  });
+
+  it("opens a child directly and returns to the expanded goal and its summary", async () => {
+    const user = userEvent.setup({ delay: null });
+    const board = loadBoardFixture();
+    const goal = board.items.find(item => item.is_goal)!;
+    const child = goal.children[0]!;
+    const api = createFakeHubApi({ state: {
+      board, task: makeTask({ id: child.id, title: child.title, parent_id: goal.id }),
+    } });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("tab", { name: /^In progress: 1/ }));
+    await user.click(await screen.findByRole("button", { name: /Collapse children/ }));
+    await user.click(await screen.findByRole("button", { name: /Expand children/ }));
+    const open = await screen.findByRole("button", { name: `Open task ${child.title}` });
+    await user.click(open);
+    expect(await screen.findByRole("heading", { name: child.title })).toBeVisible();
+    expect(api.state.task.parent_id).toBe(goal.id);
+    await user.click(screen.getByRole("button", { name: "Back to board" }));
+    expect(await screen.findByRole("button", { name: `Open task ${child.title}` })).toBeVisible();
+    const summary = document.querySelector('[data-board-summary="in_progress"]')!;
+    const list = document.querySelector('[data-board-list="in_progress"]')!;
+    expect(summary.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(summary).toHaveTextContent("1 of 1 shown");
+    const request = api.calls.filter(c => c.method === "getBoard").at(-1);
+    expect(request?.args[1]).toMatchObject({ tab: "in_progress", expanded: [goal.id] });
+  });
+
   it("renders tab counts from the server snapshot equal to top-level cards and nests goal children", async () => {
     const user = userEvent.setup();
     const api = createFakeHubApi();
@@ -140,7 +251,7 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     expect(within(goalCard).getByText("Recover failed payment retries")).toBeInTheDocument();
     expect(within(goalCard).getByText("Document checkout API")).toBeInTheDocument();
     // Needs-attention badges: attention child count on goal and reason on blocked child.
-    expect(within(goalCard).getByText("1 children need attention")).toBeInTheDocument();
+    expect(within(goalCard).getByText("1 child needs attention")).toBeInTheDocument();
     const blockedChild = goalCard.querySelector(
       '[data-board-child="0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e42"]',
     ) as HTMLElement;
@@ -410,6 +521,22 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     expect(api.calls.some((call) => call.method === "getTask" && call.args[0] === "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e44")).toBe(true);
 
     // Controlled selection must also work without a parent forcing a remount.
+    const archivedTask = makeTask({
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e80",
+      project_id: archived.id,
+      title: "Archived receipt export",
+      status: "ready",
+    });
+    const template = api.state.board.items.find(item => item.id === api.state.task.id)!;
+    api.state.board = {
+      ...api.state.board, project_id: archived.id,
+      items: [{ ...template, id: archivedTask.id, title: archivedTask.title, status: archivedTask.status, tab: "queued" }],
+    };
+    api.state.task = archivedTask;
+    api.state.feedback = { ...api.state.feedback, task_id: archivedTask.id, project_id: archived.id,
+      decisions: { items: [], has_more: false } };
+    api.state.runs = [];
+    api.state.projectTasks = [archivedTask];
     view.rerender(
       <HubModule
         api={api}
@@ -430,9 +557,14 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
       "data-roster-readonly",
       "true",
     );
-    await waitFor(() => expect(screen.getByText("Add receipt PDF export")).toBeInTheDocument());
-    await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
-    await screen.findByRole("region", { name: "Overview" });
+    await user.click(await screen.findByRole("button", { name: /Archived receipt export/ }));
+    const overview = await screen.findByRole("region", { name: "Overview" });
+    expect(within(overview).getByRole("heading", { name: archivedTask.title })).toBeVisible();
+    expect(screen.queryByText("Add receipt PDF export")).not.toBeInTheDocument();
+    expect(screen.queryByText("Implemented deterministic receipt export.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Add a test for the footer overlap.")).not.toBeInTheDocument();
+    expect(within(overview).queryByRole("alert")).toBeNull();
+    expect(api.calls.filter(c => c.method === "getTask").at(-1)?.args).toEqual([archivedTask.id]);
     expect(screen.queryByRole("button", { name: "Queue task" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Cancel task" })).not.toBeInTheDocument();
   });

@@ -28,23 +28,37 @@ use crate::error::ApiResult;
 use crate::queue::TaskRecord;
 use crate::queue::rows::{TASK_AUTHOR_JOIN, TASK_COLUMNS, map_task_row};
 
-// Keep account data outside the pure board projection, keyed by the original task id.
-struct Submission {
+// Both queries use $3 for the caller's allowed teams. Count prerequisites in the
+// snapshot, independent of pagination, search, and the optional team filter.
+const PENDING_DEPENDENCIES: &str =
+    "(SELECT count(*) FROM task_dependencies td JOIN tasks dep ON dep.id=td.depends_on_task_id
+      WHERE td.task_id=tasks.id AND td.project_id=tasks.project_id AND dep.project_id=tasks.project_id
+        AND dep.status<>'done' AND dep.deleted_at IS NULL AND dep.kind<>'design_study'
+        AND ($3::uuid[] IS NULL OR dep.team_id=ANY($3))) AS pending_dependency_count";
+
+// Keep display-only data outside the pure board projection.
+struct CardDetails {
     created_by_name: Option<String>,
     pending_approver_id: Option<AccountId>,
+    pending_dependency_count: u32,
 }
 
 fn board_records<T>(
     rows: &[sqlx::postgres::PgRow],
     project: fn(TaskRecord) -> ApiResult<T>,
-) -> ApiResult<(Vec<T>, HashMap<Uuid, Submission>)> {
+) -> ApiResult<(Vec<T>, HashMap<Uuid, CardDetails>)> {
     let mut tasks = Vec::with_capacity(rows.len());
     let mut submissions = HashMap::with_capacity(rows.len());
     for row in rows {
         let record = map_task_row(row).map_err(map_queue_error)?;
         submissions.insert(
             record.id,
-            Submission {
+            CardDetails {
+                pending_dependency_count: u32::try_from(
+                    row.try_get::<i64, _>("pending_dependency_count")
+                        .map_err(|error| database_error(&error))?,
+                )
+                .unwrap_or(u32::MAX),
                 created_by_name: row
                     .try_get("created_by_name")
                     .map_err(|error| database_error(&error))?,
@@ -121,7 +135,7 @@ pub(super) async fn scoped_board_in_tx(
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
 
     let sql = format!(
-        "SELECT {TASK_COLUMNS}, created_by_name FROM tasks {TASK_AUTHOR_JOIN} \
+        "SELECT {TASK_COLUMNS}, created_by_name, {PENDING_DEPENDENCIES} FROM tasks {TASK_AUTHOR_JOIN} \
          WHERE project_id = $1 AND deleted_at IS NULL AND kind <> 'design_study' \
            AND ($2::uuid IS NULL OR team_id=$2) \
            AND ($3::uuid[] IS NULL OR team_id=ANY($3)) ORDER BY id ASC"
@@ -209,7 +223,7 @@ pub(super) async fn scoped_children_in_tx(
         .transpose()?;
 
     let sql = format!(
-        "SELECT {TASK_COLUMNS}, created_by_name FROM tasks {TASK_AUTHOR_JOIN} \
+        "SELECT {TASK_COLUMNS}, created_by_name, {PENDING_DEPENDENCIES} FROM tasks {TASK_AUTHOR_JOIN} \
          WHERE project_id = $1 AND parent_id = $2 \
          AND ($3::uuid[] IS NULL OR team_id=ANY($3)) \
          AND deleted_at IS NULL AND kind <> 'design_study' ORDER BY id ASC"
@@ -384,7 +398,7 @@ fn timestamp_from_ms(millis: i64) -> ApiResult<Timestamp> {
 
 fn board_card_view(
     card: atrium_core::board::BoardCard,
-    submissions: &HashMap<Uuid, Submission>,
+    submissions: &HashMap<Uuid, CardDetails>,
 ) -> ApiResult<BoardCardView> {
     let submission = &submissions[&card.id.as_uuid()];
     let children = card
@@ -395,6 +409,7 @@ fn board_card_view(
     let description = (!card.description.is_empty()).then_some(card.description);
     Ok(BoardCardView {
         id: TaskId::from_uuid(card.id.as_uuid()),
+        pending_dependency_count: submission.pending_dependency_count,
         created_by_name: submission.created_by_name.clone(),
         pending_approver_id: submission.pending_approver_id,
         title: card.title,
@@ -422,11 +437,12 @@ fn board_card_view(
 
 fn board_child_view(
     child: atrium_core::board::BoardChild,
-    submissions: &HashMap<Uuid, Submission>,
+    submissions: &HashMap<Uuid, CardDetails>,
 ) -> ApiResult<BoardChildView> {
     let submission = &submissions[&child.id.as_uuid()];
     Ok(BoardChildView {
         id: TaskId::from_uuid(child.id.as_uuid()),
+        pending_dependency_count: submission.pending_dependency_count,
         created_by_name: submission.created_by_name.clone(),
         pending_approver_id: submission.pending_approver_id,
         parent_id: child.parent_id.map(|id| TaskId::from_uuid(id.as_uuid())),

@@ -217,6 +217,79 @@ describe("notification types and normalization", () => {
 });
 
 describe("NotificationsStore", () => {
+  it("does not restore hidden notifications after logout or a newer visibility snapshot", async () => {
+    for (const clear of [false, true]) {
+      const adapter = new FakeAdapter();
+      const store = new NotificationsStore(adapter);
+      let finish!: (value: NotificationsSnapshot) => void;
+      adapter.listNotifications = () => new Promise(resolve => { finish = resolve; });
+      const late = store.loadSnapshot(UUID);
+      if (clear) store.clear();
+      else store.applySnapshot(snapshot({ items: [], unread_count: 0, needs_attention_items: [], needs_attention_count: 0 }));
+      finish(snapshot());
+      expect(await late).toBeNull();
+      expect(store.getState()).toMatchObject({ items: [], unreadCount: 0, needsAttentionCount: 0 });
+    }
+  });
+
+  it("ignores a late mark-all result after a change of access", async () => {
+    const adapter = new FakeAdapter();
+    const store = new NotificationsStore(adapter);
+    await store.loadSnapshot();
+    let finish!: () => void;
+    adapter.markAllRead = () => new Promise<void>(resolve => { finish = resolve; });
+    const late = store.markAllRead();
+    store.clear();
+    store.applySnapshot(snapshot({items: [notification({id: "new"})]}));
+    finish();
+    expect(await late).toBe(false);
+    expect(store.getState().items[0]?.read_at).toBeNull();
+    expect(store.getState().unreadCount).toBe(1);
+  });
+
+  it("keeps the new project's attention when an older list or attention request resolves", async () => {
+    const adapter = new FakeAdapter();
+    const store = new NotificationsStore(adapter);
+    const list = store.loadSnapshot(UUID);
+    store.setNeedsAttention([attentionItem({ title: "Current task" })], 3);
+    await list;
+    expect(store.getState().needsAttentionItems[0]?.title).toBe("Current task");
+    expect(store.getState().needsAttentionCount).toBe(3);
+    expect(store.getState().items[0]?.title).toBe("Review ready");
+    adapter.attentionValue = { items: [attentionItem()], count: 1 };
+    const attention = store.loadNeedsAttention(UUID);
+    store.clearNeedsAttention();
+    await attention;
+    expect(store.getState().needsAttentionItems).toEqual([]);
+    expect(store.getState().needsAttentionCount).toBe(0);
+  });
+
+  it("drops a late read response and never subtracts the same unread item twice", async () => {
+    const adapter = new FakeAdapter();
+    const store = new NotificationsStore(adapter);
+    store.applySnapshot(snapshot());
+    const late = store.markRead("n-1");
+    store.clear();
+    store.applySnapshot(snapshot({ items: [notification({id: "n-2"})] }));
+    expect(await late).toBe(false);
+    expect(store.getState().unreadCount).toBe(1);
+    store.applySnapshot(snapshot({ unread_count: 7 }));
+    const current = store.markRead("n-1");
+    store.handleRealtimeEvent(notifyEvent(2, "notification.read", { notification_id: "n-1" }));
+    expect(await current).toBe(true);
+    expect(store.getState().unreadCount).toBe(6);
+  });
+
+  it("keeps new live notifications unread while marking an earlier batch read", async () => {
+    const store = new NotificationsStore(new FakeAdapter());
+    store.applySnapshot(snapshot());
+    const pending = store.markAllRead();
+    store.ingestLiveNotification(notification({id: "new"}));
+    expect(await pending).toBe(true);
+    expect(store.getState().items.map(item => [item.id, !!item.read_at])).toEqual([["new", false], ["n-1", true]]);
+    expect(store.getState().unreadCount).toBe(1);
+  });
+
   it("applies authoritative snapshots without inventing counts", async () => {
     const adapter = new FakeAdapter();
     adapter.snapshotValue = snapshot({
@@ -469,6 +542,18 @@ describe("NotificationsStore", () => {
     expect(seen.some((entry) => entry.includes("/api/v1/notifications"))).toBe(false);
     expect(seen.some((entry) => entry.includes("/api/v1/needs-attention"))).toBe(false);
 
+    const wrongProject = createFakeRuntime({
+      initialAuth: "authenticated",
+      apiHandler: () => ({
+        status: 200,
+        body: JSON.stringify({ project_id: "another-project", total: 1, items: [
+          { task_id: TASK_ID, title: "Another team's pending work", reasons: ["blocked"] },
+        ] }),
+      }),
+    });
+    const other = createHttpNotificationsAdapter(createApiClient(wrongProject.bridge, () => "profile-test"));
+    await expect(other.needsAttention(UUID)).rejects.toMatchObject({ code: "invalid_server_response" });
+
     const missing = createFakeRuntime({
       initialAuth: "authenticated",
       apiHandler: () => ({
@@ -623,6 +708,18 @@ describe("NotificationDelivery", () => {
     expect(outcome.osShown).toBe(false);
     expect(outcome.reason).toBe("duplicate");
     expect(fake.calls.notifications).toHaveLength(0);
+  });
+
+  it.each(["granted", "denied"] as const)("cancels a pending %s delivery on access loss", async permission => {
+    const { store, fake, fallback, delivery } = setupDelivery(prefs(), permission);
+    const pending = delivery.handleRealtimeEvent(notifyEvent(1, "notification.created", {
+      notification: notification({ title: "Private notification" }),
+    }));
+    store.clear();
+    const result = await pending;
+    expect(result.item).toBeNull();
+    expect(fake.calls.notifications).toHaveLength(0);
+    expect(fallback).not.toHaveBeenCalled();
   });
 
   it("shows generic bounded OS summaries for new live notifications and dedupes by id/event", async () => {

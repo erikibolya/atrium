@@ -27,6 +27,9 @@ pub struct CaptureCommandError {
     /// Server Retry-After hint converted to milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// Only the recorder can confirm shutdown after an unsuccessful stop.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recording_ended: bool,
 }
 
 impl CaptureCommandError {
@@ -40,6 +43,7 @@ impl CaptureCommandError {
             retryable: false,
             request_id: None,
             retry_after_ms: None,
+            recording_ended: false,
         }
     }
 
@@ -66,6 +70,11 @@ impl CaptureCommandError {
         self.retry_after_ms = retry_after_ms;
         self
     }
+
+    pub(super) fn after_recording(mut self) -> Self {
+        self.recording_ended = true;
+        self
+    }
 }
 
 impl fmt::Display for CaptureCommandError {
@@ -85,6 +94,7 @@ impl From<ApiErrorPayload> for CaptureCommandError {
             retryable: error.retryable,
             request_id: error.request_id,
             retry_after_ms: None,
+            recording_ended: false,
         }
     }
 }

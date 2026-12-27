@@ -61,6 +61,11 @@ export function AcceptancePanel({ api, projectId, taskId, canReview }: {
             {item.checks.filter((check) => taskId || check.service).map((check) => (
               <div key={check.key} className="grid gap-1 py-1">
                 {check.service && <strong>{check.service.environment} · {check.service.operation}</strong>}
+                {check.deployment_id && check.deployment_commit && check.deployment_commit !== item.build_commit && !item.accepted_at && (
+                  <span className="text-secondary">
+                    {t("acceptance.deployedBuild")}: <code title={check.deployment_commit}>{check.deployment_commit.slice(0, 10)}</code>
+                  </span>
+                )}
                 {taskId && check.source && <blockquote className="border-l border-default pl-2">{check.source}</blockquote>}
                 {taskId && check.initial && <span className="text-secondary">{check.initial}</span>}
                 <span>{check.expected} · {t(check.outcome === "passed" && !item.accepted_at && !check.fresh

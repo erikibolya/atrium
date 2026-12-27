@@ -60,9 +60,16 @@ The loop selection, deadline, command, reservation and audits commit together. I
 admission rolls back the entire request. A concurrent change to the loop, command or task
 returns `409`. Refresh the loop and task before resubmitting. A normal resume preserves
 the selection and its absolute deadline across pauses and restarts. To set a new deadline
-select the task again with the latest revision. To restore all work, pause or stop first
-and explicitly resume with `resume_all_tasks: true` and the current revision. The next
-supervisor tick pauses the restricted loop when the task completes, blocks or disappears.
+select the task again with the latest revision. To restore all work, pause or stop first.
+An interactive manager, owner or admin must submit `resume_all_tasks: true`, the current
+revision and an explicit future `deadline_at` within one hour. This also applies if the
+selected task has disappeared. A PAT cannot clear the restriction. The next supervisor
+tick pauses the restricted loop when the task completes, blocks or disappears.
+
+Both entry points check the original session or PAT after the audit and funding writes.
+The commit must still fit the UTC budget day, the original reservation, the schedule,
+the loop deadline and the retention period of every required Design reference. A late
+failure rolls back the pin and any accompanying loop selection together.
 
 The pin is stored in the durable command payload. Recreating work after budget or lease
 recovery must preserve it. Verify and review failures require human attention. Never force
@@ -77,6 +84,16 @@ worker refuses the mismatched head. Investigate dirty worktrees locally before r
 - The normal assignment, worker capacity and conservative whole-run estimate still apply.
   Only reviewer usage is billed. The wire format carries reviewer metering under
   `agent.stats.ai_usage.reviewer` without a builder session, model or duration.
+- A replay validates current membership, scope, task revision, dependencies,
+  selection, verification settings and budget again. A missing or expired
+  reservation, a newly exceeded limit or missing Design evidence prevents
+  admission. A failed single-task resume rolls back the loop selection and
+  deadline as well. Inspect the active command, estimate and hold before
+  trying again. Repeating the request cannot grant another attempt.
+- For a Design implementation, restore the selected files and the required
+  Capture source. The queued pin can survive a suspension. The server binds
+  the evidence to the run on claim. A change to reviewed content requires
+  fresh verification and review. See [Design recovery](Design-previews.md#what-happens-to-an-existing-implementation).
 - A human must approve this path even in a full-autonomy project. The decision records
   `approved_head`, `approved_base` and the fingerprint of the target and effective
   verification command. The command text stays out of the admission audit. An incompatible

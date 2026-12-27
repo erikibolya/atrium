@@ -36,17 +36,19 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::access::{Actor, authorize_project, lock_and_authorize_project, require_actor};
+use crate::api::access::{
+    Actor, MutationCredential, authorize_project, lock_and_authorize_project, require_actor,
+};
 use crate::api::http::{
     body_validation_failed, check_expected_revision, database_error, json_ok, parse_if_match,
     parse_path_uuid, parse_query_pairs, parse_query_u32, query_validation_failed, read_json_body,
     read_json_body_or_default, reject_unknown_query, timestamp_from_datetime, validate_body,
 };
 use crate::auth::{Principal, RequestContext};
-use crate::authz::AccessPolicy;
+use crate::authz::{AccessPolicy, Capability};
 use crate::brief::{
-    append_brief_event_in_tx, audit_brief_in_tx, copy_brief_links_in_tx, insert_review_in_tx,
-    insert_revision_in_tx, load_brief_in_tx, lock_brief_in_tx,
+    append_brief_event_in_tx, audit_brief_in_tx, commit_document, copy_brief_links_in_tx,
+    insert_review_in_tx, insert_revision_in_tx, load_brief_in_tx, lock_brief_in_tx,
 };
 use crate::error::{ApiError, ApiResult, ErrorCode};
 
@@ -108,7 +110,11 @@ fn parse_link_kind(raw: &str) -> Option<BriefLinkKindView> {
     BriefLinkKindView::parse(raw)
 }
 
-async fn manager_view(state: &AppState, actor: &Actor<'_>, project_id: Uuid) -> ApiResult<bool> {
+async fn manager_view(
+    conn: &mut PgConnection,
+    actor: &Actor<'_>,
+    project_id: Uuid,
+) -> ApiResult<bool> {
     if AccessPolicy::is_global_admin(actor.global_role) {
         return Ok(true);
     }
@@ -117,7 +123,7 @@ async fn manager_view(state: &AppState, actor: &Actor<'_>, project_id: Uuid) -> 
     )
     .bind(project_id)
     .bind(actor.account_id)
-    .fetch_optional(state.pool())
+    .fetch_optional(conn)
     .await
     .map_err(|error| database_error(&error))?;
     Ok(role.as_deref() == Some("manager"))
@@ -394,7 +400,7 @@ async fn list_links(
     .fetch_all(&mut *connection)
     .await
     .map_err(|error| database_error(&error))?;
-    let is_manager = manager_view(&state, &actor, project_id).await?;
+    let is_manager = manager_view(&mut connection, &actor, project_id).await?;
     let mut items = Vec::with_capacity(rows.len());
     for row in &rows {
         let link_row = map_link_row(row)?;
@@ -436,6 +442,7 @@ async fn create_link(
         WRITE_SCOPES,
     )
     .await?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: CreateBriefLinkRequest = read_json_body(request).await?;
     validate_body(&body)?;
     let record = lock_brief_in_tx(&mut tx, project_id, brief_id)
@@ -455,7 +462,7 @@ async fn create_link(
         ));
     }
     let target_id = Uuid::parse_str(&body.target_id).map_err(|_| ApiError::not_found())?;
-    let is_manager = manager_view(&state, &actor, project_id).await?;
+    let is_manager = manager_view(tx.as_mut(), &actor, project_id).await?;
     let (target_status, target_revision, target_title, target_excerpt): (
         Option<String>,
         Option<i64>,
@@ -531,46 +538,31 @@ async fn create_link(
     .await
     .map_err(|error| database_error(&error))?;
     let now = state.auth().now();
-    if let Some(row) = existing {
-        let link_row = map_link_row(&row)?;
-        tx.commit().await.map_err(|error| database_error(&error))?;
-        let mut connection = state
-            .pool()
-            .acquire()
-            .await
-            .map_err(|error| database_error(&error))?;
-        let view = build_link_view(
-            &mut connection,
-            &link_row,
-            project_id,
-            actor.account_id,
-            is_manager,
-        )
-        .await?;
-        return json_ok(&view, Some(record.revision));
-    }
-    let link_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO brief_links (id, brief_id, project_id, revision, kind, target_id, \
+    let link_row = if let Some(row) = existing {
+        map_link_row(&row)?
+    } else {
+        let link_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO brief_links (id, brief_id, project_id, revision, kind, target_id, \
          target_status, target_revision, target_title, target_excerpt, created_by, created_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-    )
-    .bind(link_id)
-    .bind(brief_id)
-    .bind(project_id)
-    .bind(revision_i64)
-    .bind(body.kind.as_str())
-    .bind(target_id)
-    .bind(&target_status)
-    .bind(target_revision)
-    .bind(&target_title)
-    .bind(&target_excerpt)
-    .bind(actor.account_id)
-    .bind(now)
-    .execute(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    append_brief_event_in_tx(
+        )
+        .bind(link_id)
+        .bind(brief_id)
+        .bind(project_id)
+        .bind(revision_i64)
+        .bind(body.kind.as_str())
+        .bind(target_id)
+        .bind(&target_status)
+        .bind(target_revision)
+        .bind(&target_title)
+        .bind(&target_excerpt)
+        .bind(actor.account_id)
+        .bind(now)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        append_brief_event_in_tx(
         &mut tx,
         brief_events::BRIEF_LINK_CHANGED,
         project_id,
@@ -581,40 +573,42 @@ async fn create_link(
         now,
     )
     .await?;
-    audit_brief_in_tx(
-        &mut tx,
-        &context,
-        project_id,
-        &actor,
-        "brief.link_added",
-        "brief",
-        brief_id,
-        json!({"kind": body.kind.as_str(), "target_id": target_id.to_string()}),
-    )
-    .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    let mut connection = state
-        .pool()
-        .acquire()
-        .await
-        .map_err(|error| database_error(&error))?;
-    let link_row = LinkRow {
-        id: link_id,
-        brief_id,
-        revision: record.revision,
-        kind: body.kind,
-        target_id,
-        created_by: Some(actor.account_id),
-        created_at: now,
+        audit_brief_in_tx(
+            &mut tx,
+            &context,
+            project_id,
+            &actor,
+            "brief.link_added",
+            "brief",
+            brief_id,
+            json!({"kind": body.kind.as_str(), "target_id": target_id.to_string()}),
+        )
+        .await?;
+        LinkRow {
+            id: link_id,
+            brief_id,
+            revision: record.revision,
+            kind: body.kind,
+            target_id,
+            created_by: Some(actor.account_id),
+            created_at: now,
+        }
     };
     let view = build_link_view(
-        &mut connection,
+        tx.as_mut(),
         &link_row,
         project_id,
         actor.account_id,
         is_manager,
     )
     .await?;
+    credential
+        .check(&state, tx.as_mut(), project_id, Capability::TaskWrite)
+        .await?;
+    if view.broken || (is_manager && !manager_view(tx.as_mut(), &actor, project_id).await?) {
+        return Err(ApiError::not_found());
+    }
+    tx.commit().await.map_err(|error| database_error(&error))?;
     json_ok(&view, Some(record.revision))
 }
 
@@ -623,8 +617,11 @@ async fn delete_link(
     principal: Principal,
     Path((project_id, brief_id, link_id)): Path<(String, String, String)>,
     context: RequestContext,
+    request: Request,
 ) -> ApiResult<Response> {
     let actor = require_actor(&principal)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
+    let if_match = parse_if_match(request.headers())?;
     let project_id = parse_path_uuid(&project_id)?;
     let brief_id = parse_path_uuid(&brief_id)?;
     let link_id = parse_path_uuid(&link_id)?;
@@ -656,13 +653,15 @@ async fn delete_link(
             "Brief is locked for review; open a new revision to edit links.",
         ));
     }
+    check_expected_revision(None, if_match, record.revision)?;
     let row = sqlx::query(
-        "SELECT kind, target_id FROM brief_links \
-         WHERE id = $1 AND brief_id = $2 AND project_id = $3",
+        "DELETE FROM brief_links WHERE id = $1 AND brief_id = $2 AND project_id = $3 \
+          AND revision = $4 RETURNING kind, target_id",
     )
     .bind(link_id)
     .bind(brief_id)
     .bind(project_id)
+    .bind(i64::try_from(record.revision).map_err(|_| ApiError::internal_error())?)
     .fetch_optional(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -675,12 +674,6 @@ async fn delete_link(
     let target_id: Uuid = row
         .try_get("target_id")
         .map_err(|_| ApiError::internal_error())?;
-    sqlx::query("DELETE FROM brief_links WHERE id = $1 AND brief_id = $2")
-        .bind(link_id)
-        .bind(brief_id)
-        .execute(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
     let now = state.auth().now();
     append_brief_event_in_tx(
         &mut tx,
@@ -704,14 +697,17 @@ async fn delete_link(
         json!({"kind": kind, "target_id": target_id.to_string()}),
     )
     .await?;
+    credential
+        .check(&state, tx.as_mut(), project_id, Capability::TaskWrite)
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-struct ReviewTransitionInput {
+struct ReviewTransitionInput<'a> {
     action: BriefReviewActionView,
     feedback: Option<String>,
-    note_validated: bool,
+    credential: MutationCredential<'a>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -723,7 +719,7 @@ async fn apply_review_transition(
     context: RequestContext,
     if_match: Option<u64>,
     expected_revision: Option<u64>,
-    input: ReviewTransitionInput,
+    input: ReviewTransitionInput<'_>,
 ) -> ApiResult<BriefDocumentView> {
     let actor = require_actor(principal)?;
     let project_id = parse_path_uuid(project_id_raw)?;
@@ -889,19 +885,7 @@ async fn apply_review_transition(
         json!({"revision": new_revision, "status": new_status.as_str()}),
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    let record = {
-        let mut connection = state
-            .pool()
-            .acquire()
-            .await
-            .map_err(|error| database_error(&error))?;
-        load_brief_in_tx(&mut connection, project_id, brief_id)
-            .await?
-            .ok_or_else(ApiError::not_found)?
-    };
-    let _ = input.note_validated;
-    record.to_view()
+    commit_document(state, tx, &input.credential, project_id, brief_id).await
 }
 
 async fn submit_review(
@@ -912,6 +896,7 @@ async fn submit_review(
     request: Request,
 ) -> ApiResult<Response> {
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: SubmitBriefReviewRequest = read_json_body_or_default(request).await?;
     if body
         .note
@@ -941,7 +926,7 @@ async fn submit_review(
         ReviewTransitionInput {
             action: BriefReviewActionView::Submitted,
             feedback,
-            note_validated: true,
+            credential,
         },
     )
     .await?;
@@ -956,6 +941,7 @@ async fn approve_review(
     request: Request,
 ) -> ApiResult<Response> {
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: BriefReviewDecisionRequest = read_json_body_or_default(request).await?;
     validate_body(&body)?;
     let feedback = body
@@ -975,7 +961,7 @@ async fn approve_review(
         ReviewTransitionInput {
             action: BriefReviewActionView::Approved,
             feedback,
-            note_validated: true,
+            credential,
         },
     )
     .await?;
@@ -990,6 +976,7 @@ async fn request_changes_review(
     request: Request,
 ) -> ApiResult<Response> {
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let body: BriefReviewDecisionRequest = read_json_body_or_default(request).await?;
     validate_body(&body)?;
     let feedback = body
@@ -1016,7 +1003,7 @@ async fn request_changes_review(
         ReviewTransitionInput {
             action: BriefReviewActionView::ChangesRequested,
             feedback,
-            note_validated: true,
+            credential,
         },
     )
     .await?;

@@ -66,6 +66,46 @@ async fn audit_count(pool: &PgPool, worker_id: Uuid) -> i64 {
 }
 
 #[test]
+fn server_rejects_invalid_expected_platform_at_startup_without_echoing_values() {
+    use atrium_server::config::{DATABASE_URL_ENV, ServerConfig};
+    for field in [
+        EXPECTED_COMMIT_ENV,
+        EXPECTED_RENDERERS_ENV,
+        EXPECTED_VERSION_ENV,
+    ] {
+        let value = "not-a-valid-setting";
+        let config = ServerConfig::from_lookup(|name| {
+            if name == DATABASE_URL_ENV {
+                Some("postgres://localhost/test".to_owned())
+            } else if name == field {
+                Some(value.to_owned())
+            } else {
+                None
+            }
+        });
+        let msg = config.expect_err(field).to_string();
+        assert!(msg.contains(field));
+        assert!(!msg.contains(value));
+    }
+}
+
+#[test]
+fn renderer_expectations_need_bounded_unambiguous_versions_and_protocols() {
+    for (version, protocols) in [
+        ("bad-version", vec![1]),
+        ("0.1.0", vec![1, 1]),
+        ("0.1.0", (1..=200).collect()),
+    ] {
+        let raw = serde_json::json!([{"name":"static-html","adapter_version":version,"protocol_versions":protocols}]);
+        assert_eq!(
+            platform_expectation_from_lookup(None, |name| (name == EXPECTED_RENDERERS_ENV)
+                .then(|| raw.to_string())),
+            Err(ExpectedConfigError::InvalidRenderers)
+        );
+    }
+}
+
+#[test]
 fn expected_platform_config_validation_and_stale_policy() {
     let lookup = |name: &str| match name {
         EXPECTED_COMMIT_ENV => Some("abc1234def".to_owned()),
@@ -129,6 +169,38 @@ fn expected_platform_config_validation_and_stale_policy() {
 }
 
 #[tokio::test]
+async fn invalid_legacy_renderer_lists_do_not_break_refresh_or_authorize_previews() {
+    let Some(db) = migrated_test_db_or_skip("p309_legacy_renderers").await else {
+        return;
+    };
+    let worker = seed_worker(db.pool(), "legacy-renderers").await;
+    let service = StaleBuildService::new(db.pool().clone(), expectation());
+    let mut invalid = fixture_renderers();
+    invalid.push(invalid[0].clone());
+    invalid[3].adapter_version = "token=synthetic-legacy-adapter".to_owned();
+    invalid[3].protocol_versions = (1..=15_000).collect();
+    sqlx::query(
+        "UPDATE workers SET capabilities=jsonb_set(capabilities,'{renderers}', $2) WHERE id=$1",
+    )
+    .bind(worker)
+    .bind(serde_json::json!(invalid))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let preview = service.preview_worker(worker, at(1)).await.unwrap();
+    assert!(preview.stale_renderer && !preview.stale_build && !preview.design_render_allowed);
+    assert_eq!(service.evaluate_all(at(1)).await.unwrap(), vec![preview]);
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT renderers FROM worker_build_status WHERE worker_id=$1")
+            .bind(worker)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored, serde_json::json!([]));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn stale_build_evaluation_persists_events_audit_once_and_exposes_snapshot() {
     let Some(db) = migrated_test_db_or_skip("p309_stale_build_service").await else {
         return;
@@ -158,6 +230,19 @@ async fn stale_build_evaluation_persists_events_audit_once_and_exposes_snapshot(
         .execute(pool)
         .await
         .expect("mark unknown");
+    // The durable evaluation describes the report it actually assessed.
+    // A live read can already show a different build before the next refresh.
+    assert_eq!(
+        service.persisted_status(worker).await.unwrap().unwrap(),
+        current,
+    );
+    assert!(
+        service
+            .preview_worker(worker, at(1))
+            .await
+            .unwrap()
+            .stale_build
+    );
     let stale = service
         .evaluate_worker(worker, at(1))
         .await

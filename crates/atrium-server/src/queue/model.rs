@@ -455,6 +455,8 @@ pub struct TaskRecord {
     pub created_by: Option<Uuid>,
     /// Account required to approve this task before queueing.
     pub pending_approver_id: Option<Uuid>,
+    /// Implementation work must retain the approved Design evidence.
+    pub design_handoff_id: Option<Uuid>,
     /// Last updating account.
     pub updated_by: Option<Uuid>,
     /// Creation timestamp.
@@ -491,6 +493,8 @@ pub struct RunRecord {
     pub agent_id: Option<Uuid>,
     /// Temporary externalist agent assigned to execute the run, when assigned.
     pub temporary_agent_id: Option<Uuid>,
+    /// The finished builder's capacity was released while review was suspended.
+    pub agent_released_at: Option<OffsetDateTime>,
     /// Run status from `atrium-core`.
     pub status: RunStatus,
     /// Failure class from `atrium-core` when failed.
@@ -507,6 +511,8 @@ pub struct RunRecord {
     pub head_commit: Option<String>,
     /// Merge commit SHA.
     pub merge_commit: Option<String>,
+    /// Start of a hold on this run's merge retry, cleared at verified claim.
+    pub merge_evidence_held_at: Option<OffsetDateTime>,
     /// Verify command text.
     pub verify_command: Option<String>,
     /// Verify exit code.
@@ -694,6 +700,10 @@ pub struct ProjectLoopRecord {
     pub project_id: Uuid,
     /// When present, only this task may run or merge.
     pub only_task_id: Option<Uuid>,
+    /// When present, only this design job may start.
+    pub only_generation_job_id: Option<Uuid>,
+    /// Job attempt count before the selected claim. A retry needs fresh approval.
+    pub generation_attempts_used: Option<i32>,
     /// Claim-gating state.
     pub state: ProjectLoopState,
     /// Machine-readable reason when the loop was automatically paused by configuration/auth.
@@ -912,6 +922,8 @@ pub struct ClaimedCommand {
     pub attempt: u32,
     /// Newly created run row for `run_task` commands.
     pub run: Option<RunRecord>,
+    /// Validated Design reference lines at claim, independent of owner edits to the task.
+    pub design_references: Option<String>,
 }
 
 impl fmt::Debug for ClaimedCommand {
@@ -924,6 +936,10 @@ impl fmt::Debug for ClaimedCommand {
             .field("lease_expires_at", &self.lease_expires_at)
             .field("attempt", &self.attempt)
             .field("run", &self.run)
+            .field(
+                "design_references",
+                &self.design_references.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -1314,6 +1330,8 @@ pub enum LoopSelection {
     Preserve,
     /// Restrict the loop to a single task.
     Only(Uuid),
+    /// Allow a single claim on a queued generation at its observed attempt count.
+    Generation(Uuid, i32),
     /// Resume normal project scheduling.
     All,
 }

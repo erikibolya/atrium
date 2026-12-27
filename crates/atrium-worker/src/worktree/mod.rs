@@ -10,6 +10,9 @@
 //! traversal, separators, NUL and Windows reserved names are rejected):
 //!
 //! - Worktree root: `<worktree_root>/{project_id}/task-{task_id}/run-{run_id}` — unique per run.
+//!   If that path exceeds 215 UTF-8 bytes on Windows, the leaf for a canonical `UUIDv7` becomes
+//!   `run-_<lowercase base36 UUID>`. The full project and task directories stay unchanged.
+//!   [`WorktreeService::run_worktree_path`] resolves the local path before checkout.
 //! - Base repository cache: `<repo_root>/{project_id}` (or a per-project override supplied through
 //!   [`WorktreeConfig::with_project_repo`] that must resolve inside `repo_root`).
 //! - Lock files: `<repo_root>/.atrium-locks/...` and `<worktree_root>/.atrium-locks/...`, guarding

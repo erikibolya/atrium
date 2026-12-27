@@ -21,12 +21,7 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 /// Maximum JSON request body accepted by projects/memberships/roles/agents endpoints (64 KiB).
 pub const MAX_PROJECT_JSON_BODY_BYTES: usize = 64 * 1024;
 
-/// Revision placeholder while the P1-01 baseline tables have no `revision` column.
-///
-/// `projects`, `roles` and `agent_instances` expose `revision: 1` and `ETag: W/"1"`; conditional
-/// mutations accept `expected_revision: 1`/`If-Match: W/"1"` and reject other values with
-/// `409 revision_conflict` carrying `details.revision = 1`. The baseline migration is owned by
-/// P1-01 and is not amended here; this deviation is recorded in the P1-04 handoff.
+/// Placeholder for account, role and agent rows without a revision column.
 pub const BASELINE_REVISION: u64 = 1;
 
 /// Converts an internal error to a fixed `500 internal_error`, logging only redacted text.
@@ -238,8 +233,6 @@ pub fn parse_if_match(headers: &HeaderMap) -> ApiResult<Option<u64>> {
 }
 
 /// Checks `expected_revision` and/or `If-Match` against the current resource revision.
-///
-/// The baseline schema has no revision column yet, so callers pass [`BASELINE_REVISION`].
 pub fn check_expected_revision(
     expected_revision: Option<u64>,
     if_match: Option<u64>,

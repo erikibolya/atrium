@@ -1,4 +1,5 @@
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -8,6 +9,7 @@ import { ModuleErrorBoundary } from "../src/app/runtime/module-error-boundary";
 import * as brief from "../src/modules/brief";
 import { CAPTURE_PAIRING_SCOPES } from "../src/modules/capture/connection";
 import {
+  RUNTIME_ACCOUNT_ID,
   RUNTIME_CREATED_TOKEN,
   RUNTIME_PROJECT_ID,
   RUNTIME_PROJECT_ID_2,
@@ -20,6 +22,7 @@ import {
   type RuntimeTokenMeta,
 } from "./p6_05_runtime_fakes";
 import { BRIEF_ID, createFakeBriefApi } from "./p8_01_brief_fakes";
+import { createFakeProvider, PNG_DATA_URL } from "./p5_05_fakes";
 
 async function renderWindow(options: {
   initialLabel: "hub" | "studio" | "capture" | "brief";
@@ -38,6 +41,7 @@ async function renderWindow(options: {
     withCaptureInvoke: options.withCaptureInvoke,
     captureDraft: options.captureDraft,
   });
+  const authStatus = vi.spyOn(fake.bridge, "authStatus");
   const result = render(
     <App
       runtime={runtime}
@@ -49,7 +53,40 @@ async function renderWindow(options: {
   await screen.findByRole("navigation", {
     name: /Workspace modules|Moduly pracovního prostoru/,
   });
-  return { fake, runtime, server, commands, ...result };
+  return { fake, runtime, server, commands, authStatus, ...result };
+}
+
+async function renderCaptureWindow(delays: Partial<Record<string, Promise<void>>> = {}) {
+  const { fake, runtime, commands } = createRuntimeForTest({ withCaptureInvoke: true });
+  const provider = createFakeProvider({ videoAvailable: true });
+  const secondary = { id: "profile-b", name: "Beta", server_url: "https://beta.example.test" };
+  fake.state.profiles.push(secondary);
+  fake.state.settings.profiles = [...fake.state.profiles];
+  fake.state.credentials.add(secondary.id);
+  const fallback = runtime.invoke!;
+  runtime.invoke = async (command, args) => {
+    if (delays[command]) await delays[command];
+    if (command === "capture_capabilities") return provider.capabilities();
+    if (command === "capture_list_sources") return provider.listSources();
+    if (command === "capture_thumbnail") return provider.captureThumbnail(args?.request as Parameters<typeof provider.captureThumbnail>[0]);
+    if (command === "capture_snapshot") return provider.captureSnapshot(args?.request as Parameters<typeof provider.captureSnapshot>[0]);
+    if (command === "capture_video_start") {
+      const id = await provider.startVideo(args?.request as Parameters<typeof provider.startVideo>[0]);
+      return { recording: true, recording_id: id, started_at_ms: 1, max_duration_ms: 120000 };
+    }
+    if (command === "capture_video_stop") return provider.stopVideo(String(args?.recordingId));
+    if (command === "capture_video_cancel") {
+      await provider.cancelVideo(String(args?.recordingId));
+      return { recording: false, recording_id: null, started_at_ms: null, max_duration_ms: 120000 };
+    }
+    return fallback(command, args);
+  };
+  render(<App runtime={runtime} initialSettings={fake.state.settings} initialLabel="capture" />);
+  const project = await screen.findByRole("button", { name: /Switch project .*Checkout Revamp/ });
+  await screen.findByRole("button", { name: /Display 1/, pressed: true });
+  const user = userEvent.setup();
+  const account = () => user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+  return { fake, provider, commands, project, user, account };
 }
 
 afterEach(() => {
@@ -66,14 +103,14 @@ describe("P6-05 runtime shell module wiring", () => {
     await user.click(hub);
     await waitFor(() => expect(document.querySelector('[data-hub-module="hub"]')).not.toBeNull());
     const open = () => fake.emit("atrium://deep-link", { window: "brief", project_id: RUNTIME_PROJECT_ID });
-    act(() => fake.emit("atrium://prepare-update", "locked"));
+    await act(async () => fake.emit("atrium://prepare-update", "locked"));
     await screen.findByText("Preparing to restart Atrium…");
-    act(open);
+    await act(async () => open());
     expect(hub).toHaveAttribute("aria-current", "page");
-    act(() => fake.emit("atrium://finish-update", "locked"));
+    await act(async () => fake.emit("atrium://finish-update", "locked"));
     await waitFor(() => expect(screen.queryByText("Preparing to restart Atrium…")).toBeNull());
     expect(hub).toHaveAttribute("aria-current", "page");
-    act(open);
+    await act(async () => open());
     await waitFor(() => expect(within(rail).getByRole("button", { name: "Brief" })).toHaveAttribute("aria-current", "page"));
     expect(document.querySelector('[data-brief-module="brief"]')).not.toBeNull();
   });
@@ -86,23 +123,25 @@ describe("P6-05 runtime shell module wiring", () => {
     await user.click(screen.getAllByRole("button", { name: "New study" })[0]!);
     await user.type(await screen.findByLabelText("Study title"), "Draft checkout");
     await user.type(within(screen.getByRole("dialog")).getByLabelText("Brief"), "Try a compact view");
+    // Let the browser dispatch change on blur before the updater takes focus.
+    await user.tab();
     const before = server.requestIds.length;
-    act(() => fake.emit("atrium://prepare-update", "while-editing"));
+    await act(async () => fake.emit("atrium://prepare-update", "while-editing"));
     await screen.findByText("Preparing to restart Atrium…");
     expect(ready).toHaveBeenCalledWith("while-editing", false);
     expect(ready).not.toHaveBeenCalledWith("while-editing", true);
     await user.keyboard("{Control>}1{/Control}");
-    act(() => fake.emit("atrium://finish-update", "while-editing"));
+    await act(async () => fake.emit("atrium://finish-update", "while-editing"));
     expect(await screen.findByDisplayValue("Draft checkout")).toBeVisible();
     expect(screen.getByDisplayValue("Try a compact view")).toBeVisible();
     expect(server.requestIds.slice(before).some(id => id.includes("/design/studies"))).toBe(false);
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByLabelText("Study title")).toBeNull());
     expect(await screen.findByText("Unsent draft")).toBeVisible();
-    act(() => fake.emit("atrium://prepare-update", "while-hidden"));
+    await act(async () => fake.emit("atrium://prepare-update", "while-hidden"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("while-hidden", false));
     expect(ready).not.toHaveBeenCalledWith("while-hidden", true);
-    act(() => fake.emit("atrium://finish-update", "while-hidden"));
+    await act(async () => fake.emit("atrium://finish-update", "while-hidden"));
     await waitFor(() => expect(screen.queryByText("Preparing to restart Atrium…")).toBeNull());
     await user.click(screen.getAllByRole("button", { name: "New study" })[0]!);
     expect(await screen.findByDisplayValue("Draft checkout")).toBeVisible();
@@ -110,9 +149,9 @@ describe("P6-05 runtime shell module wiring", () => {
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByLabelText("Study title")).toBeNull());
     expect(screen.queryByText("Unsent draft")).toBeNull();
-    act(() => fake.emit("atrium://prepare-update", "after-discard"));
+    await act(async () => fake.emit("atrium://prepare-update", "after-discard"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("after-discard", true));
-    act(() => fake.emit("atrium://finish-update", "after-discard"));
+    await act(async () => fake.emit("atrium://finish-update", "after-discard"));
   });
 
   it("protects the first imported screenshot before any edits or saves, then releases the editor", async () => {
@@ -124,24 +163,327 @@ describe("P6-05 runtime shell module wiring", () => {
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
     ), (c) => c.charCodeAt(0))], "pasted.png", { type: "image/png" });
     const paste = () => fireEvent.paste(document.body, { clipboardData: { items: [], files: [image] } });
-    act(() => fake.emit("atrium://prepare-update", "before-paste"));
+    await act(async () => fake.emit("atrium://prepare-update", "before-paste"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("before-paste", true));
     paste();
-    act(() => fake.emit("atrium://finish-update", "before-paste"));
+    await act(async () => fake.emit("atrium://finish-update", "before-paste"));
     await waitFor(() => expect(screen.queryByText("Preparing to restart Atrium…")).toBeNull());
     expect(screen.queryByTestId("capture-editor")).toBeNull();
     paste();
     expect(await screen.findByTestId("capture-editor")).toHaveTextContent("1×1");
-    act(() => fake.emit("atrium://prepare-update", "before-save"));
+    await user.click(screen.getByRole("button", { name: "Design" }));
+    await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(screen.getByTestId("capture-editor")).toHaveTextContent("1×1");
+    await act(async () => fake.emit("atrium://prepare-update", "before-save"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("before-save", false));
-    act(() => fake.emit("atrium://finish-update", "before-save"));
+    await act(async () => fake.emit("atrium://finish-update", "before-save"));
     await user.click(await screen.findByTestId("capture-save-draft"));
     await screen.findByText("Draft saved locally.");
     expect(commands.find(c => c.command === "capture_draft_save")?.args?.draft)
       .toMatchObject({ page_title: "pasted.png", media: { width: 1, height: 1 } });
-    act(() => fake.emit("atrium://prepare-update", "after-save"));
+    await act(async () => fake.emit("atrium://prepare-update", "after-save"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("after-save", true));
-    act(() => fake.emit("atrium://finish-update", "after-save"));
+    await act(async () => fake.emit("atrium://finish-update", "after-save"));
+  });
+
+  it.each(["menu", "revoke", "palette", "settings"] as const)(
+    "guards the first screenshot before sign out through %s", async route => {
+      const { user, fake, commands, account } = await renderCaptureWindow();
+      await user.click(screen.getByTestId("capture-capture-button"));
+      expect(await screen.findByTestId("capture-editor")).toHaveTextContent("1280×720");
+      const signOut = async () => {
+        if (route === "palette") {
+          await user.keyboard("{Control>}k{/Control}");
+          await user.type(await screen.findByPlaceholderText("Type a command or search..."), "Sign out");
+          await user.keyboard("{Enter}");
+        } else {
+          await account();
+          if (route === "settings") {
+            await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+            await user.click(await screen.findByRole("tab", { name: "Account" }));
+            await user.click(screen.getByRole("button", { name: "Sign out" }));
+          } else {
+            const name = route === "revoke" ? "Sign out and revoke token" : "Sign out";
+            await user.click(await screen.findByRole("menuitem", { name }));
+          }
+        }
+      };
+      await signOut();
+      expect(fake.calls.logouts).toHaveLength(0);
+      await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+      expect(screen.getByTestId("capture-editor")).toHaveTextContent("1280×720");
+      expect(fake.state.credentials.has("profile-test")).toBe(true);
+      await signOut();
+      await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+      expect(await screen.findByRole("heading", { name: "Sign in to Atrium" })).toBeVisible();
+      expect(fake.calls.logouts).toEqual([{ profileId: "profile-test", revoke: route === "revoke" }]);
+      expect(commands.some(c => c.command === "capture_draft_save")).toBe(false);
+    },
+  );
+
+  it.each(["menu", "settings", "remove"] as const)(
+    "preserves the first screenshot on a cancelled profile change through %s", async route => {
+      const { user, fake, account, commands } = await renderCaptureWindow();
+      await user.click(screen.getByTestId("capture-capture-button"));
+      await screen.findByTestId("capture-editor");
+      const changeProfile = async () => {
+        await account();
+        if (route === "menu") {
+          await user.click(await screen.findByRole("menuitemradio", { name: "Beta" }));
+        } else {
+          await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+          await user.click(await screen.findByRole("tab", { name: "Profiles" }));
+          if (route === "remove") {
+            await user.click(screen.getByRole("button", { name: "Remove Local server" }));
+            await user.click(await screen.findByRole("button", { name: "Remove" }));
+          } else {
+            await user.click(screen.getByRole("button", { name: "Set active" }));
+          }
+        }
+      };
+      await changeProfile();
+      expect(fake.state.activeProfileId).toBe("profile-test");
+      expect(fake.state.credentials.has("profile-test")).toBe(true);
+      await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+      await user.click(screen.getByTestId("capture-save-draft"));
+      await screen.findByText("Draft saved locally.");
+      expect(commands.find(c => c.command === "capture_draft_save")?.args?.draft)
+        .toMatchObject({ media_data_url: PNG_DATA_URL, project_id: RUNTIME_PROJECT_ID, upload_state: "local" });
+      await changeProfile();
+      await waitFor(() => expect(fake.state.activeProfileId).toBe("profile-b"));
+      expect(fake.state.credentials.has("profile-test")).toBe(route !== "remove");
+      await waitFor(() => expect(screen.queryByTestId("capture-editor")).toBeNull());
+      expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).toBeNull();
+    },
+  );
+
+  it("ignores revocation of a different profile and immediately clears the revoked owner's editor", async () => {
+    const { user, fake } = await renderCaptureWindow();
+    await user.click(screen.getByTestId("capture-capture-button"));
+    await screen.findByTestId("capture-editor");
+    await act(async () => fake.emit("atrium://auth-revoked", { profile_id: "profile-b" }));
+    await act(async () => fake.emit("atrium://auth-revoked", { profile_id: "profile-test", account_id: "previous-account" }));
+    expect(screen.getByTestId("capture-editor")).toBeVisible();
+    expect(fake.calls.eventsCloseAll).toBe(0);
+    fake.state.credentials.delete("profile-test");
+    await act(async () => fake.emit("atrium://auth-revoked", { profile_id: "profile-test" }));
+    await screen.findByRole("heading", { name: "Sign in to Atrium" });
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+    expect(fake.calls.eventsCloseAll).toBeGreaterThan(0);
+  });
+
+  it("keeps local work when live project updates are forbidden, and honors a subsequent session expiry", async () => {
+    const { user, fake, commands } = await renderCaptureWindow();
+    const path = `/api/v1/projects/${RUNTIME_PROJECT_ID}/events`;
+    await waitFor(() => expect(fake.calls.eventsOpen.map(value => value.path)).toContain(path));
+    await user.click(screen.getByTestId("capture-capture-button"));
+    await screen.findByTestId("capture-editor");
+    await act(async () => fake.emitSse(path, { kind: "closed", status: 403 }));
+    expect(screen.getByTestId("capture-editor")).toBeVisible();
+    expect(screen.getAllByText("Live updates restricted").some(el => el.isConnected)).toBe(true);
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByText("Draft saved locally.");
+    expect(commands.find(c => c.command === "capture_draft_save")?.args?.draft)
+      .toMatchObject({ media_data_url: PNG_DATA_URL, upload_state: "local" });
+    expect(fake.calls.eventsCloseAll).toBe(0);
+    await act(async () => fake.emitSse("/api/v1/me/events", { kind: "closed", status: 401 }));
+    expect(await screen.findByRole("heading", { name: "Sign in to Atrium" })).toBeVisible();
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+  });
+
+  it("hides private media immediately while verifying an account switch from another window", async () => {
+    const { user, fake } = await renderCaptureWindow();
+    await user.click(screen.getByTestId("capture-capture-button"));
+    await screen.findByTestId("capture-editor");
+    let resume!: () => void;
+    const delayed = new Promise<void>(resolve => { resume = resolve; });
+    const status = fake.bridge.authStatus.bind(fake.bridge);
+    vi.spyOn(fake.bridge, "authStatus").mockImplementationOnce(async id => {
+      await delayed;
+      return status(id);
+    });
+    fake.state.activeProfileId = "profile-b";
+    await act(async () => fake.emit("atrium://auth-changed", { profile_id: "profile-b", reason: "profile_switch" }));
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Loading Atrium");
+    await act(async () => resume());
+    await screen.findByTestId("capture-capture-button");
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+    expect(fake.calls.eventsOpen.at(-1)?.profile_id).toBe("profile-b");
+  });
+
+  it.each(["profile", "account", "server"] as const)(
+    "isolates the Capture badge, editor, queue and export after changing %s", async change => {
+      const user = userEvent.setup();
+      const draft = failedCaptureDraft({ page_title: "Private document", project_id: RUNTIME_PROJECT_ID });
+      const { runtime, fake } = createRuntimeForTest({ withCaptureInvoke: true, captureDraft: draft });
+      const profile = fake.state.profiles[0]!;
+      const original = { profileId: profile.id, serverUrl: profile.server_url, accountId: RUNTIME_ACCOUNT_ID };
+      const alternate = {
+        ...original,
+        ...(change === "profile" ? { profileId: "other-profile" } :
+          change === "account" ? { accountId: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e78" } :
+          { serverUrl: "https://other.example.test" }),
+      };
+      const second = { id: alternate.profileId, server_url: alternate.serverUrl, name: "Other profile" };
+      if (change === "profile") {
+        fake.state.profiles.push(second);
+        fake.state.credentials.add(second.id);
+      }
+      const status = fake.bridge.authStatus.bind(fake.bridge);
+      let switched = false;
+      vi.spyOn(fake.bridge, "authStatus").mockImplementation(async id => {
+        const view = await status(id);
+        if (switched && change === "account" && view.session) {
+          return { ...view, session: {
+            ...view.session, account: { ...view.session.account, id: alternate.accountId },
+            principal: { ...view.session.principal, account_id: alternate.accountId },
+          } };
+        }
+        return view;
+      });
+      const originalInvoke = runtime.invoke!;
+      const proxy = vi.spyOn(fake.bridge, "apiRequest");
+      const events = vi.spyOn(fake.bridge, "eventsOpen");
+      const reads: unknown[] = [];
+      const uploads: unknown[] = [];
+      runtime.invoke = async (command, args) => {
+        const owner = args?.owner as typeof original | undefined;
+        if (command === "capture_upload") uploads.push(owner);
+        if (command === "capture_draft_list") {
+          reads.push(owner);
+          if (owner?.profileId === alternate.profileId && owner.accountId === alternate.accountId &&
+            owner.serverUrl === alternate.serverUrl) return [];
+        }
+        return originalInvoke(command, args);
+      };
+      render(<App runtime={runtime} initialSettings={fake.state.settings} initialLabel="capture" />);
+      const switchTo = async (away: boolean) => {
+        switched = away;
+        if (change === "profile") {
+          await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+          await user.click(await screen.findByRole("menuitemradio", { name: away ? second.name : profile.name }));
+        } else {
+          if (change === "server") fake.state.profiles[0] = away ? second : profile;
+          await act(async () => fake.emit("atrium://auth-changed", { profile_id: profile.id, status: "authenticated" }));
+        }
+      };
+      const badge = () => screen.queryByRole("status", { name: "Capture: 1 failed upload" });
+      await waitFor(() => expect(badge()).toBeVisible());
+      await user.click(await screen.findByRole("button", { name: "Restore: Private document" }));
+      expect(await screen.findByTestId("capture-editor")).toBeVisible();
+      expect(proxy.mock.calls.length).toBeGreaterThan(0);
+      expect(events.mock.calls.length).toBeGreaterThan(0);
+      for (const [, , owner] of [...proxy.mock.calls, ...events.mock.calls]) expect(owner).toEqual(original);
+      proxy.mockClear();
+      events.mockClear();
+      await switchTo(true);
+      await waitFor(() => expect(reads).toContainEqual(alternate));
+      await waitFor(() => expect(events.mock.calls.some(([, , owner]) => owner?.accountId === alternate.accountId)).toBe(true));
+      expect(proxy.mock.calls.some(([, , owner]) => owner?.serverUrl === alternate.serverUrl)).toBe(true);
+      expect(screen.queryByTestId("capture-editor")).toBeNull();
+      expect(screen.queryByText("Private document")).toBeNull();
+      expect(badge()).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Export offline bundle" }));
+      expect(await screen.findByText("No drafts to export.")).toBeVisible();
+      expect(uploads).toEqual([]);
+      await switchTo(false);
+      expect(await screen.findByText("Private document")).toBeVisible();
+      expect(reads.at(-1)).toEqual(original);
+      await waitFor(() => expect(badge()).toBeVisible());
+      await user.click(screen.getByRole("button", { name: "Export offline bundle" }));
+      expect(await screen.findByRole("heading", { name: "Export offline bundle" })).toBeVisible();
+      const exported = within(screen.getByRole("dialog")).getByRole("textbox") as HTMLTextAreaElement;
+      expect(exported.value).toContain("Private document");
+      expect(exported.value).not.toContain(original.accountId);
+      expect(exported.value).not.toContain(original.serverUrl);
+    },
+  );
+
+  it("keeps the first screenshot on screen until capture and local saving have finished", async () => {
+    let captured!: () => void;
+    let saved!: () => void;
+    const { user, commands } = await renderCaptureWindow({
+      capture_snapshot: new Promise(resolve => { captured = resolve; }),
+      capture_draft_save: new Promise(resolve => { saved = resolve; }),
+    });
+    await user.click(screen.getByTestId("capture-capture-button"));
+    await user.keyboard("{Control>}1{/Control}");
+    expect(screen.getByTestId("capture-capture-button")).toBeDisabled();
+    await act(async () => captured());
+    await user.click(await screen.findByTestId("capture-save-draft"));
+    await user.keyboard("{Control>}1{/Control}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByTestId("capture-save-draft")).toBeDisabled();
+    await act(async () => saved());
+    await screen.findByText("Draft saved locally.");
+    await user.keyboard("{Control>}1{/Control}");
+    await waitFor(() => expect(document.querySelector("[data-hub-module]")).toBeTruthy());
+    await user.keyboard("{Control>}3{/Control}");
+    await user.click(await screen.findByRole("button", { name: /Restore: Display 1/ }));
+    expect(await screen.findByTestId("capture-editor")).toHaveTextContent("1280×720");
+    expect(commands.filter(c => c.command === "capture_draft_save")).toHaveLength(1);
+  });
+
+  it("keeps stop and cancel available during module, shortcut and project navigation", async () => {
+    const { provider, project, user } = await renderCaptureWindow();
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    await screen.findByTestId("capture-recording-indicator");
+    const rail = screen.getByRole("navigation", { name: "Workspace modules" });
+    const design = within(rail).getByRole("button", { name: "Design" });
+    await user.click(design);
+    expect(screen.getByTestId("capture-recording-indicator")).toBeVisible();
+    expect(await screen.findByText("Stop or cancel the recording before leaving Capture.")).toBeVisible();
+    await user.keyboard("{Control>}4{/Control}");
+    await user.click(project);
+    await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
+    expect(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ })).toBeVisible();
+    expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
+    expect(provider.calls.cancelVideo).toBe(0);
+    await user.click(screen.getByRole("button", { name: "Cancel recording" }));
+    await user.click(design);
+    expect(await screen.findByRole("heading", { name: "Atrium Design" })).toBeVisible();
+    expect(provider.calls.cancelVideo).toBe(1);
+  });
+
+  it("keeps Capture open across account and dialog actions while starting, recording and stopping", async () => {
+    let started!: () => void;
+    let stopped!: () => void;
+    const { fake, provider, account, user, commands } = await renderCaptureWindow({
+      capture_video_start: new Promise(resolve => { started = resolve; }),
+      capture_video_stop: new Promise(resolve => { stopped = resolve; }),
+    });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    await user.keyboard("{Control>}2{/Control}");
+    expect(screen.getByTestId("capture-video-start")).toBeDisabled();
+    await account();
+    await user.click(await screen.findByRole("menuitemradio", { name: "Beta" }));
+    expect(fake.state.activeProfileId).toBe("profile-test");
+    await act(async () => started());
+    await screen.findByTestId("capture-recording-indicator");
+    await account();
+    await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+    await user.keyboard("{Control>}k{/Control}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await account();
+    await user.click(await screen.findByRole("menuitem", { name: "Sign out and revoke token" }));
+    expect(fake.calls.logouts).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Stop recording" }));
+    await user.keyboard("{Control>}4{/Control}");
+    expect(screen.getByRole("button", { name: "Stop recording" })).toBeDisabled();
+    await act(async () => stopped());
+    expect(await screen.findByTestId("capture-editor")).toHaveTextContent("video/webm");
+    await user.keyboard("{Control>}4{/Control}");
+    await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByText("Draft saved locally.");
+    expect(commands.find(c => c.command === "capture_draft_save")?.args?.draft)
+      .toMatchObject({ project_id: RUNTIME_PROJECT_ID, kind: "video", capture_source_id: "screen-1" });
+    expect(provider.calls.stopVideo).toBe(1);
+    expect(provider.calls.cancelVideo).toBe(0);
   });
 
   it("keeps a partially entered server profile across an update check from another settings tab", async () => {
@@ -161,16 +503,17 @@ describe("P6-05 runtime shell module wiring", () => {
     await user.click(within(settings).getByRole("button", { name: "Check for updates" }));
     expect(await screen.findByRole("button", { name: "Install and restart" })).toBeDisabled();
     expect(screen.getByRole("alert")).toHaveTextContent(/Save your changes/);
-    act(() => fake.emit("atrium://prepare-update", "profiles"));
+    await act(async () => fake.emit("atrium://prepare-update", "profiles"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("profiles", false));
-    act(() => fake.emit("atrium://finish-update", "profiles"));
+    await act(async () => fake.emit("atrium://finish-update", "profiles"));
     await user.click(within(screen.getByRole("dialog", { name: "Check for updates" })).getByRole("button", { name: "Close" }));
     await user.click(within(settings).getByRole("tab", { name: "Profiles" }));
     expect(within(settings).getByDisplayValue("Unfinished profile")).toBeVisible();
     await user.clear(within(settings).getByLabelText("Profile name"));
-    act(() => fake.emit("atrium://prepare-update", "after-clear"));
+    await user.tab();
+    await act(async () => fake.emit("atrium://prepare-update", "after-clear"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("after-clear", true));
-    act(() => fake.emit("atrium://finish-update", "after-clear"));
+    await act(async () => fake.emit("atrium://finish-update", "after-clear"));
   });
 
   it("keeps an edited Brief open and its recovery copy intact across a refused restart", async () => {
@@ -178,16 +521,15 @@ describe("P6-05 runtime shell module wiring", () => {
     const { fake } = await renderWindow({ initialLabel: "brief" });
     const ready = vi.spyOn(fake.bridge, "updaterReady");
     await screen.findByText("Live updates");
-    await screen.findByRole("button", { name: "Open brief: Checkout brief" });
-    fireEvent.click(screen.getByRole("button", { name: "Open brief: Checkout brief" }));
+    await user.click(await screen.findByRole("button", { name: "Open brief: Checkout brief" }));
     await user.click(await screen.findByRole("button", { name: "Add node" }));
     const draft = () => Object.entries(localStorage).find(([key]) => key.startsWith("atrium.brief.draft.v1:"));
     await waitFor(() => expect(draft()).toBeDefined());
     const before = draft();
-    act(() => fake.emit("atrium://prepare-update", "new-release"));
+    await act(async () => fake.emit("atrium://prepare-update", "new-release"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("new-release", false));
     expect(ready).not.toHaveBeenCalledWith("new-release", true);
-    act(() => fake.emit("atrium://finish-update", "new-release"));
+    await act(async () => fake.emit("atrium://finish-update", "new-release"));
     expect(screen.getByLabelText("Brief graph canvas").querySelectorAll("[data-node-id]")).toHaveLength(4);
     expect(draft()).toEqual(before);
   });
@@ -209,7 +551,9 @@ describe("P6-05 runtime shell module wiring", () => {
     const restartWhileHidden = async (id: string, allowed: boolean) => {
       const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
       const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
-      await act(async () => fake.emit("atrium://prepare-update", id));
+      // Mount the modal inside this act call: user-event dispatches additional
+      // focus events when Radix focuses it in a hidden window.
+      await act(async () => flushSync(() => fake.emit("atrium://prepare-update", id)));
       expect(ready).toHaveBeenCalledWith(id, allowed);
       expect(ready).not.toHaveBeenCalledWith(id, !allowed);
       await act(async () => fake.emit("atrium://finish-update", id));
@@ -218,9 +562,11 @@ describe("P6-05 runtime shell module wiring", () => {
     };
 
     await user.type(input, "First draft");
+    await user.tab();
     await restartWhileHidden("unsent", false);
     expect(input).toHaveValue("First draft");
     await user.clear(input);
+    await user.tab();
     await restartWhileHidden("cleared", true);
 
     let failSend!: () => void;
@@ -267,12 +613,12 @@ describe("P6-05 runtime shell module wiring", () => {
     const ready = vi.spyOn(fake.bridge, "updaterReady");
     vi.useFakeTimers();
     try {
-      act(() => fake.emit("atrium://prepare-update", "slow"));
+      await act(async () => fake.emit("atrium://prepare-update", "slow"));
       expect(ready).toHaveBeenCalledWith("slow", true);
       await act(async () => { await vi.advanceTimersByTimeAsync(30_001); });
       expect(screen.getByText("Preparing to restart Atrium…")).toBeVisible();
       expect(fireEvent.keyDown(document.body, { key: "a" })).toBe(false);
-      act(() => fake.emit("atrium://finish-update", "slow"));
+      await act(async () => fake.emit("atrium://finish-update", "slow"));
       expect(screen.queryByText("Preparing to restart Atrium…")).toBeNull();
       expect(fireEvent.keyDown(document.body, { key: "a" })).toBe(true);
     } finally {
@@ -307,14 +653,14 @@ describe("P6-05 runtime shell module wiring", () => {
     let rejectFirst!: () => void;
     const ready = vi.spyOn(fake.bridge, "updaterReady").mockImplementationOnce(() =>
       new Promise<void>((_, reject) => { rejectFirst = () => reject({ code: "update_expired", message: "Request ended" }); }));
-    act(() => fake.emit("atrium://prepare-update", "first"));
+    await act(async () => fake.emit("atrium://prepare-update", "first"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("first", true));
-    act(() => fake.emit("atrium://finish-update", "first"));
-    act(() => fake.emit("atrium://prepare-update", "second"));
+    await act(async () => fake.emit("atrium://finish-update", "first"));
+    await act(async () => fake.emit("atrium://prepare-update", "second"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("second", true));
     await act(async () => rejectFirst());
     expect(screen.getByText("Preparing to restart Atrium…")).toBeVisible();
-    act(() => fake.emit("atrium://finish-update", "second"));
+    await act(async () => fake.emit("atrium://finish-update", "second"));
     expect(screen.queryByText("Preparing to restart Atrium…")).toBeNull();
   });
 
@@ -326,20 +672,21 @@ describe("P6-05 runtime shell module wiring", () => {
     const ready = vi.spyOn(fake.bridge, "updaterReady");
     await user.click(await screen.findByRole("button", { name: /Restore.*Display 1/ }));
     await user.type(await screen.findByLabelText("Summary"), " unsaved changes");
-    act(() => fake.emit("atrium://prepare-update", "first"));
+    await user.tab();
+    await act(async () => fake.emit("atrium://prepare-update", "first"));
     expect(await screen.findByText("Preparing to restart Atrium…")).toBeVisible();
     expect(ready).toHaveBeenCalledWith("first", false);
-    act(() => fake.emit("atrium://finish-update", "other-request"));
+    await act(async () => fake.emit("atrium://finish-update", "other-request"));
     expect(screen.getByText("Preparing to restart Atrium…")).toBeVisible();
-    act(() => fake.emit("atrium://finish-update", "first"));
+    await act(async () => fake.emit("atrium://finish-update", "first"));
     expect(screen.getByDisplayValue(/unsaved changes/)).toBeVisible();
     await user.click(screen.getByTestId("capture-save-draft"));
     await screen.findByText("Draft saved locally.");
     expect(commands.some(c => c.command === "capture_draft_save" &&
       JSON.stringify(c.args).includes("unsaved changes"))).toBe(true);
-    act(() => fake.emit("atrium://prepare-update", "second"));
+    await act(async () => fake.emit("atrium://prepare-update", "second"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("second", true));
-    act(() => fake.emit("atrium://finish-update", "second"));
+    await act(async () => fake.emit("atrium://finish-update", "second"));
     expect(screen.queryByText("Preparing to restart Atrium…")).toBeNull();
   });
 
@@ -384,18 +731,23 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(await screen.findByRole("heading", { name: "Atrium Design" })).toBeVisible();
   });
 
-  it("keeps Studio and shell project selection in sync in both directions", async () => {
+  it("uses one project switcher and reloads Studio for each selection", async () => {
     const user = userEvent.setup();
     const { server } = await renderWindow({ initialLabel: "studio" });
     await screen.findByText("No design studies yet.");
     await user.click(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ }));
     await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
-    const select = () => document.getElementById("studio-project-switcher")!;
-    expect(select()).toHaveValue(RUNTIME_PROJECT_ID_2);
+    expect(document.getElementById("studio-project-switcher")).toBeNull();
+    const billing = screen.getByRole("button", { name: /Switch project .*Billing Portal/ });
+    expect(billing).toBeVisible();
     await waitFor(() => expect(server.requestIds.some(id =>
       id.includes(`/projects/${RUNTIME_PROJECT_ID_2}/design/studies`))).toBe(true));
-    await user.selectOptions(select(), RUNTIME_PROJECT_ID);
+    const before = server.requestIds.length;
+    await user.click(billing);
+    await user.click(await screen.findByRole("menuitemradio", { name: "Checkout Revamp" }));
     expect(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ })).toBeVisible();
+    await waitFor(() => expect(server.requestIds.slice(before).some(id =>
+      id.includes(`/projects/${RUNTIME_PROJECT_ID}/design/studies`))).toBe(true));
   });
 
   it("discards Capture edits only after confirming a project switch", async () => {
@@ -425,7 +777,11 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(screen.getByRole("button", { name: /Switch project .*Billing Portal/ })).toBeVisible();
     expect(screen.queryByDisplayValue(/unsaved/)).toBeNull();
     await waitFor(() => expect(commands).toContainEqual({
-      command: "capture_draft_delete", args: { draftId: copy.draft_id },
+      command: "capture_draft_delete", args: {
+        draftId: copy.draft_id,
+        expectedRevision: expect.any(String),
+        owner: { profileId: "profile-test", serverUrl: "http://127.0.0.1:8080", accountId: RUNTIME_ACCOUNT_ID },
+      },
     }));
     for (const command of commands.filter(c => c.command === "capture_draft_save")) {
       expect(command.args?.draft).toMatchObject({ draft_id: copy.draft_id, upload_state: "local" });
@@ -444,7 +800,9 @@ describe("P6-05 runtime shell module wiring", () => {
       ]);
       await user.click(screen.getByRole("button", { name: /Switch project .*Billing Portal/ }));
       await user.click(await screen.findByRole("menuitemradio", { name: "Checkout Revamp" }));
-      expect(document.getElementById("studio-project-switcher")).toHaveValue(RUNTIME_PROJECT_ID);
+      expect(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ })).toBeVisible();
+      await waitFor(() => expect(server.requestIds.some(id =>
+        id.includes(`/projects/${RUNTIME_PROJECT_ID}/design/studies`))).toBe(true));
     } finally {
       window.history.replaceState(null, "", previousUrl);
     }
@@ -461,17 +819,20 @@ describe("P6-05 runtime shell module wiring", () => {
 
   it("mounts HubModule in the Hub window and navigates to Design/Capture/Brief via rail, palette and shortcuts", async () => {
     const user = userEvent.setup();
-    const { fake, server } = await renderWindow({ initialLabel: "hub" });
+    const { fake, server, authStatus } = await renderWindow({ initialLabel: "hub" });
 
     await waitFor(() => {
       expect(document.querySelector('[data-hub-module="hub"]')).not.toBeNull();
     });
     await waitFor(() => {
       expect(server.requestIds).toContain("GET /api/v1/me/preferences");
-      expect(server.requestIds).toContain("GET /api/v1/auth/session");
+      expect(authStatus).toHaveBeenCalledTimes(1);
     });
     expect(await screen.findByRole("tab", { name: "Board" })).toBeInTheDocument();
     expect(await screen.findByText("No tasks in this tab.")).toBeInTheDocument();
+    // The native login already validated the session. Hub must use that
+    // account's shared access projection without a second auth request.
+    expect(server.requestIds).not.toContain("GET /api/v1/auth/session");
     await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" });
     expect(await screen.findByRole("heading", { name: "Checkout Revamp" })).toBeInTheDocument();
     expect(screen.getByRole("complementary", { name: "Team roster" })).toBeInTheDocument();
@@ -575,9 +936,10 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(screen.getByRole("heading", { name: "Atrium Design" })).toBeInTheDocument();
     expect(document.querySelector('[data-studio-module="studio"]')).not.toBeNull();
     expect(screen.queryByText("window: studio")).not.toBeInTheDocument();
-    await waitFor(() => {
-      expect(screen.getByRole("option", { name: "Checkout Revamp" })).toBeInTheDocument();
-    });
+    expect(await screen.findByRole("button", {
+      name: "Switch project (current: Checkout Revamp)",
+    })).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "Switch project" })).toBeNull();
     expect(await screen.findByText("No design studies yet.")).toBeInTheDocument();
     expect(
       english.server.requestIds.some((entry) =>
@@ -627,7 +989,7 @@ describe("P6-05 runtime shell module wiring", () => {
         ]),
       );
     });
-    expect(await screen.findByTestId("capture-header-drafts")).toHaveTextContent("1 drafts");
+    expect(await screen.findByTestId("capture-header-drafts")).toHaveTextContent("1 draft");
     expect(screen.getByTestId("capture-header-queue")).toHaveTextContent("0 queued · 1 failed");
     const draftItem = await waitFor(() => {
       const item = document.querySelector('[data-upload-state="failed"]');
@@ -636,10 +998,11 @@ describe("P6-05 runtime shell module wiring", () => {
     });
     expect(draftItem).toHaveTextContent("Display 1");
     expect(draftItem).toHaveTextContent("Upload failed");
-    expect(screen.getByRole("status", { name: "Capture connection status" })).toHaveAttribute(
-      "data-connection-state",
-      "online",
-    );
+    const status = screen.getByRole("contentinfo", { name: "Status bar" });
+    const liveUpdates = await within(status).findByText("Live updates");
+    expect(liveUpdates).toBeVisible();
+    expect(liveUpdates.closest("[data-connection-state]")).toHaveAttribute("data-connection-state", "live");
+    expect(screen.queryByTestId("capture-status-connection")).toBeNull();
 
     // Pairing wizard opens from the Capture header connectionSlot and calls the P5-01 token API.
     const trigger = screen.getByRole("button", { name: "Connect extension" });
@@ -712,12 +1075,27 @@ describe("P6-05 runtime shell module wiring", () => {
     await user.click(await screen.findByRole("button", { name: "Create design study" }));
     const link = await screen.findByRole("link", { name: "Open design study" });
     expect(commands.filter(c => c.command === "capture_upload")).toHaveLength(1);
+    const saves = commands.filter(c => c.command === "capture_draft_save");
+    expect(saves.map(item => item.args?.expectedRevision)).toEqual(["1", "2", "3"]);
+    for (const save of saves) expect(save.args?.draft).not.toHaveProperty("media_data_url");
+    expect(commands.find(c => c.command === "capture_upload")?.args).toMatchObject({
+      draftId: draft.draft_id, expectedRevision: "3",
+    });
     expect(commands.find(c => c.command === "capture_upload")?.args?.request).toMatchObject({
       project_id: RUNTIME_PROJECT_ID_2, media_mime: "image/png", media_base64: expect.any(String),
     });
     expect(commands.some(c => c.command.startsWith("capture_intake"))).toBe(false);
     const studyPost = fake.calls.api.find(r => r.method === "POST" && r.path.endsWith("/design/studies"));
     expect(studyPost?.body).toMatchObject({ brief: expect.stringContaining(draft.summary) });
+    const attempt = commands.filter(c => c.command === "capture_draft_study").map(c => c.args);
+    expect(attempt).toEqual([
+      expect.objectContaining({ draftId: draft.draft_id, expectedRevision: "4", operation: { kind: "begin" } }),
+      expect.objectContaining({ draftId: draft.draft_id, expectedRevision: "5", operation: {
+        kind: "confirm", request_id: studyPost?.idempotency_key?.split(":")[1],
+      } }),
+    ]);
+    expect(attempt[0]?.owner).toEqual(saves[0]?.args?.owner);
+    expect(JSON.stringify(attempt)).not.toContain(draft.summary);
     expect(JSON.stringify(studyPost?.body)).not.toContain(draft.media_data_url.split(",")[1]);
     expect(fake.calls.api.filter(r => r.method === "POST" && r.path.endsWith("/design/studies"))).toEqual([
       expect.objectContaining({
@@ -730,7 +1108,8 @@ describe("P6-05 runtime shell module wiring", () => {
     });
     await user.click(link);
     await waitFor(() => expect(document.querySelector('[data-study-detail="loaded"]')).toBeVisible());
-    expect(document.getElementById("studio-project-switcher")).toHaveValue(RUNTIME_PROJECT_ID_2);
+    expect(screen.getByRole("button", { name: /Switch project .*Billing Portal/ })).toBeVisible();
+    expect(document.getElementById("studio-project-switcher")).toBeNull();
     await user.click(screen.getByRole("button", { name: /Switch project .*Billing Portal/ }));
     await user.click(await screen.findByRole("menuitemradio", { name: "Checkout Revamp" }));
     expect(await screen.findByText("No design studies yet.")).toBeVisible();
@@ -815,7 +1194,8 @@ describe("P6-05 runtime shell module wiring", () => {
     // The shell shares one auto-selected project with Hub, Capture and Brief.
     await waitFor(() => {
       const briefModule = document.querySelector('[data-brief-module="brief"]') as HTMLElement;
-      expect(within(briefModule).getAllByText(/Checkout Revamp/).length).toBeGreaterThan(0);
+      expect(briefModule).toHaveAttribute("data-brief-project-id", RUNTIME_PROJECT_ID);
+      expect(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ })).toBeVisible();
     });
     expect(screen.queryByText("Select a project in the shell to author briefs.")).not.toBeInTheDocument();
     expect(screen.queryByText("Brief authoring arrives in P8-01")).not.toBeInTheDocument();
@@ -853,14 +1233,16 @@ describe("P6-05 runtime shell module wiring", () => {
       expect(screen.getAllByText(/Checkout Revamp/).length).toBeGreaterThan(0);
     });
     const briefModule = document.querySelector('[data-brief-module="brief"]') as HTMLElement;
-    expect(within(briefModule).getByText(/Checkout Revamp/)).toBeInTheDocument();
+    expect(briefModule).toHaveAttribute("data-brief-project-id", RUNTIME_PROJECT_ID);
+    expect(await within(briefModule).findByText("Checkout brief")).toBeVisible();
     expect(document.body.textContent ?? "").not.toContain("atr_pat_");
     english.unmount();
 
     const cs = await renderWindow({ initialLabel: "brief", locale: "cs" });
     await waitFor(() => {
       const briefModule = document.querySelector('[data-brief-module="brief"]') as HTMLElement;
-      expect(within(briefModule).getAllByText(/Checkout Revamp/).length).toBeGreaterThan(0);
+      expect(briefModule).toHaveAttribute("data-brief-project-id", RUNTIME_PROJECT_ID);
+      expect(within(briefModule).getByText("Checkout brief")).toBeVisible();
     });
     expect(
       screen.queryByText("Pro tvorbu zadání vyberte v obalu aplikace projekt."),

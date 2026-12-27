@@ -58,6 +58,8 @@ export class NotificationsStore {
   private state: NotificationsState = { ...INITIAL_NOTIFICATIONS_STATE };
   private projectId: string | undefined;
   private needsAttentionRequestId = 0;
+  private snapshotRequestId = 0;
+  private listRevision = 0;
 
   constructor(adapter: NotificationsAdapter, now: () => Date = () => new Date()) {
     this.adapter = adapter;
@@ -85,22 +87,41 @@ export class NotificationsStore {
     this.setState({ status: "error", errorCode });
   }
 
+  /** REST refresh and stream recovery share one order, including their failures.
+   * The shell gets project attention from its own query, independently of account events. */
+  beginSnapshot(accountOnly = false) {
+    const request = ++this.snapshotRequestId;
+    const attention = this.needsAttentionRequestId;
+    this.setState({ status: this.state.status === "idle" ? "loading" : this.state.status });
+    return {
+      apply: (snapshot: NotificationsSnapshot) => {
+        if (request !== this.snapshotRequestId) return null;
+        const keepAttention = accountOnly || attention !== this.needsAttentionRequestId;
+        this.replaceSnapshot(snapshot, !keepAttention);
+        return snapshot;
+      },
+      fail: (error: unknown) => {
+        if (request === this.snapshotRequestId) this.setError(errorCodeFrom(error));
+      },
+    };
+  }
+
   /** Loads the authoritative server snapshot (notifications + needs-attention). */
   async loadSnapshot(projectId?: string): Promise<NotificationsSnapshot | null> {
+    if (this.projectId !== projectId) this.clearNeedsAttention();
     this.projectId = projectId;
-    this.setState({ status: this.state.status === "idle" ? "loading" : this.state.status });
+    const request = this.beginSnapshot();
     try {
-      const snapshot = await this.adapter.listNotifications(projectId);
-      this.applySnapshot(snapshot);
-      return snapshot;
+      return request.apply(await this.adapter.listNotifications(projectId));
     } catch (error) {
-      this.setState({ status: "error", errorCode: errorCodeFrom(error) });
+      request.fail(error);
       return null;
     }
   }
 
   /** Applies an authoritative project-scoped needs-attention projection (e.g. shared query data). */
   setNeedsAttention(items: NeedsAttentionItem[], count: number): void {
+    ++this.needsAttentionRequestId;
     this.setState({
       needsAttentionItems: [...items],
       needsAttentionCount: Math.max(0, Math.trunc(count)),
@@ -109,7 +130,7 @@ export class NotificationsStore {
 
   /** Clears needs-attention state without touching unrelated notifications (project switch/error). */
   clearNeedsAttention(): void {
-    this.setState({ needsAttentionItems: [], needsAttentionCount: 0 });
+    this.setNeedsAttention([], 0);
   }
 
   /** Refreshes only the project-scoped needs-attention projection. */
@@ -132,6 +153,13 @@ export class NotificationsStore {
 
   /** Applies an authoritative server snapshot; server counts are never overridden by local math. */
   applySnapshot(snapshot: NotificationsSnapshot): void {
+    this.replaceSnapshot(snapshot, true);
+  }
+
+  private replaceSnapshot(snapshot: NotificationsSnapshot, replaceAttention: boolean): void {
+    ++this.snapshotRequestId;
+    ++this.listRevision;
+    if (replaceAttention) ++this.needsAttentionRequestId;
     const seen = new Set<string>();
     const items = snapshot.items.filter((item) => {
       if (seen.has(item.id)) return false;
@@ -142,8 +170,10 @@ export class NotificationsStore {
       status: "ready",
       items,
       unreadCount: Math.max(0, Math.trunc(snapshot.unread_count)),
-      needsAttentionItems: [...snapshot.needs_attention_items],
-      needsAttentionCount: Math.max(0, Math.trunc(snapshot.needs_attention_count)),
+      ...(replaceAttention ? {
+        needsAttentionItems: [...snapshot.needs_attention_items],
+        needsAttentionCount: Math.max(0, Math.trunc(snapshot.needs_attention_count)),
+      } : {}),
       errorCode: null,
       lastLoadedAt: this.now().toISOString(),
     });
@@ -157,6 +187,7 @@ export class NotificationsStore {
     if (existing) {
       // Update read state only if the server row carries newly authoritative data.
       if (!existing.read_at && item.read_at) {
+        ++this.snapshotRequestId;
         const items = this.state.items.map((entry) =>
           entry.id === item.id ? { ...entry, ...item } : entry,
         );
@@ -169,8 +200,9 @@ export class NotificationsStore {
       return { inserted: false, item: existing };
     }
     const items = [item, ...this.state.items];
+    ++this.snapshotRequestId;
     this.setState({
-      status: this.state.status === "idle" ? "ready" : this.state.status,
+      status: "ready",
       items,
       unreadCount: item.read_at ? this.state.unreadCount : this.state.unreadCount + 1,
       errorCode: null,
@@ -187,6 +219,7 @@ export class NotificationsStore {
         typeof event.payload.needs_attention_count === "number" &&
         Number.isFinite(event.payload.needs_attention_count)
       ) {
+        ++this.needsAttentionRequestId;
         this.setState({
           needsAttentionCount: Math.max(0, Math.trunc(event.payload.needs_attention_count)),
         });
@@ -210,6 +243,7 @@ export class NotificationsStore {
       if (id) {
         const existing = this.state.items.find((item) => item.id === id);
         if (existing) {
+          ++this.snapshotRequestId;
           const updated = normalized ?? { ...existing, read_at: this.now().toISOString() };
           const items = this.state.items.map((item) => (item.id === id ? updated : item));
           const wasUnread = !existing.read_at;
@@ -227,6 +261,7 @@ export class NotificationsStore {
       return { inserted: false, item: null };
     }
     if (event.type === "notification.read_all") {
+      ++this.snapshotRequestId;
       const projectId =
         typeof event.payload.project_id === "string" ? event.payload.project_id : null;
       const readAt = this.now().toISOString();
@@ -251,12 +286,16 @@ export class NotificationsStore {
     const existing = this.state.items.find((item) => item.id === notificationId);
     if (!existing) return false;
     if (existing.read_at) return true;
+    const revision = this.listRevision;
     try {
       const updated = await this.adapter.markRead(notificationId);
+      if (revision !== this.listRevision || (updated && updated.id !== notificationId)) return false;
+      if (this.state.items.find(item => item.id === notificationId)?.read_at) return true;
+      ++this.snapshotRequestId;
       const readAt = updated?.read_at ?? this.now().toISOString();
       const items = this.state.items.map((item) =>
         item.id === notificationId
-          ? { ...item, ...(updated ?? {}), read_at: readAt }
+          ? { ...item, read_at: readAt }
           : item,
       );
       this.setState({
@@ -266,18 +305,22 @@ export class NotificationsStore {
       });
       return true;
     } catch (error) {
-      this.setState({ errorCode: errorCodeFrom(error) });
+      if (revision === this.listRevision) this.setState({ errorCode: errorCodeFrom(error) });
       return false;
     }
   }
 
   /** Marks all notifications read on the server (optionally per project). */
   async markAllRead(projectId?: string): Promise<boolean> {
+    const revision = this.listRevision;
+    const batch = new Set(this.state.items.map(item => item.id));
     try {
       await this.adapter.markAllRead(projectId);
+      if (revision !== this.listRevision) return false;
+      ++this.snapshotRequestId;
       const readAt = this.now().toISOString();
       const items = this.state.items.map((item) =>
-        !item.read_at && (!projectId || item.project_id === projectId)
+        batch.has(item.id) && !item.read_at && (!projectId || item.project_id === projectId)
           ? { ...item, read_at: readAt }
           : item,
       );
@@ -288,13 +331,15 @@ export class NotificationsStore {
       });
       return true;
     } catch (error) {
-      this.setState({ errorCode: errorCodeFrom(error) });
+      if (revision === this.listRevision) this.setState({ errorCode: errorCodeFrom(error) });
       return false;
     }
   }
 
   /** Clears state on logout/profile switch/revocation. */
   clear(): void {
+    ++this.snapshotRequestId;
+    ++this.listRevision;
     this.projectId = undefined;
     this.needsAttentionRequestId += 1;
     this.setState({ ...INITIAL_NOTIFICATIONS_STATE });

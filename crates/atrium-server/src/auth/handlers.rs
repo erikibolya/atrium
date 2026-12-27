@@ -213,19 +213,22 @@ async fn session_view(
         )
     })?;
     let session = principal.session();
-    // Keep token responses separate: a PAT may only see its scoped resources.
+    // Both clients use this projection to determine their current project
+    // role. A token can only discover names and roles within its read grants.
     let mut available_projects = Vec::new();
-    if session.is_some() {
+    if session.is_some() || crate::tokens::principal_has_scope(principal, "project:read") {
         use crate::authz::{AccessPolicy, ProjectListScope};
         let all =
             AccessPolicy::project_list_scope(account.global_role) == ProjectListScope::AllProjects;
         let rows = sqlx::query_as::<_, (Uuid, String, String, String, Option<String>)>(
             "SELECT p.id, p.name, p.slug, p.status, m.role FROM projects p \
              LEFT JOIN project_memberships m ON m.project_id=p.id AND m.account_id=$1 \
-             WHERE p.deleted_at IS NULL AND ($2 OR m.account_id IS NOT NULL) ORDER BY p.name,p.id",
+             WHERE p.deleted_at IS NULL AND ($2 OR m.account_id IS NOT NULL) \
+             AND ($3::uuid[] IS NULL OR p.id=ANY($3)) ORDER BY p.name,p.id",
         )
         .bind(account.id)
         .bind(all)
+        .bind(principal.allowed_project_ids())
         .fetch_all(state.pool())
         .await
         .map_err(|error| map_sqlx_error(&error))?;
