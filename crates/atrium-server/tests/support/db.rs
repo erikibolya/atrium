@@ -1,17 +1,17 @@
 //! Reusable real-PostgreSQL test fixture.
 //!
 //! Each [`TestDatabase`] creates a uniquely named database from the admin connection expressed by
-//! `TEST_DATABASE_URL` (falling back to `DATABASE_URL`), applies embedded migrations when
-//! requested, and drops the database on cleanup. Tests are isolated across parallel test threads
-//! because every fixture owns its own database; no SQL is mocked or simulated.
+//! `TEST_DATABASE_URL` (falling back to `DATABASE_URL`) and drops the database on cleanup.
+//! Overlapping migrated fixtures copy a closed database prepared by the embedded migrator.
+//! Clean-install and upgrade tests start with an empty database.
 //!
 //! When neither environment variable is set (for example local Windows runs without Postgres),
 //! the `*_or_skip` helpers print a clear skip message and return `None`. CI sets both variables
 //! against PostgreSQL 17 and runs the full suite.
 
 use std::env;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use atrium_server::db::migrations;
@@ -20,6 +20,7 @@ use sqlx::migrate::MigrateError;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgPoolOptions, Postgres};
 use thiserror::Error;
+use tokio::sync::Mutex;
 use url::Url;
 use uuid::Uuid;
 
@@ -53,6 +54,8 @@ pub struct TestDatabase {
     url: String,
     pool: PgPool,
     cleaned: Arc<AtomicBool>,
+    // Keep the template alive until this copy has been dropped, including on panic.
+    _template: Option<Arc<Self>>,
 }
 
 impl TestDatabase {
@@ -64,47 +67,79 @@ impl TestDatabase {
     /// PostgreSQL cannot be reached, or `CREATE DATABASE` fails.
     pub async fn create() -> Result<Self, TestDatabaseError> {
         let admin_url = base_database_url().ok_or(TestDatabaseError::NoDatabaseUrl)?;
+        Self::create_from(admin_url, None).await
+    }
+
+    async fn create_from(
+        admin_url: String,
+        template: Option<Arc<Self>>,
+    ) -> Result<Self, TestDatabaseError> {
         let db_name = format!("atrium_test_{}", Uuid::now_v7().simple());
         let url = url_for_database(&admin_url, &db_name)?;
-
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(ADMIN_POOL_SIZE)
-            .acquire_timeout(ACQUIRE_TIMEOUT)
-            .connect(&admin_url)
-            .await?;
-        let create_sql = format!("CREATE DATABASE {}", quote_identifier(&db_name));
-        // The identifier is generated from a UUID and quoted; no user input is interpolated.
-        sqlx::query(sqlx::AssertSqlSafe(create_sql))
-            .execute(&admin_pool)
-            .await?;
-        admin_pool.close().await;
-
         let pool = PgPoolOptions::new()
             .max_connections(TEST_POOL_SIZE)
             .acquire_timeout(ACQUIRE_TIMEOUT)
-            .connect(&url)
+            .connect_lazy(&url)?;
+        let admin = admin_pool(&admin_url).await?;
+        // Both identifiers are quoted, locally generated UUID names.
+        let name = quote_identifier(&db_name);
+        let create_sql = match &template {
+            Some(source) => format!(
+                "CREATE DATABASE {name} TEMPLATE {} STRATEGY WAL_LOG",
+                quote_identifier(source.name())
+            ),
+            None => format!("CREATE DATABASE {name}"),
+        };
+        sqlx::query(sqlx::AssertSqlSafe(create_sql))
+            .execute(&admin)
             .await?;
-
-        Ok(Self {
+        // Install the cleanup guard before opening the first connection to the new database.
+        let db = Self {
             admin_url,
             db_name,
             url,
             pool,
             cleaned: Arc::new(AtomicBool::new(false)),
-        })
+            _template: template,
+        };
+        admin.close().await;
+        drop(db.pool.acquire().await?);
+        Ok(db)
     }
 
-    /// Creates a new isolated database and applies all embedded migrations.
+    /// Creates an isolated copy of a database with all embedded migrations applied.
     ///
     /// # Errors
     ///
     /// Returns [`TestDatabaseError`] when database creation or migration fails.
     pub async fn create_migrated() -> Result<Self, TestDatabaseError> {
-        let db = Self::create().await?;
-        if let Err(error) = migrations::run(&db.pool).await {
-            let _ = db.cleanup().await;
-            return Err(error.into());
+        let admin_url = base_database_url().ok_or(TestDatabaseError::NoDatabaseUrl)?;
+        let template = Self::migrated_template(&admin_url).await?;
+        Self::create_from(admin_url, Some(template)).await
+    }
+
+    async fn migrated_template(admin_url: &str) -> Result<Arc<Self>, TestDatabaseError> {
+        // Only initialization is serialized. The weak reference holds no database open
+        // between tests, and no active connection crosses a test's Tokio runtime.
+        static LAST: Mutex<Weak<TestDatabase>> = Mutex::const_new(Weak::new());
+        let mut last = LAST.lock().await;
+        if let Some(db) = last.upgrade().filter(|db| db.admin_url == admin_url) {
+            return Ok(db);
         }
+
+        let db = Arc::new(Self::create_from(admin_url.to_owned(), None).await?);
+        db.run_migrations().await?;
+        db.pool.close().await;
+        let admin = admin_pool(admin_url).await?;
+        let seal = format!(
+            "ALTER DATABASE {} ALLOW_CONNECTIONS false",
+            quote_identifier(db.name())
+        );
+        sqlx::query(sqlx::AssertSqlSafe(seal))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        *last = Arc::downgrade(&db);
         Ok(db)
     }
 
@@ -247,12 +282,16 @@ fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
-async fn drop_database(admin_url: &str, db_name: &str) -> Result<(), TestDatabaseError> {
-    let admin_pool = PgPoolOptions::new()
+async fn admin_pool(admin_url: &str) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
         .max_connections(ADMIN_POOL_SIZE)
         .acquire_timeout(ACQUIRE_TIMEOUT)
         .connect(admin_url)
-        .await?;
+        .await
+}
+
+async fn drop_database(admin_url: &str, db_name: &str) -> Result<(), TestDatabaseError> {
+    let admin_pool = admin_pool(admin_url).await?;
     let drop_sql = format!(
         "DROP DATABASE IF EXISTS {} WITH (FORCE)",
         quote_identifier(db_name)
