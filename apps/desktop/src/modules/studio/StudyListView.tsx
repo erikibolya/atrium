@@ -100,7 +100,7 @@ export function StudyListView({
   React.useLayoutEffect(() => {
     setCreating(false);
     return () => { activeRequest.current = null; };
-  }, [api, project.id]);
+  }, [api, project.id, permissions.canWriteDesign]);
 
   React.useEffect(() => {
     const version = ++listVersion.current;
@@ -432,6 +432,11 @@ export function StudyListView({
                 required
               />
             </label>
+            {!permissions.canWriteDesign ? (
+              <p role="alert" className="text-xs text-warning">
+                {writeDeniedMessage(i18n, permissions.writeDeniedReason)}
+              </p>
+            ) : null}
             {validationError ? (
               <p role="alert" className="text-xs text-danger">
                 {validationError}
@@ -458,7 +463,7 @@ export function StudyListView({
             <Button
               variant="primary"
               onClick={() => void submitCreate()}
-              disabled={creating}
+              disabled={creating || !permissions.canWriteDesign}
               className="motion-reduce:transition-none"
             >
               {creating ? t("studio.studies.creating") : t("studio.studies.create")}

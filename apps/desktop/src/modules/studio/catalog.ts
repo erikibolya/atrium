@@ -18,6 +18,7 @@ const en = {
   "studio.session.offlineTitle": "Offline",
   "studio.session.offlineBody": "The Atrium server is unreachable. Reconnect and retry.",
   "studio.session.humanOnlyTitle": "Human-only workspace",
+  "studio.session.projectAccess": "You no longer have access to this project. Switch projects or ask a project manager for access.",
   "studio.session.humanOnlyBody":
     "Atrium Design is available only to signed-in humans. Agent and worker tokens cannot open design studies.",
 
@@ -563,6 +564,7 @@ const cs: Record<StudioMessageKey, string> = {
   "studio.session.offlineTitle": "Offline",
   "studio.session.offlineBody": "Server Atrium je nedostupný. Obnovte připojení a zkuste to znovu.",
   "studio.session.humanOnlyTitle": "Pouze pro lidi",
+  "studio.session.projectAccess": "K tomuto projektu už nemáte přístup. Přepněte projekt nebo požádejte jeho správce o přístup.",
   "studio.session.humanOnlyBody":
     "Atrium Design je dostupné pouze přihlášeným lidem. Tokeny agentů a workerů nemohou otevírat designové studie.",
 

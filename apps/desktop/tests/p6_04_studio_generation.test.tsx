@@ -185,6 +185,7 @@ describe("Studio automatic generation, live updates and human-approved handoff",
     });
     if (mode !== "member") api.state.session.available_projects[0]!.role = "manager";
     if (mode === "pat") Object.assign(api.state.session.principal, {
+      project_ids: [STUDIO_PROJECT_ID],
       kind: "pat", scopes: ["design:*", "project:*", "task:*", "capture:*", "artifact:*"],
     });
     const bridge = eventBridge();

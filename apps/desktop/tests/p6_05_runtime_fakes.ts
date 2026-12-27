@@ -453,7 +453,7 @@ export function createRuntimeForTest(options: {
   const server = options.server ?? makeRuntimeServer();
   const fake = createFakeRuntime({
     initialAuth: "authenticated",
-    credentialKind: options.credentialKind,
+    credentialKind: options.credentialKind ?? (server.session.principal.kind === "pat" ? "pat" : "session"),
     apiHandler: server.handler,
     session: {
       account: server.session.account,

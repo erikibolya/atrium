@@ -22,6 +22,71 @@ function jsonResponse(body: unknown, init: { status?: number; etag?: string } = 
 }
 
 describe("Hub injectable API client (wire contract alignment)", () => {
+  it.each([null, {}, { deleted: true }, { deleted: false }, { deleted: true, task_id: "other", project_id: "other" }])(
+    "refuses an unverified soft deletion receipt %j", async body => {
+      const api = createHubApi(createFetchTransport({ fetchImpl: async () => jsonResponse(body) }));
+      for (const request of [() => api.deleteTask("task", 3), () => api.deleteProject("project", 2)]) {
+        await expect(request()).rejects.toMatchObject({ status: 502, code: "invalid_server_response" });
+      }
+    },
+  );
+
+  it("uses the highest revision for projects moving between pages and the archive", async () => {
+    const api = createHubApi(createFetchTransport({
+      baseUrl: "https://atrium.example.test",
+      fetchImpl: async (url) => {
+        const query = new URL(String(url)).searchParams;
+        if (query.get("status") === "archived") return jsonResponse({
+          items: [
+            makeProject({ status: "archived", revision: 5, name: "Archived in another window" }),
+            makeProject({ id: "second", status: "archived", revision: 2 }),
+          ], has_more: false,
+        });
+        if (query.get("cursor")) return jsonResponse({
+          items: [makeProject({ id: "second", revision: 4, name: "Restored" })], has_more: false,
+        });
+        return jsonResponse({
+          items: [makeProject(), makeProject({ id: "second", revision: 1 })], has_more: true, next_cursor: "more",
+        });
+      },
+    }));
+    expect(await api.listProjects()).toMatchObject([
+      { revision: 5, status: "archived", name: "Archived in another window" },
+      { id: "second", revision: 4, status: "active", name: "Restored" },
+    ]);
+  });
+
+  it.each([undefined, "repeated"])("rejects an incomplete project list at cursor %s", async cursor => {
+    const api = createHubApi(createFetchTransport({
+      baseUrl: "https://atrium.example.test",
+      fetchImpl: async () => jsonResponse({ items: [makeProject()], has_more: true, next_cursor: cursor }),
+    }));
+    await expect(api.listProjects("active")).rejects.toMatchObject({ status: 502, code: "invalid_server_response" });
+  });
+
+  it.each(["tasks", "runs"] as const)("rejects an incomplete %s list before it can enable an action", async kind => {
+    for (const cursor of [undefined, "loop"]) {
+      const api = createHubApi(createFetchTransport({
+        fetchImpl: async () => jsonResponse({ items: [{ id: "only-the-first-page" }], has_more: true, next_cursor: cursor }),
+      }));
+      const listing = kind === "tasks" ? api.listProjectTasks("project", "backlog") : api.listTaskRuns("task");
+      await expect(listing).rejects.toMatchObject({ status: 502, code: "invalid_server_response" });
+    }
+  });
+
+  it.each(["active projects", "archived projects", "run events"] as const)(
+    "rejects %s without a definite last page", async kind => {
+      for (const paging of [{}, { has_more: false, next_cursor: "another" }, { has_more: true }]) {
+        const api = createHubApi(createFetchTransport({
+          fetchImpl: async () => jsonResponse({ items: [], ...paging }),
+        }));
+        const listing = kind === "run events" ? api.listRunEvents("run") :
+          kind === "active projects" ? api.listProjects("active") : api.listArchivedProjects!();
+        await expect(listing).rejects.toMatchObject({ status: 502, code: "invalid_server_response" });
+      }
+    },
+  );
+
   it("binds a human decision to the displayed run revision", async () => {
     const api = createHubApi(createFetchTransport({
       baseUrl: "https://atrium.example.test",
@@ -67,6 +132,17 @@ describe("Hub injectable API client (wire contract alignment)", () => {
       await expect(api.getBoard(snapshot.project_id, { tab: "queued", cursor: "next" }))
         .rejects.toMatchObject({ status: 502, code: "invalid_server_response" });
     }
+  });
+
+  it.each([undefined, "another-project"])("refuses a needs-attention snapshot for project %s", async project_id => {
+    const body = {
+      project_id, total: 1,
+      items: [{ task_id: "another-task", title: "Private request", reasons: ["blocked"] }],
+    };
+    const api = createHubApi(createFetchTransport({
+      baseUrl: "https://atrium.example.test", fetchImpl: async () => jsonResponse(body),
+    }));
+    await expect(api.getNeedsAttention("mine")).rejects.toMatchObject({ status: 502, code: "invalid_server_response" });
   });
 
   it("builds strict snake_case paths/queries and delegates auth/CSRF headers to the shell", async () => {
@@ -320,7 +396,8 @@ describe("Hub injectable API client (wire contract alignment)", () => {
       body: { retry_guidance: "Try again", expected_revision: 5 },
     });
 
-    const deletedTask = await api.deleteTask(task.id);
+    const deletedTask = await api.deleteTask(task.id, 5);
+    expect(new Headers(fetchImpl.mock.calls[3]![1]?.headers).get("If-Match")).toBe('W/"5"');
     expect(deletedTask).toEqual({ deleted: true, task_id: task.id });
     expect(calls[3]).toMatchObject({
       url: `/api/v1/tasks/${task.id}`,
@@ -357,7 +434,8 @@ describe("Hub injectable API client (wire contract alignment)", () => {
       body: { expected_revision: 4 },
     });
 
-    const deletedProject = await api.deleteProject(project.id);
+    const deletedProject = await api.deleteProject(project.id, 4);
+    expect(new Headers(fetchImpl.mock.calls[6]![1]?.headers).get("If-Match")).toBe('W/"4"');
     expect(deletedProject).toMatchObject({ deleted: true });
     expect(calls[6]).toMatchObject({
       url: `/api/v1/projects/${project.id}`,
@@ -467,8 +545,10 @@ describe("Hub injectable API client (wire contract alignment)", () => {
         fetchImpl: repeatedFetch as unknown as typeof fetch,
       }),
     );
-    const repeatedEvents = await repeatedApi.listRunEvents("run-1");
-    expect(repeatedEvents.map((event) => event.seq)).toEqual([1, 2]);
+    // A partial history can omit the final recovery decision.
+    await expect(repeatedApi.listRunEvents("run-1")).rejects.toMatchObject({
+      status: 502, code: "invalid_server_response",
+    });
     expect(repeatedUrls).toHaveLength(2);
   });
 

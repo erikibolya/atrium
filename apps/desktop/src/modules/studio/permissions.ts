@@ -78,7 +78,7 @@ export function deriveStudioPermissions(
   session: StudioSessionView | null | undefined,
   project: Pick<StudioProjectView, "id" | "status"> | null | undefined,
 ): StudioPermissions {
-  if (!session || !session.account) {
+  if (!session || session.account?.status !== "active") {
     return EMPTY_PERMISSIONS;
   }
   const principal = session.principal;
@@ -100,7 +100,8 @@ export function deriveStudioPermissions(
   const globalAdmin =
     session.account.global_role === "owner" || session.account.global_role === "admin";
   const role = projectRoleFor(session, project?.id);
-  const visible = globalAdmin || role !== undefined;
+  const hasGrant = humanSession || (!!project && principal.project_ids.includes(project.id));
+  const visible = hasGrant && (globalAdmin || role !== undefined);
   const isMemberPlus = globalAdmin || role === "manager" || role === "member";
   const isManagerPlus = globalAdmin || role === "manager";
   const isAnyRole = globalAdmin || role !== undefined;

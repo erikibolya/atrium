@@ -41,6 +41,7 @@ async function renderWindow(options: {
     withCaptureInvoke: options.withCaptureInvoke,
     captureDraft: options.captureDraft,
   });
+  const authStatus = vi.spyOn(fake.bridge, "authStatus");
   const result = render(
     <App
       runtime={runtime}
@@ -52,7 +53,7 @@ async function renderWindow(options: {
   await screen.findByRole("navigation", {
     name: /Workspace modules|Moduly pracovního prostoru/,
   });
-  return { fake, runtime, server, commands, ...result };
+  return { fake, runtime, server, commands, authStatus, ...result };
 }
 
 async function renderCaptureWindow(delays: Partial<Record<string, Promise<void>>> = {}) {
@@ -818,17 +819,20 @@ describe("P6-05 runtime shell module wiring", () => {
 
   it("mounts HubModule in the Hub window and navigates to Design/Capture/Brief via rail, palette and shortcuts", async () => {
     const user = userEvent.setup();
-    const { fake, server } = await renderWindow({ initialLabel: "hub" });
+    const { fake, server, authStatus } = await renderWindow({ initialLabel: "hub" });
 
     await waitFor(() => {
       expect(document.querySelector('[data-hub-module="hub"]')).not.toBeNull();
     });
     await waitFor(() => {
       expect(server.requestIds).toContain("GET /api/v1/me/preferences");
-      expect(server.requestIds).toContain("GET /api/v1/auth/session");
+      expect(authStatus).toHaveBeenCalledTimes(1);
     });
     expect(await screen.findByRole("tab", { name: "Board" })).toBeInTheDocument();
     expect(await screen.findByText("No tasks in this tab.")).toBeInTheDocument();
+    // The native login already validated the session. Hub must use that
+    // account's shared access projection without a second auth request.
+    expect(server.requestIds).not.toContain("GET /api/v1/auth/session");
     await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" });
     expect(await screen.findByRole("heading", { name: "Checkout Revamp" })).toBeInTheDocument();
     expect(screen.getByRole("complementary", { name: "Team roster" })).toBeInTheDocument();

@@ -19,9 +19,8 @@ export function recoveryOptions(task: TaskView, feedback: TaskFeedbackView | nul
   const reason = task.needs_attention_reason;
   const current = feedback?.task_id === task.id && feedback.project_id === task.project_id &&
     feedback.task_revision === task.revision ? feedback : undefined;
-  // Older servers only expose the two explicit reasons. The server always rechecks
-  // cumulative recovery history when accepting an unblock.
-  const guidance = reason === "external_dependency" ? "evidence" :
+  // Require evidence even while the latest feedback is loading.
+  const guidance = reason === "external_dependency" || reason === "merge_reconciliation_required" ? "evidence" :
     reason === "scope_budget_escalation" ? "revised_scope" : current?.unblock_guidance;
   const exhausted = task.attempts_used >= task.max_attempts;
   const needsScope = guidance === "revised_scope" || (guidance === "extra_attempts" && exhausted);
@@ -187,7 +186,7 @@ export function TaskRecoveryDialog({ target, stale, working, error, onClose, onU
         )}
         {conflict || error ? (
           <p role="alert" className="text-xs text-danger">
-            {conflict ? t("common.error.conflict") : localizedError(i18n, error)}
+            {error ? localizedError(i18n, error) : t("common.error.conflict")}
           </p>
         ) : null}
         <DialogFooter>

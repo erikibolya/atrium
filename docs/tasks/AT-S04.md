@@ -97,6 +97,13 @@ loop revision for a new manager decision. The view omits job identifiers.
 The client pins the displayed count, project and revision while confirming.
 See [the Design runbook](Design-previews.md) for the scope of a full resume.
 
+`capture_waiting_count` counts tasks missing required human Capture input.
+`design_waiting_count` covers unavailable Design references. A task may be
+in both counts. Show each recovery action independently. Read-only diagnostics
+can inspect files before the next supervisor tick, without creating holds.
+Reviews waiting on files or an unverified merge retry release planner capacity.
+An active worker lease still occupies its slot.
+
 ## Acceptance mapping
 
 All six waiting reasons are covered by `crates/atrium-core/tests/ready_wait.rs` and the

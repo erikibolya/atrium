@@ -51,7 +51,10 @@ function eventPayload(event: RunEventView): Record<string, unknown> {
 }
 
 function eventTypeOf(event: RunEventView, payload: Record<string, unknown>): string {
-  return payloadText(payload, "event_type") ?? event.type;
+  const type = payloadText(payload, "event_type") ?? event.type;
+  // Only the server can lift the hold when publishing the verified lease.
+  if (type === "merge.evidence_verified" && (event.type !== "run.event" || event.actor.kind !== "system")) return "";
+  return type;
 }
 
 function configurationBlockedEvent(events: RunEventView[]): RecoveryEvent | null {
@@ -92,6 +95,7 @@ function isRecoveryEvent(eventType: string, payload: Record<string, unknown>): b
   if (
     eventType === "merge.failed" &&
     payload.failure_class !== "infrastructure" &&
+    payload.attention_reason !== "merge_not_allowed" &&
     payload.infrastructure_budget_exhausted !== true
   ) {
     return false;
@@ -103,6 +107,7 @@ function isSupersedingEvent(eventType: string, payload: Record<string, unknown>)
   if (isRecoveryEvent(eventType, payload)) return false;
   if (
     eventType === "merge.completed" ||
+    eventType === "merge.evidence_verified" ||
     eventType === "run.completed" ||
     eventType === "merge.conflict" ||
     eventType === "run.configuration_blocked"
@@ -240,6 +245,25 @@ function resolveNotice(
     }
   }
   if (!resolvedFailure) return null;
+  // The event page can end before the final failure (or contain an earlier
+  // scheduled retry). Prefer the server's determination for this exact run.
+  const mergeFailure = recoveryEvent?.eventType === "merge.failed" ? recoveryEvent.payload : null;
+  const unconfirmed = resolvedFailure.merge_reconciliation_required ??
+    (mergeFailure?.failure_class === "infrastructure" &&
+      (mergeFailure.outcome === "budget_blocked" || mergeFailure.outcome === "project_archived" ||
+        mergeFailure.attention_reason === "merge_reconciliation_required" ||
+        mergeFailure.outcome === "merge_not_allowed"));
+  if (unconfirmed) {
+    const exhausted = mergeFailure?.outcome === "budget_blocked";
+    return {
+      failure: resolvedFailure,
+      outcome: exhausted ? "budget_blocked" : "no_action",
+      nextStepKey: exhausted ? "runs.failureNextStep.merge_budget_blocked" : "task.attentionNextStep.merge_reconciliation_required",
+    };
+  }
+  if (mergeFailure?.attention_reason === "merge_not_allowed" && resolvedFailure.class === "configuration") {
+    return { failure: resolvedFailure, outcome: "no_action", nextStepKey: "task.attentionNextStep.merge_not_allowed" };
+  }
   const outcome = inferOutcome(resolvedFailure, recoveryEvent);
   const connectivity = isConnectivityReason(resolvedFailure.reason);
   const replacementQueued =
@@ -278,13 +302,24 @@ function resolveNotice(
 export function RunFailureNotice({
   failure,
   events = [],
+  mergeHeldAt,
   className,
 }: {
   failure?: FailureSummaryView | null;
   events?: RunEventView[];
+  mergeHeldAt?: string;
   className?: string;
 }) {
   const { t } = useHubI18n();
+  if (mergeHeldAt) {
+    return (
+      <div role="status" data-merge-hold={mergeHeldAt}
+        className={cn("rounded-sm border border-warning-border bg-warning-bg px-2 py-1 text-warning", className)}>
+        <p className="font-semibold">{t("runs.mergeHold")}</p>
+        <p>{t("runs.mergeHoldStep")}</p>
+      </div>
+    );
+  }
   const notice = resolveNotice(failure ?? null, events);
   if (!notice) return null;
   const { failure: resolved, outcome, nextStepKey } = notice;

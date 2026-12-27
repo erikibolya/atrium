@@ -1,4 +1,8 @@
-import { normalizeNeedsAttentionView } from "../../lib/notifications/types";
+import { isProjectAttention, normalizeNeedsAttentionView, type NeedsAttentionResponse } from "../../lib/notifications/types";
+import { mergeProjects } from "../../lib/events/projects";
+import { checkProjectDeletion, checkTaskDeletion } from "./deletion";
+import { requireResponseMatch } from "./errors";
+import { checkDirectory } from "./roster";
 import type {
   CreateCandidateInput,
   CreateEnvironmentInput,
@@ -187,6 +191,7 @@ async function collectPages<T>(
   path: string,
   query: NonNullable<HubTransportRequest["query"]>,
   map: (body: unknown) => { items: T[]; has_more?: boolean; next_cursor?: string },
+  complete = false,
 ): Promise<T[]> {
   const items: T[] = [];
   const seenCursors = new Set<string>();
@@ -198,9 +203,23 @@ async function collectPages<T>(
       query: { ...query, ...(cursor ? { cursor } : {}) },
     });
     const page = map(data);
+    if (complete) {
+      requireResponseMatch(Array.isArray(page?.items) && typeof page.has_more === "boolean" &&
+        (page.has_more ? typeof page.next_cursor === "string" && !!page.next_cursor.trim() &&
+          page.items.length > 0 : !page.next_cursor));
+    }
     items.push(...page.items);
-    if (!page.has_more || !page.next_cursor) break;
-    if (seenCursors.has(page.next_cursor)) break;
+    if (!page.has_more) break;
+    if (!page.next_cursor || seenCursors.has(page.next_cursor)) {
+      // Incomplete lists cannot establish which actions are available.
+      if (complete) {
+        throw new HubApiError(502, {
+          code: "invalid_server_response",
+          message: "Incomplete list.",
+        });
+      }
+      break;
+    }
     seenCursors.add(page.next_cursor);
     cursor = page.next_cursor;
   }
@@ -218,6 +237,7 @@ export function createHubApi(transport: HubTransport): HubApi {
     "/api/v1/projects",
     { limit: 200, status: "archived" },
     (body) => body as ProjectPage,
+    true,
   );
   return {
     async getSession(): Promise<SessionView> {
@@ -236,15 +256,11 @@ export function createHubApi(transport: HubTransport): HubApi {
           "/api/v1/projects",
           { limit: 200 },
           (body) => body as ProjectPage,
+          true,
         ),
         scope === "active" ? [] : listArchivedProjects(),
       ]);
-      const seen = new Set<string>();
-      return [...active, ...archived].filter((project) => {
-        if (seen.has(project.id)) return false;
-        seen.add(project.id);
-        return true;
-      });
+      return mergeProjects(active, archived);
     },
 
     async createProject(input): Promise<ProjectView> {
@@ -278,17 +294,18 @@ export function createHubApi(transport: HubTransport): HubApi {
       const { data } = await send<ProjectView>(transport, {
         method: "POST",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/restore`,
-        body: expectedRevision !== undefined ? { expected_revision: expectedRevision } : {},
+        body: { expected_revision: expectedRevision },
       });
       return data;
     },
 
-    async deleteProject(projectId): Promise<DeleteProjectResponse | void> {
-      const { data } = await send<DeleteProjectResponse | null>(transport, {
+    async deleteProject(projectId, expectedRevision): Promise<DeleteProjectResponse> {
+      const { data } = await send<DeleteProjectResponse>(transport, {
         method: "DELETE",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}`,
+        ifMatch: `W/"${expectedRevision}"`,
       });
-      return data ?? undefined;
+      return checkProjectDeletion(data, projectId);
     },
 
     async permanentlyDeleteProject(projectId, input): Promise<PermanentDeleteProjectResponse> {
@@ -329,10 +346,16 @@ export function createHubApi(transport: HubTransport): HubApi {
     },
 
     async getNeedsAttention(projectId: string): Promise<NeedsAttentionResult> {
-      const { data } = await send<unknown>(transport, {
+      const { data } = await send<NeedsAttentionResponse>(transport, {
         method: "GET",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/needs-attention`,
       });
+      if (!isProjectAttention(data, projectId)) {
+        throw new HubApiError(502, {
+          code: "invalid_server_response",
+          message: "Invalid needs-attention snapshot for the selected project.",
+        });
+      }
       return normalizeNeedsAttentionView(data);
     },
 
@@ -381,6 +404,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         `/api/v1/projects/${encodeURIComponent(projectId)}/tasks`,
         { limit: 200, ...(status ? { status } : {}) },
         (body) => body as { items: TaskView[]; has_more?: boolean; next_cursor?: string },
+        true,
       );
     },
 
@@ -410,15 +434,13 @@ export function createHubApi(transport: HubTransport): HubApi {
       return data.task;
     },
 
-    async deleteTask(taskId): Promise<DeleteTaskResponse> {
-      const { data } = await send<Partial<DeleteTaskResponse> | null>(transport, {
+    async deleteTask(taskId, expectedRevision): Promise<DeleteTaskResponse> {
+      const { data } = await send<DeleteTaskResponse>(transport, {
         method: "DELETE",
         path: `/api/v1/tasks/${encodeURIComponent(taskId)}`,
+        ifMatch: `W/"${expectedRevision}"`,
       });
-      return {
-        deleted: data?.deleted ?? true,
-        task_id: typeof data?.task_id === "string" ? data.task_id : taskId,
-      };
+      return checkTaskDeletion(data, taskId);
     },
 
     async permanentlyDeleteTask(taskId, input): Promise<PermanentDeleteTaskResponse> {
@@ -529,13 +551,13 @@ export function createHubApi(transport: HubTransport): HubApi {
     },
 
     async listTaskRuns(taskId): Promise<RunView[]> {
-      const items = await collectPages<RunView>(
+      return collectPages<RunView>(
         transport,
         `/api/v1/tasks/${encodeURIComponent(taskId)}/runs`,
         { limit: 50 },
         (body) => body as RunPage,
+        true,
       );
-      return items;
     },
 
     async getRunDetail(runId): Promise<RunDetailView> {
@@ -552,6 +574,7 @@ export function createHubApi(transport: HubTransport): HubApi {
         `/api/v1/runs/${encodeURIComponent(runId)}/events`,
         { limit: 50 },
         (body) => body as RunEventPage,
+        true,
       );
     },
 
@@ -736,12 +759,13 @@ export function createHubApi(transport: HubTransport): HubApi {
     },
 
     async listTeams(projectId): Promise<TeamView[]> {
-      return collectPages<TeamView>(
+      return checkDirectory(projectId, await collectPages<TeamView>(
         transport,
         `/api/v1/projects/${encodeURIComponent(projectId)}/teams`,
         { limit: 200 },
         (body) => body as TeamPage,
-      );
+        true,
+      ));
     },
 
     async getTeam(projectId, teamId): Promise<TeamView> {
@@ -823,7 +847,7 @@ export function createHubApi(transport: HubTransport): HubApi {
     },
 
     async listRoles(projectId, query?: RoleListQuery): Promise<RoleView[]> {
-      return collectPages<RoleView>(
+      return checkDirectory(projectId, await collectPages<RoleView>(
         transport,
         `/api/v1/projects/${encodeURIComponent(projectId)}/roles`,
         {
@@ -838,7 +862,8 @@ export function createHubApi(transport: HubTransport): HubApi {
           ...(query?.cursor ? { cursor: query.cursor } : {}),
         },
         (body) => body as RoleExtPage,
-      );
+        true,
+      ));
     },
 
     async createRole(projectId, input: CreateRoleInput): Promise<RoleView> {
@@ -860,7 +885,7 @@ export function createHubApi(transport: HubTransport): HubApi {
     },
 
     async listAgents(projectId, query?: AgentListQuery): Promise<AgentRosterView[]> {
-      return collectPages<AgentRosterView>(
+      return checkDirectory(projectId, await collectPages<AgentRosterView>(
         transport,
         `/api/v1/projects/${encodeURIComponent(projectId)}/agents`,
         {
@@ -875,7 +900,8 @@ export function createHubApi(transport: HubTransport): HubApi {
           ...(query?.cursor ? { cursor: query.cursor } : {}),
         },
         (body) => body as AgentExtPage,
-      );
+        true,
+      ));
     },
 
     async listModelAvailability(
@@ -919,10 +945,11 @@ export function createHubApi(transport: HubTransport): HubApi {
     },
 
     async deleteAgent(projectId, agentId): Promise<void> {
-      await send<null>(transport, {
+      const { response } = await send<null>(transport, {
         method: "DELETE",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(agentId)}`,
       });
+      requireResponseMatch(response.status === 204);
     },
 
     async getQuota(projectId) {

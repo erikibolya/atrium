@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { QueryClient } from "@tanstack/react-query";
 
 import { HubModule, createFetchTransport, createHubApi } from "../src/modules/hub";
+import { queryKeys } from "../src/lib/events/reconcile";
+import { HubApiError } from "../src/modules/hub/types";
 import type { CommentView, AccountPreferencesView, PreferencesCache } from "../src/modules/hub/types";
 import { createFakeHubApi, makeSession, PROJECT_ID, TASK_ID } from "./p6_03_fakes";
 
@@ -42,8 +45,9 @@ function makeComment(overrides: Partial<CommentView> = {}): CommentView {
 async function openTask(
   api: ReturnType<typeof createFakeHubApi>,
   user: ReturnType<typeof userEvent.setup>,
+  queryClient?: QueryClient,
 ): Promise<HTMLElement> {
-  render(<HubModule api={api} preferencesCache={memoryCache()} />);
+  render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
   await screen.findByText("Add receipt PDF export");
   await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
   await screen.findByRole("region", { name: "Overview" });
@@ -120,6 +124,72 @@ describe("Hub comments API routes", () => {
 });
 
 describe("Hub task comments panel", () => {
+  it("does not restore a discarded thread when an old post finally returns", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeHubApi();
+    const client = new QueryClient();
+    const panel = within(await openTask(api, user, client));
+    await panel.findByText("No comments yet.");
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const send = api.createTaskComment;
+    api.createTaskComment = async (...args) => { await pending; return send(...args); };
+    await user.type(panel.getByLabelText("Add a comment"), "Pending text");
+    await user.click(panel.getByRole("button", { name: "Post comment" }));
+    await act(async () => { client.removeQueries({ queryKey: queryKeys.task(TASK_ID) }); });
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Comments" })).toBeNull());
+    const key = queryKeys.taskComments(TASK_ID);
+    client.removeQueries({ queryKey: key });
+    await act(async () => { finish(); });
+    expect(api.state.comments[0]?.body).toBe("Pending text");
+    expect(client.getQueryData(key)).toBeUndefined();
+  });
+
+  it("does not insert another target's reply and keeps the text available", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeHubApi();
+    const client = new QueryClient();
+    const panel = within(await openTask(api, user, client));
+    await panel.findByText("No comments yet.");
+    api.createTaskComment = async () => makeComment({ target_kind: "run", body: "Wrong target" });
+    await user.type(panel.getByLabelText("Add a comment"), "My draft");
+    await user.click(panel.getByRole("button", { name: "Post comment" }));
+    expect(await panel.findByRole("alert")).toBeVisible();
+    expect(panel.getByLabelText("Add a comment")).toHaveValue("My draft");
+    expect(client.getQueryData(queryKeys.taskComments(TASK_ID))).toEqual([]);
+    expect(panel.queryByText("Wrong target")).toBeNull();
+  });
+
+  it.each(["post", "edit", "delete"] as const)("prevents another %s after losing comment rights", async action => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeHubApi({ state: { comments: [makeComment({ body: "Original" })] } });
+    const panel = within(await openTask(api, user));
+    await panel.findByText("Original");
+    let attempts = 0;
+    const fail = async () => {
+      attempts++;
+      throw new HubApiError(403, { code: "forbidden" });
+    };
+    api.createTaskComment = api.updateComment = api.deleteComment = fail;
+    if (action !== "post") await user.click(panel.getByRole("button", { name: action === "edit" ? "Edit" : "Delete" }));
+    const field = action === "delete" ? null : panel.getByLabelText(action === "post" ? "Add a comment" : "Edit comment");
+    if (field) {
+      await user.clear(field);
+      await user.type(field, "Unsent draft");
+    }
+    const area = action === "delete" ? within(await screen.findByRole("dialog")) : panel;
+    const submit = area.getByRole("button", {
+      name: action === "post" ? "Post comment" : action === "edit" ? "Save" : "Delete comment",
+    });
+    await user.click(submit);
+    expect(await area.findByRole("alert")).toBeVisible();
+    if (field) expect(field).toHaveValue("Unsent draft");
+    expect(submit).toBeDisabled();
+    await user.click(submit);
+    expect(attempts).toBe(1);
+    expect(api.state.comments[0]?.body).toBe("Original");
+  });
+
   it("renders comments as plain bounded text with deleted tombstones and hides actions for members on others' comments", async () => {
     const user = userEvent.setup({ delay: null });
     const api = createFakeHubApi({

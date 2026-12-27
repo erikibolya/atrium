@@ -174,6 +174,39 @@ describe("AT-S04 Hub Ready-queue notification", () => {
     expect(api.state.readyWait.task_ids).toEqual([TASK_ID]);
   });
 
+  it.each([
+    ["cs", "Čeká se na podklady z Capture", "Obnovte původní snímek, video nebo záznam aktivity"],
+    ["en", "Waiting for Capture inputs", "Restore the original screenshot, video or trace"],
+  ] as const)("explains missing Capture inputs without suggesting a worker restart (%s)", async (locale, title, action) => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi({ state: {
+      preferences: makePreferences({ locale, revision: 1 }),
+      readyWait: makeReadyWait({ state: "waiting", cause: "dependencies", alert: false,
+        total_ready_count: 1, primary_task_count: 1, long_waiting_count: 1,
+        capture_waiting_count: 1, task_ids: [TASK_ID] }),
+    } });
+    render(<HubModule api={api} />);
+    const summary = await screen.findByText(title);
+    expect(summary.closest("section")).toHaveAttribute("role", "status");
+    await user.click(summary);
+    expect(screen.getByText(action, { exact: false })).toBeVisible();
+    expect(screen.queryByText(/V detailu úkolu otevřete|Open Dependencies|Check the approved variant/)).not.toBeInTheDocument();
+    expect(api.state.readyWait.task_ids).toEqual([TASK_ID]);
+  });
+
+  it("keeps both recovery instructions when design and capture wait together", async () => {
+    const api = createFakeHubApi({ state: {
+      readyWait: makeReadyWait({ state: "waiting", cause: "dependencies", alert: false,
+        total_ready_count: 2, primary_task_count: 2, long_waiting_count: 2,
+        design_waiting_count: 1, capture_waiting_count: 1 }),
+    } });
+    render(<HubModule api={api} />);
+    const notice = await screen.findByRole("status", {name: /Ready queue/i});
+    await userEvent.click(notice.querySelector("summary")!);
+    expect(screen.getByText(/Check the approved variant/)).toBeVisible();
+    expect(screen.getByText(/Restore the original screenshot/)).toBeVisible();
+  });
+
   it("shows the alert explanation and recommendation for an actionable incident", async () => {
     const api = createFakeHubApi({
       state: {

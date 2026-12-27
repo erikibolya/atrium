@@ -252,6 +252,63 @@ describe("Studio studies list, brief editor and render jobs", () => {
     expect(keys[2]).not.toBe(keys[0]);
   });
 
+  it("keeps a draft visible and protected while writes are temporarily disabled", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeStudioApi();
+    const session = makeStudioSession();
+    const dirty = vi.fn();
+    const view = (readOnly: boolean) => <StudioModule api={api} runtime={{
+      ...runtimeFor(api), onDraftDirtyChange: dirty,
+      session: { ...session, principal: { ...session.principal, read_only: readOnly } },
+    }} />;
+    const page = render(view(false));
+    await user.click(await screen.findByRole("button", { name: "New study" }));
+    await user.type(screen.getByLabelText("Study title"), "Draft");
+    await user.type(screen.getByLabelText("Brief"), "Pending review");
+    page.rerender(view(true));
+    expect(dirty).toHaveBeenLastCalledWith(true);
+    expect(screen.getByLabelText("Brief")).toHaveValue("Pending review");
+    expect(screen.getByRole("button", {name: "Create study"})).toBeDisabled();
+    expect(api.calls.some(c => c.method === "createStudy")).toBe(false);
+    page.rerender(view(false));
+    await user.click(screen.getByRole("button", {name: "Create study"}));
+    await waitFor(() => expect(document.querySelector('[data-study-detail="loaded"]')).toBeVisible());
+    expect(Object.values(api.state.studies).find(s => s.title === "Draft")?.brief).toBe("Pending review");
+    expect(dirty).toHaveBeenLastCalledWith(false);
+  });
+
+  it("explains a missing project grant to a human owner and never opens the restricted study", async () => {
+    const session = makeStudioSession();
+    session.account.global_role = "owner";
+    session.principal = { ...session.principal, kind: "pat", scopes: ["project:read", "design:read"],
+      project_ids: [] };
+    const api = createFakeStudioApi({session});
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID} runtime={runtimeFor(api)} />);
+    const forbidden = await screen.findByRole("alert");
+    expect(forbidden).toHaveTextContent("You no longer have access to this project.");
+    expect(forbidden).not.toHaveTextContent("Agent and worker tokens");
+    expect(api.calls.some(c => c.method === "getStudy" || c.method === "listStudies")).toBe(false);
+  });
+
+  it("never opens the previous project's study under a replacement project", async () => {
+    const user = userEvent.setup({delay: null});
+    const other = makeStudioProject({ id: "project-b", name: "Other project" });
+    const session = makeStudioSession({ available_projects: [
+      ...makeStudioSession().available_projects, { ...other, role: "member" },
+    ] });
+    const api = createFakeStudioApi({projects: [makeStudioProject(), other], session});
+    api.state.studies.other = makeStudy({ project_id: other.id, id: "other", title: "Shipping" });
+    const page = render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID} runtime={runtimeFor(api)} />);
+    await waitFor(() => expect(document.querySelector('[data-study-detail="loaded"]')).toBeVisible());
+    page.rerender(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ ...runtimeFor(api), projects: [other], session: {...session, available_projects: [{...other,role:"member"}]} }} />);
+    expect(await screen.findByText("Shipping")).toBeVisible();
+    expect(api.calls.filter(c => c.method === "getStudy" && c.args[0] === other.id)).toHaveLength(0);
+    await user.click(screen.getByText("Shipping"));
+    await waitFor(() => expect(document.querySelector('[data-study-detail="loaded"]')).toBeVisible());
+    expect(screen.queryByText("Checkout redesign")).toBeNull();
+  });
+
   it("keeps a dismissed draft in its project across study navigation until explicitly cancelled", async () => {
     const user = userEvent.setup();
     const other = makeStudioProject({ id: "project-b", name: "Other project" });

@@ -5,14 +5,16 @@ import { Button, ConfirmDialog, Textarea, cn } from "@atrium/ui";
 
 import { queryKeys } from "../../lib/events/reconcile";
 import type { HubMessageKey } from "./catalog";
-import { isRevokedError, localizedError } from "./errors";
+import { blocksResubmission, isActionDenied, isRevokedError, localizedError, requireResponseMatch } from "./errors";
 import { useHubI18n } from "./i18n";
+import { checkComment } from "./taskData";
 import type { CommentView, HubApi } from "./types";
 
 const MAX_COMMENT_CHARS = 4000;
 
 export interface TaskCommentsProps {
   api: HubApi;
+  projectId: string;
   taskId: string;
   canComment: boolean;
   canModerate: boolean;
@@ -32,6 +34,7 @@ function boundedCommentText(value: string): string {
 /** Task comment thread backed by `GET/POST /api/v1/tasks/{id}/comments` and PATCH/DELETE. */
 export function TaskComments({
   api,
+  projectId,
   taskId,
   canComment,
   canModerate,
@@ -40,11 +43,18 @@ export function TaskComments({
   const i18n = useHubI18n();
   const { t } = i18n;
   const queryClient = useQueryClient();
+  const queryKey = queryKeys.taskComments(taskId);
   const commentsQuery = useQuery({
-    queryKey: queryKeys.taskComments(taskId),
-    queryFn: () => api.listTaskComments(taskId),
+    queryKey,
+    meta: { projectId },
+    queryFn: async () => {
+      const rows = await api.listTaskComments(taskId);
+      return rows.map(row => checkComment(row, projectId, taskId));
+    },
+    retry: false,
   });
-  const comments = commentsQuery.data ?? [];
+  const comments = commentsQuery.isSuccess ? commentsQuery.data : [];
+  const thread = queryClient.getQueryCache().find({ queryKey, exact: true });
   const [draft, setDraft] = React.useState("");
   const [posting, setPosting] = React.useState(false);
   const [validationError, setValidationError] = React.useState<string | null>(null);
@@ -55,6 +65,13 @@ export function TaskComments({
   const [savingEdit, setSavingEdit] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState<CommentView | null>(null);
   const [deleting, setDeleting] = React.useState(false);
+  const denied = blocksResubmission(actionError);
+  const writable = canComment && commentsQuery.isSuccess && !denied;
+  const busy = posting || savingEdit || deleting;
+  const canDelete = (comment: CommentView) => writable && !comment.deleted &&
+    (canModerate || Boolean(currentAccountId && comment.author_account_id === currentAccountId));
+  const deleteCurrent = deleteTarget && comments.some(row => row.id === deleteTarget.id &&
+    row.revision === deleteTarget.revision && canDelete(row));
 
   React.useEffect(() => {
     setDraft("");
@@ -64,16 +81,25 @@ export function TaskComments({
     setActionError(null);
     setNotice(null);
     setDeleteTarget(null);
-  }, [taskId]);
+  }, [projectId, taskId, currentAccountId]);
+
+  React.useEffect(() => {
+    if (!commentsQuery.isError) return;
+    setDeleteTarget(null);
+    if (isActionDenied(commentsQuery.error)) {
+      setDraft("");
+      setEditingId(null);
+      setEditDraft("");
+    }
+  }, [commentsQuery.isError, commentsQuery.error]);
 
   const setCommentsCache = (updater: (previous: CommentView[]) => CommentView[]) => {
-    queryClient.setQueryData<CommentView[]>(queryKeys.taskComments(taskId), (previous) =>
-      updater(previous ?? []),
-    );
-  };
-
-  const invalidateComments = () => {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.taskComments(taskId) });
+    // A reply from a removed thread must not create data or write to a
+    // subsequent session's query, even for the same task.
+    if (!thread || thread.state.status !== "success" ||
+        queryClient.getQueryCache().find({ queryKey, exact: true }) !== thread) return;
+    queryClient.setQueryData<CommentView[]>(queryKey, previous => previous && updater(previous));
+    void queryClient.invalidateQueries({ queryKey });
   };
 
   const validateBody = (raw: string): string | null => {
@@ -84,7 +110,7 @@ export function TaskComments({
   };
 
   const submitComment = async () => {
-    if (!canComment || posting) return;
+    if (!writable || busy) return;
     setActionError(null);
     setNotice(null);
     const invalid = validateBody(draft);
@@ -94,18 +120,17 @@ export function TaskComments({
     }
     const body = draft.trim();
     setValidationError(null);
-    setDraft("");
     setPosting(true);
     try {
-      const created = await api.createTaskComment(taskId, { body });
+      const created = checkComment(await api.createTaskComment(taskId, { body }), projectId, taskId);
+      requireResponseMatch(!created.deleted && (!currentAccountId || created.author_account_id === currentAccountId));
       setCommentsCache((previous) => [
         created,
         ...previous.filter((comment) => comment.id !== created.id),
       ]);
+      setDraft("");
       setNotice({ key: "comments.createdDone" });
-      invalidateComments();
     } catch (caught) {
-      setDraft(body);
       setActionError(caught);
     } finally {
       setPosting(false);
@@ -113,6 +138,7 @@ export function TaskComments({
   };
 
   const startEdit = (comment: CommentView) => {
+    if (!writable || busy) return;
     setEditingId(comment.id);
     setEditDraft(comment.body ?? "");
     setValidationError(null);
@@ -127,7 +153,8 @@ export function TaskComments({
   };
 
   const saveEdit = async (commentId: string) => {
-    if (savingEdit) return;
+    if (!writable || busy || !currentAccountId || !comments.some(row => row.id === commentId &&
+        !row.deleted && row.author_account_id === currentAccountId)) return;
     setActionError(null);
     setNotice(null);
     const invalid = validateBody(editDraft);
@@ -139,14 +166,14 @@ export function TaskComments({
     setValidationError(null);
     setSavingEdit(true);
     try {
-      const updated = await api.updateComment(commentId, { body });
+      const updated = checkComment(await api.updateComment(commentId, { body }), projectId, taskId, commentId);
+      requireResponseMatch(!updated.deleted && updated.author_account_id === currentAccountId);
       setCommentsCache((previous) =>
         previous.map((comment) => (comment.id === updated.id ? updated : comment)),
       );
       setEditingId(null);
       setEditDraft("");
       setNotice({ key: "comments.updatedDone" });
-      invalidateComments();
     } catch (caught) {
       setActionError(caught);
     } finally {
@@ -155,28 +182,25 @@ export function TaskComments({
   };
 
   const confirmDelete = async () => {
-    if (!deleteTarget || deleting) return;
+    if (!deleteTarget || !deleteCurrent || busy) return;
     const target = deleteTarget;
     setDeleting(true);
     setActionError(null);
     setNotice(null);
     try {
-      const deleted = await api.deleteComment(target.id);
+      const deleted = checkComment(await api.deleteComment(target.id), projectId, taskId, target.id);
+      requireResponseMatch(deleted.deleted === true);
       setCommentsCache((previous) =>
         previous.map((comment) => (comment.id === deleted.id ? deleted : comment)),
       );
       setDeleteTarget(null);
       setNotice({ key: "comments.deletedDone" });
-      invalidateComments();
     } catch (caught) {
-      setDeleteTarget(null);
       setActionError(caught);
     } finally {
       setDeleting(false);
     }
   };
-
-  const busy = posting || savingEdit || deleting;
 
   return (
     <section
@@ -199,7 +223,7 @@ export function TaskComments({
           {t(notice.key)}
         </p>
       ) : null}
-      {actionError ? (
+      {actionError && !deleteTarget ? (
         <p
           role="alert"
           data-hub-state={isRevokedError(actionError) ? "revoked" : "error"}
@@ -220,6 +244,7 @@ export function TaskComments({
           <Textarea
             id="hub-task-comment"
             rows={3}
+            readOnly={posting}
             value={draft}
             onChange={(event) => {
               setDraft(event.target.value);
@@ -234,7 +259,7 @@ export function TaskComments({
               variant="primary"
               size="sm"
               onClick={() => void submitComment()}
-              disabled={busy}
+              disabled={busy || !writable}
               className="motion-reduce:transition-none"
             >
               {posting ? (
@@ -285,7 +310,7 @@ export function TaskComments({
             const isOwn =
               Boolean(currentAccountId) && comment.author_account_id === currentAccountId;
             const canEdit = canComment && isOwn && !comment.deleted;
-            const canDelete = canComment && (isOwn || canModerate) && !comment.deleted;
+            const showDelete = canComment && (isOwn || canModerate) && !comment.deleted;
             const isEditing = editingId === comment.id;
             return (
               <li
@@ -315,6 +340,7 @@ export function TaskComments({
                     <Textarea
                       aria-label={t("comments.editLabel")}
                       rows={3}
+                      readOnly={savingEdit}
                       value={editDraft}
                       onChange={(event) => {
                         setEditDraft(event.target.value);
@@ -332,7 +358,7 @@ export function TaskComments({
                         variant="primary"
                         size="xs"
                         onClick={() => void saveEdit(comment.id)}
-                        disabled={busy}
+                        disabled={busy || !writable || !canEdit}
                       >
                         {savingEdit ? t("common.working") : t("common.save")}
                       </Button>
@@ -352,7 +378,7 @@ export function TaskComments({
                     {boundedCommentText(comment.body ?? "")}
                   </p>
                 )}
-                {(canEdit || canDelete) && !isEditing ? (
+                {(canEdit || showDelete) && !isEditing ? (
                   <div className="mt-1.5 flex flex-wrap gap-1">
                     {canEdit ? (
                       <Button
@@ -360,20 +386,23 @@ export function TaskComments({
                         variant="ghost"
                         size="xs"
                         onClick={() => startEdit(comment)}
-                        disabled={busy}
+                        disabled={busy || !writable}
                         className="motion-reduce:transition-none"
                       >
                         <Pencil className="size-3" aria-hidden="true" />
                         {t("comments.edit")}
                       </Button>
                     ) : null}
-                    {canDelete ? (
+                    {showDelete ? (
                       <Button
                         type="button"
                         variant="ghost"
                         size="xs"
-                        onClick={() => setDeleteTarget(comment)}
-                        disabled={busy}
+                        onClick={() => {
+                          setActionError(null);
+                          setDeleteTarget(comment);
+                        }}
+                        disabled={busy || !canDelete(comment)}
                         className={cn("text-danger motion-reduce:transition-none")}
                       >
                         <Trash2 className="size-3" aria-hidden="true" />
@@ -394,11 +423,17 @@ export function TaskComments({
           if (!next && !deleting) setDeleteTarget(null);
         }}
         title={t("comments.deleteTitle")}
-        description={
-          deleteTarget
-            ? `${deleteTarget.author_display_name}: ${t("comments.deleteDesc")}`
-            : undefined
-        }
+        description={deleteTarget ? (
+          <>
+            {deleteTarget.author_display_name}: {t("comments.deleteDesc")}
+            {actionError || !deleteCurrent ? (
+              <span role="alert" className="block text-danger">
+                {actionError ? localizedError(i18n, actionError) : t("common.error.conflict")}
+              </span>
+            ) : null}
+          </>
+        ) : undefined}
+        confirmDisabled={!deleteCurrent}
         confirmLabel={deleting ? t("common.working") : t("comments.deleteConfirm")}
         cancelLabel={t("common.cancel")}
         tone="destructive"

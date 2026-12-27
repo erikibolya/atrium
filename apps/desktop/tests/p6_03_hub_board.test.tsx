@@ -521,6 +521,22 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     expect(api.calls.some((call) => call.method === "getTask" && call.args[0] === "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e44")).toBe(true);
 
     // Controlled selection must also work without a parent forcing a remount.
+    const archivedTask = makeTask({
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e80",
+      project_id: archived.id,
+      title: "Archived receipt export",
+      status: "ready",
+    });
+    const template = api.state.board.items.find(item => item.id === api.state.task.id)!;
+    api.state.board = {
+      ...api.state.board, project_id: archived.id,
+      items: [{ ...template, id: archivedTask.id, title: archivedTask.title, status: archivedTask.status, tab: "queued" }],
+    };
+    api.state.task = archivedTask;
+    api.state.feedback = { ...api.state.feedback, task_id: archivedTask.id, project_id: archived.id,
+      decisions: { items: [], has_more: false } };
+    api.state.runs = [];
+    api.state.projectTasks = [archivedTask];
     view.rerender(
       <HubModule
         api={api}
@@ -541,9 +557,14 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
       "data-roster-readonly",
       "true",
     );
-    await waitFor(() => expect(screen.getByText("Add receipt PDF export")).toBeInTheDocument());
-    await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
-    await screen.findByRole("region", { name: "Overview" });
+    await user.click(await screen.findByRole("button", { name: /Archived receipt export/ }));
+    const overview = await screen.findByRole("region", { name: "Overview" });
+    expect(within(overview).getByRole("heading", { name: archivedTask.title })).toBeVisible();
+    expect(screen.queryByText("Add receipt PDF export")).not.toBeInTheDocument();
+    expect(screen.queryByText("Implemented deterministic receipt export.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Add a test for the footer overlap.")).not.toBeInTheDocument();
+    expect(within(overview).queryByRole("alert")).toBeNull();
+    expect(api.calls.filter(c => c.method === "getTask").at(-1)?.args).toEqual([archivedTask.id]);
     expect(screen.queryByRole("button", { name: "Queue task" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Cancel task" })).not.toBeInTheDocument();
   });

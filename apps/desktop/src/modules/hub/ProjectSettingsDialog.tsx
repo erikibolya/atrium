@@ -19,13 +19,15 @@ import {
   TabsTrigger,
   Textarea,
 } from "@atrium/ui";
-import { queryKeys } from "../../lib/events/reconcile";
+import { forgetProject, queryKeys } from "../../lib/events/reconcile";
+import { projectSnapshotPending } from "../../lib/events/projects";
 import { ArchiveWarning } from "./ArchiveWarning";
 import { useHubProjects } from "./useHubProjects";
 import type { HubMessageKey } from "./catalog";
-import { localizedError } from "./errors";
+import { checkPermanentDeletion, checkProjectDeletion } from "./deletion";
+import { isActionDenied, isUnavailableError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
-import type { HubPermissions } from "./permissions";
+import { derivePermissions } from "./permissions";
 import { PermanentDeleteDialog } from "./PermanentDeleteDialog";
 import { QuotaTab } from "./settings/QuotaTab";
 import { BudgetBoostsTab } from "./settings/BudgetBoostsTab";
@@ -33,7 +35,7 @@ import { MembersTab } from "./settings/MembersTab";
 import { RolesAgentsTab } from "./settings/RolesAgentsTab";
 import { TeamsTab } from "./settings/TeamsTab";
 import { WorkingHoursTab } from "./settings/WorkingHoursTab";
-import { HubApiError, type HubApi, type ProjectView } from "./types";
+import { HubApiError, type HubApi, type ProjectView, type SessionView } from "./types";
 
 export type ProjectSettingsTab =
   | "general"
@@ -50,7 +52,7 @@ export interface ProjectSettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onDeleted?: (projectId: string) => void;
-  permissions?: HubPermissions;
+  session: SessionView | null;
   /** Tab selected when the dialog opens (roster admin links). */
   initialTab?: ProjectSettingsTab;
   initialRoleKey?: string;
@@ -61,37 +63,42 @@ interface SettingsNotice {
   tone: "success" | "warning";
 }
 
-function isUnavailableError(error: unknown): boolean {
-  return (
-    error instanceof HubApiError &&
-    (error.status === 404 || error.status === 405 || error.code === "not_found" || error.code === "method_not_allowed")
-  );
+export function ProjectSettingsDialog(props: ProjectSettingsDialogProps) {
+  const { open, project, session } = props;
+  if (!open || !project || !session?.account) return null;
+  // Never reuse a draft or typed confirmation across openings or identities.
+  return <ProjectSettingsForm key={`${session.account.id}:${session.principal.kind}:${project.id}`}
+    {...props} project={project} session={session} />;
 }
 
-export function ProjectSettingsDialog({
+function canManageProject(session: SessionView, project: ProjectView) {
+  return derivePermissions(session, project).canManageProject;
+}
+
+function ProjectSettingsForm({
   api,
   project,
-  open,
+  session,
   onOpenChange,
   onDeleted,
-  permissions,
   initialTab = "general",
   initialRoleKey,
-}: ProjectSettingsDialogProps) {
+}: ProjectSettingsDialogProps & { project: ProjectView; session: SessionView }) {
   const i18n = useHubI18n();
   const { t } = i18n;
   const queryClient = useQueryClient();
-  const [current, setCurrent] = React.useState<ProjectView | null>(project);
+  // Advance the form's base revision only in response to its own writes.
+  const [current, setCurrent] = React.useState(project);
   const [tab, setTab] = React.useState<ProjectSettingsTab>(initialTab);
-  const [name, setName] = React.useState("");
-  const [description, setDescription] = React.useState("");
-  const [repositoryUrl, setRepositoryUrl] = React.useState("");
-  const [defaultBranch, setDefaultBranch] = React.useState("dev");
-  const [verifyCommand, setVerifyCommand] = React.useState("");
-  const [reviewPolicy, setReviewPolicy] = React.useState<"human_approval" | "full_autonomy">(
-    "human_approval",
+  const [name, setName] = React.useState(project.name);
+  const [description, setDescription] = React.useState(project.description ?? "");
+  const [repositoryUrl, setRepositoryUrl] = React.useState(project.repository_url ?? "");
+  const [defaultBranch, setDefaultBranch] = React.useState(project.default_branch || "dev");
+  const [verifyCommand, setVerifyCommand] = React.useState(project.verify_command ?? "");
+  const [reviewPolicy, setReviewPolicy] = React.useState(project.review_policy);
+  const [outputLanguage, setOutputLanguage] = React.useState<"en" | "cs">(
+    project.settings?.output_language === "cs" ? "cs" : "en",
   );
-  const [outputLanguage, setOutputLanguage] = React.useState<"en" | "cs">("en");
   const [pending, setPending] = React.useState<string | null>(null);
   const [error, setError] = React.useState<unknown>(null);
   const [notice, setNotice] = React.useState<SettingsNotice | null>(null);
@@ -99,9 +106,30 @@ export function ProjectSettingsDialog({
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [permanentDeleteOpen, setPermanentDeleteOpen] = React.useState(false);
   const [permanentDeleteError, setPermanentDeleteError] = React.useState<unknown>(null);
-  const [replacementId, setReplacementId] = React.useState("");
+  const [replacement, setReplacement] = React.useState<ProjectView>();
   const replacements = useHubProjects(api, permanentDeleteOpen);
-  const replacementOptions = replacements.data?.filter(item => item.id !== current?.id) ?? [];
+  const archived = current.status === "archived";
+  const otherProjects = replacements.data?.filter(item => item.id !== current.id) ?? [];
+  const activeOthers = otherProjects.filter(item => item.status === "active");
+  const replacementOptions = archived || activeOthers.length > 0
+    ? [] : otherProjects.filter(item => !projectSnapshotPending(item) && canManageProject(session, item));
+  const replacementChanged = !!replacement && (replacements.isError || replacements.archiveError ||
+    !replacementOptions.some(item => item.id === replacement.id && item.revision === replacement.revision));
+  const failure = permanentDeleteError ?? error;
+  const denied = !canManageProject(session, project) || isActionDenied(failure);
+  const unverified = failure instanceof HubApiError && failure.code === "invalid_server_response";
+  const changed = projectSnapshotPending(project) || project.revision > current.revision ||
+    (project.revision === current.revision && (project.status !== current.status || project.name !== current.name)) ||
+    (failure instanceof HubApiError && failure.code === "revision_conflict");
+  const warning = denied ? t("common.error.forbidden") : changed ? t("hub.projects.changed") :
+    unverified ? localizedError(i18n, failure) : null;
+  const canWrite = !warning && pending === null;
+  const canManage = !archived && canWrite;
+  const mounted = React.useRef(false);
+  React.useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const applyForm = React.useCallback((source: ProjectView) => {
     setName(source.name);
@@ -116,37 +144,23 @@ export function ProjectSettingsDialog({
   }, []);
 
   React.useEffect(() => {
-    if (project) setCurrent(project);
-  }, [project]);
+    if (failure instanceof HubApiError && failure.code === "revision_conflict") {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+    }
+  }, [failure, queryClient]);
 
-  React.useEffect(() => {
-    if (open) setTab(initialTab);
-  }, [open, initialTab, project?.id]);
-
-  React.useEffect(() => {
-    if (!project || !open) return;
-    applyForm(project);
-    setError(null);
-    setNotice(null);
-    // Re-seed the form only when the dialog opens or the selected project identity changes;
-    // background revision refreshes after a save must not clear the saved notice or draft.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, project?.id]);
-
-  const updateProjectsCache = (updated: ProjectView | null, removedId?: string) => {
+  const updateProjectsCache = (updated: ProjectView) => {
     const updateList = (key: readonly string[], include: boolean) => {
       queryClient.setQueryData<ProjectView[]>(key, (previous) => {
-        if (!previous) return previous;
-        if (removedId) return previous.filter(item => item.id !== removedId);
-        if (!updated) return previous;
+        if (!previous) return include ? [updated] : previous;
         if (!include) return previous.filter(item => item.id !== updated.id);
         if (!previous.some(item => item.id === updated.id)) return [...previous, updated];
-        return previous.map(item => item.id === updated.id ? { ...item, ...updated } : item);
+        return previous.map(item => item.id === updated.id ? updated : item);
       });
     };
-    updateList(queryKeys.projects, !api.listArchivedProjects || updated?.status !== "archived");
+    updateList(queryKeys.projects, !api.listArchivedProjects || updated.status !== "archived");
     if (api.listArchivedProjects) {
-      updateList([...queryKeys.projects, "archived"], updated?.status === "archived");
+      updateList(queryKeys.archivedProjects, updated.status === "archived");
     }
     void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
   };
@@ -156,13 +170,47 @@ export function ProjectSettingsDialog({
     void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
   };
 
-  const handleSave = () => {
-    if (!current || !name.trim() || !defaultBranch.trim() || pending) return;
-    setPending("save");
+  const changeProject = async (
+    action: "save" | "archive" | "restore",
+    write: () => Promise<ProjectView>,
+    success: HubMessageKey,
+  ) => {
+    if (!canWrite || (action === "restore") !== archived) return;
+    setPending(action);
     setError(null);
     setNotice(null);
-    api
-      .updateProject(current.id, {
+    try {
+      const next = await write();
+      if (!mounted.current) return;
+      const newer = [queryKeys.projects, queryKeys.archivedProjects].some(key =>
+        queryClient.getQueryData<ProjectView[]>(key)?.some(item =>
+          item.id === current.id && item.revision > next.revision),
+      );
+      if (next.id !== current.id || next.revision < current.revision || newer) {
+        setError(new HubApiError(409, { code: "revision_conflict", message: "Project has changed." }));
+        return;
+      }
+      setCurrent(next);
+      if (action === "save") applyForm(next);
+      setNotice({ key: success, tone: "success" });
+      updateProjectsCache(next);
+      invalidateProjectData(current.id);
+    } catch (caught) {
+      if (!mounted.current) return;
+      if (isUnavailableError(caught)) {
+        setNotice({ key: "hub.projects.actionUnavailable", tone: "warning" });
+      } else {
+        setError(caught);
+      }
+    } finally {
+      setArchiveOpen(false);
+      setPending(null);
+    }
+  };
+
+  const handleSave = () => {
+    if (!canManage || !name.trim() || !defaultBranch.trim()) return;
+    void changeProject("save", () => api.updateProject(current.id, {
         name: name.trim(),
         description: description.trim() ? description.trim() : null,
         repository_url: repositoryUrl.trim() ? repositoryUrl.trim() : null,
@@ -171,159 +219,73 @@ export function ProjectSettingsDialog({
         review_policy: reviewPolicy,
         settings: { ...current.settings, output_language: outputLanguage },
         expected_revision: current.revision,
-      })
-      .then((updated) => {
-        const next = { ...current, ...updated };
-        setCurrent(next);
-        applyForm(next);
-        setNotice({ key: "hub.projects.saved", tone: "success" });
-        updateProjectsCache(next);
-        invalidateProjectData(current.id);
-      })
-      .catch((caught: unknown) => {
-        if (isUnavailableError(caught)) {
-          setNotice({ key: "hub.projects.actionUnavailable", tone: "warning" });
-        } else {
-          setError(caught);
-        }
-      })
-      .finally(() => setPending(null));
+      }), "hub.projects.saved");
   };
 
   const handleArchive = () => {
-    if (!current || pending) return;
-    setPending("archive");
-    setError(null);
-    setNotice(null);
-    api
-      .archiveProject(current.id, current.revision)
-      .then((archived) => {
-        const next: ProjectView = {
-          ...current,
-          ...archived,
-          status: "archived",
-          archived_at: archived.archived_at ?? new Date().toISOString(),
-        };
-        setCurrent(next);
-        setArchiveOpen(false);
-        setNotice({ key: "hub.projects.archivedDone", tone: "success" });
-        updateProjectsCache(next);
-        invalidateProjectData(current.id);
-      })
-      .catch((caught: unknown) => {
-        setArchiveOpen(false);
-        if (isUnavailableError(caught)) {
-          setNotice({ key: "hub.projects.actionUnavailable", tone: "warning" });
-        } else {
-          setError(caught);
-        }
-      })
-      .finally(() => setPending(null));
+    void changeProject("archive", () => api.archiveProject(current.id, current.revision), "hub.projects.archivedDone");
   };
 
   const handleRestore = () => {
-    if (!current || pending) return;
-    setPending("restore");
-    setError(null);
-    setNotice(null);
-    api
-      .restoreProject(current.id, current.revision)
-      .then((restored) => {
-        const next: ProjectView = {
-          ...current,
-          ...restored,
-          status: "active",
-          archived_at: undefined,
-        };
-        setCurrent(next);
-        setNotice({ key: "hub.projects.restored", tone: "success" });
-        updateProjectsCache(next);
-        invalidateProjectData(current.id);
-      })
-      .catch((caught: unknown) => {
-        if (isUnavailableError(caught)) {
-          setNotice({ key: "hub.projects.actionUnavailable", tone: "warning" });
-        } else {
-          setError(caught);
-        }
-      })
-      .finally(() => setPending(null));
+    void changeProject("restore", () => api.restoreProject(current.id, current.revision), "hub.projects.restored");
   };
 
-  const handleDelete = () => {
-    if (!current || pending) return;
-    setPending("delete");
+  const remove = async (confirmation?: string) => {
+    const permanent = confirmation !== undefined;
+    if (!canWrite || (permanent && (replacementChanged || confirmation.trim() !== current.name))) return;
+    setPending(permanent ? "permanent-delete" : "delete");
     setError(null);
+    setPermanentDeleteError(null);
     setNotice(null);
-    api
-      .deleteProject(current.id)
-      .then(() => {
-        const deletedId = current.id;
-        setDeleteOpen(false);
-        updateProjectsCache(null, deletedId);
-        queryClient.removeQueries({ queryKey: queryKeys.board(deletedId) });
-        queryClient.removeQueries({ queryKey: queryKeys.needsAttention(deletedId) });
-        onOpenChange(false);
-        onDeleted?.(deletedId);
-      })
-      .catch((caught: unknown) => {
-        setDeleteOpen(false);
-        if (isUnavailableError(caught)) {
-          setNotice({ key: "hub.projects.actionUnavailable", tone: "warning" });
-        } else {
-          setError(caught);
-        }
-      })
-      .finally(() => setPending(null));
+    try {
+      if (permanent) {
+        const receipt = await api.permanentlyDeleteProject(current.id, {
+          confirmation,
+          expected_revision: current.revision,
+          ...(replacement ? {
+            replacement_project_id: replacement.id,
+            expected_replacement_revision: replacement.revision,
+          } : {}),
+        });
+        checkPermanentDeletion(receipt, { project: current.id, replacement: replacement?.id });
+      } else {
+        checkProjectDeletion(await api.deleteProject(current.id, current.revision), current.id);
+      }
+      if (!mounted.current) return;
+      forgetProject(queryClient, current.id);
+      onOpenChange(false);
+      onDeleted?.(current.id);
+    } catch (caught) {
+      if (!mounted.current) return;
+      if (permanent) {
+        setPermanentDeleteError(caught);
+      } else if (isUnavailableError(caught) && !isActionDenied(caught)) {
+        setNotice({ key: "hub.projects.actionUnavailable", tone: "warning" });
+      } else {
+        setError(caught);
+      }
+    } finally {
+      setDeleteOpen(false);
+      setPending(null);
+    }
   };
 
   const openPermanentDelete = () => {
-    if (!current || pending) return;
+    if (!canWrite) return;
     setPermanentDeleteError(null);
-    setReplacementId("");
+    setReplacement(undefined);
     setPermanentDeleteOpen(true);
   };
 
-  const handlePermanentDelete = (confirmation: string) => {
-    if (!current || pending) return;
-    setPending("permanent-delete");
-    setPermanentDeleteError(null);
-    setNotice(null);
-    const replacement = replacementId.trim();
-    api
-      .permanentlyDeleteProject(current.id, {
-        confirmation,
-        ...(replacement ? { replacement_project_id: replacement } : {}),
-      })
-      .then(() => {
-        const deletedId = current.id;
-        setPermanentDeleteOpen(false);
-        updateProjectsCache(null, deletedId);
-        queryClient.removeQueries({ queryKey: queryKeys.board(deletedId) });
-        queryClient.removeQueries({ queryKey: queryKeys.needsAttention(deletedId) });
-        onOpenChange(false);
-        onDeleted?.(deletedId);
-      })
-      .catch((caught: unknown) => {
-        setPermanentDeleteError(caught);
-      })
-      .finally(() => setPending(null));
-  };
-
-  if (!project) return null;
-  const activeProject = current ?? project;
-  const archived = activeProject.status === "archived";
-  const canManage =
-    (permissions?.canManageSettings ?? !archived) && activeProject.status === "active";
-
   return (
     <>
-      <Dialog open={open} onOpenChange={onOpenChange}>
+      <Dialog open onOpenChange={next => { if (!pending) onOpenChange(next); }}>
         <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
           <DialogHeader className="min-w-0 wrap-anywhere">
             <DialogTitle>{t("hub.projects.settingsTitle")}</DialogTitle>
-            <DialogDescription>{activeProject.slug}</DialogDescription>
+            <DialogDescription>{current.slug}</DialogDescription>
           </DialogHeader>
+          {warning ? <p role="alert" className="text-sm text-warning">{warning}</p> : null}
           {archived ? (
             <div>
               <Badge variant="warning" data-project-settings-archived="true">
@@ -349,7 +311,7 @@ export function ProjectSettingsDialog({
               <TabsTrigger className="text-sm" value="members">{t("settings.tab.members")}</TabsTrigger>
             </TabsList>
             <TabsContent value="general" className="grid gap-2 outline-none">
-              <div className="grid gap-2">
+              <fieldset disabled={!canManage} className="grid min-w-0 gap-2">
                 <label className="grid gap-1 text-sm text-secondary" htmlFor="hub-project-settings-name">
                   {t("hub.projects.name")}
                   <Input
@@ -445,7 +407,7 @@ export function ProjectSettingsDialog({
                     <option value="cs">{t("hub.projects.outputLanguage.cs")}</option>
                   </Select>
                 </label>
-                {notice ? (
+                {notice && !warning ? (
                   <p
                     role="status"
                     data-project-settings-notice={notice.key}
@@ -458,19 +420,19 @@ export function ProjectSettingsDialog({
                     {t(notice.key)}
                   </p>
                 ) : null}
-                {error ? (
+                {error && !warning ? (
                   <p role="alert" className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-sm text-danger">
                     {localizedError(i18n, error)}
                   </p>
                 ) : null}
-              </div>
+              </fieldset>
               <div className="flex flex-wrap items-center gap-2 border-t border-subtle pt-2">
                 {!archived ? (
                   <Button
                     variant="secondary"
                     size="sm"
                     onClick={() => setArchiveOpen(true)}
-                    disabled={pending !== null}
+                    disabled={!canManage}
                     className="motion-reduce:transition-none"
                   >
                     <Archive className="size-3.5" aria-hidden="true" />
@@ -481,7 +443,7 @@ export function ProjectSettingsDialog({
                     variant="secondary"
                     size="sm"
                     onClick={handleRestore}
-                    disabled={pending !== null}
+                    disabled={!canWrite}
                     className="motion-reduce:transition-none"
                   >
                     <RotateCcw className="size-3.5" aria-hidden="true" />
@@ -492,7 +454,7 @@ export function ProjectSettingsDialog({
                   variant="danger"
                   size="sm"
                   onClick={() => setDeleteOpen(true)}
-                  disabled={pending !== null}
+                  disabled={!canWrite}
                   className="motion-reduce:transition-none"
                 >
                   <Trash2 className="size-3.5" aria-hidden="true" />
@@ -502,7 +464,7 @@ export function ProjectSettingsDialog({
                   variant="danger"
                   size="sm"
                   onClick={openPermanentDelete}
-                  disabled={pending !== null}
+                  disabled={!canWrite}
                   className="motion-reduce:transition-none"
                   data-testid="project-permanent-delete"
                 >
@@ -521,30 +483,30 @@ export function ProjectSettingsDialog({
                 <Button
                   variant="primary"
                   onClick={handleSave}
-                  disabled={pending !== null || !name.trim() || !defaultBranch.trim()}
+                  disabled={!canManage || !name.trim() || !defaultBranch.trim()}
                 >
                   {pending === "save" ? t("common.working") : t("hub.projects.save")}
                 </Button>
               </DialogFooter>
             </TabsContent>
             <TabsContent value="teams" className="outline-none">
-              <TeamsTab api={api} projectId={activeProject.id} canManage={canManage} />
+              <TeamsTab api={api} projectId={current.id} canManage={canManage} />
             </TabsContent>
             <TabsContent value="roles-agents" className="outline-none">
-              <RolesAgentsTab key={activeProject.id} api={api} projectId={activeProject.id}
+              <RolesAgentsTab api={api} projectId={current.id}
                 canManage={canManage} initialRoleKey={initialRoleKey} />
             </TabsContent>
             <TabsContent value="quota" className="outline-none">
-              <QuotaTab api={api} projectId={activeProject.id} canManage={canManage} />
+              <QuotaTab api={api} projectId={current.id} canManage={canManage} />
             </TabsContent>
             <TabsContent value="budgets" className="outline-none">
-              <BudgetBoostsTab api={api} projectId={activeProject.id} canManage={canManage} />
+              <BudgetBoostsTab api={api} projectId={current.id} canManage={canManage} />
             </TabsContent>
             <TabsContent value="schedule" className="outline-none">
-              <WorkingHoursTab api={api} projectId={activeProject.id} canManage={canManage} />
+              <WorkingHoursTab api={api} projectId={current.id} canManage={canManage} />
             </TabsContent>
             <TabsContent value="members" className="outline-none">
-              <MembersTab api={api} projectId={activeProject.id} canManage={canManage} />
+              <MembersTab api={api} projectId={current.id} canManage={canManage} />
             </TabsContent>
           </Tabs>
         </DialogContent>
@@ -554,7 +516,8 @@ export function ProjectSettingsDialog({
         open={archiveOpen}
         onOpenChange={setArchiveOpen}
         title={t("hub.projects.archiveTitle")}
-        description={t("hub.projects.archiveDesc")}
+        description={warning ?? t("hub.projects.archiveDesc")}
+        confirmDisabled={!canManage}
         consequences={[
           t("hub.projects.archiveConsequence1"),
           t("hub.projects.archiveConsequence2"),
@@ -571,7 +534,8 @@ export function ProjectSettingsDialog({
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
         title={t("hub.projects.deleteTitle")}
-        description={t("hub.projects.deleteDesc")}
+        description={warning ?? t("hub.projects.deleteDesc")}
+        confirmDisabled={!canWrite}
         consequences={[
           t("hub.projects.deleteConsequence1"),
           t("hub.projects.deleteConsequence2"),
@@ -581,14 +545,17 @@ export function ProjectSettingsDialog({
         cancelLabel={t("common.cancel")}
         tone="destructive"
         loading={pending === "delete"}
-        onConfirm={handleDelete}
+        onConfirm={() => void remove()}
       />
 
       <PermanentDeleteDialog
         open={permanentDeleteOpen}
         onOpenChange={(next) => {
           setPermanentDeleteOpen(next);
-          if (!next) setPermanentDeleteError(null);
+            if (!next) {
+              if (warning) setError(permanentDeleteError);
+              setPermanentDeleteError(null);
+            }
         }}
         title={t("hub.projects.permanentDeleteTitle")}
         description={t("hub.projects.permanentDeleteDesc")}
@@ -600,32 +567,41 @@ export function ProjectSettingsDialog({
         nameLabel={t("permanentDelete.nameLabel")}
         nameHint={t("permanentDelete.hint")}
         mismatchLabel={t("permanentDelete.mismatch")}
-        expectedName={activeProject.name}
+        expectedName={current.name}
+        confirmDisabled={!canWrite || replacementChanged}
         confirmLabel={t("hub.projects.permanentDelete")}
         workingLabel={t("common.working")}
         cancelLabel={t("common.cancel")}
         loading={pending === "permanent-delete"}
         error={
-          permanentDeleteError ? (
+          warning || replacementChanged || permanentDeleteError ? (
             <p
               role="alert"
               data-testid="permanent-delete-error"
               className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-sm text-danger"
             >
-              {localizedError(i18n, permanentDeleteError)}
+              {warning ?? (replacementChanged ? t("hub.projects.replacementChanged") : localizedError(i18n, permanentDeleteError))}
             </p>
           ) : null
         }
         extra={
           <>
             <ArchiveWarning query={replacements} />
+            {replacements.archiveError && activeOthers.length > 0 ? (
+              <div className="text-xs text-secondary">
+                {t("hub.projects.otherActive")}
+                <ul aria-label={t("hub.projects.otherActive")} className="max-h-20 list-disc overflow-auto pl-4">
+                  {activeOthers.map(item => <li key={item.id}>{item.name}</li>)}
+                </ul>
+              </div>
+            ) : null}
             {replacements.error ? (
               <div role="alert" className="text-sm text-danger">
                 {localizedError(i18n, replacements.error)}
                 <Button size="sm" onClick={() => void replacements.refetch()}>{t("common.retry")}</Button>
               </div>
             ) : null}
-            {replacementOptions.length > 0 ? (
+            {replacementOptions.length > 0 || replacement ? (
               <label
                 className="grid gap-1 text-sm text-secondary"
                 htmlFor="hub-project-permanent-replacement"
@@ -633,10 +609,11 @@ export function ProjectSettingsDialog({
                 {t("hub.projects.permanentDeleteReplacement")}
                 <Select
                   id="hub-project-permanent-replacement"
-                  value={replacementId}
-                  onChange={(event) => setReplacementId(event.target.value)}
+                  value={replacementChanged ? "unavailable" : replacement?.id ?? ""}
+                  onChange={(event) => setReplacement(replacementOptions.find(item => item.id === event.target.value))}
                   disabled={pending === "permanent-delete"}
                 >
+                  {replacementChanged ? <option value="unavailable" disabled>{replacement?.name}</option> : null}
                   <option value="">{t("hub.projects.permanentDeleteNoReplacement")}</option>
                   {replacementOptions.map((option) => (
                     <option key={option.id} value={option.id}>
@@ -649,7 +626,7 @@ export function ProjectSettingsDialog({
             ) : null}
           </>
         }
-        onConfirm={handlePermanentDelete}
+        onConfirm={confirmation => void remove(confirmation)}
       />
     </>
   );

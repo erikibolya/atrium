@@ -25,6 +25,8 @@ const reasons: Record<string, HubMessageKey> = {
   proof_ready: "board.attention.reason.proof_ready",
   design_decision_pending: "board.attention.reason.design_decision_pending",
   merge_conflict: "board.attention.reason.merge_conflict",
+  merge_not_allowed: "board.attention.reason.merge_not_allowed",
+  merge_reconciliation_required: "board.attention.reason.merge_reconciliation_required",
   integration_render_attention: "board.attention.reason.integration_render_attention",
   needs_attention: "board.attention.reason.needs_attention",
   run_stopped: "task.runStopped",

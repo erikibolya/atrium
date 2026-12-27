@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { queryKeys, RealtimeQueryBridge } from "../src/lib/events/reconcile";
@@ -1434,6 +1434,96 @@ describe("AT-S16 Environment Management desktop UI", () => {
     expect(latestRow.textContent).toContain("bbbbbbbbbbbb");
   });
 
+  it.each(["removed", "denied", "foreign", "incomplete", "duplicate", "changed", "lagging", "truncated"] as const)(
+    "withdraws the beta selection when its task list is %s and requires new confirmation", async change => {
+      const cache = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+      const bridge = new RealtimeQueryBridge(cache);
+      const key = [...queryKeys.environments(PROJECT_ID), "done-tasks"];
+      const api = createFakeHubApi({ state: {
+        session: sessionWithRole("manager"), environments: [environment(BETA_ID, "Beta", "beta")],
+      } });
+      const card = api.state.board.items.find(item => item.tab === "done")!;
+      const later = { ...card, id: "another-done", title: "Keep for a future candidate" };
+      api.state.board.items.push(later);
+      const { panel, user } = await openEnvironments(api, "en", cache);
+      const beta = within(panel.querySelector<HTMLElement>("[data-beta-candidates='true']")!);
+      await user.click(await beta.findByLabelText(/Initial checkout audit/));
+      await user.click(beta.getByLabelText(/Keep for a future candidate/));
+      await user.type(beta.getByLabelText("Candidate name"), "Scoped selection");
+      await user.type(beta.getByLabelText("Test evidence summary"), "Verified locally");
+      const passed = beta.getByLabelText("Candidate tests passed");
+      const freeze = beta.getByRole("button", { name: "Freeze candidate" });
+      await user.click(passed);
+      expect(freeze).toBeEnabled();
+      const getBoard = api.getBoard;
+      await act(async () => {
+        if (change === "removed" || change === "lagging") {
+          bridge.apply({
+            id: "event", seq: 1, stream_id: `project:${PROJECT_ID}`,
+            type: change === "removed" ? "task.deleted" : "task.updated", version: 1,
+            project_id: PROJECT_ID, occurred_at: "2026-12-27T03:00:00Z", actor: { kind: "system", id: "system" },
+            resource: { kind: "task", id: card.id, revision: card.revision + 1 }, payload: { task_id: card.id },
+          });
+        } else if (change === "changed") {
+          card.revision++;
+          card.title = "Updated task after review";
+        } else {
+          api.getBoard = async (...args) => {
+            if (change === "denied") throw new HubApiError(403, { code: "forbidden" });
+            const page = await getBoard(...args);
+            if (change === "duplicate") return { ...page, items: [...page.items, card] };
+            if (change === "truncated") return { ...page, items: [card] };
+            return change === "foreign" ? { ...page, project_id: "another" } : { ...page, has_more: true, next_cursor: undefined };
+          };
+        }
+        await cache.refetchQueries({ queryKey: key });
+      });
+      await waitFor(() => expect(freeze).toBeDisabled());
+      expect(beta.queryByLabelText(/Initial checkout audit/)).toBeNull();
+      expect(passed).not.toBeChecked();
+      expect(beta.getByLabelText("Candidate name")).toHaveValue("Scoped selection");
+      expect(beta.getByLabelText("Test evidence summary")).toHaveValue("Verified locally");
+      await user.click(freeze);
+      expect(api.state.environmentCandidates).toHaveLength(0);
+      if (change === "changed") {
+        expect(beta.getByLabelText(/Updated task after review/)).not.toBeChecked();
+      } else if (change !== "removed") {
+        expect(beta.getByRole("alert")).toBeVisible();
+        if (change === "lagging") card.revision++;
+        api.getBoard = getBoard;
+        await user.click(beta.getByRole("button", { name: "Retry" }));
+        expect(await beta.findByLabelText(/Initial checkout audit/)).not.toBeChecked();
+        await user.click(beta.getByLabelText(/Keep for a future candidate/));
+      }
+      expect(beta.getByLabelText(/Keep for a future candidate/)).toBeChecked();
+      await user.click(passed);
+      await user.click(freeze);
+      await waitFor(() => expect(api.state.environmentCandidates).toHaveLength(1));
+      expect(api.state.environmentCandidates[0]?.manifest.tasks).toEqual([
+        expect.objectContaining({ task_id: later.id }),
+      ]);
+    },
+  );
+
+  it("binds the beta test confirmation to the selected tasks", async () => {
+    const api = createFakeHubApi({ state: {
+      session: sessionWithRole("manager"), environments: [environment(BETA_ID, "Beta", "beta")],
+    } });
+    const { user, panel } = await openEnvironments(api);
+    const beta = within(panel.querySelector<HTMLElement>("[data-beta-candidates='true']")!);
+    const card = await beta.findByLabelText(/Initial checkout audit/);
+    const passed = beta.getByLabelText("Candidate tests passed");
+    const freeze = beta.getByRole("button", { name: "Freeze candidate" });
+    await user.click(card);
+    await user.click(passed);
+    expect(freeze).toBeEnabled();
+    await user.click(card);
+    await user.click(card);
+    expect(passed).not.toBeChecked();
+    expect(freeze).toBeDisabled();
+    expect(api.state.environmentCandidates).toHaveLength(0);
+  });
+
   it("paginates done tasks so beta selection works beyond the first 100 tasks", async () => {
     const fixture = loadBoardFixture();
     const doneBase = fixture.items.find((item) => item.tab === "done");
@@ -1459,6 +1549,7 @@ describe("AT-S16 Environment Management desktop UI", () => {
       if (query.tab === "done" && query.cursor === "done-page-2") {
         return {
           ...fixture,
+          counts: { ...fixture.counts, done: 101 },
           total_count: 101,
           items: [lastDoneCard],
           has_more: false,
@@ -1467,6 +1558,7 @@ describe("AT-S16 Environment Management desktop UI", () => {
       if (query.tab === "done" && !query.cursor) {
         return {
           ...fixture,
+          counts: { ...fixture.counts, done: 101 },
           total_count: 101,
           items: doneCards.slice(0, 100),
           has_more: true,

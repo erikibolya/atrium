@@ -29,6 +29,7 @@ import type {
   NotificationView,
 } from "../notifications/types";
 import {
+  isProjectAttention,
   normalizeNeedsAttentionView,
   normalizeNotification,
   normalizeNotificationPage,
@@ -349,6 +350,15 @@ export class AtriumApiClient {
       "GET",
       `/api/v1/projects/${encodeURIComponent(projectId)}/needs-attention`,
     );
+    if (!isProjectAttention(result.data, projectId)) {
+      throw new AtriumApiError({
+        code: "invalid_server_response",
+        message: "Invalid needs-attention snapshot for the selected project.",
+        status: 502,
+        retryable: false,
+        request_id: result.requestId,
+      });
+    }
     return normalizeNeedsAttentionView(result.data);
   }
 

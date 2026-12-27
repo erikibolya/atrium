@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { BUILT_IN_THEMES, getBuiltInTheme } from "@atrium/tokens";
 
 import { makeBrief } from "./p8_01_brief_fakes";
+import { AGENT_ID, TASK_ID, makeAgent, makeModelAvailabilityPause, makeRole, makeRun, makeTask, makeTeam } from "./p6_03_fakes";
 import { makeStudy, makeRound, makeVariant, makeSecondVariant } from "./p6_04_fakes";
 import { App } from "../src/app/App";
 import { createFakeRuntime, createFakeSession } from "./helpers/fake-runtime";
@@ -47,6 +48,7 @@ function shellSession(options: {
     principal: {
       ...base.principal,
       read_only: options.readOnly ?? false,
+      project_ids: PROJECTS.map(project => project.id),
       ...(options.scopes ? { scopes: options.scopes } : {}),
     },
     available_projects: PROJECTS.map((project) => ({
@@ -175,6 +177,211 @@ async function renderAuthenticated(
 }
 
 describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
+  it("updates the permissions of an open shell dialog from the account stream without changing projects", async () => {
+    const user = userEvent.setup({ delay: null });
+    const manager = shellSession({ role: "manager", globalRole: "member" });
+    const viewer = shellSession({ role: "viewer", globalRole: "member" });
+    let access = manager;
+    const { fake } = await renderAuthenticated({
+      session: manager, credentialKind: "session",
+      apiHandler: apiForProjects(request => {
+        if (request.path === "/api/v1/auth/session") {
+          return ok({ ...access, principal: { ...access.principal, kind: "session" } });
+        }
+      }),
+    }, { initialLabel: "brief" });
+    await user.click(await screen.findByRole("button", { name: /Switch project .*Checkout Revamp/ }));
+    await user.click(await screen.findByRole("menuitem", { name: "Project settings..." }));
+    const settings = within(await screen.findByRole("dialog", { name: "Project settings" }));
+    const name = settings.getByLabelText("Project name");
+    await user.type(name, " draft");
+    const save = settings.getByRole("button", { name: "Save project" });
+    expect(save).toBeEnabled();
+    await waitFor(() => expect(fake.calls.eventsOpen.some(req => req.path === "/api/v1/me/events")).toBe(true));
+    access = viewer;
+    const projectId = PROJECTS[0]!.id;
+    const change = {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eee", seq: 9, version: 1,
+      type: "membership.updated", stream_id: `project:${projectId}`, project_id: projectId,
+      occurred_at: "2026-12-16T10:00:00.000Z", actor: { kind: "system", id: "system" },
+      payload: { account_id: manager.account.id, role: "viewer" },
+    };
+    act(() => fake.emitSse("/api/v1/me/events", { kind: "chunk", data: `id: 9\ndata: ${JSON.stringify(change)}\n\n` }));
+    await waitFor(() => expect(save).toBeDisabled());
+    expect(name).toHaveValue("Checkout Revamp draft");
+    await user.click(settings.getByText("Close", { selector: "button" }));
+    await user.click(await screen.findByRole("button", { name: /Switch project .*Checkout Revamp/ }));
+    expect(await screen.findByRole("menuitemradio", { name: "Checkout Revamp" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Project settings..." })).toBeNull();
+    expect(fake.calls.api.some(req => req.method === "PATCH")).toBe(false);
+  });
+
+  it("drops revoked project notifications and attention from an open center even when refresh fails", async () => {
+    const user = userEvent.setup({ delay: null });
+    const manager = shellSession({ role: "manager", globalRole: "member" });
+    let lost = false;
+    const {fake} = await renderAuthenticated({
+      session: manager, credentialKind: "session",
+      apiHandler: apiForProjects(request => {
+        const url = new URL(request.path, "http://localhost");
+        if (url.pathname === "/api/v1/auth/session") {
+          return ok({ ...manager, principal: { ...manager.principal, kind: "session" },
+            available_projects: lost ? manager.available_projects.slice(1) : manager.available_projects });
+        }
+        if (url.pathname === "/api/v1/me/notifications") {
+          if (lost) return { status: 503, body: JSON.stringify({error:{code:"dependency_unavailable"}}) };
+          return ok({items: [{id:"n1",account_id: manager.account.id,project_id:PROJECTS[0]!.id,
+            title:"Private notification",summary:"Hidden project",kind:"system",created_at:"2026-12-16T10:00:00.000Z"}],has_more:false});
+        }
+        if (url.pathname === "/api/v1/me/notifications/unread-count") return ok({unread_count: 1});
+        if (lost && url.pathname === "/api/v1/projects" && !url.searchParams.has("status")) {
+          return ok({ items: PROJECTS.slice(1), has_more: false });
+        }
+      }),
+    }, { initialLabel: "brief" });
+    await user.click(await screen.findByRole("button", {name:"Notifications, 1 unread"}));
+    expect(await screen.findByText("Private notification")).toBeVisible();
+    const path = `/api/v1/projects/${PROJECTS[0]!.id}/events`;
+    await waitFor(() => expect(fake.calls.eventsOpen.some(req => req.path === path)).toBe(true));
+    lost = true;
+    act(() => fake.emitSse(path, { kind: "closed", status: 200 }));
+    await waitFor(() => expect(document.querySelector("[data-brief-project-id]")).toHaveAttribute("data-brief-project-id", PROJECTS[1]!.id));
+    expect(screen.queryByText("Private notification")).toBeNull();
+    expect(fake.calls.tray.at(-1)).toEqual({unread: 0, needsAttention: 0});
+    expect(fake.calls.logouts).toHaveLength(0);
+  });
+
+  it("keeps the selected project's attention and access when another grant is revoked during a refresh", async () => {
+    const user = userEvent.setup({ delay: null });
+    const manager = shellSession({ globalRole: "member", scopes: ["project:read", "project:write", "events:read"] });
+    const [selected, other] = [PROJECTS[0]!, PROJECTS[1]!];
+    const notices = [selected, other].map(({ id, name }) => ({
+      id: `notice-${id}`, project_id: id, title: `${name} alert`, kind: "system",
+      created_at: "2026-12-16T10:00:00.000Z",
+    }));
+    let response: "initial" | "late" | "revoked" | "reconnected" = "initial";
+    let reply!: (result: ReturnType<typeof ok>) => void;
+    const pending = new Promise<ReturnType<typeof ok>>(resolve => { reply = resolve; });
+    const page = (items: typeof notices) => ok({ items, has_more: false }, 22);
+    const base = apiForProjects();
+    const { fake } = await renderAuthenticated({
+      session: manager, credentialKind: "pat",
+      apiHandler: request => {
+        const url = new URL(request.path, "http://localhost");
+        const lost = response === "revoked" || response === "reconnected";
+        if (url.pathname === "/api/v1/auth/session") {
+          return ok(lost ? {
+            ...manager, available_projects: manager.available_projects.slice(0, 1),
+            principal: { ...manager.principal, project_ids: [selected.id] },
+          } : manager);
+        }
+        if (url.pathname === "/api/v1/projects" && !url.searchParams.has("status") && lost) {
+          return ok({ items: [selected], has_more: false });
+        }
+        if (url.pathname.endsWith("/needs-attention")) return ok({ project_id: selected.id, items: [], total: 3 });
+        if (url.pathname === "/api/v1/me/notifications/unread-count") return ok({ unread_count: lost ? 1 : 2 });
+        if (url.pathname === "/api/v1/me/notifications") {
+          if (response === "late") return pending;
+          if (response === "revoked") return { ...ok({ error: { code: "dependency_unavailable" } }), status: 503 };
+          return page(lost ? notices.slice(0, 1) : notices);
+        }
+        return base(request);
+      },
+    }, { initialLabel: "brief" });
+    await user.click(await screen.findByRole("button", { name: "Notifications, 2 unread" }));
+    expect(await screen.findByText("Billing Portal alert")).toBeVisible();
+    await waitFor(() => expect(fake.calls.tray.at(-1)).toEqual({ unread: 2, needsAttention: 3 }));
+    const path = "/api/v1/me/events";
+    const account = fake.calls.eventsOpen.find(request => request.path === path)!;
+    expect(account.last_event_id).toBe(22);
+    response = "late";
+    const event = {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eee", seq: 23, version: 1,
+      type: "notification.created", stream_id: `account:${manager.account.id}`, project_id: null,
+      occurred_at: "2026-12-16T10:00:00.000Z", actor: { kind: "system", id: "system" },
+      payload: { notification_id: "new", project_id: other.id, kind: "system" },
+    };
+    act(() => fake.emitSse(account.stream_id, { kind: "chunk", data: `id: 23\ndata: ${JSON.stringify(event)}\n\n` }));
+    await waitFor(() => expect(fake.calls.api.filter(req => req.path.startsWith("/api/v1/me/notifications?"))).toHaveLength(2));
+    response = "revoked";
+    act(() => fake.emitSse(account.stream_id, { kind: "closed", status: 200 }));
+    const center = within(screen.getByRole("dialog", { name: "Notifications" }));
+    expect(await center.findByRole("button", { name: "Retry" })).toBeVisible();
+    expect(center.queryByText("Billing Portal alert")).toBeNull();
+    expect(fake.calls.tray.at(-1)).toEqual({ unread: 0, needsAttention: 3 });
+    response = "reconnected";
+    await waitFor(() => expect(fake.calls.eventsOpen.filter(req => req.path === path).at(-1)?.last_event_id).toBe(23));
+    expect(await center.findByText("Checkout Revamp alert")).toBeVisible();
+    await act(async () => { reply(page(notices)); await pending; });
+    expect(center.queryByText("Billing Portal alert")).toBeNull();
+    expect(document.querySelector('[data-slot="needs-attention-summary"]')).toHaveTextContent("3");
+    expect(fake.calls.tray.at(-1)).toEqual({ unread: 1, needsAttention: 3 });
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ }));
+    expect(await screen.findByRole("menuitem", { name: "Project settings..." })).toBeEnabled();
+    expect(screen.queryByRole("menuitemradio", { name: other.name })).toBeNull();
+    expect(fake.calls.logouts).toHaveLength(0);
+  });
+
+  it("keeps account event counts out of the selected project's attention badge", async () => {
+    const user = userEvent.setup({ delay: null });
+    const { fake } = await renderAuthenticated({
+      apiHandler: apiForProjects(request => {
+        if (request.path.endsWith("/needs-attention")) return ok({ project_id: PROJECTS[0]!.id, items: [], total: 4 });
+      }),
+    }, { initialLabel: "brief" });
+    await waitFor(() => expect(fake.calls.tray.at(-1)).toEqual({ unread: 0, needsAttention: 4 }));
+    const other = PROJECTS[1]!.id;
+    const message = {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eee", seq: 23, version: 1,
+      type: "notification.created", stream_id: "account:test", project_id: null,
+      occurred_at: "2026-12-16T10:00:00.000Z", actor: { kind: "system", id: "system" },
+      payload: { project_id: other, needs_attention_count: 7, notification: {
+        id: "billing-alert", project_id: other, kind: "system", title: "Billing Portal alert",
+        created_at: "2026-12-16T10:00:00.000Z",
+      } },
+    };
+    act(() => fake.emitSse("/api/v1/me/events", { kind: "chunk", data: `id: 23\ndata: ${JSON.stringify(message)}\n\n` }));
+    await user.click(await screen.findByRole("button", { name: "Notifications, 1 unread" }));
+    expect(within(screen.getByRole("dialog", { name: "Notifications" })).getByText("Billing Portal alert")).toBeVisible();
+    expect(document.querySelector('[data-slot="needs-attention-summary"]')).toHaveTextContent("4");
+    expect(fake.calls.tray.at(-1)).toEqual({ unread: 1, needsAttention: 4 });
+    expect(fake.calls.tray.some(tray => tray.needsAttention === 7)).toBe(false);
+  });
+
+  it("reconciles an inaccessible project after the stream closes without a final event", async () => {
+    const user = userEvent.setup({ delay: null });
+    const manager = shellSession({ role: "manager", globalRole: "member" });
+    let lost = false;
+    const {fake} = await renderAuthenticated({
+      session: manager, credentialKind: "session",
+      apiHandler: apiForProjects(request => {
+        const url = new URL(request.path, "http://localhost");
+        if (url.pathname === "/api/v1/auth/session") {
+          return ok({ ...manager, principal: { ...manager.principal, kind: "session" },
+            available_projects: lost ? manager.available_projects.slice(1) : manager.available_projects });
+        }
+        if (lost && url.pathname === "/api/v1/projects" && !url.searchParams.has("status")) {
+          return ok({ items: PROJECTS.slice(1), has_more: false });
+        }
+      }),
+    }, { initialLabel: "brief" });
+    await user.click(await screen.findByRole("button", { name: /Switch project .*Checkout Revamp/ }));
+    await user.click(await screen.findByRole("menuitem", { name: "Project settings..." }));
+    await user.type(await screen.findByLabelText("Project name"), " private draft");
+    const projectPath = `/api/v1/projects/${PROJECTS[0]!.id}/events`;
+    await waitFor(() => expect(fake.calls.eventsOpen.some(req => req.path === projectPath)).toBe(true));
+    lost = true;
+    act(() => fake.emitSse(projectPath, { kind: "closed", status: 200 }));
+    expect(await screen.findByRole("button", { name: /Switch project .*Billing Portal/ })).toBeVisible();
+    expect(screen.queryByRole("dialog", { name: "Project settings" })).toBeNull();
+    expect(document.body.textContent).not.toContain("private draft");
+    expect(document.querySelector("[data-brief-project-id]")).toHaveAttribute("data-brief-project-id", PROJECTS[1]!.id);
+    await user.click(screen.getByRole("button", { name: /Switch project .*Billing Portal/ }));
+    expect(screen.queryByRole("menuitemradio", { name: "Checkout Revamp" })).toBeNull();
+    expect(fake.calls.logouts).toHaveLength(0);
+  });
+
   it("retries the archive from Brief without losing the active project", async () => {
     const user = userEvent.setup();
     let failed = true;
@@ -359,6 +566,104 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
       })}\n\n`,
     });
     await waitFor(() => expect(within(status).getByText("No active run")).toBeInTheDocument());
+  });
+
+  it.each(["cursor reset", "connection closed"] as const)(
+    "refreshes the status bar and team roster after %s without another run event", async change => {
+      const project_id = PROJECTS[0]!.id;
+      const projectPath = `/api/v1/projects/${project_id}`;
+      const run = makeRun({ project_id, agent_id: AGENT_ID, agent_model: "local/old" });
+      let recovered = false;
+      const { fake } = await renderAuthenticated({ apiHandler: apiForProjects(request => {
+        const path = new URL(request.path, "http://localhost").pathname;
+        const list = (items: unknown[]) => ok({ project_id, items, has_more: false });
+        if (path === `/api/v1/tasks/${TASK_ID}`) return ok(makeTask({ project_id }));
+        if (path === `${projectPath}/board`) return ok({
+          project_id, revision: 1, as_of_seq: recovered ? 29 : 11, items: [], has_more: false,
+          counts: { queued: 0, in_progress: 0, failed: 0, done: 0, cancelled: 0, total: 0 }, total_count: 0,
+        }, recovered ? 29 : 11);
+        if (path === `${projectPath}/runs`) return list(recovered ? [] : [run]);
+        if (path === `${projectPath}/teams`) return list([makeTeam({ project_id })]);
+        if (path === `${projectPath}/roles`) return list([makeRole({ project_id })]);
+        if (path === `${projectPath}/agents`) return list([makeAgent({ project_id, name: recovered ? "New builder" : "Old builder" })]);
+        if (path === `${projectPath}/model-availability`) {
+          return list(recovered ? [] : [makeModelAvailabilityPause({ project_id, worker_name: "Old host" })]);
+        }
+      }) });
+      const status = screen.getByRole("contentinfo", { name: "Status bar" });
+      const roster = await screen.findByRole("complementary", { name: "Team roster" });
+      expect(await within(status).findByText("1 active run")).toBeVisible();
+      expect(await within(roster).findByText("Old builder")).toBeVisible();
+      expect(roster).toHaveTextContent("Old host");
+      expect(roster.querySelector("[data-agent-current-run]")).toHaveAttribute("data-agent-current-run", run.id);
+      const opens = () => fake.calls.eventsOpen.filter(req => req.path.includes(`${projectPath}/events`));
+      await waitFor(() => expect(opens()).toHaveLength(1));
+      recovered = true;
+      const stream = opens()[0]!.stream_id;
+      act(() => fake.emitSse(stream, change === "connection closed" ? { kind: "closed", status: 200 } : {
+        kind: "chunk", data: `id: 20\ndata: ${JSON.stringify({
+          id: "reset", type: "stream.reset", version: 1, seq: 20, project_id, stream_id: `project:${project_id}`,
+          occurred_at: "2026-12-16T10:06:00.000Z", actor: { kind: "system", id: "system" },
+          payload: { reason: "cursor_expired", snapshot_required: true },
+        })}\n\n`,
+      }));
+      await waitFor(() => expect(opens()).toHaveLength(2), { timeout: 5000 });
+      expect(await within(status).findByText("No active run")).toBeVisible();
+      expect(await within(roster).findByText("New builder")).toBeVisible();
+      expect(roster).not.toHaveTextContent(/Old builder|Old host|local\/old/);
+      expect(roster.querySelector("[data-agent-current-run]")).toBeNull();
+    },
+  );
+
+  it.each(["denied", "foreign", "foreign next page", "bad cursor", "terminal", "malformed"] as const)(
+    "removes stale status details and distinguishes unknown from idle after %s", async problem => {
+      const projectId = PROJECTS[0]!.id;
+      const run = { id: "current", project_id: projectId, task_id: "private-task", status: "running", revision: 1 };
+      let failed = false;
+      const { fake } = await renderAuthenticated({ apiHandler: apiForProjects(request => {
+        const url = new URL(request.path, "http://localhost");
+        if (url.pathname !== `/api/v1/projects/${projectId}/runs`) return;
+        if (!failed) return ok({ items: [run], has_more: false });
+        if (problem === "denied") return { status: 403, body: JSON.stringify({ error: { code: "forbidden" } }) };
+        if (problem === "malformed") return ok({ items: [{ ...run, task_id: "" }], has_more: false });
+        if (problem === "terminal") return ok({ items: [{ ...run, status: "succeeded" }], has_more: false });
+        if (problem === "bad cursor" || (problem === "foreign next page" && !url.searchParams.has("cursor"))) {
+          return ok({ items: [run], has_more: true, next_cursor: "another" });
+        }
+        return ok({ items: [{ ...run, task_id: "foreign-task", project_id: "another" }], has_more: false });
+      }) });
+      const status = screen.getByRole("contentinfo", { name: "Status bar" });
+      expect(await within(status).findByText("Task private- · Running")).toBeVisible();
+      const path = `/api/v1/projects/${projectId}/events`;
+      await waitFor(() => expect(fake.calls.eventsOpen.some(req => req.path.includes(path))).toBe(true));
+      const stream = fake.calls.eventsOpen.find(req => req.path.includes(path))!;
+      failed = true;
+      act(() => fake.emitSse(stream.stream_id, { kind: "chunk", data: `id: 4\ndata: ${JSON.stringify({
+        id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f04", seq: 4, type: "run.status_changed",
+        project_id: projectId, stream_id: `project:${projectId}`, version: 1,
+        occurred_at: "2026-12-16T10:06:00.000Z", actor: { kind: "system", id: "system" },
+        resource: { kind: "run", id: run.id, revision: 2 },
+        payload: { task_id: run.task_id, to_status: "waiting_for_approval" },
+      })}\n\n` }));
+      expect(await within(status).findByText("Run status unavailable")).toBeVisible();
+      expect(status.querySelector("[data-task-id]")).toBeNull();
+      expect(status).not.toHaveTextContent(/private-|foreign-|No active run|1 active run/);
+    },
+  );
+
+  it("counts the complete active run list across cursors and keeps a suspended review in history", async () => {
+    const projectId = PROJECTS[0]!.id;
+    const run = { id: "current", project_id: projectId, task_id: "first-task", status: "running", revision: 1 };
+    await renderAuthenticated({ apiHandler: apiForProjects(request => {
+      const url = new URL(request.path, "http://localhost");
+      if (url.pathname !== `/api/v1/projects/${projectId}/runs`) return;
+      if (!url.searchParams.has("cursor")) return ok({ items: [run], has_more: true, next_cursor: "page2" });
+      return ok({ items: [{ ...run, id: "older", task_id: "second-task", status: "waiting_for_approval",
+        agent_released_at: "2026-12-16T10:05:00Z" }], has_more: false });
+    }) });
+    const status = screen.getByRole("contentinfo", { name: "Status bar" });
+    expect(await within(status).findByText("2 active runs")).toBeVisible();
+    expect(status.querySelector("[data-run-id]")).toHaveAttribute("data-task-id", "first-task");
   });
 
   it("shows loading, empty and error states for the Hub project snapshot", async () => {

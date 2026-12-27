@@ -1,5 +1,6 @@
 export { HubModule } from "./HubModule";
-export { useHubProjects } from "./useHubProjects";
+export { useHubProjects, useHubSession } from "./useHubProjects";
+export { useActiveRuns } from "./useRoster";
 export { ArchiveWarning } from "./ArchiveWarning";
 export type { HubModuleProps, HubView } from "./HubModule";
 export { ProjectSettingsDialog } from "./ProjectSettingsDialog";

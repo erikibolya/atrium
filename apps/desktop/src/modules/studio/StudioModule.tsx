@@ -159,12 +159,10 @@ function StudioShell({
   const injectedSession = runtime?.session;
   const injectedProjects = runtime?.projects;
 
-  const [session, setSession] = React.useState<StudioSessionView | null | undefined>(
-    injectedSession !== undefined ? injectedSession : undefined,
-  );
-  const [projects, setProjects] = React.useState<StudioProjectView[] | undefined>(
-    injectedProjects,
-  );
+  const [loadedSession, setSession] = React.useState<StudioSessionView | null>();
+  const [loadedProjects, setProjects] = React.useState<StudioProjectView[]>();
+  const session = injectedSession === undefined ? loadedSession : injectedSession;
+  const projects = injectedProjects ?? loadedProjects;
   const [loading, setLoading] = React.useState(
     injectedSession === undefined || injectedProjects === undefined,
   );
@@ -173,14 +171,13 @@ function StudioShell({
   const [selectedProjectId, setSelectedProjectId] = React.useState<string | undefined>(
     initialProjectId,
   );
-  const [selectedStudyId, setSelectedStudyId] = React.useState<string | undefined>(initialStudyId);
+  const [studyId, setSelectedStudyId] = React.useState<string | undefined>(initialStudyId);
   const [notice, setNotice] = React.useState<Notice | null>(null);
   // Keep unsent text in this window only. Study details replace the list, so
   // the list itself cannot own a draft after a user dismisses the dialog.
   const [drafts, setDrafts] = React.useState(() => new Map<string, StudyDraft>());
 
   React.useEffect(() => {
-    resetForRuntime();
     setBootstrapError(null);
     let cancelled = false;
 
@@ -188,8 +185,6 @@ function StudioShell({
       const needsSession = injectedSession === undefined;
       const needsProjects = injectedProjects === undefined;
       if (!needsSession && !needsProjects) {
-        setSession(injectedSession ?? null);
-        setProjects(injectedProjects ?? []);
         setLoading(false);
         return;
       }
@@ -228,55 +223,47 @@ function StudioShell({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, injectedSession, injectedProjects, reloadKey]);
 
-  function resetForRuntime() {
-    setNotice(null);
-    if (injectedSession !== undefined) setSession(injectedSession);
-    else setSession(undefined);
-    if (injectedProjects !== undefined) setProjects(injectedProjects);
-    else setProjects(undefined);
-    setSelectedStudyId(initialStudyId);
-  }
-
   const projectList = projects ?? [];
+  // The shell resolves the window's route after both project lists arrive.
+  // Until then a default here would fetch another project's studies.
+  const selectedProject = projectList.find(project => project.id === selectedProjectId) ??
+    (runtime?.projectSelectionInShell ? undefined :
+      projectList.find(project => project.status === "active") ?? projectList[0]);
+  // Apply new permissions and visibility in this render. Never ask a fallback
+  // project for the old study while waiting for the selection effect.
+  const switching = !!selectedProjectId && selectedProjectId !== selectedProject?.id;
+  const selectedStudyId = switching ? undefined : studyId;
 
   React.useEffect(() => {
     if (initialStudyId) setSelectedStudyId(initialStudyId);
   }, [initialStudyId]);
 
-  const previousInitialProjectRef = React.useRef(initialProjectId);
   React.useEffect(() => {
-    if (previousInitialProjectRef.current === initialProjectId) return;
-    previousInitialProjectRef.current = initialProjectId;
-    if (initialProjectId && projectList.some((project) => project.id === initialProjectId)) {
-      setSelectedProjectId(initialProjectId);
+    if (!projects || loading) return;
+    if (switching) {
+      setSelectedStudyId(undefined);
+      setNotice(null);
     }
-  }, [initialProjectId, projectList]);
+    setSelectedProjectId(selectedProject?.id);
+  }, [projects, loading, switching, selectedProject?.id]);
 
-  React.useEffect(() => {
-    setSelectedProjectId((previous) => {
-      const candidates = [previous, initialProjectId].filter((id): id is string => Boolean(id));
-      for (const candidate of candidates) {
-        if (projectList.some((project) => project.id === candidate)) return candidate;
-      }
-      const active = projectList.find((project) => project.status === "active");
-      return active?.id ?? projectList[0]?.id;
-    });
-  }, [projectList, initialProjectId]);
-
-  const selectedProject =
-    projectList.find((project) => project.id === selectedProjectId) ?? projectList[0];
-  // An injected token's permissions can change while the account stays the same.
-  // Apply them on this render, before the bootstrap effect updates its snapshot.
-  const activeSession = injectedSession === undefined ? session : injectedSession;
   const permissions = React.useMemo(
-    () => deriveStudioPermissions(activeSession, selectedProject),
-    [activeSession, selectedProject],
+    () => deriveStudioPermissions(session, selectedProject),
+    [session, selectedProject],
   );
   const draftKey = JSON.stringify([session?.account.id, session?.principal.kind, selectedProject?.id]);
-  const draft = permissions.canWriteDesign ? drafts.get(draftKey) : undefined;
+  const draft = permissions.designRead ? drafts.get(draftKey) : undefined;
+  React.useEffect(() => {
+    if (loading || !projects || !drafts.size) return;
+    const readable = new Set(projects.filter(project => deriveStudioPermissions(session, project).designRead)
+      .map(project => JSON.stringify([session?.account.id, session?.principal.kind, project.id])));
+    setDrafts(previous => {
+      if ([...previous.keys()].every(key => readable.has(key))) return previous;
+      return new Map([...previous].filter(([key]) => readable.has(key)));
+    });
+  }, [session, projects, loading, drafts.size]);
   const dirty = Boolean(draft);
   const onDirtyChange = runtime?.onDraftDirtyChange;
   React.useEffect(() => {
@@ -478,7 +465,7 @@ function StudioShell({
             <p className="text-xs text-secondary">
               {session.principal.kind === "pat" && !principalHasScope(session, "design:read")
                 ? t("common.error.scope")
-                : t("studio.session.humanOnlyBody")}
+                : t("studio.session.projectAccess")}
             </p>
           </div>
         </div>
@@ -514,7 +501,7 @@ function StudioShell({
         />
       ) : (
         <StudyListView
-          key={`${draftKey}:${permissions.canWriteDesign}`}
+          key={draftKey}
           api={api}
           project={selectedProject}
           permissions={permissions}

@@ -54,6 +54,25 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
   reviewer on a 1 MiB stack and through the pinned CLI with a loopback provider.
 - [x] **Review recovery (local)**: surface the required human input, split current
   findings into Backlog and reject stale dialogs. See [AT-S17](tasks/AT-S17.md).
+- [x] **[Unconfirmed merge](tasks/AT-S17.md#unknown-merge-outcome) (local)**:
+  preserve verification and approval, end a failed run's hold and release the
+  agent. Require branch evidence after a lost final lease or timeout. Verify
+  agreement between Hub, HTTP, MCP and subsequent recovery on PostgreSQL.
+- [x] **[Capture evidence](tasks/Design-capture-context.md) (local)**: retain the
+  selected round and proof manifest, check original permissions and command
+  limits, and bind review to both the task's inputs and the Design publication.
+  Keep the supporting Studio task out of implementation and merge queues.
+- [x] **Hub changes under concurrent use (local)**: check project revisions,
+  deletion receipts, current membership and account-specific notifications.
+  Keep unsaved text during lost access and reject late replies from other views.
+- [x] **[Hub reconnect and roster](tasks/P6.md) (local)**: refresh the team
+  list, active runs and evidence after lost events. Distinguish released
+  assignments and unreadable status. Reject incomplete approval, dependency
+  and beta lists. Keep removed tasks out of offline views and late responses.
+- [x] **[Preview retries and receipts](tasks/Design-previews.md#diagnose-before-retrying) (local)**:
+  verify the original generation, render and rebuild commands, claim history
+  and funding. Check cancellation, replay, delayed settlement and independent
+  progress under contention on PostgreSQL.
 - [x] **Regression checks (local)**: reconcile distinct same-phase
   [calls](tasks/AT-S02.md), protect the one [escalation](tasks/AT-S05.md) from
   runner summaries and preserve small [preview images](tasks/AT-S06.md).

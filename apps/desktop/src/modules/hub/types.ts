@@ -413,7 +413,8 @@ export interface DeleteTaskResponse {
 export interface PermanentDeleteProjectInput {
   confirmation: string;
   replacement_project_id?: string;
-  expected_revision?: number;
+  expected_replacement_revision?: number;
+  expected_revision: number;
 }
 
 export interface PermanentDeleteTaskInput {
@@ -498,7 +499,7 @@ export interface UpdateProjectInput {
 
 export interface DeleteProjectResponse {
   deleted: boolean;
-  project_id?: string;
+  project_id: string;
 }
 
 export interface SplitChildDraftRequest {
@@ -548,6 +549,8 @@ export interface RunView {
   worker_id?: string;
   agent_id?: string;
   temporary_agent_id?: string;
+  /** Suspended review released the desk; the run keeps its original assignment for history. */
+  agent_released_at?: string;
   status: RunStatus;
   failure_class?: string;
   failure_reason?: string;
@@ -556,6 +559,8 @@ export interface RunView {
   base_commit?: string;
   head_commit?: string;
   merge_commit?: string;
+  /** Active while a previous merge may have advanced Git and its original inputs cannot be verified. */
+  merge_evidence_held_at?: string;
   verify_command?: string;
   verify_exit_code?: number;
   verify_output?: string;
@@ -594,6 +599,7 @@ export interface FailureSummaryView {
   reason: string;
   message?: string;
   provider_auth_required?: boolean;
+  merge_reconciliation_required?: boolean;
 }
 
 export interface ReviewSummaryView {
@@ -1770,6 +1776,7 @@ export interface ReadyWaitView {
   long_waiting_count: number;
   primary_task_count: number;
   design_waiting_count?: number;
+  capture_waiting_count?: number;
   primary_oldest_ready_at?: string;
   primary_oldest_wait_ms?: number;
   oldest_ready_at?: string;
@@ -2100,8 +2107,8 @@ export interface HubApi {
   }): Promise<ProjectView>;
   updateProject(projectId: string, input: UpdateProjectInput): Promise<ProjectView>;
   archiveProject(projectId: string, expectedRevision: number): Promise<ProjectView>;
-  restoreProject(projectId: string, expectedRevision?: number): Promise<ProjectView>;
-  deleteProject(projectId: string): Promise<DeleteProjectResponse | void>;
+  restoreProject(projectId: string, expectedRevision: number): Promise<ProjectView>;
+  deleteProject(projectId: string, expectedRevision: number): Promise<DeleteProjectResponse>;
   permanentlyDeleteProject(
     projectId: string,
     input: PermanentDeleteProjectInput,
@@ -2119,7 +2126,7 @@ export interface HubApi {
   getTask(taskId: string): Promise<TaskView>;
   updateTask(taskId: string, input: UpdateTaskInput): Promise<TaskView>;
   updateRetryGuidance(taskId: string, input: UpdateRetryGuidanceInput): Promise<TaskView>;
-  deleteTask(taskId: string): Promise<DeleteTaskResponse>;
+  deleteTask(taskId: string, expectedRevision: number): Promise<DeleteTaskResponse>;
   permanentlyDeleteTask(
     taskId: string,
     input: PermanentDeleteTaskInput,

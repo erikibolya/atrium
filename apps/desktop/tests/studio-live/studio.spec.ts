@@ -211,7 +211,7 @@ test("Studio recovers a lost creation response, retries generation and reopens b
       deadline = request.deadline_at;
       expect(request).toEqual({ expected_revision: held.revision, resume_all_tasks: true, deadline_at: deadline });
       const response = await route.fetch();
-      expect(response.status()).toBe(200);
+      expect(response.status(), response.ok() ? undefined : await response.text()).toBe(200);
       await route.abort("connectionreset");
     });
     await confirm.click();

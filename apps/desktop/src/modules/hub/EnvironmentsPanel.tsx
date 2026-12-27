@@ -17,7 +17,7 @@ import {
 } from "@atrium/ui";
 import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 
-import { queryKeys } from "../../lib/events/reconcile";
+import { queryKeys, taskRemoved } from "../../lib/events/reconcile";
 import type { HubMessageKey, TranslateParams } from "./catalog";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import {
@@ -38,7 +38,8 @@ import { useHubI18n } from "./i18n";
 import { AcceptancePanel } from "./AcceptancePanel";
 import { PushProgress } from "./PushProgress";
 import type { HubPermissions } from "./permissions";
-import type { BoardCardView, HubApi } from "./types";
+import { useCandidateTasks, type CandidateTask } from "./taskData";
+import type { HubApi } from "./types";
 
 export interface EnvironmentsPanelProps {
   api: HubApi;
@@ -419,7 +420,8 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
   const [rollbackReason, setRollbackReason] = React.useState("");
 
   const [candidateName, setCandidateName] = React.useState("");
-  const [selectedTaskIds, setSelectedTaskIds] = React.useState<string[]>([]);
+  const [selection, setSelection] = React.useState<Pick<CandidateTask, "id" | "revision">[]>([]);
+  const selectedTaskIds = selection.map(task => task.id);
   const [testsPassed, setTestsPassed] = React.useState(false);
   const [testSummary, setTestSummary] = React.useState("");
   const [candidateError, setCandidateError] = React.useState<string | null>(null);
@@ -438,7 +440,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
     setSelectedEnvironmentId(null);
     setNotice(null);
     setActionError(null);
-    setSelectedTaskIds([]);
+    setSelection([]);
     setCandidateName("");
     setTestsPassed(false);
     setTestSummary("");
@@ -486,29 +488,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
     queryKey: [...environmentsKey, "candidates"],
     queryFn: () => api.listEnvironmentCandidates(projectId),
   });
-  const doneTasksQuery = useQuery({
-    queryKey: [...environmentsKey, "done-tasks"],
-    queryFn: async (): Promise<BoardCardView[]> => {
-      // The beta picker must reach done tasks beyond the first board page (100 tasks). Follow
-      // server cursors until the whole done lane is loaded so later changes remain selectable.
-      const collected: BoardCardView[] = [];
-      const seenCursors = new Set<string>();
-      let cursor: string | undefined;
-      for (let page = 0; page < 200; page += 1) {
-        const snapshot = await api.getBoard(projectId, {
-          tab: "done",
-          limit: 100,
-          ...(cursor ? { cursor } : {}),
-        });
-        collected.push(...snapshot.items);
-        const next = snapshot.next_cursor;
-        if (!snapshot.has_more || !next || seenCursors.has(next)) break;
-        seenCursors.add(next);
-        cursor = next;
-      }
-      return collected;
-    },
-  });
+  const doneTasksQuery = useCandidateTasks(api, projectId, permissions.canDeployEnvironment);
 
   const deployments: EnvironmentDeploymentView[] = deploymentsQuery.data ?? [];
   const events: EnvironmentDeploymentEventView[] = eventsQuery.data ?? [];
@@ -517,7 +497,14 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
     [events],
   );
   const candidates: EnvironmentCandidateView[] = candidatesQuery.data ?? [];
-  const doneTasks = doneTasksQuery.data ?? [];
+  const doneTasks = doneTasksQuery.isSuccess && permissions.canDeployEnvironment ? doneTasksQuery.data : [];
+  const versions = React.useMemo(() => new Map(doneTasks.map(task => [task.id, task.revision])), [doneTasks]);
+  React.useLayoutEffect(() => {
+    const remaining = selection.filter(task => versions.get(task.id) === task.revision);
+    if (selection.length === remaining.length) return;
+    setSelection(remaining);
+    setTestsPassed(false);
+  }, [selection, versions]);
 
   const refreshAll = React.useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey: environmentsKey });
@@ -797,15 +784,21 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
   };
 
   const toggleTask = (taskId: string) => {
-    setSelectedTaskIds((previous) =>
-      previous.includes(taskId)
-        ? previous.filter((item) => item !== taskId)
-        : [...previous, taskId],
+    const revision = versions.get(taskId);
+    if (revision === undefined || taskRemoved(queryClient, projectId, taskId)) return;
+    setTestsPassed(false);
+    setSelection(previous =>
+      previous.some(task => task.id === taskId)
+        ? previous.filter(task => task.id !== taskId)
+        : [...previous, { id: taskId, revision }],
     );
   };
 
   const handleCreateCandidate = () => {
     if (!permissions.canDeployEnvironment) return;
+    const current = queryClient.getQueryState<CandidateTask[]>(queryKeys.candidateTasks(projectId));
+    if (current?.status !== "success" || current.fetchStatus !== "idle" || current.data !== doneTasks ||
+        selection.some(task => taskRemoved(queryClient, projectId, task.id) || versions.get(task.id) !== task.revision)) return;
     if (
       !candidateName.trim() ||
       selectedTaskIds.length === 0 ||
@@ -827,7 +820,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
           ...(betaEnvironmentId ? { environment_id: betaEnvironmentId } : {}),
         });
         setCandidateName("");
-        setSelectedTaskIds([]);
+        setSelection([]);
         setTestsPassed(false);
         setTestSummary("");
       },
@@ -1199,6 +1192,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
               permissions={permissions}
               doneTasks={doneTasks}
               doneTasksLoading={doneTasksQuery.isPending}
+              checkingTasks={doneTasksQuery.isFetching}
               doneTasksError={doneTasksQuery.error}
               onRetryDoneTasks={() => void doneTasksQuery.refetch()}
               candidates={candidates}
@@ -2169,6 +2163,7 @@ function BetaCandidateSection({
   permissions,
   doneTasks,
   doneTasksLoading,
+  checkingTasks,
   doneTasksError,
   onRetryDoneTasks,
   candidates,
@@ -2194,6 +2189,7 @@ function BetaCandidateSection({
   permissions: HubPermissions;
   doneTasks: Array<{ id: string; title: string; status: string }>;
   doneTasksLoading: boolean;
+  checkingTasks: boolean;
   doneTasksError: unknown;
   onRetryDoneTasks: () => void;
   candidates: EnvironmentCandidateView[];
@@ -2317,7 +2313,7 @@ function BetaCandidateSection({
               variant="primary"
               size="sm"
               onClick={onCreate}
-              disabled={pending !== null || selectedTaskIds.length === 0 || !testsPassed}
+              disabled={pending !== null || checkingTasks || !!doneTasksError || selectedTaskIds.length === 0 || !testsPassed}
               data-beta-freeze="true"
             >
               {t("environments.beta.freeze")}

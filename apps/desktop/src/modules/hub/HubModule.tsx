@@ -18,7 +18,7 @@ import {
   Timer,
 } from "lucide-react";
 import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
-import { useHubProjects } from "./useHubProjects";
+import { useHubProjects, useHubSession } from "./useHubProjects";
 import {
   Badge,
   Button,
@@ -72,7 +72,6 @@ import type {
   HubLocale,
   PreferencesCache,
   ProjectView,
-  SessionView,
 } from "./types";
 
 export type HubView =
@@ -196,14 +195,12 @@ function HubShell({
   const { t } = i18n;
   const { offline } = useHubPreferences();
   const queryClient = useQueryClient();
-  const [session, setSession] = React.useState<SessionView | null>(null);
-  const [sessionLoading, setSessionLoading] = React.useState(true);
-  const [sessionError, setSessionError] = React.useState<unknown>(null);
-  const [reloadKey, setReloadKey] = React.useState(0);
+  const sessionQuery = useHubSession(api);
+  const session = sessionQuery.data ?? null;
   const projectsQuery = useHubProjects(api);
   const projects = projectsQuery.data ?? [];
-  const loading = sessionLoading || projectsQuery.isPending;
-  const loadError = sessionError ?? projectsQuery.error ?? null;
+  const loading = sessionQuery.isPending || projectsQuery.isPending;
+  const loadError = sessionQuery.error ?? projectsQuery.error ?? null;
   const selectionControlled = controlledProjectId !== undefined;
   const [internalSelectedProjectId, setInternalSelectedProjectId] = React.useState<
     string | undefined
@@ -213,6 +210,18 @@ function HubShell({
     : internalSelectedProjectId;
   const [view, setView] = React.useState<HubView>(initialView);
   const [selectedTaskId, setSelectedTaskId] = React.useState<string | undefined>(initialTaskId);
+  // Removing a query does not clear an active observer's last result.
+  // Close the detail and its dialogs on remote deletion or access loss.
+  React.useEffect(() => {
+    if (!selectedTaskId) return;
+    return queryClient.getQueryCache().subscribe(event => {
+      if (event.type !== "removed") return;
+      const [kind, id] = event.query.queryKey;
+      if (kind === "task" && id === selectedTaskId) {
+        setSelectedTaskId(current => current === id ? undefined : current);
+      }
+    });
+  }, [queryClient, selectedTaskId]);
   const [boardLocation, setBoardLocation] = React.useState<BoardLocation>();
   const [createOpen, setCreateOpen] = React.useState(false);
   const [newName, setNewName] = React.useState("");
@@ -224,7 +233,7 @@ function HubShell({
   const [newReviewPolicy, setNewReviewPolicy] = React.useState<"human_approval" | "full_autonomy">(
     "human_approval",
   );
-  const [settingsOpen, setSettingsOpen] = React.useState(false);
+  const [settingsProject, setSettingsProject] = React.useState<string>();
   const [settingsTab, setSettingsTab] = React.useState<ProjectSettingsTab>("general");
   const [rosterRefreshKey, setRosterRefreshKey] = React.useState(0);
   const [rosterDrawerOpen, setRosterDrawerOpen] = React.useState(false);
@@ -234,27 +243,6 @@ function HubShell({
   const [notice, setNotice] = React.useState<{ key: HubMessageKey; params?: TranslateParams } | null>(
     null,
   );
-
-  React.useEffect(() => {
-    let cancelled = false;
-    setSessionLoading(true);
-    setSessionError(null);
-    api
-      .getSession()
-      .then((sessionResult) => {
-        if (cancelled) return;
-        setSession(sessionResult);
-        setSessionLoading(false);
-      })
-      .catch((caught: unknown) => {
-        if (cancelled) return;
-        setSessionError(caught);
-        setSessionLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, reloadKey]);
 
   const selectProject = React.useCallback(
     (projectId: string | undefined) => {
@@ -312,7 +300,7 @@ function HubShell({
 
   const handleRetry = () => {
     onRetrySession?.();
-    setReloadKey((key) => key + 1);
+    void sessionQuery.refetch();
     void projectsQuery.refetch();
   };
 
@@ -321,6 +309,7 @@ function HubShell({
       updater(Array.isArray(previous) ? previous : []),
     );
     void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.access });
   };
 
   const handleCreateProject = () => {
@@ -367,8 +356,8 @@ function HubShell({
     setActionError(null);
     setRosterDrawerOpen(false);
     setSettingsTab(tab);
-    setSettingsOpen(true);
-  }, []);
+    setSettingsProject(selectedProjectId);
+  }, [selectedProjectId]);
 
   const handleOpenModule = (
     module: "design" | "capture" | "brief",
@@ -380,6 +369,7 @@ function HubShell({
   React.useEffect(() => {
     setRosterDrawerOpen(false);
     setBoardLocation(undefined);
+    setSettingsProject(undefined);
   }, [selectedProjectId]);
 
   const stateKind = isRevokedError(loadError)
@@ -740,6 +730,7 @@ function HubShell({
                 </TabsContent>
                 <TabsContent value="runs" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
                   <RunsPanel
+                    key={selectedProject.id}
                     api={api}
                     projectId={selectedProject.id}
                     permissions={permissions}
@@ -896,15 +887,15 @@ function HubShell({
       <ProjectSettingsDialog
         api={api}
         project={selectedProject ?? null}
-        open={settingsOpen}
+        session={session}
+        open={!!settingsProject && settingsProject === selectedProjectId}
         initialTab={settingsTab}
         onOpenChange={(open) => {
-          setSettingsOpen(open);
+          setSettingsProject(open ? selectedProjectId : undefined);
           if (!open) setRosterRefreshKey((key) => key + 1);
         }}
-        permissions={permissions}
         onDeleted={(deletedId) => {
-          setSettingsOpen(false);
+          setSettingsProject(undefined);
           setSelectedTaskId(undefined);
           if (!selectionControlled && selectedProjectId === deletedId) {
             const next = projects.find((project) => project.id !== deletedId);

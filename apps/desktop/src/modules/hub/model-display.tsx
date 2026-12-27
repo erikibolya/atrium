@@ -1,32 +1,36 @@
-import * as React from "react";
+import type * as React from "react";
 import { AlertTriangle } from "lucide-react";
 import { Badge, cn } from "@atrium/ui";
 import { useHubI18n } from "./i18n";
-import { useQuery } from "@tanstack/react-query";
-import { queryKeys } from "../../lib/events/reconcile";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryKeys, visibleTaskRows } from "../../lib/events/reconcile";
+import { blocksResubmission, requireResponseMatch } from "./errors";
 import type { AgentRosterView, HubApi, ModelAvailabilityPauseView, RoleView } from "./types";
 
 type HubTranslate = ReturnType<typeof useHubI18n>["t"];
 
-// Keep the last confirmed pauses visible on a failed refresh. Roster realtime invalidations
-// also refetch this project-scoped query, including when settings are open.
-export function useModelAvailability(api: HubApi, projectId: string, refreshKey: number) {
+// A transient outage may retain confirmed pauses. Replace the cached snapshot
+// on access loss or a mismatched reply, including for any later offline reads.
+export function useModelAvailability(api: HubApi, projectId: string) {
+  const client = useQueryClient();
   const query = useQuery({
     queryKey: [...queryKeys.roster(projectId), "model-availability"],
     retry: false,
     gcTime: 0,
-    queryFn: async () => (await api.listModelAvailability(projectId))
-      .filter(item => item.project_id === projectId && item.status === "active"),
+    queryFn: async () => {
+      try {
+        const pauses = await api.listModelAvailability(projectId);
+        requireResponseMatch(Array.isArray(pauses) && pauses.every(item => item?.project_id === projectId &&
+          Boolean(item.id) && Boolean(item.task_id) && ["active", "resolved"].includes(item.status)));
+        const active = pauses.filter(item => item.status === "active");
+        return { items: visibleTaskRows(client, projectId, active), rejected: false };
+      } catch (error) {
+        if (blocksResubmission(error)) return { items: [], rejected: true };
+        throw error;
+      }
+    },
   });
-  const lastRefresh = React.useRef(refreshKey);
-  const { refetch } = query;
-  React.useEffect(() => {
-    if (lastRefresh.current !== refreshKey) {
-      lastRefresh.current = refreshKey;
-      void refetch();
-    }
-  }, [refreshKey, refetch]);
-  return query;
+  return { data: query.data?.items, isFetching: query.isFetching, isError: query.isError || query.data?.rejected };
 }
 
 export function roleModelSource(role: RoleView) {
@@ -53,6 +57,7 @@ export interface RunSnapshotSource {
   taskRoleKey?: string;
   taskTeamId?: string;
   agentId?: string;
+  temporaryAgentId?: string;
   agentTeamId?: string;
   agentModel?: string;
   agentModelSource?: string;

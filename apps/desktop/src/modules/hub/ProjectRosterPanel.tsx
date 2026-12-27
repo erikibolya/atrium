@@ -1,6 +1,4 @@
 import * as React from "react";
-import { useQuery } from "@tanstack/react-query";
-import { queryKeys } from "../../lib/events/reconcile";
 import {
   Activity,
   ChevronDown,
@@ -13,19 +11,18 @@ import {
   Zap,
 } from "lucide-react";
 import { Badge, Button, Dialog, DialogContent, DialogTitle, cn } from "@atrium/ui";
-import { isUnavailableError, localizedError } from "./errors";
+import { blocksResubmission, isUnavailableError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
+import { useRoster } from "./useRoster";
 import {
   ModelAvailabilityWarnings,
   ModelSourceBadge,
   RoleRunSnapshots,
   agentModel,
-  useModelAvailability,
   groupRunSnapshotsByRole,
   localizedRoleName,
   pauseAffectsAgent,
   snapshotAppliesToAgent,
-  type RunSnapshotSource,
 } from "./model-display";
 import type { HubPermissions } from "./permissions";
 import type { ProjectSettingsTab } from "./ProjectSettingsDialog";
@@ -33,7 +30,6 @@ import type {
   AgentRosterView,
   HubApi,
   ProjectView,
-  RoleView,
   RunView,
   TeamView,
 } from "./types";
@@ -49,38 +45,6 @@ export interface ProjectRosterPanelProps {
   drawerOpen?: boolean;
   onCloseDrawer?: () => void;
   drawerTrigger?: React.RefObject<HTMLButtonElement | null>;
-}
-
-interface RosterData {
-  teams: TeamView[];
-  agents: AgentRosterView[];
-  roles: RoleView[];
-  activeRuns: RunView[];
-  /** Task role key per active run, resolved from the run's task when available. */
-  runRoleKeys: Record<string, string>;
-  /** Task team scope per active run, resolved from the run's task when available. */
-  runTeamIds: Record<string, string>;
-  loading: boolean;
-  error: unknown;
-}
-
-const EMPTY_ROSTER: RosterData = {
-  teams: [],
-  agents: [],
-  roles: [],
-  activeRuns: [],
-  runRoleKeys: {},
-  runTeamIds: {},
-  loading: true,
-  error: null,
-};
-
-function isBusyRun(run: RunView): boolean {
-  return (
-    run.status === "starting" ||
-    run.status === "running" ||
-    run.status === "waiting_for_approval"
-  );
 }
 
 const CANONICAL_ROLE_ORDER = [
@@ -106,13 +70,6 @@ interface RosterRunBadge {
   task_id?: string;
 }
 
-function normalizeActiveRunStatus(raw: string | undefined): RunView["status"] {
-  if (raw === "starting" || raw === "running" || raw === "waiting_for_approval") {
-    return raw;
-  }
-  return "running";
-}
-
 interface RosterTeamGroup {
   id: string;
   name: string;
@@ -134,51 +91,8 @@ export function ProjectRosterPanel({
   const { t } = i18n;
   const [collapsed, setCollapsed] = React.useState<Set<string>>(() => new Set());
 
-  const availability = useModelAvailability(api, project.id, refreshKey);
-  const modelAvailability = availability.data ?? [];
-  const roster = useQuery<RosterData>({
-    queryKey: [...queryKeys.roster(project.id), refreshKey],
-    retry: false,
-    gcTime: 0,
-    queryFn: async () => {
-      const [teams, agents, roles, runPage] = await Promise.all([
-        api.listTeams(project.id),
-        api.listAgents(project.id),
-        api.listRoles(project.id).catch(() => [] as RoleView[]),
-        api.listProjectRuns(project.id, {
-          status: ["starting", "running", "waiting_for_approval"],
-          limit: 50,
-        }).catch(() => null),
-      ]);
-      const activeRuns = (runPage?.items ?? []).filter(isBusyRun);
-      const runRoleKeys: Record<string, string> = {};
-      const runTeamIds: Record<string, string> = {};
-      const taskIds = new Set(activeRuns.map(run => run.task_id));
-      await Promise.all(Array.from(taskIds, async taskId => {
-        const task = await api.getTask(taskId).catch(() => null);
-        if (!task) return;
-        for (const run of activeRuns) {
-          if (run.task_id !== taskId) continue;
-          if (task.role_key) runRoleKeys[run.id] = task.role_key;
-          if (task.team_id) runTeamIds[run.id] = task.team_id;
-        }
-      }));
-      return {
-        teams: Array.isArray(teams) ? teams : [],
-        agents: Array.isArray(agents) ? agents : [],
-        roles: Array.isArray(roles) ? roles : [],
-        activeRuns,
-        runRoleKeys, runTeamIds,
-        loading: false,
-        error: null,
-      };
-    },
-  });
-  const data = roster.data ?? {
-    ...EMPTY_ROSTER,
-    loading: roster.isPending,
-    error: roster.error && !isUnavailableError(roster.error) ? roster.error : null,
-  };
+  const data = useRoster(api, project.id, refreshKey);
+  const { modelAvailability } = data;
 
   React.useEffect(() => {
     setCollapsed(new Set());
@@ -195,7 +109,7 @@ export function ProjectRosterPanel({
   }, [drawerOpen, onCloseDrawer]);
 
   const archived = project.status === "archived";
-  const canOpenAdminLinks = !archived && permissions.canManageSettings;
+  const canOpenAdminLinks = !archived && permissions.canManageSettings && !blocksResubmission(data.error);
   const rolesByKey = React.useMemo(
     () => new Map(data.roles.map((role) => [role.key, role])),
     [data.roles],
@@ -222,30 +136,8 @@ export function ProjectRosterPanel({
     [data.roles, rolesByKey, t],
   );
 
-  const runSnapshotsByRole = React.useMemo(() => {
-    const agentsById = new Map(data.agents.map((agent) => [agent.id, agent]));
-    const sources: RunSnapshotSource[] = data.activeRuns.map((run) => {
-      const agent = run.agent_id ? agentsById.get(run.agent_id) : undefined;
-      const reviewerAgent = run.reviewer_agent_id
-        ? agentsById.get(run.reviewer_agent_id)
-        : undefined;
-      return {
-        runId: run.id,
-        taskRoleKey: data.runRoleKeys[run.id],
-        taskTeamId: data.runTeamIds[run.id],
-        agentId: run.agent_id,
-        agentTeamId: run.agent_team_id ?? agent?.team_id ?? data.runTeamIds[run.id],
-        agentModel: run.agent_model,
-        agentModelSource: run.agent_model_source,
-        reviewerAgentId: run.reviewer_agent_id,
-        reviewerTeamId:
-          run.reviewer_team_id ?? reviewerAgent?.team_id ?? data.runTeamIds[run.id],
-        reviewerModel: run.reviewer_model,
-        reviewerModelSource: run.reviewer_model_source,
-      };
-    });
-    return groupRunSnapshotsByRole(sources, roleNameFor);
-  }, [data.activeRuns, data.agents, data.runRoleKeys, data.runTeamIds, roleNameFor]);
+  const runSnapshotsByRole = React.useMemo(() => groupRunSnapshotsByRole(data.sources, roleNameFor),
+    [data.sources, roleNameFor]);
 
   const roleLabelFor = React.useCallback(
     (roleKey: string) => {
@@ -255,29 +147,18 @@ export function ProjectRosterPanel({
     [rolesByKey, t],
   );
 
-  // Runs are busy only for the agent persisted on `run.agent_id` (or roster active_run_id
-  // fallback when the run list failed). Legacy unassigned runs stay role-level fallbacks.
-  const activeRunByAgentId = React.useMemo(() => {
-    const map = new Map<string, RunView>();
-    for (const run of data.activeRuns) {
-      if (run.agent_id) map.set(run.agent_id, run);
-    }
-    return map;
-  }, [data.activeRuns]);
-
   const roleRunStats = React.useMemo(() => {
     const activeByRole = new Map<string, number>();
     const legacyByRole = new Map<string, number>();
-    for (const run of data.activeRuns) {
-      const roleKey = data.runRoleKeys[run.id];
+    for (const { taskRoleKey: roleKey, agentId, temporaryAgentId } of data.sources) {
       if (!roleKey) continue;
       activeByRole.set(roleKey, (activeByRole.get(roleKey) ?? 0) + 1);
-      if (!run.agent_id && !run.temporary_agent_id) {
+      if (!agentId && !temporaryAgentId) {
         legacyByRole.set(roleKey, (legacyByRole.get(roleKey) ?? 0) + 1);
       }
     }
     return { activeByRole, legacyByRole };
-  }, [data.activeRuns, data.runRoleKeys]);
+  }, [data.sources]);
 
   const grouped = React.useMemo(() => {
     const buildTeam = (
@@ -339,7 +220,7 @@ export function ProjectRosterPanel({
     if (agent.status === "disabled") {
       return { key: "disabled", label: t("agents.statusDisabled") };
     }
-    const assignedRun = activeRunByAgentId.get(agent.id);
+    const assignedRun = data.byAgent.get(agent.id);
     if (assignedRun) {
       return {
         key: "busy",
@@ -348,17 +229,6 @@ export function ProjectRosterPanel({
           id: assignedRun.id,
           status: assignedRun.status,
           task_id: assignedRun.task_id,
-        },
-      };
-    }
-    if (agent.active_run_id && data.activeRuns.length === 0) {
-      return {
-        key: "busy",
-        label: t("hub.roster.busy"),
-        run: {
-          id: agent.active_run_id,
-          status: normalizeActiveRunStatus(agent.active_run_status),
-          task_id: agent.active_task_id,
         },
       };
     }
@@ -376,7 +246,7 @@ export function ProjectRosterPanel({
         : undefined);
     const roleLabel = role ? localizedRoleName(t, roleKey, role.name) : roleLabelFor(roleKey ?? "__unassigned__");
     const { effective: effectiveModel, variant, source, hasEffective } = agentModel(t, agent, role);
-    const activeModel = agent.active_model?.trim();
+    const activeModel = data.activeModel(agent);
     const runSnapshots = roleKey
       ? (runSnapshotsByRole.get(roleKey) ?? []).filter((snapshot) =>
           snapshotAppliesToAgent(snapshot, roleKey, agent.team_id, agent.id),
@@ -486,8 +356,8 @@ export function ProjectRosterPanel({
               </Badge>
             ) : null}
             <Button size="xs" variant="ghost" className="size-7 px-0" aria-label={t("hub.roster.refresh")}
-              disabled={roster.isFetching || availability.isFetching}
-              onClick={() => { void roster.refetch(); void availability.refetch(); }}>
+              disabled={data.isFetching}
+              onClick={() => void data.refresh()}>
               <RefreshCw className="size-3.5" aria-hidden="true" />
             </Button>
             {drawerOpen ? (
@@ -543,7 +413,7 @@ export function ProjectRosterPanel({
         </div>
 
         <div className="min-h-0 flex-1 overflow-auto p-2">
-          {availability.isError && <p role="status" className="text-xs text-warning">{t("models.refreshError")}</p>}
+          {data.availabilityError && <p role="status" className="text-xs text-warning">{t("models.refreshError")}</p>}
           <ModelAvailabilityWarnings items={modelAvailability} className="mb-2" />
           {Array.from(roleRunStats.activeByRole, ([key, count]) => {
             const legacy = roleRunStats.legacyByRole.get(key) ?? 0;
@@ -563,13 +433,13 @@ export function ProjectRosterPanel({
               <RefreshCw className="size-3.5 animate-spin text-brand" aria-hidden="true" />
               {t("hub.roster.loading")}
             </p>
-          ) : data.error ? (
+          ) : data.error && !isUnavailableError(data.error) ? (
             <div role="alert" className="space-y-2 rounded-sm border border-danger-border bg-danger-bg px-2 py-2 text-xs text-danger">
               <p>{localizedError(i18n, data.error)}</p>
               <Button
                 variant="secondary"
                 size="xs"
-                onClick={() => void roster.refetch()}
+                onClick={() => void data.refresh()}
               >
                 <RefreshCw className="size-3" aria-hidden="true" />
                 {t("common.retry")}

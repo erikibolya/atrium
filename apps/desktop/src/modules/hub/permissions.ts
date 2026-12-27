@@ -1,4 +1,5 @@
 import type { ProjectRole, ProjectStatus, SessionView } from "./types";
+import { projectSnapshotPending } from "../../lib/events/projects";
 
 /**
  * UI capability view derived from the server session/principal and project role. The server
@@ -17,6 +18,7 @@ export interface HubPermissions {
   canManageAutonomy: boolean;
   canQueueTask: boolean;
   canWriteTask: boolean;
+  canDeleteTask: boolean;
   canUnblockTask?: boolean;
   canReviewHuman: boolean;
   canStopRun: boolean;
@@ -39,6 +41,7 @@ const NO_PERMISSIONS: HubPermissions = {
   canManageAutonomy: false,
   canQueueTask: false,
   canWriteTask: false,
+  canDeleteTask: false,
   canReviewHuman: false,
   canStopRun: false,
   canProposeKnowledge: false,
@@ -74,7 +77,7 @@ export function derivePermissions(
   session: SessionView | null | undefined,
   project: { id?: string; status?: ProjectStatus } | null | undefined,
 ): HubPermissions {
-  if (!session || session.principal.kind === "agent_token" || !session.account) {
+  if (!session || session.principal.kind === "agent_token" || session.account?.status !== "active") {
     return NO_PERMISSIONS;
   }
   const globalAdmin =
@@ -83,13 +86,15 @@ export function derivePermissions(
   const isMember = globalAdmin || role === "manager" || role === "member";
   const isManager = globalAdmin || role === "manager";
   const archived = project?.status === "archived";
-  const readOnlyToken = session.principal.read_only;
+  const readOnlyToken = session.principal.read_only ||
+    (session.principal.kind === "pat" && !!project?.id && !session.principal.project_ids.includes(project.id));
   const humanSession = session.principal.kind === "session";
-  const mutatingAllowed = !archived && !readOnlyToken;
+  const readOnlyProject = archived || projectSnapshotPending(project);
+  const mutatingAllowed = !readOnlyProject && !readOnlyToken;
 
   return {
     authenticated: true,
-    readOnlyProject: archived,
+    readOnlyProject,
     canCreateProject:
       !readOnlyToken &&
       (session.principal.kind === "session" || principalHasScope(session, "project:write")),
@@ -117,6 +122,7 @@ export function derivePermissions(
       mutatingAllowed &&
       isMember &&
       (session.principal.kind === "session" || principalHasScope(session, "task:write")),
+    canDeleteTask: mutatingAllowed && isManager && principalHasScope(session, "task:write"),
     canUnblockTask: mutatingAllowed && isMember && principalHasScope(session, "task:review"),
     canReviewHuman:
       mutatingAllowed &&

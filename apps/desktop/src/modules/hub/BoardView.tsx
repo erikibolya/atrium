@@ -19,13 +19,15 @@ import {
   TabsTrigger,
   cn,
 } from "@atrium/ui";
-import { queryKeys } from "../../lib/events/reconcile";
+import { filterBoard } from "../../lib/events/board";
+import { queryKeys, taskRemoved } from "../../lib/events/reconcile";
 import { WorkspaceEmpty } from "../WorkspaceHeader";
 import { useHubI18n } from "./i18n";
 import { PushProgress } from "./PushProgress";
 import { attentionLabel } from "./attention";
-import { localizedError, isNetworkError } from "./errors";
+import { localizedError, isNetworkError, requireResponseMatch } from "./errors";
 import { TaskCreateDialog } from "./TaskCreateDialog";
+import { checkProjectTasks, useProjectAttention, useTaskDeployments } from "./taskData";
 import { Submission } from "./Submission";
 import type { HubMessageKey } from "./catalog";
 import type {
@@ -112,6 +114,11 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
   const [createdHeld, setCreatedHeld] = React.useState(false);
   const [temporaryAgents, setTemporaryAgents] = React.useState(0);
 
+  React.useLayoutEffect(() => {
+    setCreateOpen(false);
+    setCreatedNotice(false);
+  }, [projectId, currentAccountId]);
+
   const trimmedSearch = search.trim();
   const priority = parsePriorityInput(priorityInput);
 
@@ -157,18 +164,49 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
   );
   const querySignature = React.useMemo(() => JSON.stringify(queryKey), [queryKey]);
 
+  const loadPage = async (params: BoardQueryParams) => {
+    const page = await api.getBoard(projectId, params);
+    requireResponseMatch(page?.project_id === projectId);
+    return filterBoard(page, id => taskRemoved(queryClient, projectId, id));
+  };
   const boardQuery = useQuery({
     queryKey,
-    queryFn: () => api.getBoard(projectId, query),
-    placeholderData: (previous) => previous?.project_id === projectId ? previous : undefined,
+    queryFn: () => loadPage(query),
+    retry: false,
+    placeholderData: (previous, source) =>
+      source?.state.status === "success" && previous?.project_id === projectId &&
+        queryClient.getQueryData(source.queryKey) === previous ? previous : undefined,
   });
-  const snapshot: BoardSnapshotView | null = boardQuery.data ?? null;
+  // React Query retains the last success on refetch errors. A denied or
+  // unverified response must hide all pages, including during a manual retry.
+  const error = boardQuery.error ?? pageError;
+  const snapshot: BoardSnapshotView | null = error && !isNetworkError(error) ? null : boardQuery.data ?? null;
+  React.useLayoutEffect(() => {
+    if (!error || isNetworkError(error)) return;
+    // Drop every cached filter for this board. A cursor failure is outside
+    // React Query; otherwise its first page is still a successful placeholder.
+    // Keep the active observer and its manual Retry button.
+    const pages = queryClient.getQueryCache().findAll({ queryKey: queryKeys.board(projectId) });
+    for (const page of pages) {
+      if (typeof page.queryKey[2] !== "object") continue;
+      if (!page.isActive()) {
+        queryClient.removeQueries({ queryKey: page.queryKey, exact: true });
+      } else if (page.state.data !== undefined) {
+        void page.cancel({ silent: true });
+        page.setState({
+          data: undefined, dataUpdatedAt: 0, fetchStatus: "idle", status: "error",
+          error: error instanceof Error ? error : new Error("Board unavailable"),
+        });
+      }
+    }
+  }, [error, projectId, queryClient]);
   // Shell metadata and legacy snapshots do not advertise a separate Backlog.
   const separateBacklog = typeof snapshot?.counts?.backlog === "number";
   // Include children of collapsed goals and submissions beyond the current board page.
   const approvals = useQuery({
     queryKey: [...queryKeys.board(projectId), "approvals", currentAccountId],
-    queryFn: () => api.listProjectTasks(projectId, "backlog"),
+    queryFn: async () => checkProjectTasks(await api.listProjectTasks(projectId, "backlog"), projectId, queryClient),
+    retry: false,
     enabled: approvalsActive,
     select: tasks => tasks.filter(task => task.status === "backlog" && task.pending_approver_id),
   });
@@ -188,10 +226,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
     };
   }, [api, projectId, boardQuery.dataUpdatedAt]);
 
-  const attentionQuery = useQuery({
-    queryKey: queryKeys.needsAttention(projectId),
-    queryFn: () => api.getNeedsAttention(projectId),
-  });
+  const attentionQuery = useProjectAttention(api, projectId);
   const attentionItems = React.useMemo(
     () => (attentionQuery.isError ? [] : (attentionQuery.data?.items ?? [])),
     [attentionQuery.isError, attentionQuery.data],
@@ -218,7 +253,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
     setExtraNextCursor(undefined);
     setExtraHasMore(null);
     setPageError(null);
-  }, [querySignature, boardQuery.dataUpdatedAt]);
+  }, [querySignature, boardQuery.dataUpdatedAt, boardQuery.data]);
 
   const handleToggleGoal = (cardId: string, currentlyExpanded: boolean) => {
     setExpansionTouched(true);
@@ -238,7 +273,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
     const generation = pageGeneration.current;
     setLoadingMore(true);
     try {
-      const result = await api.getBoard(projectId, {
+      const result = await loadPage({
         ...query,
         cursor: nextCursor,
       });
@@ -258,12 +293,14 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
   };
 
   const handleTaskCreated = (task: TaskView) => {
+    if (task.project_id !== projectId) return;
     setCreatedHeld(Boolean(task.pending_approver_id));
     setCreatedNotice(true);
     setActiveTab(task.status === "backlog" && separateBacklog ? "backlog" : "queued");
     setSearch("");
     setPriorityInput("");
     void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.projectTasks(projectId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
   };
 
@@ -297,7 +334,6 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
   const legacyBacklog = !separateBacklog && boardTab === "queued" && !hasActiveFilter &&
     !hasMore && !boardQuery.isFetching && tabItems.every(item => item.status === "backlog" && !item.active_child_count);
   const loading = boardQuery.isPending || (boardQuery.isFetching && !snapshot);
-  const error = boardQuery.error ?? pageError;
   const canCreate = permissions.canWriteTask && !permissions.readOnlyProject;
   const needle = trimmedSearch.toLowerCase();
   const matchingApprovals = approvalsActive ? (approvals.data ?? []).filter(task =>
@@ -524,10 +560,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
                 <Button
                   variant="secondary"
                   size="xs"
-                  onClick={() => {
-                    setPageError(null);
-                    void boardQuery.refetch();
-                  }}
+                  onClick={() => void boardQuery.refetch()}
                   className="motion-reduce:transition-none"
                 >
                   <RefreshCw className="size-3" aria-hidden="true" />
@@ -552,6 +585,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
                 >
                   {tabItems.map((item) => (
                     <BoardCard
+                      projectId={projectId}
                       account={currentAccountId}
                       key={item.id}
                       api={api}
@@ -583,13 +617,16 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
         )}
       </div>
 
-      <TaskCreateDialog
-        api={api}
-        projectId={projectId}
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-        onCreated={handleTaskCreated}
-      />
+      {createOpen && (
+        <TaskCreateDialog
+          api={api}
+          projectId={projectId}
+          canWrite={canCreate}
+          canQueue={permissions.canQueueTask}
+          onClose={() => setCreateOpen(false)}
+          onCreated={handleTaskCreated}
+        />
+      )}
     </section>
   );
 }
@@ -647,6 +684,7 @@ function BoardSummary({
 }
 
 interface BoardCardProps {
+  projectId: string;
   account?: string;
   api: HubApi;
   item: BoardCardView;
@@ -688,6 +726,7 @@ function attentionCountLabel(
 }
 
 function BoardCard({
+  projectId,
   account,
   api,
   item,
@@ -741,6 +780,7 @@ function BoardCard({
               {t("board.priorityValue", { priority: item.priority })}
             </Badge>
             <BoardDeploymentBadge
+              projectId={projectId}
               api={api}
               taskId={item.id}
               done={item.status === "done" || item.tab === "done"}
@@ -819,6 +859,7 @@ function BoardCard({
         >
           {visibleChildren.map((child) => (
             <BoardChild
+              projectId={projectId}
               account={account}
               key={child.id}
               api={api}
@@ -835,21 +876,19 @@ function BoardCard({
 
 function BoardDeploymentBadge({
   api,
+  projectId,
   taskId,
   done,
 }: {
   api: HubApi;
+  projectId: string;
   taskId: string;
   done: boolean;
 }) {
   const { t } = useHubI18n();
-  const deploymentsQuery = useQuery({
-    queryKey: queryKeys.taskDeployments(taskId),
-    queryFn: () => api.getTaskDeployments(taskId),
-    retry: false,
-  });
+  const deploymentsQuery = useTaskDeployments(api, projectId, taskId);
+  if (!deploymentsQuery.isSuccess) return null;
   const summary = deploymentsQuery.data;
-  if (!summary) return null;
   const deployedEnvironments = Array.from(
     new Set(
       summary.deployments
@@ -904,12 +943,14 @@ function BoardDeploymentBadge({
 }
 
 function BoardChild({
+  projectId,
   account,
   api,
   child,
   onSelect,
   attention,
 }: {
+  projectId: string;
   api: HubApi;
   child: BoardChildView;
   onSelect: (id: string) => void;
@@ -945,6 +986,7 @@ function BoardChild({
         <Badge variant="outline">{t("board.priorityValue", { priority: child.priority })}</Badge>
       ) : null}
       <BoardDeploymentBadge
+        projectId={projectId}
         api={api}
         taskId={child.id}
         done={child.status === "done"}

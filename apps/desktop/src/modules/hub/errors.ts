@@ -1,6 +1,19 @@
 import type { HubI18n } from "./catalog";
 import { HubApiError } from "./types";
 
+export function isActionDenied(error: unknown): boolean {
+  return error instanceof HubApiError && [401, 403, 404].includes(error.status);
+}
+
+// A mismatched reply does not tell us whether the requested write committed.
+export function blocksResubmission(error: unknown): boolean {
+  return isActionDenied(error) || (error instanceof HubApiError && error.code === "invalid_server_response");
+}
+
+export function requireResponseMatch(matches: boolean): asserts matches {
+  if (!matches) throw new HubApiError(502, { code: "invalid_server_response" });
+}
+
 export function isUnavailableError(error: unknown): boolean {
   return (
     error instanceof HubApiError &&
@@ -31,6 +44,7 @@ export function isNetworkError(error: unknown): boolean {
 export function localizedError(i18n: HubI18n, error: unknown): string {
   if (error instanceof HubApiError) {
     const { t } = i18n;
+    if (error.code === "invalid_server_response") return t("common.error.unverified");
     if (error.code === "network_error" || error.status === 0) return t("common.error.network");
     if (
       error.status === 401 ||

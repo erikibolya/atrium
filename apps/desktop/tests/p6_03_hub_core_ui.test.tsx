@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient } from "@tanstack/react-query";
 import { createFetchTransport, createHubApi, HubModule } from "../src/modules/hub";
@@ -60,6 +60,120 @@ function makeEnvelope(
 }
 
 describe("Hub navigation and partial loading", () => {
+  it("chooses the latest project when archive and active requests overlap, including after a restore", async () => {
+    const user = userEvent.setup({ delay: null });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const api = createFakeHubApi();
+    const archived = makeProject({ name: "Now archived", revision: 4, status: "archived" });
+    render(<HubModule api={{ ...api, listArchivedProjects: async () => [archived] }}
+      queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    const heading = document.querySelector("[data-hub-project-name]");
+    expect(heading).toHaveTextContent("Now archived");
+    expect(document.querySelector("[data-project-readonly]")).toBeVisible();
+    api.state.projects = [makeProject({ name: "Restored", revision: 5 })];
+    const bridge = new RealtimeQueryBridge(queryClient);
+    bridge.apply(makeEnvelope("project.restored", { resource: { kind: "project", id: PROJECT_ID, revision: 5 } }));
+    await waitFor(() => expect(heading).toHaveTextContent("Restored"));
+    expect(document.querySelector("[data-project-readonly]")).toBeNull();
+    // A cached REST response from before the restore must not roll either list back.
+    api.state.projects = [makeProject()];
+    await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.projects }); });
+    expect(heading).toHaveTextContent("Restored");
+    const settings = within(await openProjectSettings(user));
+    expect(settings.getByLabelText("Project name")).toHaveValue("Restored");
+    expect(queryClient.getQueryData(queryKeys.projects)).toMatchObject([{ revision: 5 }]);
+  });
+
+  it("protects the open draft immediately on an incomplete project event and a late list response", async () => {
+    const user = userEvent.setup({ delay: null });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const session = makeSession();
+    session.available_projects[0]!.role = "manager";
+    const api = createFakeHubApi({ state: { session } });
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    const settings = within(await openProjectSettings(user));
+    const name = settings.getByLabelText("Project name");
+    await user.type(name, " draft");
+    const save = settings.getByRole("button", { name: "Save project" });
+    expect(save).toBeEnabled();
+    const bridge = new RealtimeQueryBridge(queryClient);
+    await act(async () => {
+      bridge.apply(makeEnvelope("project.updated", {
+        resource: { kind: "project", id: PROJECT_ID, revision: 4 }, payload: { changed_fields: ["settings"] },
+      }));
+    });
+    await waitFor(() => expect(save).toBeDisabled());
+    expect(name).toHaveValue("Checkout Revamp draft");
+    expect(settings.getByRole("alert")).toHaveTextContent(/project has changed/i);
+    expect(queryClient.getQueryData(queryKeys.projects)).toMatchObject([{ revision: 3 }]);
+    await user.click(save);
+    expect(api.state.projects).toEqual([makeProject()]);
+    api.state.projects = [makeProject({ revision: 4, name: "Reviewed name" })];
+    await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.projects }); });
+    expect(save).toBeDisabled();
+    expect(name).toHaveValue("Checkout Revamp draft");
+    await user.click(settings.getByText("Close", { selector: "button" }));
+    const reopened = within(await openProjectSettings(user));
+    expect(reopened.getByLabelText("Project name")).toHaveValue("Reviewed name");
+    expect(reopened.getByRole("button", { name: "Save project" })).toBeEnabled();
+  });
+
+  it("rechecks a changed membership without losing the open project draft", async () => {
+    const user = userEvent.setup({ delay: null });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const session = makeSession();
+    session.available_projects[0]!.role = "manager";
+    const api = createFakeHubApi({ state: { session } });
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    const settings = within(await openProjectSettings(user));
+    const name = settings.getByLabelText("Project name");
+    await user.type(name, " draft");
+    const save = settings.getByRole("button", { name: "Save project" });
+    expect(save).toBeEnabled();
+    api.state.session = makeSession();
+    const bridge = new RealtimeQueryBridge(queryClient);
+    bridge.apply(makeEnvelope("membership.updated", { payload: { account_id: session.account.id, role: "member" } }));
+    await waitFor(() => expect(save).toBeDisabled());
+    expect(name).toHaveValue("Checkout Revamp draft");
+    await user.click(save);
+    expect(api.state.projects).toEqual([makeProject()]);
+    api.state.session = session;
+    bridge.apply(makeEnvelope("membership.updated", { payload: { account_id: session.account.id, role: "manager" } }));
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+    expect(await settings.findByText("Project settings saved")).toBeVisible();
+    expect(api.state.projects[0]).toMatchObject({ name: "Checkout Revamp draft", revision: 4 });
+    expect(JSON.stringify(queryClient.getQueriesData({}))).not.toContain(session.csrf_token);
+  });
+
+  it.each(["project.deleted", "project.permanently_deleted", "membership.removed"])(
+    "closes a private draft and removes inactive project data on %s", async type => {
+      const user = userEvent.setup({ delay: null });
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const session = makeSession();
+      session.available_projects[0]!.role = "manager";
+      const api = createFakeHubApi({ state: { session } });
+      render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+      const settings = within(await openProjectSettings(user));
+      await user.type(settings.getByLabelText("Project name"), " private draft");
+      const key = queryKeys.taskComments(TASK_ID);
+      queryClient.setQueryData(key, [{ body: "Private details" }]);
+      api.state.projects = [];
+      api.state.session = makeSession({ available_projects: [] });
+      const bridge = new RealtimeQueryBridge(queryClient);
+      bridge.apply(makeEnvelope(type, {
+        resource: { kind: "project", id: PROJECT_ID, revision: 4 },
+        payload: { account_id: session.account.id, project_id: PROJECT_ID },
+      }));
+      await waitFor(() => expect(screen.queryByDisplayValue(/private draft/)).toBeNull());
+      expect(document.querySelector('[data-hub-state="empty"]')).toBeVisible();
+      expect(queryClient.getQueryData(key)).toBeUndefined();
+      expect(queryClient.getQueryData(queryKeys.board(PROJECT_ID))).toBeUndefined();
+      expect(api.calls.some(c => c.method === "updateProject")).toBe(false);
+    },
+  );
+
   it("refreshes the roster model when a run starts without reopening project settings", async () => {
     const queryClient = new QueryClient();
     const api = createFakeHubApi({state: {agents: [makeAgent({model:"Configured default"})]}});
@@ -127,10 +241,12 @@ describe("Hub navigation and partial loading", () => {
     expect(client.getQueryData([...queryKeys.projects, "archived"])).toMatchObject([{ id: "archive" }]);
   });
 
-  it("keeps active replacement projects accessible when the archive fails in settings", async () => {
+  it("keeps the other active projects visible when the archive fails without submitting an invalid replacement", async () => {
     const user = userEvent.setup();
+    const session = makeSession();
+    session.available_projects[0]!.role = "manager";
     const api = createFakeHubApi({
-      state: { projects: [makeProject(), makeProject({ id: "second", name: "Second project" })] },
+      state: { session, projects: [makeProject(), makeProject({ id: "second", name: "Second project" })] },
     });
     const splitApi = {
       ...api,
@@ -144,12 +260,132 @@ describe("Hub navigation and partial loading", () => {
     const dialog = await openProjectSettings(user);
     await user.click(within(dialog).getByRole("button", { name: "Delete permanently" }));
     const confirm = within(await screen.findByTestId("permanent-delete-dialog"));
-    expect(await confirm.findByRole("option", { name: "Second project" })).toBeInTheDocument();
+    const remaining = await confirm.findByRole("list", { name: "Other active projects" });
+    expect(within(remaining).getByText("Second project")).toBeVisible();
+    expect(confirm.queryByLabelText(/Replacement project/)).toBeNull();
     expect(confirm.getByRole("alert")).toHaveTextContent("Could not load archived projects");
+    await user.type(confirm.getByLabelText("Type the exact name to confirm"), "Checkout Revamp");
+    await user.click(confirm.getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() => expect(api.state.projects).toMatchObject([{ id: "second", status: "active" }]));
+    expect(api.calls.find(c => c.method === "permanentlyDeleteProject")?.args).toEqual([
+      PROJECT_ID, { confirmation: "Checkout Revamp", expected_revision: 3 },
+    ]);
   });
 });
 
 describe("Hub board/task realtime React Query integration", () => {
+  it("keeps a draft read-only until a reconnect verifies the edited task", async () => {
+    const user = userEvent.setup({ delay: null });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const api = createFakeHubApi({ state: { runs: [] } });
+    const bridge = new RealtimeQueryBridge(client);
+    render(<HubModule api={api} queryClient={client} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await user.click(await screen.findByRole("button", { name: "Edit task" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const save = dialog.getByRole("button", { name: "Save" });
+    await user.type(dialog.getByLabelText("Title"), " draft");
+    expect(save).toBeEnabled();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const get = api.getTask;
+    api.getTask = async id => { await pending; return get(id); };
+    await act(async () => { bridge.resyncProject(PROJECT_ID); });
+    await waitFor(() => expect(client.isFetching({ queryKey: queryKeys.task(TASK_ID) })).toBe(1));
+    await waitFor(() => expect(save).toBeDisabled());
+    expect(dialog.getByLabelText("Title")).toHaveValue("Add receipt PDF export draft");
+    await act(async () => { finish(); });
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+    expect(await screen.findByText("Task updated")).toBeVisible();
+    expect(api.state.task).toMatchObject({ title: "Add receipt PDF export draft", revision: 5 });
+  });
+
+  it("does not restore a denied task from a later event patch", async () => {
+    const user = userEvent.setup({ delay: null });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const api = createFakeHubApi({ state: { runs: [] } });
+    const bridge = new RealtimeQueryBridge(client);
+    render(<HubModule api={api} queryClient={client} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    expect(await screen.findByRole("button", { name: "Edit task" })).toBeVisible();
+    api.getTask = async () => { throw new HubApiError(403, { code: "forbidden" }); };
+    const queryKey = queryKeys.task(TASK_ID);
+    await act(async () => { await client.refetchQueries({ queryKey }); });
+    expect(await screen.findByRole("alert")).toHaveTextContent("do not have permission");
+    await act(async () => {
+      bridge.apply(makeEnvelope("task.updated", {
+        resource: { kind: "task", id: TASK_ID, revision: 5 }, payload: { title: "Unauthorized patch" },
+      }));
+    });
+    expect(client.getQueryState(queryKey)?.status).toBe("error");
+    expect(screen.queryByRole("button", { name: "Edit task" })).toBeNull();
+    expect(screen.queryByText("Unauthorized patch")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("do not have permission");
+  });
+
+  it.each(["before", "during"] as const)(
+    "rejects a stale initial task when an update arrives %s the first GET", async timing => {
+      const user = userEvent.setup({ delay: null });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const api = createFakeHubApi({ state: { runs: [] } });
+      const bridge = new RealtimeQueryBridge(client);
+      const stale = makeTask({ title: "Outdated private title", revision: 4 });
+      const key = queryKeys.task(TASK_ID);
+      const event = makeEnvelope("task.updated", {
+        resource: { kind: "task", id: TASK_ID, revision: 5 }, payload: { changed_fields: ["description"] },
+      });
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      const get = api.getTask;
+      api.getTask = async () => { await pending; return stale; };
+      render(<HubModule api={api} queryClient={client} preferencesCache={memoryCache()} />);
+      const card = await screen.findByRole("button", { name: /Add receipt PDF export/ });
+      if (timing === "before") act(() => bridge.apply(event));
+      await user.click(card);
+      await waitFor(() => expect(client.isFetching({ queryKey: key })).toBe(1));
+      if (timing === "during") act(() => bridge.apply(event));
+      await act(async () => { finish(); });
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("Could not verify the server response");
+      expect(screen.queryByText("Outdated private title")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Edit task" })).toBeNull();
+      expect(client.getQueryData(key)).toBeUndefined();
+      api.getTask = get;
+      api.state.task = makeTask({ revision: 5, description: "Latest requirements" });
+      await user.click(within(alert).getByRole("button", { name: "Retry" }));
+      expect(await screen.findByText("Latest requirements")).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "Edit task" }));
+      expect(within(await screen.findByRole("dialog")).getByLabelText("Description")).toHaveValue("Latest requirements");
+      expect(client.getQueryData(key)).toMatchObject({ revision: 5 });
+    },
+  );
+
+  it("reloads fields omitted from task events before using their revision for edits", async () => {
+    const user = userEvent.setup({ delay: null });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const api = createFakeHubApi({ state: { runs: [] } });
+    const bridge = new RealtimeQueryBridge(queryClient);
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await screen.findByRole("button", { name: "Edit task" });
+    api.state.task = { ...api.state.task, revision: 5, description: "New criteria from another author" };
+    bridge.apply(makeEnvelope("task.updated", {
+      resource: { kind: "task", id: TASK_ID, revision: 5 },
+      payload: { title: api.state.task.title, changed_fields: ["description"] },
+    }));
+    expect(await screen.findByText("New criteria from another author")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Edit task" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByLabelText("Description")).toHaveValue("New criteria from another author");
+    await user.type(dialog.getByLabelText("Title"), " v2");
+    await user.click(dialog.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Task updated")).toBeVisible();
+    expect(api.state.task).toMatchObject({
+      title: "Add receipt PDF export v2", description: "New criteria from another author", revision: 6,
+    });
+  });
+
   it("refetches the board when the realtime bridge invalidates the project board query", async () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const api = createFakeHubApi();
@@ -177,7 +413,7 @@ describe("Hub board/task realtime React Query integration", () => {
   it("updates task detail live from task cache patches and feedback invalidations", async () => {
     const user = userEvent.setup();
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const api = createFakeHubApi();
+    const api = createFakeHubApi({ state: { task: makeTask({ revision: 9, status: "backlog" }) } });
     const bridge = new RealtimeQueryBridge(queryClient);
     render(
       <HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />,
@@ -186,16 +422,18 @@ describe("Hub board/task realtime React Query integration", () => {
     await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
     const detail = await screen.findByRole("region", { name: "Overview" });
 
+    api.state.task = { ...api.state.task, revision: 10, title: "Live updated task title" };
     bridge.apply(
       makeEnvelope("task.updated", {
         resource: { kind: "task", id: TASK_ID, revision: 10 },
-        payload: { title: "Live updated task title" },
+        payload: { title: api.state.task.title, changed_fields: ["title"] },
       }),
     );
     await waitFor(() =>
       expect(within(detail).getByRole("heading", { name: "Live updated task title" })).toBeInTheDocument(),
     );
 
+    api.state.task = { ...api.state.task, revision: 11, status: "blocked", needs_attention_reason: "Needs human help" };
     bridge.apply(
       makeEnvelope("task.status_changed", {
         resource: { kind: "task", id: TASK_ID, revision: 11 },
@@ -210,7 +448,7 @@ describe("Hub board/task realtime React Query integration", () => {
     );
     expect(within(detail).getByText(/Needs human help/)).toBeInTheDocument();
 
-    api.state.task = { ...api.state.task, retry_guidance: "Live retry guidance" };
+    api.state.task = { ...api.state.task, revision: 12, retry_guidance: "Live retry guidance" };
     bridge.apply(
       makeEnvelope("task.feedback_updated", {
         resource: { kind: "task", id: TASK_ID, revision: 12 },
@@ -220,7 +458,150 @@ describe("Hub board/task realtime React Query integration", () => {
     await waitFor(() =>
       expect(within(detail).getByText("Live retry guidance")).toBeInTheDocument(),
     );
+    expect(within(detail).getByRole("heading", { name: "Live updated task title" })).toBeVisible();
+    expect(document.querySelector("[data-task-status]")).toHaveAttribute("data-task-status", "blocked");
+    expect(queryClient.getQueryData(queryKeys.task(TASK_ID))).toMatchObject({ revision: 12 });
   }, 20000);
+
+  it("keeps a changed task and its unsaved text when an older GET arrives after the event", async () => {
+    const user = userEvent.setup({ delay: null });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const api = createFakeHubApi();
+    const bridge = new RealtimeQueryBridge(queryClient);
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await user.click(await screen.findByRole("button", { name: "Edit task" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.type(dialog.getByLabelText("Title"), " draft");
+    const old = api.state.task;
+    let release!: () => void;
+    const queued = new Promise<typeof old>(resolve => { release = () => resolve(old); });
+    const original = api.getTask;
+    api.getTask = () => queued;
+    const pending = queryClient.refetchQueries({ queryKey: queryKeys.task(TASK_ID) });
+    api.state.task = { ...old, revision: old.revision + 1, title: "Latest receipt request" };
+    act(() => bridge.apply(makeEnvelope("task.updated", {
+      resource: { kind: "task", id: TASK_ID, revision: api.state.task.revision },
+      payload: { title: api.state.task.title, changed_fields: ["title"] },
+    })));
+    await waitFor(() => expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled());
+    api.getTask = original;
+    await act(async () => { release(); await pending; });
+    expect(queryClient.getQueryData(queryKeys.task(TASK_ID))).toMatchObject({
+      title: api.state.task.title, revision: api.state.task.revision,
+    });
+    expect(dialog.getByLabelText("Title")).toHaveValue(`${old.title} draft`);
+    expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(api.calls.some(c => c.method === "updateTask")).toBe(false);
+  });
+
+  it("keeps editing blocked through a gap and a stale refetch, then reopens with the complete task", async () => {
+    const user = userEvent.setup({ delay: null });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const api = createFakeHubApi();
+    const bridge = new RealtimeQueryBridge(queryClient);
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await user.click(await screen.findByRole("button", { name: "Edit task" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.type(dialog.getByLabelText("Title"), " draft");
+    const revision = api.state.task.revision + 2;
+    const reads = api.calls.filter(c => c.method === "getTask").length;
+    act(() => bridge.apply(makeEnvelope("task.status_changed", {
+      resource: { kind: "task", id: TASK_ID, revision },
+      payload: { to_status: "ready" },
+    })));
+    await waitFor(() => expect(api.calls.filter(c => c.method === "getTask")).toHaveLength(reads + 1));
+    await waitFor(() => expect(queryClient.isFetching({ queryKey: queryKeys.task(TASK_ID) })).toBe(0));
+    expect(dialog.getByLabelText("Title")).toHaveValue(`${api.state.task.title} draft`);
+    expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(queryClient.getQueryData(queryKeys.task(TASK_ID))).toMatchObject({ revision: revision - 2 });
+    api.state.task = { ...api.state.task, revision, status: "ready", description: "Missed a change" };
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByText("Missed a change")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Edit task" }));
+    const fresh = within(await screen.findByRole("dialog"));
+    expect(fresh.getByLabelText("Description")).toHaveValue("Missed a change");
+    expect(fresh.getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(api.calls.some(c => c.method === "updateTask")).toBe(false);
+  });
+
+  it.each(["task.deleted", "task.permanently_deleted"])("closes private detail and its dialog on %s", async type => {
+    const user = userEvent.setup({ delay: null });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const api = createFakeHubApi();
+    const bridge = new RealtimeQueryBridge(queryClient);
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await user.click(await screen.findByRole("button", { name: "Edit task" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.type(dialog.getByLabelText("Title"), " draft");
+    api.state.board.items = api.state.board.items.filter(item => item.id !== TASK_ID);
+    const reads = api.calls.filter(c => c.method === "getTask").length;
+    act(() => bridge.apply(makeEnvelope(type, {
+      resource: { kind: "task", id: TASK_ID, revision: api.state.task.revision + 1 },
+      payload: { task_id: TASK_ID },
+    })));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await screen.findByRole("region", { name: "Board" })).toBeVisible();
+    expect(screen.queryByText("Add receipt PDF export")).toBeNull();
+    expect(queryClient.getQueryData(queryKeys.task(TASK_ID))).toBeUndefined();
+    expect(api.calls.filter(c => c.method === "getTask")).toHaveLength(reads);
+    expect(api.calls.some(c => c.method === "updateTask")).toBe(false);
+  });
+
+  it.each([false, true])("does not restore a deleted task from a late edit response (cache reused: %s)", async reused => {
+    const user = userEvent.setup({ delay: null });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const api = createFakeHubApi();
+    const bridge = new RealtimeQueryBridge(queryClient);
+    let resolve!: () => void;
+    const pending = new Promise<void>(done => { resolve = done; });
+    const update = api.updateTask;
+    api.updateTask = async (...input) => {
+      const saved = await update(...input);
+      await pending;
+      return saved;
+    };
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await user.click(await screen.findByRole("button", { name: "Edit task" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.type(dialog.getByLabelText("Title"), " changed");
+    await user.click(dialog.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.calls.some(c => c.method === "updateTask")).toBe(true));
+    api.state.board.items = api.state.board.items.filter(item => item.id !== TASK_ID);
+    act(() => bridge.apply(makeEnvelope("task.deleted", {
+      resource: { kind: "task", id: TASK_ID, revision: api.state.task.revision + 1 },
+    })));
+    expect(await screen.findByRole("region", { name: "Board" })).toBeVisible();
+    const replacement = reused ? makeTask({ title: "Another session's copy" }) : undefined;
+    if (replacement) queryClient.setQueryData(queryKeys.task(TASK_ID), replacement);
+    await act(async () => { resolve(); await pending; });
+    expect(queryClient.getQueryData(queryKeys.task(TASK_ID))).toEqual(replacement);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByText("Add receipt PDF export changed")).toBeNull();
+  });
+
+  it("reads guidance once for the paired update and feedback events at the same revision", async () => {
+    const user = userEvent.setup({ delay: null });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const api = createFakeHubApi();
+    const bridge = new RealtimeQueryBridge(queryClient);
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await screen.findByRole("button", { name: "Edit task" });
+    const reads = api.calls.filter(c => c.method === "getTask").length;
+    api.state.task = { ...api.state.task, revision: 5, retry_guidance: "Fresh guidance after a correction" };
+    const resource = { kind: "task", id: TASK_ID, revision: 5 };
+    act(() => {
+      bridge.apply(makeEnvelope("task.updated", { resource, payload: { changed_fields: ["retry_guidance"] } }));
+      bridge.apply(makeEnvelope("task.feedback_updated", { resource, payload: { retry_guidance_present: true } }));
+    });
+    expect(await screen.findByText("Fresh guidance after a correction")).toBeVisible();
+    expect(api.calls.filter(c => c.method === "getTask")).toHaveLength(reads + 1);
+    expect(queryClient.getQueryData(queryKeys.task(TASK_ID))).toMatchObject({ revision: 5, retry_guidance: api.state.task.retry_guidance });
+  });
 });
 
 describe("Hub task authoring and editing", () => {
@@ -437,7 +818,7 @@ describe("Hub task authoring and editing", () => {
     await user.click(within(confirmDialog).getByRole("button", { name: "Delete task" }));
 
     await waitFor(() => expect(api.calls.some((call) => call.method === "deleteTask")).toBe(true));
-    expect(api.calls.find((call) => call.method === "deleteTask")?.args[0]).toBe(TASK_ID);
+    expect(api.calls.find((call) => call.method === "deleteTask")?.args).toEqual([TASK_ID, 6]);
     expect(await screen.findByText("Task deleted")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByText("No tasks in this tab.")).toBeInTheDocument());
   }, 20000);
@@ -551,20 +932,23 @@ describe("Hub project creation, settings and lifecycle", () => {
       expect(within(dialog).getByText("Project archived")).toBeInTheDocument(),
     );
     expect(api.state.projects[0]!.status).toBe("archived");
+    expect(api.calls.find(call => call.method === "archiveProject")?.args).toEqual([PROJECT_ID, 4]);
     expect(within(dialog).getByRole("button", { name: "Restore project" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Save project" })).toBeDisabled();
 
     await user.click(within(dialog).getByRole("button", { name: "Restore project" }));
     await waitFor(() =>
       expect(within(dialog).getByText("Project restored")).toBeInTheDocument(),
     );
     expect(api.state.projects[0]!.status).toBe("active");
-    expect(api.calls.some((call) => call.method === "restoreProject")).toBe(true);
+    expect(api.calls.find(call => call.method === "restoreProject")?.args).toEqual([PROJECT_ID, 5]);
 
     await user.click(within(dialog).getByRole("button", { name: "Delete project" }));
     const deleteTitle = await screen.findByText("Delete this project?");
     const deleteConfirm = deleteTitle.closest('[role="dialog"]') as HTMLElement;
     await user.click(within(deleteConfirm).getByRole("button", { name: "Delete project" }));
     await waitFor(() => expect(api.calls.some((call) => call.method === "deleteProject")).toBe(true));
+    expect(api.calls.find(call => call.method === "deleteProject")?.args).toEqual([PROJECT_ID, 6]);
     expect(api.state.projects).toHaveLength(0);
     expect(await screen.findByText("Project deleted")).toBeInTheDocument();
   }, 20000);

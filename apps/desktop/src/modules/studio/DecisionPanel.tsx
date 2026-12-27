@@ -646,7 +646,11 @@ export function DecisionPanel({
                 {t("studio.decision.requiresBullet")}
               </p>
             ) : null}
-            {!busy && (renderActive || changed) ? (
+            {!busy && !permissions.canDecideDesign ? (
+              <p role="alert" className="text-xs text-warning">
+                {decideDeniedMessage(i18n, permissions.decideDeniedReason)}
+              </p>
+            ) : !busy && (renderActive || changed) ? (
               <p role="alert" className="text-xs text-warning">
                 {renderActive ? t("studio.decision.renderActive") : t("studio.decision.changed")}
               </p>

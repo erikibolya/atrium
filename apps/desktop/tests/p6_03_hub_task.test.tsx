@@ -36,6 +36,12 @@ function memoryCache(initial?: AccountPreferencesView): PreferencesCache {
   };
 }
 
+function managerSession() {
+  const session = makeSession();
+  session.available_projects[0]!.role = "manager";
+  return session;
+}
+
 async function openTask(
   api: ReturnType<typeof createFakeHubApi>,
   user: ReturnType<typeof userEvent.setup>,
@@ -48,6 +54,44 @@ async function openTask(
 }
 
 describe("Hub task detail, evidence and human review", () => {
+  it("explains a forbidden merge that never received a lease", async () => {
+    const user = userEvent.setup();
+    const task = makeTask({ status: "blocked", kind: "audit", needs_attention_reason: "merge_not_allowed" });
+    const api = createFakeHubApi({ state: {
+      task, feedback: makeFeedback({ task_status: "blocked" }), runs: [],
+    } });
+    await openTask(api, user);
+    expect(await screen.findByText("Merge not allowed for this task")).toBeVisible();
+    expect(screen.getByText(/No worker started the merge/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Provide evidence" })).not.toBeInTheDocument();
+  });
+
+  it.each(["merge_reconciliation_required", "infrastructure_exhausted"])(
+    "explains an unconfirmed merge and requires branch evidence before a fresh run (%s)", async reason => {
+    const user = userEvent.setup();
+    const task = makeTask({ status: "blocked", needs_attention_reason: reason });
+    const api = createFakeHubApi({ state: {
+      task, feedback: makeFeedback({
+        task_status: "blocked",
+        unblock_guidance: reason === "infrastructure_exhausted" ? "evidence" : undefined,
+      }), runs: [],
+    } });
+    await openTask(api, user);
+    expect(await screen.findByText("Merge outcome unknown")).toBeVisible();
+    expect(screen.getByText(/Check the target branch for the approved commit/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Provide evidence" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const submit = dialog.getByRole("button", { name: "Unblock task" });
+    expect(submit).toBeDisabled();
+    const note = "Checked dev. The approved change is missing.";
+    await user.type(dialog.getByLabelText("Evidence for the reviewer"), note);
+    await user.click(submit);
+    expect(await screen.findByText("Task unblocked")).toBeVisible();
+    expect(api.state.task.retry_guidance).toBe(note);
+    expect(api.state.task.status).toBe("ready");
+    expect(api.calls.some(c => c.method === "queueTask")).toBe(false);
+  });
+
   it("explains external review evidence and sends only the human's evidence at the displayed revision", async () => {
     const user = userEvent.setup();
     const task = makeTask({ status: "blocked", needs_attention_reason: "external_dependency" });
@@ -143,7 +187,8 @@ describe("Hub task detail, evidence and human review", () => {
     const feedback = makeFeedback({ task_status: "blocked" });
     feedback.decisions.items.unshift({ ...feedback.decisions.items[0]!, id: "approved", verdict: "approve" });
     const api = createFakeHubApi({ state: {
-      session: makeSession({ principal: { ...makeSession().principal, kind: "pat", scopes: ["task:write","task:review"] } }),
+      session: makeSession({ principal: { ...makeSession().principal, kind: "pat", project_ids: [PROJECT_ID],
+        scopes: ["project:read", "task:read", "task:write", "task:review"] } }),
       task: makeTask({ status: "blocked", needs_attention_reason: "external_dependency" }), feedback, runs: [],
     } });
     await openTask(api, user);
@@ -249,9 +294,51 @@ describe("Hub task detail, evidence and human review", () => {
     expect(api.calls.some(c => c.method === "splitTask")).toBe(false);
   });
 
+  it("lets a member edit without offering manager-only deletion", async () => {
+    const user = userEvent.setup();
+    const detail = await openTask(createFakeHubApi(), user);
+    expect(within(detail).getByRole("button", { name: "Edit task" })).toBeVisible();
+    expect(within(detail).queryByRole("button", { name: "More task actions" })).toBeNull();
+  });
+
+  it("disables permanent deletion if the project becomes read-only during confirmation", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeHubApi({ state: { session: managerSession(), runs: [] } });
+    const queryClient = new QueryClient();
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await user.click(await screen.findByRole("button", { name: "More task actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Delete permanently" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.type(dialog.getByLabelText("Type the exact task title to confirm"), api.state.task.title);
+    const button = dialog.getByRole("button", { name: "Delete permanently" });
+    expect(button).toBeEnabled();
+    await act(async () => { queryClient.setQueryData(queryKeys.projects, [makeProject({ status: "archived" })]); });
+    await waitFor(() => expect(button).toBeDisabled());
+    expect(dialog.getByRole("alert")).toHaveTextContent(/permission|read.only/i);
+    await user.click(button);
+    expect(api.calls.some(c => c.method === "permanentlyDeleteTask")).toBe(false);
+  });
+
+  it("never confirms an edit against a different task with the same revision", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeHubApi({ state: { runs: [] } });
+    const queryClient = new QueryClient();
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await user.click(await screen.findByRole("button", { name: "Edit task" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.type(dialog.getByLabelText("Title"), " (draft)");
+    await act(async () => { queryClient.setQueryData(queryKeys.task(TASK_ID),
+      makeTask({ id: SECOND_TASK_ID, title: "Another task" })); });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByRole("heading", { name: "Another task" })).toBeNull();
+    expect(api.calls.some(c => c.method === "updateTask")).toBe(false);
+  });
+
   it("keeps the task readable and its permanent actions away from the retry controls", async () => {
     const user = userEvent.setup();
-    const api = createFakeHubApi({ state: { runs: [] } });
+    const api = createFakeHubApi({ state: { session: managerSession(), runs: [] } });
     const detail = await openTask(api, user);
     expect(within(detail).queryByRole("button", { name: "Delete permanently" })).toBeNull();
     const technical = within(detail).getByText("Technical details");
@@ -269,6 +356,126 @@ describe("Hub task detail, evidence and human review", () => {
     await waitFor(() => expect(more).toHaveFocus());
     expect(api.calls.some(c => /delet/i.test(c.method))).toBe(false);
   });
+
+  it.each([
+    ["Edit task", "Title", "Save"],
+    ["Edit retry guidance", "Retry guidance", "Save"],
+    ["Delete task", "", "Delete task"],
+    ["Delete permanently", "Type the exact task title to confirm", "Delete permanently"],
+  ] as const)("keeps %s on its original revision after a background refresh", async (label, field, confirm) => {
+    const user = userEvent.setup({ delay: null });
+    const task = makeTask();
+    const api = createFakeHubApi({ state: { session: managerSession(), task, runs: [] } });
+    const queryClient = new QueryClient();
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    if (label.startsWith("Delete")) {
+      await user.click(await screen.findByRole("button", { name: "More task actions" }));
+      await user.click(await screen.findByRole("menuitem", { name: label }));
+    } else {
+      await user.click(await screen.findByRole("button", { name: label }));
+    }
+    const dialog = within(await screen.findByRole("dialog"));
+    const draft = confirm === "Save" ? "My unsaved text" : task.title;
+    if (field) {
+      await user.clear(dialog.getByLabelText(field));
+      await user.type(dialog.getByLabelText(field), draft);
+    }
+    const submit = dialog.getByRole("button", { name: confirm });
+    expect(submit).toBeEnabled();
+    api.state.task = { ...task, revision: 5, description: "Newer description" };
+    await act(async () => { queryClient.setQueryData(queryKeys.task(TASK_ID), api.state.task); });
+    await waitFor(() => expect(submit).toBeDisabled());
+    expect(dialog.getByRole("alert")).toBeVisible();
+    if (field) expect(dialog.getByLabelText(field)).toHaveValue(draft);
+    await user.click(submit);
+    expect(api.calls.some(c => ["deleteTask", "permanentlyDeleteTask", "updateTask", "updateRetryGuidance"].includes(c.method))).toBe(false);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByText("Newer description")).toBeVisible();
+  });
+
+  it("uses the current task's guidance and stops when the feedback reports a newer revision", async () => {
+    const user = userEvent.setup({ delay: null });
+    const task = makeTask({ revision: 5, retry_guidance: "New guidance" });
+    const api = createFakeHubApi({ state: { task, runs: [] } });
+    api.getTaskFeedback = async () => makeFeedback({ task_revision: 4, retry_guidance: "Old guidance" });
+    const queryClient = new QueryClient();
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await user.click(await screen.findByRole("button", { name: "Edit retry guidance" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const field = dialog.getByLabelText("Retry guidance");
+    expect(field).toHaveValue("New guidance");
+    await user.type(field, " plus a draft");
+    await act(async () => { queryClient.setQueryData(queryKeys.taskFeedback(TASK_ID),
+      makeFeedback({ task_revision: 6, retry_guidance: "Changed elsewhere" })); });
+    await waitFor(() => expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled());
+    expect(field).toHaveValue("New guidance plus a draft");
+    expect(dialog.getByRole("alert")).toBeVisible();
+  });
+
+  it.each(["Delete task", "Delete permanently"])(
+    "does not evict the task for a mismatched %s receipt", async label => {
+      const user = userEvent.setup({ delay: null });
+      const task = makeTask();
+      const api = createFakeHubApi({ state: { session: managerSession(), task, runs: [] } });
+      const queryClient = new QueryClient();
+      const other = createFakeHubApi({ state: { task: { ...task, project_id: "another" } } });
+      api.permanentlyDeleteTask = other.permanentlyDeleteTask;
+      api.deleteTask = async () => ({ deleted: true, task_id: "another" });
+      render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+      await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+      await user.click(await screen.findByRole("button", { name: "More task actions" }));
+      await user.click(await screen.findByRole("menuitem", { name: label }));
+      const dialog = within(await screen.findByRole("dialog"));
+      const field = dialog.queryByLabelText("Type the exact task title to confirm");
+      if (field) await user.type(field, task.title);
+      const submit = dialog.getByRole("button", { name: label });
+      expect(submit).toBeEnabled();
+      await user.click(submit);
+      expect(await dialog.findByRole("alert")).toBeVisible();
+      expect(submit).toBeDisabled();
+      if (field) expect(field).toHaveValue(task.title);
+      expect(queryClient.getQueryData(queryKeys.task(task.id))).toEqual(task);
+      expect(api.state.board.items.some(item => item.id === task.id)).toBe(true);
+    },
+  );
+
+  it.each(["Edit task", "Edit retry guidance", "Delete task", "Delete permanently"])(
+    "keeps %s open on a revision conflict and reloads the changed task on close", async label => {
+      const user = userEvent.setup({ delay: null });
+      const api = createFakeHubApi({ state: { session: managerSession(), runs: [] } });
+      let attempts = 0;
+      const conflict = async (): Promise<never> => {
+        attempts++;
+        api.state.task = { ...api.state.task, revision: 5, title: "Revised by someone else" };
+        throw new HubApiError(409, { code: "revision_conflict", details: { revision: 5 } });
+      };
+      api.updateTask = api.updateRetryGuidance = api.deleteTask = api.permanentlyDeleteTask = conflict;
+      const detail = within(await openTask(api, user));
+      const deleting = label.startsWith("Delete");
+      if (deleting) {
+        await user.click(detail.getByRole("button", { name: "More task actions" }));
+        await user.click(await screen.findByRole("menuitem", { name: label }));
+      } else {
+        await user.click(detail.getByRole("button", { name: label }));
+      }
+      const dialog = within(await screen.findByRole("dialog"));
+      if (label === "Delete permanently") {
+        await user.type(dialog.getByLabelText("Type the exact task title to confirm"), api.state.task.title);
+      }
+      const submit = dialog.getByRole("button", { name: deleting ? label : "Save" });
+      await user.click(submit);
+      expect(await dialog.findByRole("alert")).toBeVisible();
+      expect(submit).toBeDisabled();
+      await user.click(submit);
+      expect(attempts).toBe(1);
+      await user.click(dialog.getByRole("button", { name: "Cancel" }));
+      expect(await detail.findByRole("heading", { name: "Revised by someone else" })).toBeVisible();
+      expect(api.state.board.items.some(item => item.id === TASK_ID)).toBe(true);
+    },
+  );
 
   it("explains the blocked service on the board and requests proof without unblocking implementation", async () => {
     const user = userEvent.setup();
@@ -1274,6 +1481,7 @@ describe("Hub task detail, evidence and human review", () => {
     expect(nextStep).toHaveTextContent("blocked for a human");
     expect(nextStep).toHaveTextContent("no duplicate merge was scheduled");
     expect(nextStep).toHaveTextContent("unblock the task");
+    expect(nextStep).toHaveTextContent("Check the target branch for the approved commit");
     // The task overview also shows the block reason and next human step.
     expect(document.querySelector("[data-task-attention-reason]")).toHaveTextContent("Worker retries exhausted");
     expect(document.querySelector("[data-task-attention-reason]")).toHaveAttribute("data-reason-code", "infrastructure_exhausted");

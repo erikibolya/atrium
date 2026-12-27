@@ -57,18 +57,16 @@ import { useAuth } from "../../lib/auth/AuthContext";
 import { normalizeDeepLinkAction } from "../../lib/auth/validation";
 import { createBridgeSseTransport } from "../../lib/events/transport";
 import { RealtimeStreamClient, type ConnectionState } from "../../lib/events/client";
-import { queryKeys, RealtimeQueryBridge } from "../../lib/events/reconcile";
+import { forgetProject, forgetProjectData, queryKeys, RealtimeQueryBridge, refreshAccess } from "../../lib/events/reconcile";
+import { useProjectAttention } from "../../modules/hub/taskData";
+import { projectSnapshotPending } from "../../lib/events/projects";
 import { isStudioEvent, type EventEnvelope } from "../../lib/events/types";
 import { translate, useI18n, type Locale } from "../../lib/i18n";
 import { createHttpNotificationsAdapter } from "../../lib/notifications/adapter";
 import { NotificationDelivery } from "../../lib/notifications/delivery";
 import { NotificationsStore } from "../../lib/notifications/store";
 import { createTrayBadgeSyncer } from "../../lib/notifications/tray";
-import {
-  EMPTY_NOTIFICATIONS_SNAPSHOT,
-  type NotificationsSnapshot,
-  type NotificationView,
-} from "../../lib/notifications/types";
+import type { NotificationsSnapshot, NotificationView } from "../../lib/notifications/types";
 import type {
   AccountScope,
   AuthSessionView,
@@ -104,7 +102,9 @@ import {
 import {
   HubI18nProvider,
   ArchiveWarning,
+  useActiveRuns,
   useHubProjects,
+  useHubSession,
   ProjectSettingsDialog,
   createHubApi,
   derivePermissions,
@@ -152,6 +152,11 @@ const defaultPreferences: NotificationPreferences = {
   quiet_hours_enabled: false,
   quiet_hours_start: "22:00",
   quiet_hours_end: "07:00",
+};
+
+type AccountSnapshot = {
+  request: ReturnType<NotificationsStore["beginSnapshot"]>;
+  data: NotificationsSnapshot;
 };
 
 export interface RuntimeShellProps {
@@ -386,6 +391,13 @@ export function RuntimeShell({
     [runtime.native, owner],
   );
   const hubApi = React.useMemo(() => createHubApi(createHubBridgeTransport(apiClient)), [apiClient]);
+  const access = useHubSession(hubApi, auth.session as SessionView | null);
+  const shellSession = access.data ?? null;
+  React.useEffect(() => {
+    if (access.error && toAtriumApiError(access.error).status === 401) {
+      markRevokedRef.current("session_expired");
+    }
+  }, [access.error]);
   const modelDefaultsApi = React.useMemo(
     () => createModelDefaultsApi(apiClient),
     [apiClient],
@@ -484,19 +496,39 @@ export function RuntimeShell({
     () => createTrayBadgeSyncer(runtime.native),
     [runtime.native],
   );
+  // The account feed is independent of the selected project. Only the shared
+  // needs-attention query below owns the project projection and its cache.
+  const fetchNotifications = React.useCallback(async () => {
+    const request = notificationsStore.beginSnapshot(true);
+    try {
+      const { snapshot: data, streamSeq } = await apiClient.listNotificationsSnapshot();
+      return { snapshot: { request, data }, asOfSeq: streamSeq };
+    } catch (error) {
+      request.fail(error);
+      throw error;
+    }
+  }, [apiClient, notificationsStore]);
+  const applyNotifications = React.useCallback(({ request, data }: AccountSnapshot) => {
+    if (request.apply(data)) delivery.markSnapshotLoaded(data.items.map(item => item.id));
+  }, [delivery]);
+  const reloadNotifications = React.useCallback(() => {
+    void fetchNotifications().then(({ snapshot }) => applyNotifications(snapshot), () => {
+      // The current request publishes its own error and retry state.
+    });
+  }, [fetchNotifications, applyNotifications]);
   const queryBridge = React.useMemo(
     () =>
       new RealtimeQueryBridge(queryClient, {
+        accountId,
         onMembershipRemoved: (projectId) => {
           toastRef.current({
             title: t("shell.project.none"),
             description: projectId,
             variant: "warning",
           });
-          void notificationsStore.loadSnapshot();
         },
       }),
-    [queryClient, notificationsStore, t],
+    [queryClient, t, accountId],
   );
 
   const [notificationsState, setNotificationsState] = React.useState(
@@ -508,7 +540,7 @@ export function RuntimeShell({
   );
   const [accountConnection, setAccountConnection] = React.useState<ConnectionState>("idle");
   const [projectConnection, setProjectConnection] = React.useState<ConnectionState>("idle");
-  const accountClientRef = React.useRef<RealtimeStreamClient<NotificationsSnapshot> | null>(null);
+  const accountClientRef = React.useRef<RealtimeStreamClient<AccountSnapshot> | null>(null);
   const projectClientRef = React.useRef<RealtimeStreamClient<BoardSnapshot> | null>(null);
 
   const [selectedProjectId, setSelectedProjectId] = React.useState<string | null>(null);
@@ -527,22 +559,18 @@ export function RuntimeShell({
       setStudioTarget((previous) => (!Object.keys(previous).length || previous.projectId === projectId ? previous : {}));
     }
   }, []);
-  const notificationsFetchedProjectRef = React.useRef<string | null>(null);
   const profile = auth.profile ?? undefined;
   const [activeModule, setActiveModule] = React.useState<ModuleId>(
     () => moduleForWindowLabel(windowLabel).id,
   );
   const recoveryOwner = JSON.stringify([profileId, owner.serverUrl, accountId]);
-  const signInOwner = recoveryOwner && auth.session?.account.global_role === "owner" &&
-    auth.session.principal.kind === "session"
-    ? JSON.stringify([recoveryOwner, auth.session.session_id])
+  const signInOwner = recoveryOwner && shellSession?.account.global_role === "owner" &&
+    shellSession.principal.kind === "session" && !shellSession.principal.read_only
+    ? JSON.stringify([recoveryOwner, auth.session?.session_id])
     : undefined;
   const signIns = useWorkerSignIns(apiClient, signInOwner);
   const [connectedWorker, setConnectedWorker] = React.useState<string>();
   const unreadCount = notificationsState.unreadCount + signIns.count;
-  React.useLayoutEffect(() => {
-    void traySyncer.sync(unreadCount, notificationsState.needsAttentionCount);
-  }, [traySyncer, unreadCount, notificationsState.needsAttentionCount]);
   const densityKey = ["desktop-density", profileId, accountId] as const;
   const density = useQuery({
     queryKey: densityKey,
@@ -556,28 +584,16 @@ export function RuntimeShell({
     root.dataset.density = density.data ?? "comfortable";
     return () => { delete root.dataset.density; };
   }, [density.data]);
-  const attentionQuery = useQuery({
-    queryKey: queryKeys.needsAttention(selectedProjectId ?? undefined),
-    queryFn: async () => {
-      if (!selectedProjectId) return { items: [], count: 0 };
-      return hubApi.getNeedsAttention(selectedProjectId);
-    },
-    enabled: Boolean(profileId && selectedProjectId),
-  });
-  const attentionCount =
-    selectedProjectId && !attentionQuery.isError ? (attentionQuery.data?.count ?? 0) : 0;
-  const activeRunsQuery = useQuery({
-    queryKey: queryKeys.projectRuns(selectedProjectId ?? ""),
-    queryFn: async () => {
-      if (!selectedProjectId) return { items: [], has_more: false };
-      return hubApi.listProjectRuns(selectedProjectId, {
-        status: ["starting", "running", "waiting_for_approval"],
-        limit: 50,
-      });
-    },
-    enabled: Boolean(profileId && selectedProjectId),
-  });
-  const activeRuns = activeRunsQuery.data?.items ?? [];
+  const attentionQuery = useProjectAttention(hubApi, profileId ? selectedProjectId : null);
+  // The account feed may include other projects. Share the selected project's
+  // projection directly across the rail, tray, status bar and notification center.
+  const attention = selectedProjectId && !attentionQuery.isError ? attentionQuery.data : undefined;
+  const attentionCount = attention?.count ?? 0;
+  React.useLayoutEffect(() => {
+    void traySyncer.sync(unreadCount, attentionCount);
+  }, [traySyncer, unreadCount, attentionCount]);
+  const activeRunsQuery = useActiveRuns(hubApi, profileId ? selectedProjectId : null);
+  const activeRuns = activeRunsQuery.isSuccess ? activeRunsQuery.data.items : [];
   const leadActiveRun = activeRuns[0];
   const designActivityQuery = useQuery({
     queryKey: queryKeys.designActivity(selectedProjectId ?? "none"),
@@ -625,28 +641,6 @@ export function RuntimeShell({
     };
   }, [profileId, watchedCaptureStorage]);
 
-  React.useEffect(() => {
-    if (!selectedProjectId) {
-      notificationsStore.clearNeedsAttention();
-      return;
-    }
-    if (attentionQuery.isError) {
-      notificationsStore.clearNeedsAttention();
-    } else if (attentionQuery.data) {
-      notificationsStore.setNeedsAttention(
-        attentionQuery.data.items,
-        attentionQuery.data.count,
-      );
-    } else if (attentionQuery.isPending) {
-      notificationsStore.clearNeedsAttention();
-    }
-  }, [
-    notificationsStore,
-    selectedProjectId,
-    attentionQuery.data,
-    attentionQuery.isPending,
-    attentionQuery.isError,
-  ]);
   const [hubTaskId, setHubTaskId] = React.useState<string | null>(null);
   const dirtyRef = React.useRef(false);
   const { setDraftDirty, isRestarting } = useDesktopUpdates();
@@ -693,6 +687,36 @@ export function RuntimeShell({
   // Shared project list (active + archived) with HubModule/RuntimeHub.
   const projectsQuery = useHubProjects(hubApi);
   const projects = projectsQuery.data ?? [];
+  const previousVisibility = React.useRef({ session: shellSession, projects: projectsQuery.data });
+  React.useLayoutEffect(() => {
+    const previous = previousVisibility.current;
+    previousVisibility.current = { session: shellSession, projects: projectsQuery.data };
+    const removed = new Set<string>();
+    if (previous.projects && projectsQuery.data) {
+      const visible = new Set(projectsQuery.data.map(project => project.id));
+      for (const project of previous.projects) if (!visible.has(project.id)) removed.add(project.id);
+    }
+    if (previous.session && shellSession) {
+      const allowed = new Set(shellSession.available_projects.map(project => project.id));
+      for (const { id } of previous.session.available_projects) if (!allowed.has(id)) removed.add(id);
+      if (shellSession.principal.kind === "pat") {
+        const grants = new Set(shellSession.principal.project_ids);
+        for (const id of previous.session.principal.project_ids) if (!grants.has(id)) removed.add(id);
+      }
+    }
+    if (!removed.size) return;
+    // A project may disappear without a final event. Invalidate pending REST
+    // and stream responses before fetching the new account-wide count.
+    for (const id of removed) {
+      if (projectsQuery.data?.some(row => row.id === id)) forgetProject(queryClient, id);
+      else forgetProjectData(queryClient, id);
+    }
+    notificationsStore.clear();
+    reloadNotifications();
+    if (selectedProjectId && !removed.has(selectedProjectId)) {
+      void queryClient.invalidateQueries({queryKey: queryKeys.needsAttention(selectedProjectId)});
+    }
+  }, [shellSession, projectsQuery.data, selectedProjectId, queryClient, notificationsStore, reloadNotifications]);
   const projectsRef = React.useRef(projectsQuery.data);
   projectsRef.current = projectsQuery.data;
   const pendingLink = React.useRef<(() => void) | null>(null);
@@ -705,15 +729,10 @@ export function RuntimeShell({
     () => selectedProject ? { id: selectedProject.id, name: selectedProject.name } : null,
     [selectedProject],
   );
-  const shellPermissions = React.useMemo(() => {
-    const session = auth.session
-      ? ({
-          ...auth.session,
-          available_projects: auth.session.available_projects ?? [],
-        } as unknown as SessionView)
-      : null;
-    return derivePermissions(session, selectedProject);
-  }, [auth.session, selectedProject]);
+  const shellPermissions = React.useMemo(
+    () => derivePermissions(shellSession, selectedProject),
+    [shellSession, selectedProject],
+  );
 
   // Keep one valid project selected across shell top dropdown, Hub left list, Hub select,
   // Capture and Brief.
@@ -769,51 +788,24 @@ export function RuntimeShell({
     };
   }, [runtime.native, settingsOpen]);
 
+  // The server closes streams when their visibility changes. A deleted project
+  // or revoked membership cannot send a final project event to the old reader.
+  const recheckWorkspace = React.useCallback(() => {
+    refreshAccess(queryClient);
+    void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+  }, [queryClient]);
+
   // Account stream: notifications + loop alerts from `/api/v1/me/events` (fallback `/api/v1/events`).
   React.useEffect(() => {
     if (!profileId) return undefined;
-    const client = new RealtimeStreamClient<NotificationsSnapshot>({
+    let disconnected = false;
+    const client = new RealtimeStreamClient<AccountSnapshot>({
       streamKey: "account",
       profileId,
       path: "/api/v1/me/events",
       fallbackPath: "/api/v1/events",
       transport: createBridgeSseTransport(runtime.native, owner),
-      snapshot: {
-        fetch: async () => {
-          try {
-            const projectId = selectedProjectRef.current;
-            notificationsFetchedProjectRef.current = projectId;
-            const { snapshot, streamSeq } = await apiClient.listNotificationsSnapshot(
-              projectId ?? undefined,
-            );
-            return { snapshot: snapshot ?? EMPTY_NOTIFICATIONS_SNAPSHOT, asOfSeq: streamSeq };
-          } catch (error) {
-            notificationsStore.setError(toAtriumApiError(error).code);
-            throw error;
-          }
-        },
-        apply: (snapshot) => {
-          const currentProject = selectedProjectRef.current;
-          const staleAttentionScope =
-            currentProject !== null &&
-            notificationsFetchedProjectRef.current !== currentProject;
-          const applied = staleAttentionScope
-            ? {
-                ...snapshot,
-                needs_attention_items: notificationsStore.getState().needsAttentionItems,
-                needs_attention_count: notificationsStore.getState().needsAttentionCount,
-              }
-            : snapshot;
-          notificationsStore.applySnapshot(applied);
-          if (!staleAttentionScope) {
-            queryClient.setQueryData(queryKeys.needsAttention(currentProject ?? undefined), {
-              items: applied.needs_attention_items,
-              count: applied.needs_attention_count,
-            });
-          }
-          delivery.markSnapshotLoaded(applied.items.map((item) => item.id));
-        },
-      },
+      snapshot: { fetch: fetchNotifications, apply: applyNotifications },
       onEvent: (event) => {
         if (isNotificationEvent(event)) {
           if (
@@ -830,14 +822,7 @@ export function RuntimeShell({
           if (event.type === "notification.created" && !hasInlineNotification) {
             // Server `notification.created` payload carries ids/kind only; refresh the
             // authoritative notification snapshot so the center shows the real row.
-            void (async () => {
-              const snapshot = await notificationsStore.loadSnapshot(
-                selectedProjectRef.current ?? undefined,
-              );
-              if (snapshot) {
-                delivery.markSnapshotLoaded(snapshot.items.map((item) => item.id));
-              }
-            })();
+            reloadNotifications();
           }
           void delivery.handleRealtimeEvent(event);
         } else {
@@ -845,7 +830,17 @@ export function RuntimeShell({
           dispatchDesignEvent(event);
         }
       },
-      onStateChange: setAccountConnection,
+      onStateChange: state => {
+        setAccountConnection(state);
+        if (state === "reconnecting" || state === "offline") {
+          disconnected = true;
+          recheckWorkspace();
+        } else if (disconnected && state === "live") {
+          disconnected = false;
+          recheckWorkspace();
+          reloadNotifications();
+        }
+      },
       onRevoked: onStreamRevoked,
     });
     accountClientRef.current = client;
@@ -856,15 +851,17 @@ export function RuntimeShell({
       setAccountConnection("idle");
     };
   }, [
-    apiClient,
+    fetchNotifications,
+    applyNotifications,
+    reloadNotifications,
     delivery,
     dispatchDesignEvent,
-    notificationsStore,
     onStreamRevoked,
     owner,
     profileId,
     queryBridge,
     queryClient,
+    recheckWorkspace,
     runtime.native,
   ]);
 
@@ -875,6 +872,7 @@ export function RuntimeShell({
       return undefined;
     }
     const projectId = selectedProjectId;
+    let disconnected = false;
     const boardPath = `/api/v1/projects/${encodeURIComponent(projectId)}/board`;
     const client = new RealtimeStreamClient<BoardSnapshot>({
       streamKey: `project:${projectId}`,
@@ -890,15 +888,20 @@ export function RuntimeShell({
           } catch {
             throw new Error("invalid_server_response");
           }
+          if (data?.project_id !== projectId) throw new Error("invalid_server_response");
           const asOfSeq =
             response.stream_seq ?? (typeof data.as_of_seq === "number" ? data.as_of_seq : null);
           return { snapshot: data, asOfSeq };
         },
         apply: (snapshot) => {
-          queryClient.setQueryData(queryKeys.board(projectId), snapshot);
+          // The stream only needs the watermark. Filtered board queries
+          // validate and retain their own cards, including recent deletions.
+          queryClient.setQueryData(queryKeys.board(projectId), {
+            project_id: projectId, revision: snapshot.revision, as_of_seq: snapshot.as_of_seq,
+          });
+          // Recovery refreshes every affected view when the feed is live.
+          if (disconnected) return;
           void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
-          // Reconcile project-scoped rail projections after initial open, reconnect, resync or
-          // stream reset so badges recover from authoritative REST snapshots (no stale counts).
           void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.designActivity(projectId) });
         },
@@ -907,7 +910,17 @@ export function RuntimeShell({
         queryBridge.apply(event);
         dispatchDesignEvent(event);
       },
-      onStateChange: setProjectConnection,
+      onStateChange: state => {
+        setProjectConnection(state);
+        if (state === "reconnecting" || state === "offline" || state === "revoked") {
+          disconnected = true;
+          recheckWorkspace();
+        } else if (disconnected && state === "live") {
+          disconnected = false;
+          recheckWorkspace();
+          queryBridge.resyncProject(projectId);
+        }
+      },
       onRevoked: onStreamRevoked,
     });
     projectClientRef.current = client;
@@ -925,6 +938,7 @@ export function RuntimeShell({
     profileId,
     queryBridge,
     queryClient,
+    recheckWorkspace,
     runtime.native,
     selectedProjectId,
   ]);
@@ -1083,6 +1097,7 @@ export function RuntimeShell({
       return [created, ...list.filter((project) => project.id !== created.id)];
     });
     void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.access });
     navigate(() => {
       setHubTaskId(null);
       selectProject(created.id);
@@ -1292,7 +1307,11 @@ export function RuntimeShell({
   );
   const captureProjects = React.useMemo(() => toCaptureProjects(projects), [projects]);
   const studioProjects = React.useMemo(() => toStudioProjects(projects), [projects]);
-  const studioSession = React.useMemo(() => toStudioSession(auth.session), [auth.session]);
+  const studioSession = React.useMemo(() => {
+    const session = toStudioSession(shellSession);
+    if (session && projectSnapshotPending(selectedProject)) session.principal.read_only = true;
+    return session;
+  }, [shellSession, selectedProject]);
   const captureRuntime: CaptureRuntimeContext = {
     authStatus: auth.phase,
     connection: captureConnectionState(connection),
@@ -1515,6 +1534,10 @@ export function RuntimeShell({
                     })}
                   </StatusBarItem>
                 </>
+              ) : activeRunsQuery.isError ? (
+                <StatusBarItem tone="warning">{t("shell.status.runsUnavailable")}</StatusBarItem>
+              ) : activeRunsQuery.isPending && selectedProjectId ? (
+                <StatusBarItem>{t("shell.status.loadingRuns")}</StatusBarItem>
               ) : (
                 <StatusBarItem tone="info">{t("shell.status.noActiveRun")}</StatusBarItem>
               )
@@ -1719,20 +1742,12 @@ export function RuntimeShell({
               ))}
             </>
           ) : null}
-          state={notificationsState}
+          state={{ ...notificationsState, needsAttentionCount: attentionCount, needsAttentionItems: attention?.items ?? [] }}
           onMarkRead={(id) => void notificationsStore.markRead(id)}
           onMarkAllRead={() => void notificationsStore.markAllRead()}
           onOpen={handleOpenNotification}
           onRetry={() => {
-            void (async () => {
-              const snapshot = await notificationsStore.loadSnapshot(
-                selectedProjectRef.current ?? undefined,
-              );
-              if (snapshot) {
-                delivery.markSnapshotLoaded(snapshot.items.map((item) => item.id));
-              }
-              accountClientRef.current?.resync("notifications_retry");
-            })();
+            accountClientRef.current?.resync("notifications_retry");
           }}
           onClose={() => setNotificationsOpen(false)}
         />
@@ -1840,7 +1855,7 @@ export function RuntimeShell({
             initialTab={projectSettings === "designer" ? "roles-agents" : "general"}
             initialRoleKey={projectSettings === "designer" ? "designer" : undefined}
             onOpenChange={(open) => { if (!open) setProjectSettings(null); }}
-            permissions={shellPermissions}
+            session={shellSession}
             onDeleted={() => {
               setProjectSettings(null);
               setHubTaskId(null);

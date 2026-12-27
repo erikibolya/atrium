@@ -1,6 +1,8 @@
 import * as React from "react";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, ArrowRight, RefreshCw } from "lucide-react";
 import { Badge, Button, Input, Select } from "@atrium/ui";
+import { queryKeys, visibleTaskRows } from "../../lib/events/reconcile";
 import type { HubPermissions } from "./permissions";
 import { isNetworkError, isRevokedError, isUnavailableError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
@@ -11,8 +13,11 @@ import {
   RunEscalationSkipNotice,
 } from "./RunEscalationNotice";
 import { RunFailureNotice } from "./RunFailureNotice";
+import { checkRunList, useRunEvidence } from "./useRunEvidence";
+import { HubApiError } from "./types";
 import type {
   HubApi,
+  ProjectRunsQuery,
   RunDetailView,
   RunEventView,
   RunStatus,
@@ -53,131 +58,65 @@ function formatDuration(startedAt?: string, finishedAt?: string): number | null 
 }
 
 export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPanelProps) {
+  const client = useQueryClient();
   const i18n = useHubI18n();
   const { t } = i18n;
-  const [runs, setRuns] = React.useState<RunView[]>([]);
-  const [nextCursor, setNextCursor] = React.useState<string | undefined>(undefined);
-  const [hasMore, setHasMore] = React.useState(false);
-  const [loading, setLoading] = React.useState(true);
-  const [loadingMore, setLoadingMore] = React.useState(false);
-  const [error, setError] = React.useState<unknown>(null);
-  const [reloadKey, setReloadKey] = React.useState(0);
   const [statusFilter, setStatusFilter] = React.useState("");
   const [taskFilter, setTaskFilter] = React.useState("");
-  const [appliedStatus, setAppliedStatus] = React.useState("");
-  const [appliedTask, setAppliedTask] = React.useState("");
-
-  const [selectedRunId, setSelectedRunId] = React.useState<string | undefined>(undefined);
-  const [runDetail, setRunDetail] = React.useState<RunDetailView | null>(null);
-  const [runEvents, setRunEvents] = React.useState<RunEventView[]>([]);
-  const [runEventsByRunId, setRunEventsByRunId] = React.useState<
-    Record<string, RunEventView[]>
-  >({});
-  const [detailLoading, setDetailLoading] = React.useState(false);
-  const [detailError, setDetailError] = React.useState<unknown>(null);
-
-  React.useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    api
-      .listProjectRuns(projectId, {
-        limit: 50,
-        ...(appliedStatus ? { status: [appliedStatus as RunStatus] } : {}),
-        ...(appliedTask.trim() ? { task_id: appliedTask.trim() } : {}),
-      })
-      .then((page) => {
-        if (cancelled) return;
-        setRuns(page.items ?? []);
-        setNextCursor(page.next_cursor);
-        setHasMore(Boolean(page.has_more));
-        setLoading(false);
-      })
-      .catch((caught: unknown) => {
-        if (cancelled) return;
-        setError(caught);
-        setLoading(false);
+  const [filters, setFilters] = React.useState<ProjectRunsQuery>({});
+  const [selection, setSelection] = React.useState<string>();
+  const list = useInfiniteQuery({
+    queryKey: [...queryKeys.projectRuns(projectId), "pages", filters],
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam }) => {
+      const page = await api.listProjectRuns(projectId, {
+        ...filters, limit: 50, ...(pageParam ? { cursor: pageParam } : {}),
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, projectId, appliedStatus, appliedTask, reloadKey]);
-
-  React.useEffect(() => {
-    setRuns([]);
-    setSelectedRunId(undefined);
-    setRunDetail(null);
-    setRunEvents([]);
-    setRunEventsByRunId({});
-    setDetailError(null);
-  }, [projectId]);
-
-  React.useEffect(() => {
-    if (!selectedRunId) {
-      setRunDetail(null);
-      setRunEvents([]);
-      setDetailError(null);
-      return;
+      checkRunList(page.items, projectId, filters.task_id);
+      if (page.has_more && (!page.next_cursor || page.next_cursor === pageParam)) {
+        throw new HubApiError(502, { code: "invalid_server_response", message: "Invalid run list." });
+      }
+      return { ...page, items: visibleTaskRows(client, projectId, page.items) };
+    },
+    getNextPageParam: (page, _pages, _cursor, cursors) =>
+      page.has_more && !cursors.includes(page.next_cursor) ? page.next_cursor : undefined,
+    retry: false,
+  });
+  const error = list.error;
+  const loadingMore = list.isFetchingNextPage;
+  const loading = list.isFetching && !loadingMore;
+  const runs = React.useMemo(() => {
+    const rows = new Map<string, RunView>();
+    if (!error) for (const page of list.data?.pages ?? []) {
+      for (const row of page.items) {
+        if ((rows.get(row.id)?.revision ?? -1) < row.revision) rows.set(row.id, row);
+      }
     }
-    let cancelled = false;
-    const runId = selectedRunId;
-    setDetailLoading(true);
-    setDetailError(null);
-    Promise.all([api.getRunDetail(runId), api.listRunEvents(runId)])
-      .then(([detail, events]) => {
-        if (cancelled) return;
-        setRunDetail(detail);
-        setRunEvents(events);
-        setRunEventsByRunId((previous) =>
-          previous[runId] === events ? previous : { ...previous, [runId]: events },
-        );
-      })
-      .catch((caught: unknown) => {
-        if (cancelled) return;
-        setDetailError(caught);
-      })
-      .finally(() => {
-        if (!cancelled) setDetailLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, selectedRunId]);
+    return [...rows.values()];
+  }, [list.data, error]);
+  const selected = runs.find(row => row.id === selection);
+  const selectedRunId = selected?.id;
+  const { runDetail, runEvents, runError: detailError, runLoading: detailLoading, eventsFor, refreshRun } =
+    useRunEvidence(api, selected);
+
+  const refresh = () => {
+    void list.refetch();
+    refreshRun();
+  };
 
   const applyFilters = () => {
-    setAppliedStatus(statusFilter);
-    setAppliedTask(taskFilter);
-    setReloadKey((key) => key + 1);
+    setSelection(undefined);
+    setFilters({
+      ...(statusFilter ? { status: [statusFilter as RunStatus] } : {}),
+      ...(taskFilter.trim() ? { task_id: taskFilter.trim() } : {}),
+    });
   };
 
   const clearFilters = () => {
     setStatusFilter("");
     setTaskFilter("");
-    setAppliedStatus("");
-    setAppliedTask("");
-    setReloadKey((key) => key + 1);
-  };
-
-  const loadMore = () => {
-    if (!nextCursor || loadingMore) return;
-    setLoadingMore(true);
-    api
-      .listProjectRuns(projectId, {
-        limit: 50,
-        cursor: nextCursor,
-        ...(appliedStatus ? { status: [appliedStatus as RunStatus] } : {}),
-        ...(appliedTask.trim() ? { task_id: appliedTask.trim() } : {}),
-      })
-      .then((page) => {
-        setRuns((previous) => {
-          const seen = new Set(previous.map((run) => run.id));
-          return [...previous, ...(page.items ?? []).filter((run) => !seen.has(run.id))];
-        });
-        setNextCursor(page.next_cursor);
-        setHasMore(Boolean(page.has_more));
-      })
-      .catch((caught: unknown) => setError(caught))
-      .finally(() => setLoadingMore(false));
+    setSelection(undefined);
+    setFilters({});
   };
 
   const unavailable = error !== null && isUnavailableError(error);
@@ -198,8 +137,8 @@ export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPan
           variant="ghost"
           size="xs"
           className="ml-auto"
-          onClick={() => setReloadKey((key) => key + 1)}
-          disabled={loading}
+          onClick={refresh}
+          disabled={list.isFetching}
         >
           <RefreshCw className="size-3" aria-hidden="true" />
           {t("common.refresh")}
@@ -273,7 +212,7 @@ export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPan
               <span>
                 {t("runs.listError")} {localizedError(i18n, error)}
               </span>
-              <Button variant="secondary" size="xs" onClick={() => setReloadKey((key) => key + 1)}>
+              <Button variant="secondary" size="xs" onClick={refresh}>
                 {t("common.retry")}
               </Button>
             </div>
@@ -296,7 +235,7 @@ export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPan
                   >
                     <button
                       type="button"
-                      onClick={() => setSelectedRunId(run.id)}
+                      onClick={() => setSelection(run.id)}
                       aria-pressed={selectedRunId === run.id}
                       className="grid gap-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                     >
@@ -310,7 +249,7 @@ export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPan
                         <RunEscalationBadge
                           escalation={run.escalation}
                           runId={run.id}
-                          events={runEventsByRunId[run.id]}
+                          events={eventsFor(run)}
                         />
                         <span className="text-muted">{i18n.formatDate(run.created_at)}</span>
                       </span>
@@ -336,13 +275,13 @@ export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPan
               ))}
             </ul>
           ) : null}
-          {hasMore && nextCursor ? (
+          {list.hasNextPage && !error ? (
             <div>
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={loadMore}
-                disabled={loadingMore}
+                onClick={() => { void list.fetchNextPage(); }}
+                disabled={list.isFetching}
                 className="motion-reduce:transition-none"
               >
                 {loadingMore ? t("board.loadingMore") : t("runs.loadMore")}
@@ -462,7 +401,7 @@ function RunDetailContent({
         <span className="font-mono text-xs text-muted">{run.id}</span>
       </div>
 
-      <RunFailureNotice failure={evidence.failure} events={events} />
+      <RunFailureNotice failure={evidence.failure} events={events} mergeHeldAt={run.merge_evidence_held_at} />
       {run.escalation ? (
         <RunEscalationNotice
           escalation={run.escalation}

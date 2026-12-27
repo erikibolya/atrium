@@ -14,8 +14,12 @@ const locale = query.get("locale") === "cs" ? "cs" : "en";
 const theme = query.get("theme") ?? "atrium-light";
 const session = makeRuntimeSession();
 const credentialKind = query.has("pat") ? "pat" : "session";
-// The shell uses the native snapshot; Hub also fetches /auth/session.
+// The shell and Hub share the native snapshot. A PAT needs explicit project grants.
 session.principal.kind = credentialKind;
+if (credentialKind === "pat") {
+  session.principal.project_ids = (session.available_projects ?? []).map(project => project.id);
+  delete session.csrf_token;
+}
 if (query.has("member")) {
   session.account.global_role = "member";
   session.principal.global_role = "member";
@@ -171,17 +175,17 @@ server.handler = (request) => {
         if (project_id === RUNTIME_PROJECT_ID_2) return list([]);
         break;
       case "teams":
-        return list([{ id: team_id, project_id, name: "Development", is_default: true,
+        return list([{ id: team_id, project_id, revision: 1, name: "Development", is_default: true,
           counts: { agents: people.length, active_agents: people.length, roles: people.length, tasks: 0, boosts: 0 } }]);
       case "agents":
         return list(people.map(([name, role_key], i) => ({
-          id: `agent-${i}`, project_id, role_key, name, team_id, desk_index: i, status: "active",
+          id: `agent-${i}`, project_id, revision: 1, role_key, name, team_id, desk_index: i, status: "active",
           ...(activity && i === 0 ? { effective_model: "local/regular", effective_model_source: "global_default" } : {}),
-        })));
+        })).filter(agent => !url.searchParams.get("role_key") || url.searchParams.get("role_key") === agent.role_key));
       case "roles":
         return list(people.map(([, key, name], i) =>
           key === "designer" && project_id === RUNTIME_PROJECT_ID ? designer : {
-            id: `role-${i}`, project_id, key, name, team_id, status: "active", agent_count: 1,
+            id: `role-${i}`, project_id, revision: 1, key, name, team_id, status: "active", agent_count: 1,
           }).filter(role => !url.searchParams.get("role_key") || url.searchParams.get("role_key") === role.key));
       case "model-availability":
         return list(activity ? [{
@@ -191,7 +195,8 @@ server.handler = (request) => {
         }] : []);
       case "tasks": return list((recovery || waiting) && project_id === parent.project_id ? tasks : []);
       case "runs":
-        return list(activity ? [{ id: "run", task_id: parent.id, agent_id: "agent-0", status: "running",
+        return list(activity && project_id === parent.project_id ? [{
+          id: "run", project_id, revision: 1, task_id: parent.id, agent_id: "agent-0", status: "running",
           agent_model: "local/strong", agent_model_source: "escalation", agent_team_id: team_id }] : []);
       case "artifacts":
         return list([]);

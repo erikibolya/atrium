@@ -1317,11 +1317,14 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       project.revision += 1;
       return clone(project);
     },
-    async deleteProject(projectId) {
-      calls.push({ method: "deleteProject", args: [projectId] });
+    async deleteProject(projectId, expectedRevision) {
+      calls.push({ method: "deleteProject", args: [projectId, expectedRevision] });
       const index = state.projects.findIndex((item) => item.id === projectId);
       if (index === -1) {
         throw new HubApiError(404, { code: "not_found", message: "Project not found." });
+      }
+      if (state.projects[index]!.revision !== expectedRevision) {
+        throw new HubApiError(409, { code: "revision_conflict", message: "Project has changed." });
       }
       state.projects.splice(index, 1);
       return { deleted: true, project_id: projectId };
@@ -1333,12 +1336,24 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         throw new HubApiError(404, { code: "not_found", message: "Project not found." });
       }
       const project = state.projects[index]!;
+      if (project.revision !== input.expected_revision) {
+        throw new HubApiError(409, { code: "revision_conflict", message: "Project has changed." });
+      }
       if (input.confirmation.trim() !== project.name) {
         throw new HubApiError(409, {
           code: "conflict",
           message: "Project name confirmation does not match.",
           details: { reason: "confirmation_mismatch" },
         });
+      }
+      if (input.replacement_project_id) {
+        const replacement = state.projects.find(item => item.id === input.replacement_project_id);
+        if (!replacement || replacement.revision !== input.expected_replacement_revision) {
+          throw new HubApiError(409, { code: "revision_conflict", message: "Replacement has changed." });
+        }
+        replacement.status = "active";
+        replacement.archived_at = undefined;
+        replacement.revision += 1;
       }
       state.projects.splice(index, 1);
       const receiptId = `0193b7a2-5c1e-7f30-9a44-2b8f1c6da0${String(api.calls.length).padStart(2, "0")}`;
@@ -1688,8 +1703,11 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       };
       return clone(state.task);
     },
-    async deleteTask(taskId) {
-      calls.push({ method: "deleteTask", args: [taskId] });
+    async deleteTask(taskId, expectedRevision) {
+      calls.push({ method: "deleteTask", args: [taskId, expectedRevision] });
+      if (expectedRevision !== state.task.revision) {
+        throw new HubApiError(409, { code: "revision_conflict", details: { revision: state.task.revision } });
+      }
       state.board = {
         ...state.board,
         items: state.board.items.filter((item) => item.id !== taskId),
@@ -1698,6 +1716,9 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     },
     async permanentlyDeleteTask(taskId, input) {
       calls.push({ method: "permanentlyDeleteTask", args: [taskId, clone(input)] });
+      if (input.expected_revision !== undefined && input.expected_revision !== state.task.revision) {
+        throw new HubApiError(409, { code: "revision_conflict", details: { revision: state.task.revision } });
+      }
       if (input.confirmation.trim() !== state.task.title) {
         throw new HubApiError(409, {
           code: "conflict",
@@ -1754,6 +1775,22 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     },
     async getTaskFeedback(taskId) {
       calls.push({ method: "getTaskFeedback", args: [taskId] });
+      if (state.feedback.task_id !== taskId) {
+        const task = state.task.id === taskId ? state.task :
+          state.board.items.find(row => row.id === taskId) ?? state.projectTasks.find(row => row.id === taskId);
+        if (!task) throw new HubApiError(404, { code: "not_found" });
+        return makeFeedback({
+          task_id: taskId,
+          project_id: "project_id" in task ? task.project_id : state.board.project_id,
+          task_status: task.status,
+          task_revision: task.revision,
+          retry_guidance: "retry_guidance" in task ? task.retry_guidance : undefined,
+          attempts_used: 0,
+          same_signature_streak: 0,
+          last_feedback_signature: undefined,
+          decisions: { items: [], has_more: false },
+        });
+      }
       return clone({
         ...state.feedback,
         task_status: state.task.status,
@@ -1919,7 +1956,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     },
     async listTaskRuns(taskId) {
       calls.push({ method: "listTaskRuns", args: [taskId] });
-      return clone(state.runs.map((run) => ({ ...run, task_id: taskId })));
+      return clone(state.runs.filter(run => run.task_id === taskId));
     },
     async getRunDetail(runId) {
       calls.push({ method: "getRunDetail", args: [runId] });
@@ -3896,7 +3933,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       if (provided) return clone(provided);
       return clone({
         task_id: taskId,
-        project_id: PROJECT_ID,
+        project_id: state.task.project_id,
         task_status: state.task.status,
         deployed: false,
         deployments: [],
