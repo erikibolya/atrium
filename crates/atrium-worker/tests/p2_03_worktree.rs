@@ -188,6 +188,15 @@ impl TestEnv {
         self.service_with_config(WorktreeConfig::new(&self.worktree_root, &self.repo_root))
     }
 
+    fn long_path_service(&self) -> WorktreeService {
+        // Exceed Git for Windows' worktree limit even under a short TEMP.
+        // core.longpaths only protects source files within the checkout.
+        let padding = 97_usize.saturating_sub(cli_path(&self.root).len()).max(1);
+        let root = self.root.join("w".repeat(padding));
+        fs::create_dir(&root).unwrap();
+        self.service_with_config(WorktreeConfig::new(&root, &self.repo_root))
+    }
+
     fn service_with_config(&self, config: WorktreeConfig) -> WorktreeService {
         WorktreeService::new(config, self.runner()).expect("worktree service")
     }
@@ -428,21 +437,15 @@ fn assert_infra(error: &WorktreeError) {
     ));
 }
 
-#[test]
-fn nested_project_files_survive_checkout_status_and_commit_in_a_long_run_path() {
-    let env = TestEnv::new("long");
-    let project = "01900000-0001-7000-8000-000000000001";
-    let task = "01900000-0002-7000-8000-000000000002";
-    let run = "01900000-0003-7000-8000-000000000003";
-    let repo = env.init_repo(project, "dev");
+fn commit_nested_fixture(env: &TestEnv, repo: &Path) -> String {
     let relative = format!("{}view.txt", "nested-project-folder/".repeat(7));
     let file = repo.join(&relative);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, "original\n").unwrap();
     // Prepare the base independently of the worker and any machine-wide Git settings.
-    env.fixture_git_ok(&repo, &["-c", "core.longpaths=true", "add", &relative]);
+    env.fixture_git_ok(repo, &["-c", "core.longpaths=true", "add", &relative]);
     env.fixture_git_ok(
-        &repo,
+        repo,
         &[
             "-c",
             "core.longpaths=true",
@@ -451,17 +454,59 @@ fn nested_project_files_survive_checkout_status_and_commit_in_a_long_run_path() 
             "Nested fixture",
         ],
     );
+    relative
+}
+
+#[test]
+fn nested_project_files_survive_checkout_status_and_commit_in_a_long_run_path() {
+    let env = TestEnv::new("long");
+    let project = "01900000-0001-7000-8000-000000000001";
+    let task = "01900000-0002-7000-8000-000000000002";
+    let run = "01900000-0003-7000-8000-000000000003";
+    let retry = "01900000-0003-7000-8000-000000000004";
+    let repo = env.init_repo(project, "dev");
+    let relative = commit_nested_fixture(&env, &repo);
     let config = fs::read(repo.join(".git/config")).unwrap();
-    let service = env.service();
+    let service = env.long_path_service();
+    let task_dir = service
+        .worktree_root()
+        .join(project)
+        .join(format!("task-{task}"));
+    let full = task_dir.join(format!("run-{run}"));
+    assert!(cli_path(&full).len() > 215);
     let checkout = service
         .prepare(&PrepareRequest::new(project, task, run))
         .expect("prepare nested project");
+    assert_eq!(
+        checkout.path,
+        service.run_worktree_path(project, task, run).unwrap()
+    );
+    assert_eq!(checkout.path.parent(), Some(task_dir.as_path()));
+    if cfg!(windows) {
+        assert!(cli_path(&checkout.path).len() <= 215);
+    } else {
+        assert_eq!(checkout.path, full);
+    }
+    let retry_path = service.run_worktree_path(project, task, retry).unwrap();
+    assert_ne!(checkout.path, retry_path);
+    let other = "01910000-0003-7000-8000-000000000003";
+    assert_ne!(
+        checkout.path,
+        service.run_worktree_path(project, task, other).unwrap()
+    );
     let nested = checkout.path.join(&relative);
     assert!(cli_path(&nested).len() > 260);
     assert_eq!(fs::read_to_string(&nested).unwrap(), "original\n");
     assert!(!service.is_dirty(&checkout.path).unwrap());
     fs::write(&nested, "changed\n").unwrap();
     assert!(service.is_dirty(&checkout.path).unwrap());
+    let request = PrepareRequest::new(project, task, retry);
+    assert!(matches!(
+        service.prepare(&request),
+        Err(WorktreeError::WorktreeDirty { .. })
+    ));
+    assert!(!retry_path.exists());
+    assert_eq!(fs::read_to_string(&nested).unwrap(), "changed\n");
     let commit = service
         .commit_all(&checkout.path, "Change nested file")
         .unwrap()
@@ -474,7 +519,105 @@ fn nested_project_files_survive_checkout_status_and_commit_in_a_long_run_path() 
         "changed\n"
     );
     assert!(!service.is_dirty(&checkout.path).unwrap());
+    fs::write(repo.join("README.md"), "new base\n").unwrap();
+    env.fixture_git_ok(
+        &repo,
+        &["-c", "core.longpaths=true", "commit", "-am", "Advance dev"],
+    );
+    let next = service.prepare(&request).expect("sync long paths");
+    assert!(next.reused && next.synced);
+    assert_eq!(next.path, retry_path);
+    assert!(!checkout.path.exists());
+    assert_eq!(
+        fs::read_to_string(next.path.join(&relative)).unwrap(),
+        "changed\n"
+    );
+    assert_eq!(
+        fs::read_to_string(next.path.join("README.md")).unwrap(),
+        "new base\n"
+    );
+    let removed = service
+        .cleanup(&CleanupRequest::for_run(project, task, retry))
+        .unwrap();
+    assert_eq!(removed.removed_worktrees, std::slice::from_ref(&retry_path));
+    assert!(!retry_path.exists());
+    let pinned = service
+        .prepare_existing(&request, &next.head_commit)
+        .unwrap();
+    assert_eq!(pinned.path, retry_path);
+    service.release_verification(&request, &pinned).unwrap();
+    assert!(!retry_path.exists());
     assert_eq!(fs::read(repo.join(".git/config")).unwrap(), config);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_run_paths_respect_the_git_byte_limit_and_preserve_distinct_ids() {
+    let env = TestEnv::new("bytes");
+    let project = "01900000-0001-7000-8000-000000000001";
+    let task = "01900000-0002-7000-8000-000000000002";
+    let run = "01900000-0003-7000-8000-000000000003";
+    let repo = env.init_repo(project, "dev");
+    let padding = 110_usize.saturating_sub(cli_path(&env.root).len()).max(2);
+    let root = env.root.join(format!("ž{}", "w".repeat(padding - 2)));
+    fs::create_dir(&root).unwrap();
+    let service = env.service_with_config(WorktreeConfig::new(&root, &env.repo_root));
+    let parent = root.join(project).join(format!("task-{task}"));
+    let available = 215 - cli_path(&parent).len() - "/run-".len();
+    let fitting = "a".repeat(available);
+    let boundary = parent.join(format!("run-{fitting}"));
+    assert_eq!(cli_path(&boundary).len(), 215);
+    assert_eq!(
+        service.run_worktree_path(project, task, &fitting).unwrap(),
+        boundary
+    );
+    let too_long = PrepareRequest::new(project, task, format!("{fitting}a"));
+    let error = service.prepare(&too_long).unwrap_err();
+    assert!(matches!(error, WorktreeError::InvalidConfig(_)));
+    assert_infra(&error);
+    assert!(!parent.exists());
+    assert!(!env.branch_exists(&repo, &task_branch_name(task).unwrap()));
+    assert!(service.run_worktree_path(project, task, run).is_err());
+    let prepared = service
+        .prepare(&PrepareRequest::new(project, task, &fitting))
+        .unwrap();
+    assert_eq!(prepared.path, boundary);
+    let result = service
+        .cleanup(&CleanupRequest::for_run(project, task, &fitting))
+        .unwrap();
+    assert_eq!(result.removed_worktrees, [boundary]);
+}
+
+#[test]
+fn long_generation_checkout_discards_only_its_own_attempt() {
+    let env = TestEnv::new("gen");
+    let project = "01900000-0001-7000-8000-000000000001";
+    let task = "design-01900000-0002-7000-8000-000000000002";
+    let run = "01900000-0003-7000-8000-000000000003";
+    let retry = "01900000-0003-7000-8000-000000000004";
+    let repo = env.init_repo(project, "dev");
+    let service = env.long_path_service();
+    let prepared = service
+        .prepare(&PrepareRequest::new(project, task, run))
+        .unwrap();
+    assert_eq!(
+        prepared.path,
+        service.run_worktree_path(project, task, run).unwrap()
+    );
+    let partial = prepared.path.join("partial.txt");
+    fs::write(&partial, "in progress").unwrap();
+    let other = service
+        .discard_generation_attempt(project, task, retry)
+        .unwrap();
+    assert!(other.removed_worktrees.is_empty() && other.branch_present);
+    assert_eq!(fs::read_to_string(partial).unwrap(), "in progress");
+    let removed = service
+        .discard_generation_attempt(project, task, run)
+        .unwrap();
+    assert_eq!(removed.removed_worktrees, [prepared.path]);
+    assert!(removed.removed_branch && !removed.branch_present);
+    assert!(!env.branch_exists(&repo, &prepared.branch));
+    assert_eq!(env.worktree_list(&repo).matches("worktree ").count(), 1);
 }
 
 #[test]

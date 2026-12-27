@@ -19,7 +19,8 @@ use crate::worktree::git::{
 };
 use crate::worktree::lock::{LockSet, acquire_lock, fnv1a64};
 use crate::worktree::path::{
-    canonical_contained_dir, canonical_root, ensure_safe_dir, git_path_arg, worktree_timestamp,
+    canonical_contained_dir, canonical_root, ensure_safe_dir, git_path_arg, run_path,
+    worktree_timestamp,
 };
 
 const LOCK_DIR: &str = ".atrium-locks";
@@ -27,7 +28,6 @@ const HOOKS_DIR: &str = ".atrium-hooks";
 const TMP_DIR: &str = ".atrium-tmp";
 const INTEGRATION_DIR: &str = ".atrium-integration";
 const MAX_MESSAGE_BYTES: usize = 8192;
-const RUN_DIR_PREFIX: &str = "run-";
 const TASK_DIR_PREFIX: &str = "task-";
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -449,7 +449,8 @@ impl WorktreeService {
     ///
     /// # Errors
     ///
-    /// Returns [`WorktreeError::InvalidIdentifier`] for unsafe project/task/run identifiers.
+    /// Returns [`WorktreeError::InvalidIdentifier`] for unsafe project/task/run identifiers,
+    /// or [`WorktreeError::InvalidConfig`] if the run cannot fit Git's Windows path limit.
     pub fn run_worktree_path(
         &self,
         project_id: &str,
@@ -459,11 +460,25 @@ impl WorktreeService {
         validate_identifier("project", project_id)?;
         validate_identifier("task", task_id)?;
         validate_identifier("run", run_id)?;
-        Ok(self
-            .worktree_root
-            .join(project_id)
-            .join(format!("{TASK_DIR_PREFIX}{task_id}"))
-            .join(format!("{RUN_DIR_PREFIX}{run_id}")))
+        run_path(&self.task_dir_path(project_id, task_id), run_id)
+    }
+
+    fn ensure_run_parent(
+        &self,
+        request: &PrepareRequest,
+        path: &Path,
+    ) -> Result<(), WorktreeError> {
+        let parent = ensure_safe_dir(
+            &self.worktree_root,
+            &[
+                &request.project_id,
+                &format!("{TASK_DIR_PREFIX}{}", request.task_id),
+            ],
+        )?;
+        if path.parent() != Some(parent.as_path()) {
+            return Err(WorktreeError::PathEscape(parent));
+        }
+        Ok(())
     }
 
     fn task_dir_path(&self, project_id: &str, task_id: &str) -> PathBuf {
@@ -675,9 +690,8 @@ impl WorktreeService {
     /// invalid inputs, locking timeouts, missing repositories/refs and git failures.
     #[allow(clippy::too_many_lines)]
     pub fn prepare(&self, request: &PrepareRequest) -> Result<PreparedWorktree, WorktreeError> {
-        validate_identifier("project", &request.project_id)?;
-        validate_identifier("task", &request.task_id)?;
-        validate_identifier("run", &request.run_id)?;
+        let run_path =
+            self.run_worktree_path(&request.project_id, &request.task_id, &request.run_id)?;
         let task_branch = task_branch_name(&request.task_id)?;
         let base_branch = self.resolve_base_branch_name(request.default_branch.as_deref())?;
         let _locks = self.acquire_locks(&request.project_id, &request.task_id, &task_branch)?;
@@ -700,8 +714,6 @@ impl WorktreeService {
             &task_dir,
             request.recover_dirty,
         )?;
-        let run_path =
-            self.run_worktree_path(&request.project_id, &request.task_id, &request.run_id)?;
         if let Ok(metadata) = fs::symlink_metadata(&run_path) {
             if metadata.file_type().is_symlink() {
                 return Err(WorktreeError::PathEscape(run_path));
@@ -719,14 +731,7 @@ impl WorktreeService {
             for worktree in &clean_worktrees {
                 self.remove_registered_worktree(&git, &repo, worktree)?;
             }
-            let canonical_task_dir = ensure_safe_dir(
-                &self.worktree_root,
-                &[
-                    &request.project_id,
-                    &format!("{TASK_DIR_PREFIX}{}", request.task_id),
-                ],
-            )?;
-            let run_path = canonical_task_dir.join(format!("{RUN_DIR_PREFIX}{}", request.run_id));
+            self.ensure_run_parent(request, &run_path)?;
             Self::create_worktree(
                 &git,
                 &repo,
@@ -757,9 +762,6 @@ impl WorktreeService {
             match self.sync_branch(
                 &git,
                 &repo,
-                &request.project_id,
-                &request.task_id,
-                &request.run_id,
                 &task_branch,
                 &old_head,
                 &base_branch,
@@ -788,14 +790,7 @@ impl WorktreeService {
             }
             git.update_branch_ref(&repo, &task_branch, &new_head, &old_head)?;
         }
-        let canonical_task_dir = ensure_safe_dir(
-            &self.worktree_root,
-            &[
-                &request.project_id,
-                &format!("{TASK_DIR_PREFIX}{}", request.task_id),
-            ],
-        )?;
-        let run_path = canonical_task_dir.join(format!("{RUN_DIR_PREFIX}{}", request.run_id));
+        self.ensure_run_parent(request, &run_path)?;
         Self::create_worktree(&git, &repo, &run_path, None, Some(&task_branch))?;
         let canonical_run = canonical_contained_dir(&run_path, &self.worktree_root)?;
         if let Some(summary) = sync_conflict.clone() {
@@ -1011,9 +1006,8 @@ impl WorktreeService {
         request: &PrepareRequest,
         expected: &str,
     ) -> Result<PreparedWorktree, WorktreeError> {
-        validate_identifier("project", &request.project_id)?;
-        validate_identifier("task", &request.task_id)?;
-        validate_identifier("run", &request.run_id)?;
+        let run_path =
+            self.run_worktree_path(&request.project_id, &request.task_id, &request.run_id)?;
         let branch = task_branch_name(&request.task_id)?;
         let base_branch = self.resolve_base_branch_name(request.default_branch.as_deref())?;
         if base_branch == branch || base_branch != self.config.default_branch {
@@ -1048,14 +1042,7 @@ impl WorktreeService {
         }
         let task_dir = self.task_dir_path(&request.project_id, &request.task_id);
         self.check_pinned_entries(&repo, &task_dir, &branch, None)?;
-        let dir = ensure_safe_dir(
-            &self.worktree_root,
-            &[
-                &request.project_id,
-                &format!("{TASK_DIR_PREFIX}{}", request.task_id),
-            ],
-        )?;
-        let run_path = dir.join(format!("{RUN_DIR_PREFIX}{}", request.run_id));
+        self.ensure_run_parent(request, &run_path)?;
         Self::create_worktree(&git, &repo, &run_path, None, Some(&branch))?;
         let path = canonical_contained_dir(&run_path, &self.worktree_root)?;
         Self::verify_worktree(&git, &path, &branch, expected)?;
@@ -1274,22 +1261,19 @@ impl WorktreeService {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn sync_branch(
         &self,
         git: &GitClient<'_>,
         repo: &Path,
-        project_id: &str,
-        task_id: &str,
-        run_id: &str,
         task_branch: &str,
         old_head: &str,
         base_branch: &str,
         base_commit: &str,
     ) -> Result<SyncResult, WorktreeError> {
         let temp_root = ensure_safe_dir(&self.worktree_root, &[TMP_DIR])?;
-        let temp_path =
-            unique_temp_path(&temp_root, &format!("sync-{project_id}-{task_id}-{run_id}"))?;
+        // Git also copies the leaf into its worktree registry. The process,
+        // timestamp and sequence already distinguish concurrent scratch trees.
+        let temp_path = unique_temp_path(&temp_root)?;
         let add = git.run(
             repo,
             &[
@@ -2254,16 +2238,13 @@ impl WorktreeService {
     }
 }
 
-fn unique_temp_path(root: &Path, prefix: &str) -> Result<PathBuf, WorktreeError> {
+fn unique_temp_path(root: &Path) -> Result<PathBuf, WorktreeError> {
     for _ in 0..16 {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let candidate = root.join(format!(
-            "{prefix}-{}-{nanos}-{sequence}",
-            std::process::id()
-        ));
+        let candidate = root.join(format!("sync-{}-{nanos}-{sequence}", std::process::id()));
         match fs::symlink_metadata(&candidate) {
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(candidate),

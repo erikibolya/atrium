@@ -188,7 +188,8 @@ Tasks:
 - [x] **P2-02 Worker protocol**: registration, capabilities/toolchains/capacity, heartbeat,
   command envelope/result, streaming events, version mismatch/stale-build reporting.
 - [x] **P2-03 Worktree service**: one worktree per task run, base branch resolution, reuse +
-  clean sync with default branch, conflict abort, dirty tree rejection, cleanup; tests.
+  clean sync with default branch, conflict abort, dirty tree rejection, cleanup; tested with
+  long Windows paths through sync, pinned verification and Design retry cleanup.
 - [x] **P2-04 Command runner & process containment**: bounded output/timeouts/process groups,
   env allowlist, PATH/global-tool guards, shell/sandbox abstractions; tests.
 - [ ] **P2-05 OpenCode adapter**: session create/prompt/SSE/abort/stats through worker; fake
