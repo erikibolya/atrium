@@ -17,6 +17,8 @@ import {
   buildCommitFromEnvOrGit,
   buildUpdaterOverlay,
   ensureChannel,
+  LINUX_TARGET,
+  PLATFORM_TARGET,
   readJson,
   resolveChannelConfig,
   resolveUpdaterPubkeyOptional,
@@ -27,11 +29,14 @@ import { parseArgs } from "./manifest.mjs";
 
 export function prepareBuild({
   root = REPO_ROOT,
+  target = PLATFORM_TARGET,
   mode = "debug",
   channel,
   env = process.env,
   dryRun = false,
 }) {
+  if (target !== LINUX_TARGET && target !== PLATFORM_TARGET) throw new Error("unsupported desktop target");
+  const linux = target === LINUX_TARGET;
   if (mode !== "debug" && mode !== "release") {
     throw new Error(`invalid mode "${mode}"; expected debug or release`);
   }
@@ -54,6 +59,7 @@ export function prepareBuild({
   const overlayPath = path.join(
     tauriDir,
     "target/desktop-release",
+    ...(linux ? ["linux-x86_64"] : []),
     mode === "debug"
       ? `tauri.${resolvedChannel}.debug.conf.json`
       : `tauri.${resolvedChannel}.conf.json`,
@@ -71,7 +77,19 @@ export function prepareBuild({
       String(env.TAURI_SIGNING_PRIVATE_KEY_PATH ?? "").trim(),
   );
   let endpoint = null;
-  const channelConfig = resolveChannelConfig(root, resolvedChannel, env);
+  const channelConfig = resolveChannelConfig(root, resolvedChannel, env, target);
+  if (linux) {
+    // The pinned CLI parses CI as a boolean and rejects the common numeric form.
+    if (childEnv.CI === "1") childEnv.CI = "true";
+    if (childEnv.CI === "0") childEnv.CI = "false";
+    // The exact ELF is signed separately, after stripping and verification.
+    // Build scripts and the frontend must never inherit the Linux signing key.
+    for (const name of Object.keys(childEnv)) {
+      if (name.startsWith("TAURI_SIGNING_PRIVATE_KEY")) delete childEnv[name];
+    }
+    signingConfigured = false;
+    childEnv.CARGO_PROFILE_RELEASE_STRIP = "symbols";
+  }
   // Only a validated public base URL is compiled into the native downloader.
   delete childEnv.ATRIUM_UPDATER_ARTIFACT_BASE_URL;
   if (channelConfig.configured) {
@@ -90,7 +108,7 @@ export function prepareBuild({
         `release build updater channel ${resolvedChannel} is not configured: ${channelConfig.errors.join("; ")}`,
       );
     }
-    if (!signingConfigured) {
+    if (!linux && !signingConfigured) {
       throw new Error(
         "release build requires TAURI_SIGNING_PRIVATE_KEY (_PATH) in the environment/CI secret store",
       );
@@ -117,15 +135,17 @@ export function prepareBuild({
     overlayPathUsed = overlayPath;
   }
 
+  if (linux) overlay.bundle = { active: false, createUpdaterArtifacts: false, targets: [] };
   if (overlay && !dryRun) {
     writeJson(overlayPath, overlay);
   }
 
-  const npmArgs =
-    mode === "debug"
+  const npmArgs = linux
+    ? ["run", "tauri", "--prefix", "apps/desktop", "--", "build", "--no-bundle", ...(mode === "debug" ? ["--debug"] : [])]
+    : mode === "debug"
       ? ["run", "tauri:build:debug", "--prefix", "apps/desktop"]
       : ["run", "tauri", "--prefix", "apps/desktop", "--", "build", "--bundles", "nsis"];
-  if (mode === "release") {
+  if (mode === "release" || linux) {
     const relativeOverlay = path
       .relative(path.join(root, "apps/desktop"), overlayPath)
       .split(path.sep)
@@ -141,6 +161,7 @@ export function prepareBuild({
 
   return {
     root,
+    target,
     mode,
     channel: resolvedChannel,
     version,
@@ -159,6 +180,7 @@ export function prepareBuild({
 
 export function buildSummary(prepared) {
   return {
+    target: prepared.target,
     mode: prepared.mode,
     channel: prepared.channel,
     version: prepared.version,
@@ -180,6 +202,7 @@ function main(argv) {
   const dryRun = Boolean(args["dry-run"]);
   const prepared = prepareBuild({
     root: REPO_ROOT,
+    target: args.target,
     mode,
     channel: args.channel,
     env: process.env,
@@ -190,6 +213,9 @@ function main(argv) {
   if (dryRun) {
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     return;
+  }
+  if (prepared.target === LINUX_TARGET && (process.platform !== "linux" || process.arch !== "x64")) {
+    throw new Error("the native Linux release requires a Linux x86_64 build host");
   }
   process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
   const invocation =

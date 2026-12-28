@@ -77,6 +77,15 @@ describe("desktop security gates (static)", () => {
       const testSplit = source.split("#[cfg(test)]")[0]!;
       expect(testSplit, path.basename(file)).not.toMatch(/std::process::Command|Command::new\(/);
       expect(testSplit, path.basename(file)).not.toMatch(/cmd\.exe|\/bin\/sh|powershell/);
+      const launches = testSplit.match(/\b(?:posix_spawnp?|f?execv\w*)\s*\(/g) ?? [];
+      if (file === path.join(tauriRoot, "src/updater/native/linux.rs")) {
+        expect(launches).toEqual(["execv(", "posix_spawn("]);
+        expect(testSplit).toContain("execv(&executable(file), &[name])");
+        expect(testSplit).toMatch(/posix_spawn\(\s*executable\(file\)\.as_c_str\(\),/);
+        expect(testSplit).toContain('&[c"atrium-desktop", c"--version"]');
+      } else {
+        expect(launches, path.basename(file)).toEqual([]);
+      }
     }
     const config = JSON.parse(
       readFileSync(path.join(tauriRoot, "tauri.conf.json"), "utf8"),
@@ -146,11 +155,13 @@ describe("Tauri bridge IPC mapping", () => {
   it("sends only an opaque offer id and window readiness to the native updater", async () => {
     const { bridge, calls } = setupBridge();
     await bridge.updaterCheck();
+    await bridge.updaterCheck(true);
     await bridge.updaterInstall("offer-1");
     await bridge.updaterInstallResult("offer-1");
     await bridge.updaterReady("request-1", false);
     expect(calls).toEqual([
       { command: "updater_check", args: undefined },
+      { command: "updater_check", args: { startup: true } },
       { command: "updater_install", args: { offerId: "offer-1" } },
       { command: "updater_install_result", args: { offerId: "offer-1" } },
       { command: "updater_ready", args: { requestId: "request-1", ready: false } },

@@ -9,12 +9,14 @@ import { fileURLToPath } from "node:url";
 
 import {
   assertChannelConfigured,
+  artifactName,
   assertVersionsConsistent,
   buildChannelManifest,
   buildUpdaterOverlay,
   collectRepoChecks,
   commitsMatch,
   loadChannelTemplates,
+  LINUX_TARGET,
   normalizeCommit,
   parseCargoPackageVersion,
   readJson,
@@ -73,6 +75,114 @@ test("the built-in Ops channel rejects installers beyond its static file limit",
   assert.deepEqual(validateManifestObject(manifestFixture({ url, sizeBytes: limit })), []);
   assert.throws(() => manifestFixture({ url, sizeBytes: limit + 1 }), /32 MiB/);
   assert.deepEqual(validateManifestObject(manifestFixture({ sizeBytes: limit + 1 })), []);
+});
+
+const LINUX_BASE = new URL("/ops/updates/linux-x86_64/stable/", STABLE_BASE).href;
+const linuxEnv = {
+  ATRIUM_UPDATER_STABLE_ENDPOINT: `${LINUX_BASE}latest.json`,
+  ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL: LINUX_BASE,
+  ATRIUM_BUILD_COMMIT: TEST_COMMIT,
+  ATRIUM_UPDATER_PUBKEY: TEST_PUBKEY,
+};
+
+test("Linux compiles only the public key and its own channel, then signs the stripped ELF separately", () => {
+  const options = { root: REPO_ROOT, mode: "release", target: LINUX_TARGET, dryRun: true, channel: "stable" };
+  const prepared = prepareBuild({ ...options, env: {
+    ...linuxEnv,
+    CI: "1",
+    TAURI_SIGNING_PRIVATE_KEY: "not-used-for-linux-build",
+    TAURI_SIGNING_PRIVATE_KEY_PATH: "not-forwarded",
+    TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "not-forwarded",
+  } });
+  assert.equal(prepared.target, LINUX_TARGET);
+  assert.equal(prepared.env.CI, "true");
+  assert.equal(prepared.signing_configured, false);
+  assert.deepEqual(Object.keys(prepared.env).filter(key => key.startsWith("TAURI_SIGNING_PRIVATE_KEY")), []);
+  assert.equal(prepared.env.CARGO_PROFILE_RELEASE_STRIP, "symbols");
+  assert.equal(prepared.env.ATRIUM_UPDATER_ARTIFACT_BASE_URL, LINUX_BASE);
+  assert.equal(prepared.env.ATRIUM_BUILD_COMMIT, TEST_COMMIT);
+  assert.ok(prepared.command.args.includes("--no-bundle"));
+  assert.ok(!prepared.command.args.includes("nsis"));
+  assert.equal(prepared.overlay.bundle.active, false);
+  assert.equal(prepared.overlay.plugins.updater.pubkey, TEST_PUBKEY);
+  assert.equal(prepared.overlay.plugins.updater.requireSignedVersion, true);
+  assert.equal(prepared.overlay.plugins.updater.allowDowngrades, false);
+  assert.deepEqual(prepared.overlay.plugins.updater.endpoints, [`${LINUX_BASE}latest.json`]);
+  assert.throws(() => prepareBuild({ ...options, env: { ...linuxEnv, ATRIUM_UPDATER_PUBKEY: "" } }), /PUBKEY/);
+  assert.throws(() => prepareBuild({ ...options, target: "linux", env: linuxEnv }), /unsupported/);
+  assert.equal(resolveChannelConfig(REPO_ROOT, "stable", linuxEnv).configured, false);
+  for (const extra of [
+    { ATRIUM_UPDATER_STABLE_ENDPOINT: STABLE_ENDPOINT },
+    { ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL: STABLE_BASE },
+    { ATRIUM_UPDATER_STABLE_ENDPOINT: `${LINUX_BASE}latest.json?channel=dev` },
+    { ATRIUM_UPDATER_STABLE_ENDPOINT: `${LINUX_BASE.replace("/stable/", "/dev/")}latest.json` },
+  ]) {
+    assert.throws(() => prepareBuild({ ...options, env: { ...linuxEnv, ...extra } }), /not configured/);
+  }
+});
+
+test("Linux and Windows manifests cannot be mixed or used with another channel or filename", () => {
+  const name = artifactName(LINUX_TARGET, "0.2.0");
+  assert.equal(name, "Atrium_0.2.0_linux-x86_64.bin");
+  const manifest = manifestFixture({ target: LINUX_TARGET, url: LINUX_BASE + name });
+  const { platforms } = readJson(path.join(REPO_ROOT, "scripts/desktop-release/channel-manifest.schema.json")).properties;
+  assert.equal(platforms.minProperties, 1);
+  assert.equal(platforms.maxProperties, 1);
+  assert.equal(platforms.additionalProperties, false);
+  assert.deepEqual(Object.keys(platforms.properties).sort(), [LINUX_TARGET, "windows-x86_64-nsis"]);
+  const linuxPath = new RegExp(platforms.properties[LINUX_TARGET].properties.url.pattern);
+  assert.ok(linuxPath.test(LINUX_BASE + name));
+  assert.ok(!linuxPath.test(STABLE_BASE + name));
+  assert.ok(!linuxPath.test(TEST_URL));
+  assert.deepEqual(validateManifestObject(manifest, LINUX_TARGET), []);
+  assert.ok(validateManifestObject(manifest).length);
+  assert.ok(validateManifestObject(manifestFixture(), LINUX_TARGET).length);
+  assert.ok(validateManifestObject({ ...manifest, platforms: {
+    ...manifest.platforms, ...manifestFixture().platforms,
+  } }, LINUX_TARGET).length);
+  for (const url of [
+    TEST_URL, STABLE_BASE + name, LINUX_BASE + name + "?v=1", LINUX_BASE + name.replace("0.2", "0.3"),
+    LINUX_BASE.replace("/stable/", "/dev/") + name, LINUX_BASE + "Atrium_0.2.0_x64-setup.exe",
+  ]) {
+    assert.throws(() => manifestFixture({ target: LINUX_TARGET, url }), /platform url/);
+  }
+  assert.throws(() => manifestFixture({
+    target: LINUX_TARGET, url: LINUX_BASE + name, sizeBytes: 32 * 1024 * 1024 + 1,
+  }), /32 MiB/);
+});
+
+test("Linux staging requires the detached signature, exact commit and matching ELF architecture", (t) => {
+  const tmp = tempDir("elf");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const name = artifactName(LINUX_TARGET, "0.2.0");
+  const file = path.join(tmp, name);
+  const options = {
+    root: REPO_ROOT, target: LINUX_TARGET, bundleDir: tmp, outDir: path.join(tmp, "staged"),
+    channel: "stable", version: "0.2.0", commit: TEST_COMMIT, env: linuxEnv,
+  };
+  fs.copyFileSync(TEST_ARTIFACT, file);
+  assert.throws(() => packageRelease(options), /missing updater signature/);
+  fs.copyFileSync(TEST_SIGNATURE, `${file}.sig`);
+  assert.throws(() => findBundleArtifacts(tmp, "0.2.0"), /no Atrium/);
+  assert.throws(() => packageRelease({ ...options, outDir: path.join(tmp, "bad") }), /ELF/);
+  // Header-only bytes are sufficient for the Node policy. The native HTTPS
+  // integration test signs, verifies and executes a real Rust binary.
+  const elf = Buffer.alloc(64);
+  elf.write("7f454c46020101", "hex");
+  elf.writeUInt16LE(3, 16);
+  elf.writeUInt16LE(183, 18);
+  fs.writeFileSync(file, elf);
+  assert.throws(() => packageRelease({ ...options, outDir: path.join(tmp, "arm") }), /ELF/);
+  elf.writeUInt16LE(62, 18);
+  fs.writeFileSync(file, elf);
+  const staged = packageRelease(options);
+  assert.deepEqual(Object.keys(staged.manifest.platforms), [LINUX_TARGET]);
+  assert.equal(staged.manifest.platforms[LINUX_TARGET].url, LINUX_BASE + name);
+  assert.deepEqual(fs.readFileSync(path.join(options.outDir, name)), elf);
+  assert.throws(() => verifyManifestFile({
+    ...options, artifactPath: file, manifestPath: staged.manifestPath, commit: TEST_COMMIT.slice(0, 7),
+  }), /commit/);
+  assert.throws(() => signChannelManifest(REPO_ROOT, staged, linuxEnv), /signing key/);
 });
 
 test("version metadata is consistent across package.json, Cargo.toml and tauri.conf.json", () => {

@@ -222,8 +222,8 @@ export function createTauriNativeBridge(deps: TauriDeps = defaultDeps()): Native
     async updaterStatus() {
       return invoke<UpdaterStatus>("updater_status");
     },
-    updaterCheck() {
-      return invoke<DesktopUpdateCheck>("updater_check");
+    updaterCheck(startup = false) {
+      return invoke<DesktopUpdateCheck>("updater_check", startup ? { startup: true } : undefined);
     },
     updaterInstall(offerId: string) {
       return invoke<void>("updater_install", { offerId });

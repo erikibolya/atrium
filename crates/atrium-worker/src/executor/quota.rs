@@ -1,7 +1,7 @@
-//! Best-effort subscription telemetry. Independent of event batching, retries and command outcome.
+//! Best-effort subscription telemetry. Independent of event batching and command outcome.
 use super::session::SessionRequest;
 use crate::{
-    client::WorkerClient,
+    client::{ClientError, WorkerClient},
     opencode::{OpenCodeRuntime, quota::collect},
     protocol::timestamp_now,
     runtime::CommandContext,
@@ -11,6 +11,7 @@ use atrium_contracts::{
     worker::CommandPayload,
 };
 use std::time::Duration;
+use tokio::time::{Instant, sleep, timeout_at};
 
 /// PostgreSQL stores one immutable pair per run. A format correction belongs
 /// to the original review, even when it needs a fresh `OpenCode` process.
@@ -109,10 +110,28 @@ async fn send(context: &CommandContext, edge: Edge, boundary: Boundary) {
         edge,
         boundary,
     };
-    // Never bubble telemetry failures into the lease or review paths, even for 401/409.
-    let _ = tokio::time::timeout(
-        Duration::from_millis(500),
-        client.report_quota(command.command_id, &report),
-    )
-    .await;
+    // Only an explicit, rolled-back lock conflict maps to Api 409. Never
+    // retry an uncertain write or let telemetry change the command outcome.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut retries = 3;
+    while Instant::now() < deadline {
+        let Ok(Err(ClientError::Api {
+            status: 409,
+            retry_after_ms: Some(ms),
+            ..
+        })) = timeout_at(deadline, client.report_quota(command.command_id, &report)).await
+        else {
+            return;
+        };
+        let delay = Duration::from_millis(ms);
+        if retries == 0 || delay >= deadline.saturating_duration_since(Instant::now()) {
+            return;
+        }
+        retries -= 1;
+        tokio::select! {
+            biased;
+            () = context.cancellation.cancelled() => return,
+            () = sleep(delay) => {}
+        }
+    }
 }

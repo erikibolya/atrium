@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// P6-07 artifact staging: finds Tauri NSIS bundle artifacts, enforces `.sig` presence, generates
+// P6-07 artifact staging: finds NSIS or native ELF releases, enforces `.sig` presence, generates
 // the channel manifest and SHA256SUMS.txt, verifies the manifest against the artifact bytes.
 // Usage:
 //   node scripts/desktop-release/package.mjs --bundle-dir <dir> --channel dev|stable \
@@ -11,12 +11,14 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
+  artifactName,
   assertChannelConfigured,
   assertReleaseIdentity,
   assertVersionsConsistent,
   buildCommitFromEnvOrGit,
   ensureChannel,
   normalizeCommit,
+  PLATFORM_TARGET,
   resolveChannelConfig,
   resolveUpdaterPubkey,
   sha256File,
@@ -25,20 +27,21 @@ import {
 import { parseArgs } from "./manifest.mjs";
 import { generateManifestFromArtifact, verifyManifestFile } from "./manifest.mjs";
 
-export function findBundleArtifacts(bundleDir, version) {
+export function findBundleArtifacts(bundleDir, version, target = PLATFORM_TARGET) {
   if (!fs.existsSync(bundleDir) || !fs.statSync(bundleDir).isDirectory()) {
     throw new Error(`bundle directory does not exist: ${bundleDir}`);
   }
-  // createUpdaterArtifacts: true (Tauri 2) signs the exact NSIS executable. The
-  // build directory can also contain stale versions and legacy v1 archives.
+  // Both signatures cover the exact executable. Exclude stale releases and
+  // legacy v1 archives even when the build directory contains both targets.
   const files = fs.readdirSync(bundleDir, { withFileTypes: true })
     .filter((entry) => entry.isFile())
     .map((entry) => entry.name);
-  const matches = files.filter((name) =>
-    /^Atrium_\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?_x64-setup\.exe$/.test(name) &&
-    (version === undefined || name === `Atrium_${version}_x64-setup.exe`));
-  if (matches.length > 1) throw new Error("ambiguous NSIS installers: specify the exact version");
-  if (!matches.length) throw new Error(`no Atrium x64 NSIS installer for ${version ?? "this build"}`);
+  const matches = files.filter((name) => {
+    const match = /^Atrium_(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)_/.exec(name);
+    return match && name === artifactName(target, match[1]) && (version === undefined || match[1] === version);
+  });
+  if (matches.length > 1) throw new Error("ambiguous desktop artifacts: specify the exact version");
+  if (!matches.length) throw new Error(`no Atrium ${target} artifact for ${version ?? "this build"}`);
   const [name] = matches;
   const installer = path.join(bundleDir, name);
   const signature = `${installer}.sig`;
@@ -52,6 +55,7 @@ export function findBundleArtifacts(bundleDir, version) {
 
 export function packageRelease({
   root,
+  target = PLATFORM_TARGET,
   bundleDir,
   outDir,
   channel,
@@ -63,13 +67,12 @@ export function packageRelease({
   const resolvedVersion = version ?? assertVersionsConsistent(root);
   const resolvedCommit = normalizeCommit(commit ?? buildCommitFromEnvOrGit(root, env));
   assertReleaseIdentity(channel, resolvedVersion, resolvedCommit);
-  const channelConfig = assertChannelConfigured(resolveChannelConfig(root, channel, env));
-  const found = findBundleArtifacts(bundleDir, resolvedVersion);
+  const channelConfig = assertChannelConfigured(resolveChannelConfig(root, channel, env, target));
+  const found = findBundleArtifacts(bundleDir, resolvedVersion, target);
   const signatureText = fs.readFileSync(found.signature, "utf8");
   validateSignatureBase64(signatureText, { version: resolvedVersion });
-  const artifactName = path.basename(found.updaterArtifact);
   const artifactUrl = new URL(
-    encodeURIComponent(artifactName),
+    encodeURIComponent(path.basename(found.updaterArtifact)),
     channelConfig.artifact_base_url,
   ).toString();
   fs.mkdirSync(outDir, { recursive: true });
@@ -81,6 +84,7 @@ export function packageRelease({
   const notesPath = path.join(root, "docs/release", `${resolvedVersion}.md`);
   const manifest = generateManifestFromArtifact({
     root,
+    target,
     channel,
     version: resolvedVersion,
     commit: resolvedCommit,
@@ -93,6 +97,7 @@ export function packageRelease({
   });
   verifyManifestFile({
     root,
+    target,
     manifestPath,
     channel,
     version: resolvedVersion,
@@ -146,6 +151,7 @@ function main(argv) {
   const root = process.env.ATRIUM_REPO_ROOT || process.cwd();
   const result = packageRelease({
     root,
+    target: args.target,
     bundleDir: path.resolve(args["bundle-dir"]),
     outDir: path.resolve(args["out-dir"]),
     channel: args.channel,

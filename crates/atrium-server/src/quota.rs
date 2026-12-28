@@ -13,7 +13,7 @@ use crate::{
     error::{ApiError, ApiResult},
     queue::delivery::EVENT_SCOPES,
     tokens::grant::Check,
-    worker_api::http::{require_bound_worker, require_protocol_header},
+    worker_api::http::{delivery_error_after, require_bound_worker, require_protocol_header},
 };
 use atrium_contracts::quota::{
     Boundary, Edge, Manual, Phase, Pool, Reading, Report, Role, Status, View, Window, summarize,
@@ -151,6 +151,9 @@ async fn report(
         return Err(invalid());
     }
     let after = input.edge == Edge::After;
+    // Both new and replayed readings can collide with a heartbeat during the
+    // final grant check. Leave room for retries within the worker's 500 ms.
+    let delivery_error = |error| delivery_error_after(error, 40);
     // Lease validation holds the command row lock through this insert. Compare only the
     // original report: supplementation in the other table must not invalidate a replay.
     let existing: Vec<StoredBoundary> = sqlx::query_as(
@@ -171,7 +174,8 @@ async fn report(
             scope
                 .command
                 .authorize_active(&mut tx, &credential, EVENT_SCOPES, Check::Delivery)
-                .await?;
+                .await
+                .map_err(delivery_error)?;
             return json_ok(&(), None);
         }
     }
@@ -190,7 +194,8 @@ async fn report(
     scope
         .command
         .authorize_active(&mut tx, &credential, EVENT_SCOPES, Check::Delivery)
-        .await?;
+        .await
+        .map_err(delivery_error)?;
     tx.commit().await.map_err(|e| database_error(&e))?;
     json_ok(&(), None)
 }

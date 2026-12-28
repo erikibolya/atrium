@@ -12,8 +12,8 @@ use url::Url;
 use super::{
     decode_minisign_public_key, decode_minisign_signature, full_release_commit, normalize_sha256,
     parse_https_url, signed_version_matches, verify_minisign_signature, verify_payload,
-    ChannelManifest, UpdateChannel, UpdateRejection as Reject, CHANNEL_MANIFEST_SCHEMA_VERSION,
-    MAX_MANIFEST_NOTES_LEN, PLATFORM_WINDOWS_NSIS,
+    ChannelManifest, DesktopTarget, UpdateChannel, UpdateRejection as Reject,
+    CHANNEL_MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_NOTES_LEN,
 };
 
 const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
@@ -23,6 +23,7 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(super) struct Source {
+    pub(super) target: DesktopTarget,
     client: Client,
     endpoint: Url,
     base: Url,
@@ -30,13 +31,20 @@ pub(super) struct Source {
     key: String,
 }
 
-fn channel_url(raw: &str, channel: UpdateChannel, file: &str) -> Result<Url, Reject> {
+fn channel_url(
+    raw: &str,
+    channel: UpdateChannel,
+    file: &str,
+    target: DesktopTarget,
+) -> Result<Url, Reject> {
     let url = parse_https_url(raw).ok_or(Reject::InsecureEndpoint)?;
     let other = match channel {
         UpdateChannel::Stable => "/dev/",
         UpdateChannel::Dev => "/stable/",
     };
-    if url.query().is_some()
+    let linux_path = format!("/linux-x86_64/{}/{file}", channel.as_str());
+    if (target == DesktopTarget::LinuxElf) != url.path().ends_with(&linux_path)
+        || url.query().is_some()
         || url.path().contains('%')
         || url.path().contains(other)
         || !url
@@ -53,6 +61,7 @@ impl Source {
         config: &Value,
         channel: UpdateChannel,
         artifact_base: Option<&str>,
+        target: DesktopTarget,
     ) -> Result<Self, Reject> {
         let config: tauri_plugin_updater::Config =
             serde_json::from_value(config.clone()).map_err(|_| Reject::Unconfigured)?;
@@ -67,9 +76,15 @@ impl Source {
             return Err(Reject::Unconfigured);
         }
         Ok(Self {
+            target,
             client: client_builder().build().map_err(|_| Reject::Network)?,
-            endpoint: channel_url(config.endpoints[0].as_str(), channel, "latest.json")?,
-            base: channel_url(artifact_base.ok_or(Reject::Unconfigured)?, channel, "")?,
+            endpoint: channel_url(config.endpoints[0].as_str(), channel, "latest.json", target)?,
+            base: channel_url(
+                artifact_base.ok_or(Reject::Unconfigured)?,
+                channel,
+                "",
+                target,
+            )?,
             channel,
             key: config.pubkey,
         })
@@ -94,7 +109,14 @@ impl Source {
                 METADATA_TIMEOUT
             ),
         )?;
-        let manifest = authenticate(&json, &signature, self.channel, &self.base, &self.key)?;
+        let manifest = authenticate(
+            &json,
+            &signature,
+            self.channel,
+            &self.base,
+            &self.key,
+            self.target,
+        )?;
         let current = Version::parse(current).map_err(|_| Reject::ManifestInvalid)?;
         let offered = Version::parse(&manifest.version).map_err(|_| Reject::ManifestInvalid)?;
         match offered.cmp_precedence(&current) {
@@ -105,8 +127,8 @@ impl Source {
     }
 
     pub(super) async fn download(&self, release: &ChannelManifest) -> Result<Vec<u8>, Reject> {
-        let url = installer_url(release, self.channel, &self.base)?;
-        let platform = &release.platforms[PLATFORM_WINDOWS_NSIS];
+        let url = installer_url(release, self.channel, &self.base, self.target)?;
+        let platform = &release.platforms[self.target.key()];
         let bytes = get(&self.client, &url, platform.size_bytes, DOWNLOAD_TIMEOUT).await?;
         verify_payload(platform, &self.key, &release.version, &bytes)?;
         Ok(bytes)
@@ -155,6 +177,7 @@ fn installer_url(
     manifest: &ChannelManifest,
     channel: UpdateChannel,
     base: &Url,
+    target: DesktopTarget,
 ) -> Result<Url, Reject> {
     if manifest.channel != channel {
         return Err(Reject::ChannelNotAllowed);
@@ -165,17 +188,33 @@ fn installer_url(
     }
     let platform = manifest
         .platforms
-        .get(PLATFORM_WINDOWS_NSIS)
+        .get(target.key())
         .ok_or(Reject::UnknownPlatform)?;
     if manifest.platforms.len() != 1 || !(1..=MAX_INSTALLER_BYTES).contains(&platform.size_bytes) {
         return Err(Reject::ManifestInvalid);
     }
-    let filename = format!("Atrium_{version}_x64-setup.exe").replace('+', "%2B");
+    let filename = target.filename(&version.to_string()).replace('+', "%2B");
     let allowed = base.join(&filename).map_err(|_| Reject::InsecureEndpoint)?;
     if platform.url != allowed.as_str() {
         return Err(Reject::InsecureEndpoint);
     }
     Ok(allowed)
+}
+
+// Unlike the installed client, offline inspection has no compiled artifact
+// origin. Still require the same target, channel, version and canonical path.
+pub(super) fn check_linux_url(manifest: &ChannelManifest) -> Result<(), Reject> {
+    let target = DesktopTarget::LinuxElf;
+    let platform = manifest
+        .platforms
+        .get(target.key())
+        .ok_or(Reject::UnknownPlatform)?;
+    let directory = parse_https_url(&platform.url)
+        .and_then(|url| url.join(".").ok())
+        .ok_or(Reject::InsecureEndpoint)?;
+    let base = channel_url(directory.as_str(), manifest.channel, "", target)?;
+    installer_url(manifest, manifest.channel, &base, target)?;
+    Ok(())
 }
 
 fn authenticate(
@@ -184,6 +223,7 @@ fn authenticate(
     channel: UpdateChannel,
     base: &Url,
     key: &str,
+    target: DesktopTarget,
 ) -> Result<ChannelManifest, Reject> {
     if json.len() as u64 > MAX_MANIFEST_BYTES || signature.len() as u64 > MAX_SIGNATURE_BYTES {
         return Err(Reject::ManifestInvalid);
@@ -202,8 +242,8 @@ fn authenticate(
     if !full_release_commit(&manifest.commit) {
         return Err(Reject::CommitMismatch);
     }
-    let url = installer_url(&manifest, channel, base)?;
-    let platform = &manifest.platforms[PLATFORM_WINDOWS_NSIS];
+    let url = installer_url(&manifest, channel, base, target)?;
+    let platform = &manifest.platforms[target.key()];
     if normalize_sha256(&platform.sha256).as_deref() != Some(&platform.sha256) {
         return Err(Reject::InvalidHash);
     }
@@ -215,8 +255,8 @@ fn authenticate(
     let remote: RemoteRelease =
         serde_json::from_slice(json).map_err(|_| Reject::ManifestInvalid)?;
     if remote.version.to_string() != manifest.version
-        || remote.download_url(PLATFORM_WINDOWS_NSIS).ok() != Some(&url)
-        || remote.signature(PLATFORM_WINDOWS_NSIS).ok() != Some(&platform.signature)
+        || remote.download_url(target.key()).ok() != Some(&url)
+        || remote.signature(target.key()).ok() != Some(&platform.signature)
     {
         return Err(Reject::ManifestInvalid);
     }
@@ -232,6 +272,7 @@ pub fn verify_staged_release(
     expected_commit: &str,
     artifact_base: &str,
     public_key: &str,
+    target: DesktopTarget,
 ) -> Result<(), Reject> {
     let read =
         |file: &str| std::fs::read(directory.join(file)).map_err(|_| Reject::ManifestInvalid);
@@ -239,8 +280,9 @@ pub fn verify_staged_release(
         &read("latest.json")?,
         &read("latest.json.sig")?,
         channel,
-        &channel_url(artifact_base, channel, "")?,
+        &channel_url(artifact_base, channel, "", target)?,
         public_key,
+        target,
     )?;
     if manifest.version != expected_version {
         return Err(Reject::VersionMismatch);
@@ -248,13 +290,15 @@ pub fn verify_staged_release(
     if manifest.commit != expected_commit {
         return Err(Reject::CommitMismatch);
     }
-    let platform = &manifest.platforms[PLATFORM_WINDOWS_NSIS];
-    let file = format!("Atrium_{expected_version}_x64-setup.exe");
+    let platform = &manifest.platforms[target.key()];
+    let file = target.filename(expected_version);
     let detached = read(&format!("{file}.sig"))?;
     if std::str::from_utf8(&detached).map(str::trim).ok() != Some(&platform.signature) {
         return Err(Reject::SignatureInvalid);
     }
-    verify_payload(platform, public_key, expected_version, &read(&file)?)?;
+    let bytes = read(&file)?;
+    verify_payload(platform, public_key, expected_version, &bytes)?;
+    target.check_format(&bytes)?;
     Ok(())
 }
 

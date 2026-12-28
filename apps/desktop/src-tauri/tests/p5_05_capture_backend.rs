@@ -1,9 +1,6 @@
 //! Native capture backend tests: pure image/PNG encoding, DPI/region planning and (on Windows)
 //! the real capture backend wired to an injectable fake driver plus hotkey accelerator mapping.
 
-use std::sync::{Arc, Mutex};
-
-use atrium_desktop_lib::capture::error::{CaptureCommandError, CaptureResult};
 use atrium_desktop_lib::capture::geometry::RectF;
 use atrium_desktop_lib::capture::image::{
     bgra_to_rgba, crop_bgra, encode_png_bgra, encode_thumbnail_bgra, resize_bgra,
@@ -283,12 +280,14 @@ fn capture_plan_maps_monitors_regions_and_windows_in_physical_pixels() {
 #[cfg(windows)]
 mod windows_backend {
     use super::*;
+    use atrium_desktop_lib::capture::error::{CaptureCommandError, CaptureResult};
     use atrium_desktop_lib::capture::hotkey::{validate_hotkey, HotkeyRegistrar};
     use atrium_desktop_lib::capture::media::{CaptureBackend, SnapshotRequest};
     use atrium_desktop_lib::capture::windows::{
         accelerator_to_win32, RawBitmap, WindowsCaptureBackend, WindowsCaptureDriver,
         WindowsHotkeyRegistrar,
     };
+    use std::sync::{Arc, Mutex};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_SNAPSHOT, VK_SPACE,
     };

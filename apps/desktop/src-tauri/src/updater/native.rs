@@ -10,10 +10,13 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, RwLockReadGuard, RwLockWr
 use uuid::Uuid;
 
 use super::{
-    source::Source, updater_status_from_raw, ChannelManifest, UpdateChannel,
-    UpdateRejection as Reject, UpdaterStatus, PLATFORM_WINDOWS_NSIS,
+    source::Source, updater_status_from_raw, ChannelManifest, DesktopTarget, UpdateChannel,
+    UpdateRejection as Reject, UpdaterStatus,
 };
 use crate::{api::ApiErrorPayload, capture::CaptureState, BackendState};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux;
 
 const OFFER_TTL: Duration = Duration::from_secs(10 * 60);
 const READY_TIMEOUT: Duration = Duration::from_secs(6);
@@ -61,7 +64,14 @@ impl Offer {
             id: self.id.clone(),
             version: self.manifest.version.clone(),
             notes: self.manifest.notes.clone(),
-            size_bytes: self.manifest.platforms[PLATFORM_WINDOWS_NSIS].size_bytes,
+            // Authentication requires exactly one entry for the compiled target.
+            size_bytes: self
+                .manifest
+                .platforms
+                .values()
+                .next()
+                .expect("authenticated platform")
+                .size_bytes,
         }
     }
 }
@@ -244,18 +254,21 @@ fn source(app: &AppHandle) -> Result<Source, Reject> {
         raw_config(app),
         channel,
         option_env!("ATRIUM_UPDATER_ARTIFACT_BASE_URL"),
+        DesktopTarget::current()?,
     )?;
-    if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        return Err(Reject::UnknownPlatform);
-    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    linux::installed_path().map_err(|_| Reject::Unconfigured)?;
     Ok(source)
 }
 
 pub(super) fn status<R: Runtime>(app: &AppHandle<R>) -> UpdaterStatus {
     let mut status = updater_status_from_raw(raw_config(app));
-    if app.state::<Channel>().0.is_err() {
-        status.configured = false;
-        status.status = "updater_not_configured";
+    match &app.state::<Channel>().0 {
+        Ok(source) => status.check_on_startup = source.target == DesktopTarget::LinuxElf,
+        Err(_) => {
+            status.configured = false;
+            status.status = "updater_not_configured";
+        }
     }
     status
 }
@@ -265,12 +278,19 @@ pub(crate) async fn updater_check<R: Runtime>(
     app: AppHandle<R>,
     window: WebviewWindow<R>,
     state: State<'_, BackendState>,
+    startup: Option<bool>,
 ) -> Result<Check, ApiErrorPayload> {
     let mut slot = state.updates.offer.try_lock().map_err(|_| Reject::Busy)?;
+    let mut status = self::status(&app);
+    if startup == Some(true)
+        && (slot.is_some() || !status.check_on_startup || window.label() != "hub")
+    {
+        // Discovery must never replace a manual offer in this or another window.
+        return Err(Reject::Busy.into());
+    }
     if let Some(replaced) = slot.take() {
         state.updates.finish(replaced, Reject::Expired, None);
     }
-    let mut status = updater_status_from_raw(raw_config(&app));
     let channel = app.state::<Channel>();
     let source = match &channel.0 {
         Ok(source) => source,
@@ -336,7 +356,7 @@ pub(crate) async fn updater_install<R: Runtime>(
     let mut slot = coordinator.offer.try_lock().map_err(|_| Reject::Busy)?;
     let offer = coordinator.accept(&mut slot, window.label(), &offer_id)?;
     // Keep the freeze until the outcome is readable, even if the command reply
-    // is lost. A successful Windows handoff exits instead of returning here.
+    // is lost. A successful handoff exits or replaces this process.
     let mut preparation = None;
     let result = install(&app, &state, &capture, &offer, &mut preparation).await;
     let request_id = preparation.as_ref().map(|request| request.id.clone());
@@ -369,7 +389,7 @@ async fn install<'a, R: Runtime>(
     let on_exit = app.clone();
     let updater = app
         .updater_builder()
-        .target(PLATFORM_WINDOWS_NSIS)
+        .target(source.target.key())
         .restart_after_install(true)
         .on_before_exit(move || {
             // Tauri invokes this *before* ShellExecuteW. Leave windows and tray
@@ -383,10 +403,22 @@ async fn install<'a, R: Runtime>(
         .map_err(|_| Reject::ManifestInvalid)?
         .ok_or(Reject::NotNewer)?;
     let bytes = source.download(&offer.manifest).await?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    update
+        .verify(&bytes)
+        .map_err(|_| Reject::SignatureInvalid)?;
     *preparation = Some(Preparation::start(app, coordinator)?);
     tokio::time::timeout(READY_TIMEOUT, coordinator.wait_until_ready())
         .await
         .map_err(|_| Reject::WorkPending)??;
+    // Even the candidate's --version probe waits for every window's consent.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let staged = {
+        let manifest = offer.manifest.clone();
+        tauri::async_runtime::spawn_blocking(move || linux::stage(&bytes, &manifest))
+            .await
+            .map_err(|_| Reject::InstallFailed)??
+    };
     // Recheck the window inventory and the native recording state at hand-off.
     let current = labels(app);
     let ready = coordinator
@@ -401,13 +433,19 @@ async fn install<'a, R: Runtime>(
     if offer.created.elapsed() >= OFFER_TTL {
         return Err(Reject::Expired);
     }
-    // The pinned plugin verifies the version and signature again before handing
-    // the bytes to NSIS. Windows exits the process only on a successful launch.
-    if update.install(bytes).is_err() {
-        state.set_update_exit(false);
-        return Err(Reject::InstallFailed);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        staged.restart()
     }
-    Ok(())
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        // The plugin verifies the signature again before handing the bytes to NSIS.
+        if update.install(bytes).is_err() {
+            state.set_update_exit(false);
+            return Err(Reject::InstallFailed);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

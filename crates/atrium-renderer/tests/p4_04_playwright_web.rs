@@ -316,14 +316,27 @@ fn headless_browser_usable(browser: &Path) -> bool {
     usable
 }
 
-fn browser_launch_failure(error: &OrchestratorError) -> bool {
-    match error {
-        OrchestratorError::Renderer(renderer_error) => {
-            renderer_error.message.contains("Headless browser")
-                || renderer_error.message.contains("Browser DevTools")
+// Chromium creates a SingletonSocket under the workspace's TMPDIR. Keep the
+// entire path (including Chrome's random subdirectory) within Linux sun_path.
+#[cfg(target_os = "linux")]
+fn browser_temp() -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    for n in 0..256 {
+        let path = std::env::temp_dir().join(format!("pw{:x}-{n:x}", std::process::id()));
+        match builder.create(&path) {
+            Ok(()) => return fs::canonicalize(path).expect("canonical browser test root"),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create browser test root: {error}"),
         }
-        _ => false,
     }
+    panic!("no free browser test root");
+}
+
+#[cfg(not(target_os = "linux"))]
+fn browser_temp() -> PathBuf {
+    unique_temp("pw-render")
 }
 
 fn orchestrator(
@@ -332,7 +345,7 @@ fn orchestrator(
     toolchain_paths: Vec<PathBuf>,
 ) -> Orchestrator {
     let git = find_git();
-    let render_root = root.join("render-workspaces");
+    let render_root = root.join("w");
     fs::create_dir_all(&render_root).unwrap();
     let mut config = OrchestratorConfig::new(render_root, git);
     config.sandbox = SandboxConfig {
@@ -673,7 +686,7 @@ async fn playwright_web_renders_static_fixture_offline_in_real_headless_chrome()
         eprintln!("SKIP: playwright-web real render skipped: Chrome/Chromium/Edge is unavailable");
         return;
     };
-    let root = unique_temp("pw-render");
+    let root = browser_temp();
     let listener = TcpListener::bind("127.0.0.1:0").expect("host listener");
     listener.set_nonblocking(true).unwrap();
     let listener_port = listener.local_addr().unwrap().port();
@@ -794,20 +807,10 @@ async fn playwright_web_renders_static_fixture_offline_in_real_headless_chrome()
     );
     drop(validate_outcome);
 
-    let outcome = match orchestrator
-        .run(RenderInvocation::new(render_request.clone(), repo.clone()))
+    let outcome = orchestrator
+        .run(RenderInvocation::new(render_request, repo.clone()))
         .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) if browser_launch_failure(&error) => {
-            eprintln!(
-                "SKIP: playwright-web real render skipped: headless browser cannot launch in this environment: {error:?}"
-            );
-            let _ = fs::remove_dir_all(&root);
-            return;
-        }
-        Err(error) => panic!("render succeeds: {error:?}"),
-    };
+        .expect("static render with the probed browser");
     assert_eq!(outcome.adapter, RendererAdapter::PlaywrightWeb);
     assert_eq!(outcome.adapter_version, PLAYWRIGHT_WEB_ADAPTER_VERSION);
     assert_eq!(outcome.protocol_version, 1);
@@ -990,7 +993,7 @@ async fn playwright_web_rebuilds_tailwind_from_source_and_ignores_stale_css() {
         );
         return;
     };
-    let root = unique_temp("pw-tailwind");
+    let root = browser_temp();
     let (repo, commit) = create_repo_from_dir(&root, &fixture_dir("tailwind-source"), &[]);
     let toolchain_dirs = vec![
         node.parent().unwrap().to_path_buf(),
@@ -1016,20 +1019,10 @@ async fn playwright_web_rebuilds_tailwind_from_source_and_ignores_stale_css() {
     req.variants[0].viewport.width = 800;
     req.variants[0].viewport.height = 600;
     req.variants[0].route = Some("/".to_owned());
-    let outcome = match orchestrator
-        .run(RenderInvocation::new(req.clone(), repo.clone()))
+    let outcome = orchestrator
+        .run(RenderInvocation::new(req, repo.clone()))
         .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) if browser_launch_failure(&error) => {
-            eprintln!(
-                "SKIP: playwright-web Tailwind render skipped: headless browser cannot launch in this environment: {error:?}"
-            );
-            let _ = fs::remove_dir_all(&root);
-            return;
-        }
-        Err(error) => panic!("tailwind render succeeds: {error:?}"),
-    };
+        .expect("Tailwind render with the probed browser");
     assert_eq!(
         outcome.manifest.metadata["build"]["tailwind_from_source"],
         json!(true)
