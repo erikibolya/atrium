@@ -1309,6 +1309,9 @@ function BriefEditorSession({
     setError(null);
     try {
       const latest = await api.getBrief(project.id, initialBrief.id);
+      // Reload may discard only the draft visible when the user requested it.
+      // Keep the conflict and original revision if the draft has since changed.
+      if (snapshotRef.current !== content) return;
       applyServerBrief(latest);
     } catch (failure) {
       setError(errorMessage(failure, t));
@@ -1815,8 +1818,10 @@ function BriefEditorSession({
         targetRevision,
         revision,
       );
-      applyServerBrief(restored);
-      setNotice(t("brief.editor.restoreDone"));
+      // Our restore committed a revision. Keep edits made while waiting for it.
+      const keepEdits = snapshotRef.current !== content;
+      applyServerBrief(restored, keepEdits);
+      if (!keepEdits) setNotice(t("brief.editor.restoreDone"));
     } catch (failure) {
       if (failure instanceof BriefApiError && failure.isRevisionConflict) {
         setConflict(true);

@@ -1,6 +1,6 @@
 import * as React from "react";
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ThemeProvider } from "@atrium/ui";
 
@@ -46,6 +46,61 @@ async function openWorkspace(
 }
 
 describe("P8-01 Atrium Brief authoring workspace", () => {
+  it.each(["restore", "reload"])("keeps edits made while a revision %s is in flight", async (action) => {
+    const api = createFakeBriefApi();
+    await api.updateBrief(PROJECT_ID, BRIEF_ID, { title: "Second revision" }, 1);
+    const { user } = await openWorkspace(api, { title: "Second revision" });
+    const title = screen.getByLabelText("Title");
+    const change = (value: string) => fireEvent.change(title, { target: { value } });
+    const save = () => user.click(screen.getByRole("button", { name: "Save" }));
+    const revision = () => document.querySelector("[data-brief-revision]")?.getAttribute("data-brief-revision");
+    let release!: () => void;
+    const reply = new Promise<void>((resolve) => { release = resolve; });
+    if (action === "restore") {
+      const restore = api.restoreRevision;
+      api.restoreRevision = async (...args) => {
+        const restored = await restore(...args);
+        await reply;
+        return restored;
+      };
+      const button = document.querySelector<HTMLButtonElement>('[data-revision-row="1"] button')!;
+      await user.click(button);
+      expect(api.state.briefs.get(BRIEF_ID)?.title).toBe("Checkout brief");
+    } else {
+      await api.updateBrief(PROJECT_ID, BRIEF_ID, { title: "Other client's revision" }, 2);
+      change("Before conflict");
+      await save();
+      const get = api.getBrief;
+      api.getBrief = async (...args) => {
+        const latest = await get(...args);
+        await reply;
+        return latest;
+      };
+      await user.click(await screen.findByRole("button", { name: "Reload latest" }));
+    }
+
+    expect(revision()).toBe("2");
+    change("Edited during request");
+    await act(async () => { release(); await reply; });
+    expect(title).toHaveValue("Edited during request");
+    expect(document.querySelector('[data-dirty="true"]')).not.toBeNull();
+    if (action === "restore") {
+      expect(revision()).toBe("3");
+      await save();
+      await waitFor(() => expect(revision()).toBe("4"));
+      expect(api.state.briefs.get(BRIEF_ID)?.title).toBe("Edited during request");
+    } else {
+      // Another client's revision must remain protected until explicitly reloaded.
+      expect(revision()).toBe("2");
+      await save();
+      expect(api.state.briefs.get(BRIEF_ID)?.title).toBe("Other client's revision");
+      expect(title).toHaveValue("Edited during request");
+      await user.click(await screen.findByRole("button", { name: "Reload latest" }));
+      await waitFor(() => expect(title).toHaveValue("Other client's revision"));
+      expect(revision()).toBe("3");
+    }
+  });
+
   it("lists/creates/opens briefs and supports graph editing, save conflict handling and revisions", async () => {
     const api = createFakeBriefApi();
     const { user, view } = await openWorkspace(api);

@@ -324,6 +324,8 @@ old AgentAtrium/Redline archived; release docs complete.
 Tasks:
 - [x] **P8-01 Brief/Task domain & canvas**: documents, flowchart/dependency/machine graph nodes,
   design proposal sketches, convert selected nodes to tasks/goals/acceptance criteria.
+  Edits made during a restore or a conflict reload stay in the draft. Only a
+  successful restore by this editor advances the draft's base revision.
 - [x] **P8-02 Knowledge/visual links**: briefs link to project/role knowledge and captures;
   review/approve flow.
 - [ ] **P8-03 History import/export**: export/import tools from old AgentAtrium Postgres and
