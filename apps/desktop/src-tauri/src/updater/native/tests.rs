@@ -84,7 +84,7 @@ fn install_result_is_private_terminal_and_survives_a_lost_early_error_and_replay
                 cmd: command.to_owned(),
                 callback: CallbackFn(0),
                 error: CallbackFn(1),
-                url: "http://tauri.localhost".parse().unwrap(),
+                url: window.url().expect("local updater window URL"),
                 body: tauri::ipc::InvokeBody::Json(body),
                 headers: Default::default(),
                 invoke_key: INVOKE_KEY.to_owned(),

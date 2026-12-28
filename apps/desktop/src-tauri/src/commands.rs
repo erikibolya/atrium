@@ -628,7 +628,7 @@ pub async fn auth_logout<R: tauri::Runtime>(
     };
     let attempt = state
         .begin_logout(&profile, owner.as_ref(), logout_ticket.as_deref())
-        .map_err(&failure)?;
+        .map_err(failure)?;
     let confirmed = match (attempt.remote, attempt.credential.as_ref(), owner.as_ref()) {
         (true, Some(credential @ StoredCredential::Session { .. }), _) => {
             logout_session(state.api().http(), &profile.server_url, credential).await
