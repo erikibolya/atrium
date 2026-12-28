@@ -905,6 +905,7 @@ enum Repair {
     OtherModel,
     External,
     Limit,
+    ContendedLimit,
 }
 
 #[tokio::test]
@@ -945,6 +946,91 @@ async fn self_repair_missing_evidence_stops_the_selected_loop() {
 #[tokio::test]
 async fn self_repair_progress_never_extends_a_selected_task_limit() {
     Box::pin(exercise_self_repair(Repair::Limit)).await;
+}
+
+#[tokio::test]
+async fn self_repair_rechecks_the_same_lease_before_diagnosis_under_contention() {
+    Box::pin(exercise_self_repair(Repair::ContendedLimit)).await;
+}
+
+#[derive(Default)]
+struct DiagnosisGate {
+    reviews: AtomicUsize,
+    responses: Mutex<Vec<(u16, [u8; 32])>>,
+}
+
+impl DiagnosisGate {
+    async fn forward(
+        &self,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+        pool: &PgPool,
+    ) -> axum::response::Response {
+        use sha2::{Digest, Sha256};
+
+        if request.uri().query() != Some("phase=reviewer") {
+            return next.run(request).await;
+        }
+        // The first two independent reviews must complete normally. Contend
+        // only with the extra preflight for the read-only diagnosis.
+        if self.reviews.load(Ordering::SeqCst) < 2 {
+            let response = next.run(request).await;
+            if response.status().is_success() {
+                self.reviews.fetch_add(1, Ordering::SeqCst);
+            }
+            return response;
+        }
+        let (parts, body) = request.into_parts();
+        let bytes = axum::body::to_bytes(body, 8192).await.unwrap();
+        let hash = Sha256::new()
+            .chain_update(parts.uri.to_string())
+            .chain_update(&bytes)
+            .finalize();
+        let request = axum::extract::Request::from_parts(parts, bytes.into());
+        let attempt = self.responses.lock().unwrap().len();
+        let response = if attempt < 2 {
+            let mut lock = pool.begin().await.unwrap();
+            let sql = if attempt == 0 {
+                "SELECT id FROM agent_tokens WHERE worker_id IS NOT NULL FOR KEY SHARE"
+            } else {
+                "SELECT project_id FROM agent_token_projects FOR UPDATE"
+            };
+            sqlx::query(sql).fetch_one(lock.as_mut()).await.unwrap();
+            let deadlines = "SELECT c.lease_expires_at::text, b.id, b.expires_at::text
+                FROM worker_commands c JOIN budget_reservations b ON b.run_id=c.run_id
+                WHERE c.status IN ('claimed','running') AND b.status='active' ORDER BY b.id";
+            let before: Vec<(String, Uuid, Option<String>)> = sqlx::query_as(deadlines)
+                .fetch_all(lock.as_mut())
+                .await
+                .unwrap();
+            let response = next.run(request).await;
+            let after: Vec<(String, Uuid, Option<String>)> = sqlx::query_as(deadlines)
+                .fetch_all(lock.as_mut())
+                .await
+                .unwrap();
+            lock.commit().await.unwrap();
+            assert!(!before.is_empty());
+            assert_eq!(before, after, "a busy grant must roll back both extensions");
+            response
+        } else {
+            next.run(request).await
+        };
+        self.responses
+            .lock()
+            .unwrap()
+            .push((response.status().as_u16(), hash.into()));
+        response
+    }
+
+    fn assert_authorized(&self) {
+        let replies = self.responses.lock().unwrap();
+        let statuses: Vec<_> = replies.iter().map(|(status, _)| *status).collect();
+        assert!(
+            matches!(statuses.as_slice(), [409, 409, 200] | [409, 409, 409, 200]),
+            "phase replies: {statuses:?}"
+        );
+        assert!(replies.iter().all(|(_, hash)| *hash == replies[0].1));
+    }
 }
 
 async fn scoped_repair(app: &TestApp, slug: &str) -> (Uuid, Uuid, Uuid, Uuid) {
@@ -1007,7 +1093,8 @@ async fn exercise_self_repair(case: Repair) {
                 .unwrap();
         assert!(changed.rows_affected() > 0);
     }
-    if case == Repair::Limit {
+    let limited = matches!(case, Repair::Limit | Repair::ContendedLimit);
+    if limited {
         sqlx::query("UPDATE tasks SET max_attempts=2 WHERE id=$1")
             .bind(task)
             .execute(pool)
@@ -1015,7 +1102,18 @@ async fn exercise_self_repair(case: Repair) {
             .unwrap();
     }
     let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
-    let server = LiveServer::spawn(app.router.clone()).await;
+    let gate = Arc::new(DiagnosisGate::default());
+    let mut router = app.router.clone();
+    if case == Repair::ContendedLimit {
+        let probe = gate.clone();
+        let pool = pool.clone();
+        router = router.layer(axum::middleware::from_fn(move |request, next| {
+            let probe = probe.clone();
+            let pool = pool.clone();
+            async move { probe.forward(request, next, &pool).await }
+        }));
+    }
+    let server = LiveServer::spawn(router).await;
     let fixture = WorkerFixture::new(project, &token);
     let repo = fixture.repo_root.join(project.to_string());
     let feedback = "Replace the placeholder.";
@@ -1029,7 +1127,7 @@ async fn exercise_self_repair(case: Repair) {
     });
     let second_finding = "The exported answer is missing the documented type annotation.";
     let mut second = rejection.clone();
-    if matches!(case, Repair::NewFinding | Repair::Limit | Repair::External) {
+    if limited || matches!(case, Repair::NewFinding | Repair::External) {
         second["findings"][1]["message"] = json!(second_finding);
     }
     let advice = "Check the public signature with let _: u32 = answer();";
@@ -1173,11 +1271,11 @@ async fn exercise_self_repair(case: Repair) {
         ).bind(task).fetch_one(pool).await.unwrap();
         let expected = match case {
             Repair::External => ("external_dependency".into(), 1, 2, 2, 2),
-            Repair::Limit => ("agent_budget".into(), 1, 2, 2, 2),
+            Repair::Limit | Repair::ContendedLimit => ("agent_budget".into(), 1, 2, 2, 2),
             _ => ("same_signature".into(), 2, 2, 2, 1),
         };
         assert_eq!(saved, expected);
-        if case == Repair::Limit {
+        if limited {
             let max: i32 = sqlx::query_scalar("SELECT max_attempts FROM tasks WHERE id=$1")
                 .bind(task)
                 .fetch_one(pool)
@@ -1221,6 +1319,9 @@ async fn exercise_self_repair(case: Repair) {
         ).bind(task).fetch_one(pool).await.unwrap();
         assert_eq!(saved.0, "reviewer_agent");
         assert_eq!(saved.1, second["findings"]);
+        if case == Repair::ContendedLimit {
+            gate.assert_authorized();
+        }
         assert_eq!(
             saved.2.as_deref(),
             match case {

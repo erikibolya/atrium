@@ -870,6 +870,19 @@ async fn deny_review(
     code: &str,
     correction: bool,
 ) -> (Result<(), RuntimeError>, Option<CommandResultRequest>) {
+    deny_review_with(
+        vec![FakeReply::error(status, code, "private gate detail")],
+        correction,
+        code == "lease_lost",
+    )
+    .await
+}
+
+async fn deny_review_with(
+    failures: Vec<FakeReply>,
+    correction: bool,
+    lease_lost: bool,
+) -> (Result<(), RuntimeError>, Option<CommandResultRequest>) {
     let server = FakeWorkerServer::start().await;
     let env = task::TestEnv::new("review-authorization");
     let repo = env.init_repo(PROJECT_ID);
@@ -881,16 +894,17 @@ async fn deny_review(
     payload.verify_existing_sha = Some(head.clone());
     let mut command = sample_envelope(id_command(1), id_lease(1), 60_000);
     command.payload = CommandPayload::RunTask(payload);
-    if code == "lease_lost" {
+    if lease_lost {
         server.set_result_lease_lost(command.command_id);
     }
     server.push_command(command);
+    let expected_failures = failures.len();
     {
         let mut replies = server.state.reviewer_replies.lock().unwrap();
         if correction {
             replies.push_back(None); // Authorize only the first, malformed review.
         }
-        replies.push_back(Some(FakeReply::error(status, code, "private gate detail")));
+        replies.extend(failures.into_iter().map(Some));
     }
     let model = Arc::new(FakeRuntime::with_scripts(vec![
         FakeScript::success("**Approve**").with_usage(11, 3, 5),
@@ -926,7 +940,20 @@ async fn deny_review(
     let requests = server.requests();
     let count = |suffix: &str| requests.iter().filter(|r| r.path.ends_with(suffix)).count();
     let authorized = usize::from(correction);
-    assert_eq!(count("?phase=reviewer"), 1 + authorized);
+    assert_eq!(count("?phase=reviewer"), expected_failures + authorized);
+    let failed: Vec<_> = requests
+        .iter()
+        .filter(|r| r.path.ends_with("?phase=reviewer"))
+        .skip(authorized)
+        .collect();
+    // Keep the lease token out of assertion output.
+    assert!(failed.iter().all(|r| r.body == failed[0].body));
+    for pair in failed.windows(2) {
+        assert_eq!(pair[0].path, pair[1].path);
+        assert!(
+            pair[1].received_at.duration_since(pair[0].received_at) >= Duration::from_millis(20)
+        );
+    }
     assert_eq!(count("?phase=agent"), 0);
     let recorded = model.recorded();
     assert_eq!(recorded.sessions.len(), authorized);
@@ -962,6 +989,76 @@ async fn deny_review(
         assert_eq!(count("/quota"), 1);
     }
     (outcome, request)
+}
+
+#[tokio::test]
+async fn reviewer_authorization_bounds_busy_retries_and_respects_lost_leases() {
+    let busy = |delay: u64| {
+        FakeReply::json(
+            409,
+            &json!({
+                "error":{"code":"conflict","retryable":true,"details":{"retry_after_ms":delay}}
+            }),
+        )
+    };
+    for failures in [vec![busy(20); 4], vec![busy(u64::MAX)]] {
+        let (outcome, request) = deny_review_with(failures, false, false).await;
+        outcome.unwrap();
+        let request = request.unwrap();
+        assert_eq!(
+            request.error.unwrap().code,
+            "phase_authorization_unavailable"
+        );
+        assert!(request.usage.is_none());
+    }
+    let lost = FakeReply::error(409, "lease_lost", "private gate detail");
+    let (outcome, request) = deny_review_with(vec![busy(20), lost], true, true).await;
+    outcome.unwrap();
+    let request = request.unwrap();
+    assert_eq!(request.status, CommandResultStatus::Cancelled);
+    assert_eq!(request.error.unwrap().code, "lease_lost");
+    assert_eq!(request.usage.unwrap().cost_micros, 5);
+    let denied = FakeReply::error(409, "budget_exhausted", "private gate detail");
+    let (outcome, request) = deny_review_with(vec![busy(20), denied], true, false).await;
+    outcome.unwrap();
+    let request = request.unwrap();
+    assert_eq!(request.error.unwrap().code, "review_reservation_invalid");
+    assert_eq!(request.usage.unwrap().cost_micros, 5);
+    let (outcome, request) = deny_review(409, "conflict", false).await;
+    outcome.unwrap();
+    assert_eq!(
+        request.unwrap().error.unwrap().code,
+        "phase_authorization_rejected"
+    );
+}
+
+#[tokio::test]
+async fn reviewer_authorization_requires_a_live_matching_lease_reply() {
+    let reply = |lease_id, offset| {
+        FakeReply::json(
+            200,
+            &LeaseExtendResponse {
+                lease_id,
+                expires_at: Timestamp::from_unix_millis(timestamp_now().unix_millis() + offset)
+                    .unwrap(),
+            },
+        )
+    };
+    for failure in [
+        reply(id_lease(2), 60_000),
+        reply(id_lease(1), -1),
+        FakeReply::json(200, &json!({})),
+        FakeReply::error(429, "rate_limited", "private gate detail"),
+    ] {
+        let (outcome, request) = deny_review_with(vec![failure], false, false).await;
+        outcome.unwrap();
+        let request = request.unwrap();
+        assert_eq!(
+            request.error.unwrap().code,
+            "phase_authorization_unavailable"
+        );
+        assert!(request.usage.is_none());
+    }
 }
 
 #[tokio::test]

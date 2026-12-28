@@ -54,7 +54,7 @@ use crate::cleanup::{
     ActiveWorktrees, BuildCleanupReport, DEFAULT_CLEANUP_MAX_ENTRIES, TargetCleanup,
     TargetCleanupStatus,
 };
-use crate::client::{ClientError, WorkerClient};
+use crate::client::{ClientError, DEFAULT_REQUEST_TIMEOUT, WorkerClient};
 use crate::config::{ConfigError, WorkerConfig, WorkerRuntimeKind, build_commit, worker_version};
 use crate::exec::{CancelToken, CommandRunner, ExecPolicy};
 use crate::opencode::OpenCodeConfig;
@@ -631,29 +631,16 @@ impl PhaseBudgetGate for LeaseRenewalInputs {
         phase: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), PhaseAuthorizationError>> + Send + 'a>> {
         Box::pin(async move {
-            match self
-                .client
-                .renew_lease_for_phase(self.lease_id, &self.request, Some(phase))
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(error) if self.cancel_on_rejection(&error) => {
-                    Err(PhaseAuthorizationError::Cancelled)
-                }
-                // The current server also returns lease_lost for an expired reservation.
-                // Never infer exhaustion from that ambiguous response or from free text.
-                Err(
-                    ClientError::Conflict { code, .. }
-                    | ClientError::Api {
-                        status: 400..=499,
-                        code,
-                        ..
-                    },
-                ) if code == "budget_exhausted" => Err(PhaseAuthorizationError::BudgetExhausted),
-                Err(error) if error.is_retryable() || matches!(error, ClientError::Decode) => {
-                    Err(PhaseAuthorizationError::Unavailable)
-                }
-                Err(_) => Err(PhaseAuthorizationError::Rejected),
+            // A long verify may have crossed several periodic renewals. Freeze
+            // the current lease window once for this preflight and all retries.
+            let window = self.phase_window().min(DEFAULT_REQUEST_TIMEOUT);
+            let deadline = tokio::time::Instant::now() + window;
+            tokio::select! {
+                biased;
+                () = self.cancellation.cancelled() => Err(PhaseAuthorizationError::Cancelled),
+                () = self.shutdown.cancelled() => Err(PhaseAuthorizationError::Cancelled),
+                () = tokio::time::sleep_until(deadline) => Err(PhaseAuthorizationError::Unavailable),
+                result = self.check_phase(phase, deadline) => result,
             }
         })
     }
@@ -2929,6 +2916,80 @@ struct LeaseRenewalInputs {
 }
 
 impl LeaseRenewalInputs {
+    fn phase_window(&self) -> Duration {
+        let Some(expiry) = self.state.active.lock().ok().and_then(|active| {
+            active
+                .get(&self.command_id)
+                .filter(|command| command.lease_id == self.lease_id)
+                .map(|command| command.lease_expires_at)
+        }) else {
+            return Duration::ZERO;
+        };
+        let remaining = expiry
+            .unix_millis()
+            .saturating_sub(timestamp_now().unix_millis());
+        Duration::from_millis(u64::try_from(remaining).unwrap_or_default())
+    }
+
+    async fn check_phase(
+        &self,
+        phase: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), PhaseAuthorizationError> {
+        use PhaseAuthorizationError::{BudgetExhausted, Cancelled, Rejected, Unavailable};
+        use tokio::time::Instant;
+
+        let mut retries = 3;
+        while Instant::now() < deadline && !self.phase_window().is_zero() {
+            match self
+                .client
+                .renew_lease_for_phase(self.lease_id, &self.request, Some(phase))
+                .await
+            {
+                Ok(reply) => {
+                    if reply.lease_id != self.lease_id
+                        || reply.expires_at <= timestamp_now()
+                        || Instant::now() >= deadline
+                        || self.phase_window().is_zero()
+                    {
+                        return Err(Unavailable);
+                    }
+                    return Ok(());
+                }
+                Err(error) if self.cancel_on_rejection(&error) => return Err(Cancelled),
+                // Only a confirmed, rolled-back lock conflict reaches Api 409.
+                // Replay the preflight, never a paid model call or an uncertain write.
+                Err(ClientError::Api {
+                    status: 409,
+                    retry_after_ms: Some(ms),
+                    ..
+                }) if retries > 0 => {
+                    let delay = Duration::from_millis(ms);
+                    if delay >= deadline.saturating_duration_since(Instant::now()) {
+                        return Err(Unavailable);
+                    }
+                    retries -= 1;
+                    tokio::time::sleep(delay).await;
+                }
+                // Lease loss can also mean an expired reservation. Only an
+                // explicit budget decision establishes exhaustion.
+                Err(
+                    ClientError::Conflict { code, .. }
+                    | ClientError::Api {
+                        status: 400..=499,
+                        code,
+                        ..
+                    },
+                ) if code == "budget_exhausted" => return Err(BudgetExhausted),
+                Err(error) if error.is_retryable() || matches!(error, ClientError::Decode) => {
+                    return Err(Unavailable);
+                }
+                Err(_) => return Err(Rejected),
+            }
+        }
+        Err(Unavailable)
+    }
+
     // Phase checks and periodic heartbeats have identical ownership and auth rules.
     fn cancel_on_rejection(&self, error: &ClientError) -> bool {
         let (reason, fatal) = match error {
