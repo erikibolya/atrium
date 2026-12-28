@@ -230,6 +230,8 @@ export interface NativeThemeRequest {
 
 export interface UpdaterStatus {
   configured: boolean;
+  /** Enabled only by a supported native installation with an authenticated channel. */
+  check_on_startup?: boolean;
   channel: string;
   current_version: string;
   status: string;
@@ -315,7 +317,7 @@ export interface NativeBridge {
     needsAttention: number,
   ): Promise<{ unread: number; needs_attention: number }>;
   updaterStatus(): Promise<UpdaterStatus>;
-  updaterCheck(): Promise<DesktopUpdateCheck>;
+  updaterCheck(startup?: boolean): Promise<DesktopUpdateCheck>;
   updaterInstall(offerId: string): Promise<void>;
   updaterInstallResult(offerId: string): Promise<DesktopInstallResult | null>;
   updaterReady(requestId: string, ready: boolean): Promise<void>;

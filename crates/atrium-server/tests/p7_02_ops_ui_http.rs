@@ -150,22 +150,57 @@ async fn signed_desktop_channel_returns_current_manifest_and_signature_without_s
     };
     let app = TestApp::new(&db, dt(NOW), None);
     std::fs::write(app.ui_dir.join("index.html"), "<html>Ops</html>").unwrap();
-    let dir = app.ui_dir.join("updates/dev");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = app.ui_dir.join("updates");
+    for channel in ["dev", "linux-x86_64/dev"] {
+        std::fs::create_dir_all(dir.join(channel)).unwrap();
+    }
     for (name, data, mime) in [
-        ("latest.json", "{\"version\":\"0.1.3\"}", "application/json"),
-        ("latest.json.sig", "signature", "application/octet-stream"),
         (
-            "Atrium_0.1.3_x64-setup.exe",
-            "fixture",
+            "dev/latest.json",
+            r#"{"version":"0.1.3"}"#,
+            "application/json",
+        ),
+        (
+            "dev/latest.json.sig",
+            "signature",
             "application/octet-stream",
+        ),
+        (
+            "dev/Atrium_0.1.3_x64-setup.exe",
+            "windows",
+            "application/octet-stream",
+        ),
+        (
+            "linux-x86_64/dev/latest.json",
+            r#"{"version":"0.1.7"}"#,
+            "application/json",
+        ),
+        (
+            "linux-x86_64/dev/latest.json.sig",
+            "linux signature",
+            "application/octet-stream",
+        ),
+        (
+            "linux-x86_64/dev/Atrium_0.1.7_linux-x86_64.bin",
+            "\x7fELF",
+            "application/octet-stream",
+        ),
+        (
+            "linux-x86_64/dev/Atrium_0.1.7_linux-x86_64.bin.sig",
+            "payload signature",
+            "application/octet-stream",
+        ),
+        (
+            "linux-x86_64/dev/SHA256SUMS.txt",
+            "checksums",
+            "text/plain; charset=utf-8",
         ),
     ] {
         std::fs::write(dir.join(name), data).unwrap();
         let response = send(
             &app,
             Method::GET,
-            &format!("/ops/updates/dev/{name}"),
+            &format!("/ops/updates/{name}"),
             HeaderMap::new(),
             None,
         )
@@ -173,12 +208,16 @@ async fn signed_desktop_channel_returns_current_manifest_and_signature_without_s
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.text, data);
         assert_eq!(response.header("content-type"), Some(mime));
-        assert_security_headers(&response, name.starts_with("latest."));
+        assert_security_headers(&response, true);
     }
     for path in [
         "/ops/updates/stable/latest.json",
         "/ops/updates/dev/latest",
         "/ops/updates/dev/.staging/latest.json",
+        "/ops/updates/dev/Atrium_0.1.7_linux-x86_64.bin",
+        "/ops/updates/linux-x86_64/dev/Atrium_0.1.3_x64-setup.exe",
+        "/ops/updates/linux-x86_64/dev/.staging/latest.json",
+        "/ops/updates/linux-x86_64/stable/latest.json",
     ] {
         let response = send(&app, Method::GET, path, HeaderMap::new(), None).await;
         assert_eq!(response.status, StatusCode::NOT_FOUND);

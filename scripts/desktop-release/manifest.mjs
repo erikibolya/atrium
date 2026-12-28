@@ -16,13 +16,13 @@ import {
   buildCommitFromEnvOrGit,
   ensureChannel,
   normalizeCommit,
+  PLATFORM_TARGET,
   readJson,
   resolveChannelConfig,
   sha256Bytes,
   validateHttpsUrl,
   validateManifestObject,
   verifyChannelManifestObject,
-  writeJson,
 } from "./lib.mjs";
 
 export function parseArgs(argv) {
@@ -47,6 +47,7 @@ export function parseArgs(argv) {
 
 export function generateManifestFromArtifact({
   root,
+  target = PLATFORM_TARGET,
   channel,
   version,
   commit,
@@ -73,7 +74,7 @@ export function generateManifestFromArtifact({
   const bytes = fs.readFileSync(artifactPath);
   let resolvedUrl = String(url ?? "").trim();
   if (!resolvedUrl) {
-    const channelConfig = resolveChannelConfig(root, channel, env);
+    const channelConfig = resolveChannelConfig(root, channel, env, target);
     if (!channelConfig.configured) {
       throw new Error(
         `cannot derive artifact URL; channel ${channel} is not configured: ${channelConfig.errors.join("; ")}`,
@@ -86,6 +87,7 @@ export function generateManifestFromArtifact({
   }
   validateHttpsUrl(resolvedUrl);
   const manifest = buildChannelManifest({
+    target,
     channel,
     version: resolvedVersion,
     commit: resolvedCommit,
@@ -106,6 +108,7 @@ export function generateManifestFromArtifact({
 
 export function verifyManifestFile({
   root,
+  target = PLATFORM_TARGET,
   manifestPath,
   channel,
   version,
@@ -116,11 +119,12 @@ export function verifyManifestFile({
     throw new Error(`manifest does not exist: ${manifestPath ?? "(missing)"}`);
   }
   const manifest = readJson(manifestPath);
-  const errors = validateManifestObject(manifest);
+  const errors = validateManifestObject(manifest, target);
   if (errors.length > 0) {
     throw new Error(`invalid channel manifest: ${errors.join("; ")}`);
   }
   return verifyChannelManifestObject(manifest, {
+    target,
     channel,
     expectedVersion: version,
     expectedCommit: commit ?? buildCommitFromEnvOrGit(root, process.env),
@@ -135,6 +139,7 @@ function main(argv) {
   if (command === "generate") {
     const manifest = generateManifestFromArtifact({
       root,
+      target: args.target,
       channel: args.channel,
       version: args.version,
       commit: args.commit,
@@ -153,13 +158,14 @@ function main(argv) {
   if (command === "verify") {
     const manifest = verifyManifestFile({
       root,
+      target: args.target,
       manifestPath: args.manifest,
       channel: args.channel,
       version: args.version,
       commit: args.commit,
       artifactPath: args.artifact,
     });
-    const platform = manifest.platforms["windows-x86_64-nsis"];
+    const platform = manifest.platforms[args.target ?? PLATFORM_TARGET];
     process.stdout.write(
       `manifest verified: channel=${manifest.channel} version=${manifest.version} commit=${manifest.commit} sha256=${platform.sha256}\n`,
     );

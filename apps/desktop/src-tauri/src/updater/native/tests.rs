@@ -2,7 +2,7 @@ use super::*;
 use tauri::test::{mock_builder, mock_context, noop_assets};
 use tauri::{Listener, WebviewWindowBuilder};
 
-fn manifest() -> ChannelManifest {
+pub(super) fn manifest() -> ChannelManifest {
     serde_json::from_slice(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../scripts/desktop-release/tests/fixtures/signed_channel_test_only/latest.json"

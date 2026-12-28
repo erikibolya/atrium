@@ -127,6 +127,21 @@ expected SQL statement. Verify persisted state after releasing the lock.
   regression checks deep-link delivery to an existing window before and after unlocking.
   The fixture needs Node 24, the installed desktop Tauri CLI and OpenSSL. Its disposable keys
   stay in memory. An invalid executable tests failure recovery without running an installer.
+- Native Linux x86_64 updates: run the same locked desktop suite as a non-root
+  user with GTK 3, WebKitGTK 4.1, Ayatana AppIndicator and Rust installed.
+  The loopback HTTPS fixture builds a throwaway ELF and signs it with a
+  disposable key. Real Tauri IPC checks discovery, corrupt bytes, a hidden
+  window's veto, a missing reply, same-PID restart and the previous inode in a
+  temporary home. Unit tests cover unsafe links and permissions, contention,
+  failure recovery and embedded release identity. `desktop-updates.test.tsx`
+  checks quiet startup discovery, editor focus and manual checks.
+  `node --test scripts/desktop-release/tests/*.test.mjs` verifies the build
+  environment, target-specific paths, staging and Ops size limit. The server
+  test `p7_02_ops_ui_http::signed_desktop_channel_returns_current_manifest_and_signature_without_spa_fallback`
+  checks the separate Windows and Linux paths, response bytes, MIME types,
+  cache controls and missing files using a migrated PostgreSQL fixture. Follow
+  [the Linux runbook](release/desktop.md#linux-x86_64-build-sign-and-bootstrap)
+  separately for a signed release, real WebKitGTK session and profile recovery.
 - Windows packaging and workstation verification: `node --test scripts/desktop-release/tests/*.test.mjs`
   checks approved SHA-256, GitHub metadata and checksum file, channel/version, stale bundles,
   signature binding, invalid origins, size limits and a guarded installer handoff. The release

@@ -604,6 +604,12 @@ Tasks:
   Exercise signed discovery and cancellation through native IPC, protect hidden windows,
   drafts and active transfers. Build a test-signed Windows x64 NSIS package and verify its
   channel manifest, installer and checksums without installing it. See [desktop release](release/desktop.md).
+- [x] **Linux x86_64 desktop updates (local)**: build a native ELF, check a
+  separate signed channel at Hub startup, and exercise consent, same-PID
+  restart and recovery with a disposable installation and test key.
+- [ ] **Linux release check**: verify the published manifest and binary with
+  the owner-approved key, then confirm the live build, sign-in and profile
+  recovery on the workstation. Preserve the Windows channel.
 - [x] **Restart protection (local)**: preserve model defaults across Settings tabs, veto
   restart with pending inline edits or a missing reply, and block deep links while frozen.
 - [x] **Incomplete updates (local)**: recover a lost install reply using the native result
