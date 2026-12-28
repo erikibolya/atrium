@@ -70,7 +70,38 @@ export function DesktopUpdates({ native, windowLabel, children }: {
   const reconcileInstall = React.useRef<(() => void) | null>(null);
   const sequence = React.useRef(0);
   const busy = React.useRef(false);
+  const discovery = React.useRef<Promise<DesktopUpdateCheck> | null>(null);
+  const dirty = React.useRef(false);
   const returnFocus = React.useRef<HTMLElement | null>(null);
+
+  React.useLayoutEffect(() => { dirty.current = draftDirty; }, [draftDirty]);
+
+  // Only an installed Linux Hub opts in. Keep routine checks silent and leave
+  // focus alone if the user started editing while the metadata was in flight.
+  React.useEffect(() => {
+    if (windowLabel !== "hub") return;
+    let active = true;
+    const request = sequence.current;
+    const idle = () => active && sequence.current === request && !busy.current && !restartId.current;
+    void native.updaterStatus().then(async (status) => {
+      if (!idle() || !status.configured || !status.check_on_startup) return;
+      const pending = native.updaterCheck(true);
+      discovery.current = pending;
+      try {
+        const response = await pending;
+        if (!idle() || !response.configured || response.status !== "update_available" || !response.offer ||
+            dirty.current || editorPending() || document.querySelector('[role="dialog"]') ||
+            document.activeElement?.matches('input, textarea, select, [contenteditable="true"]')) return;
+        returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        setResult(response);
+        setConfirmed(false);
+        setOpen(true);
+      } finally {
+        if (discovery.current === pending) discovery.current = null;
+      }
+    }).catch(() => { /* An explicit check still reports network and signature errors. */ });
+    return () => { active = false; discovery.current = null; };
+  }, [native, windowLabel]);
 
   const check = React.useCallback(() => {
     if (busy.current || restartId.current) return;
@@ -84,7 +115,7 @@ export function DesktopUpdates({ native, windowLabel, children }: {
     setResult(null);
     setConfirmed(false);
     setError("");
-    void native.updaterCheck()
+    void (discovery.current ?? native.updaterCheck())
       .then((response) => {
         if (sequence.current === request) setResult(response);
       })
@@ -213,7 +244,7 @@ export function DesktopUpdates({ native, windowLabel, children }: {
     reconcileInstall.current = reconcile;
     try {
       await native.updaterInstall(offer.id);
-      // On Windows a successful hand-off exits this process.
+      // Success exits (NSIS) or replaces (Linux) this process.
       complete("update_install_failed");
     } catch (cause) {
       if (reconcileInstall.current !== reconcile) return;

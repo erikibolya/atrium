@@ -65,10 +65,11 @@ export interface BriefPanelProps {
   permissions: StudioPermissions;
   renderViewports: RenderViewportId[];
   onRenderViewportsChange: (viewports: RenderViewportId[]) => void;
-  onSaveBrief: (input: { title: string; brief: string | null }) => Promise<void>;
+  renderActive: boolean;
+  onSaveBrief: (input: { title: string; brief: string | null }, revision: number) => Promise<void>;
   sourceKind?: "screen" | "document";
-  onApproveBrief: () => Promise<void>;
-  onRequestBriefRevision: (feedback: string) => Promise<void>;
+  onApproveBrief: (revision: number) => Promise<void>;
+  onRequestBriefRevision: (feedback: string, revision: number) => Promise<void>;
 }
 
 const EDITABLE_STATES = new Set([
@@ -91,6 +92,7 @@ export function BriefPanel({
   selectedRoundId,
   onSelectRound,
   permissions,
+  renderActive,
   renderViewports,
   onRenderViewportsChange,
   onSaveBrief,
@@ -100,17 +102,18 @@ export function BriefPanel({
 }: BriefPanelProps) {
   const i18n = useStudioI18n();
   const { t } = i18n;
-  const [editOpen, setEditOpen] = React.useState(false);
+  const [dialog, setDialog] = React.useState<{
+    action: "edit" | "approve" | "revision";
+    base: DesignStudyDetailView;
+  } | null>(null);
   const [title, setTitle] = React.useState(study.title);
   const [briefText, setBriefText] = React.useState("");
   const [constraints, setConstraints] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [editError, setEditError] = React.useState<unknown>(null);
   const [validationError, setValidationError] = React.useState<string | null>(null);
-  const [approveOpen, setApproveOpen] = React.useState(false);
   const [approving, setApproving] = React.useState(false);
   const [approveError, setApproveError] = React.useState<unknown>(null);
-  const [revisionOpen, setRevisionOpen] = React.useState(false);
   const [revisionFeedback, setRevisionFeedback] = React.useState("");
   const [revisionError, setRevisionError] = React.useState<unknown>(null);
   const [revisionValidation, setRevisionValidation] = React.useState<string | null>(null);
@@ -122,6 +125,20 @@ export function BriefPanel({
   const canRequestRevision =
     permissions.canDecideDesign && BRIEF_REVISION_STATES.has(study.state);
   const briefMissing = !study.brief || !study.brief.trim();
+  const changed = dialog && (
+    dialog.base.id !== study.id ||
+    dialog.base.project_id !== study.project_id ||
+    dialog.base.revision !== study.revision ||
+    dialog.base.active_round_id !== study.active_round_id ||
+    dialog.base.brief !== study.brief ||
+    dialog.base.title !== study.title ||
+    dialog.base.state !== study.state
+  );
+  const warning = renderActive ? t("studio.decision.renderActive")
+    : changed ? t("studio.decision.changed") : null;
+  const closeDialog = () => {
+    if (!saving && !approving && !revisionBusy) setDialog(null);
+  };
 
   const openEdit = () => {
     setTitle(study.title);
@@ -129,21 +146,21 @@ export function BriefPanel({
     setConstraints(split.constraints);
     setValidationError(null);
     setEditError(null);
-    setEditOpen(true);
+    setDialog({ action: "edit", base: study });
   };
 
   const handleSave = async () => {
+    if (saving || dialog?.action !== "edit" || warning || !canEdit) return;
     if (!title.trim()) {
       setValidationError(t("studio.studies.briefRequired"));
       return;
     }
-    if (saving) return;
     setValidationError(null);
     setEditError(null);
     setSaving(true);
     try {
-      await onSaveBrief({ title: title.trim(), brief: composeBrief(briefText, constraints) });
-      setEditOpen(false);
+      await onSaveBrief({ title: title.trim(), brief: composeBrief(briefText, constraints) }, dialog.base.revision);
+      setDialog(null);
     } catch (error) {
       setEditError(error);
     } finally {
@@ -152,21 +169,22 @@ export function BriefPanel({
   };
 
   const handleApprove = async () => {
-    if (approving) return;
+    if (approving || dialog?.action !== "approve" || warning || !canApprove || briefMissing) return;
     setApproveError(null);
     setApproving(true);
     try {
-      await onApproveBrief();
-      setApproveOpen(false);
+      await onApproveBrief(dialog.base.revision);
+      setDialog(null);
     } catch (error) {
       setApproveError(error);
-      setApproveOpen(false);
+      setDialog(null);
     } finally {
       setApproving(false);
     }
   };
 
   const handleRevision = async () => {
+    if (revisionBusy || dialog?.action !== "revision" || warning || !canRequestRevision) return;
     if (!revisionFeedback.trim()) {
       setRevisionValidation(t("studio.decision.feedbackRequired"));
       return;
@@ -175,13 +193,12 @@ export function BriefPanel({
       setRevisionValidation(t("studio.decision.feedbackTooLong"));
       return;
     }
-    if (revisionBusy) return;
     setRevisionValidation(null);
     setRevisionError(null);
     setRevisionBusy(true);
     try {
-      await onRequestBriefRevision(revisionFeedback.trim());
-      setRevisionOpen(false);
+      await onRequestBriefRevision(revisionFeedback.trim(), dialog.base.revision);
+      setDialog(null);
       setRevisionFeedback("");
     } catch (error) {
       setRevisionError(error);
@@ -213,7 +230,8 @@ export function BriefPanel({
               <Button
                 variant="secondary"
                 size="xs"
-                onClick={openEdit}
+                 onClick={openEdit}
+                 disabled={renderActive}
                 data-brief-edit="true"
                 className="motion-reduce:transition-none"
               >
@@ -225,10 +243,10 @@ export function BriefPanel({
               <Button
                 variant="primary"
                 size="xs"
-                disabled={briefMissing}
+                disabled={briefMissing || renderActive}
                 onClick={() => {
                   setApproveError(null);
-                  setApproveOpen(true);
+                  setDialog({ action: "approve", base: study });
                 }}
                 data-brief-approve="true"
                 className="motion-reduce:transition-none"
@@ -241,11 +259,12 @@ export function BriefPanel({
               <Button
                 variant="ghost"
                 size="xs"
+                disabled={renderActive}
                 onClick={() => {
                   setRevisionFeedback("");
                   setRevisionValidation(null);
                   setRevisionError(null);
-                  setRevisionOpen(true);
+                  setDialog({ action: "revision", base: study });
                 }}
                 data-brief-revision="true"
                 className="motion-reduce:transition-none"
@@ -257,6 +276,9 @@ export function BriefPanel({
           </div>
         </div>
 
+        {renderActive && (canEdit || canApprove || canRequestRevision) ? (
+          <p role="status" className="text-xs text-warning">{t("studio.decision.renderActive")}</p>
+        ) : null}
         <p className="text-sm text-secondary">
           {sourceKind === "screen" ? t("studio.brief.fromScreen")
             : sourceKind === "document" ? t("studio.brief.fromDocument")
@@ -436,7 +458,7 @@ export function BriefPanel({
         )}
       </section>
 
-      <Dialog open={editOpen} onOpenChange={setEditOpen}>
+      <Dialog open={dialog?.action === "edit"} onOpenChange={closeDialog}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>{t("studio.brief.editTitle")}</DialogTitle>
@@ -474,6 +496,7 @@ export function BriefPanel({
                 placeholder={t("studio.brief.constraintsPlaceholder")}
               />
             </label>
+            {warning ? <p role="alert" className="text-xs text-warning">{warning}</p> : null}
             {validationError ? (
               <p role="alert" className="text-xs text-danger">
                 {validationError}
@@ -488,7 +511,7 @@ export function BriefPanel({
           <DialogFooter>
             <Button
               variant="secondary"
-              onClick={() => setEditOpen(false)}
+              onClick={closeDialog}
               disabled={saving}
               className="motion-reduce:transition-none"
             >
@@ -497,7 +520,7 @@ export function BriefPanel({
             <Button
               variant="primary"
               onClick={() => void handleSave()}
-              disabled={saving}
+              disabled={saving || !canEdit || Boolean(warning)}
               className="motion-reduce:transition-none"
             >
               {saving ? t("studio.brief.saving") : t("studio.brief.save")}
@@ -507,10 +530,13 @@ export function BriefPanel({
       </Dialog>
 
       <ConfirmDialog
-        open={approveOpen}
-        onOpenChange={setApproveOpen}
+        open={dialog?.action === "approve"}
+        onOpenChange={closeDialog}
+        confirmDisabled={Boolean(warning) || !canApprove || briefMissing}
         title={t("studio.decision.approveBriefTitle")}
-        description={t("studio.decision.approveBriefDesc")}
+        description={warning
+          ? <span role="alert" className="text-warning">{warning}</span>
+          : t("studio.decision.approveBriefDesc")}
         consequences={[
           t("studio.decision.approveBriefConsequence1"),
           t("studio.decision.approveBriefConsequence2"),
@@ -527,7 +553,7 @@ export function BriefPanel({
         </p>
       ) : null}
 
-      <Dialog open={revisionOpen} onOpenChange={setRevisionOpen}>
+      <Dialog open={dialog?.action === "revision"} onOpenChange={closeDialog}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t("studio.decision.briefRevisionTitle")}</DialogTitle>
@@ -550,6 +576,7 @@ export function BriefPanel({
                 required
               />
             </label>
+            {warning ? <p role="alert" className="text-xs text-warning">{warning}</p> : null}
             {revisionValidation ? (
               <p role="alert" className="text-xs text-danger">
                 {revisionValidation}
@@ -564,7 +591,7 @@ export function BriefPanel({
           <DialogFooter>
             <Button
               variant="secondary"
-              onClick={() => setRevisionOpen(false)}
+              onClick={closeDialog}
               disabled={revisionBusy}
               className="motion-reduce:transition-none"
             >
@@ -573,7 +600,7 @@ export function BriefPanel({
             <Button
               variant="primary"
               onClick={() => void handleRevision()}
-              disabled={revisionBusy}
+              disabled={revisionBusy || !canRequestRevision || Boolean(warning)}
               className="motion-reduce:transition-none"
             >
               {revisionBusy ? t("studio.decision.submitting") : t("studio.decision.submit")}

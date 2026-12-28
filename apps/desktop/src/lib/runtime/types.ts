@@ -19,6 +19,13 @@ export interface Profile {
   server_url: string;
 }
 
+/** Expected account for a desktop operation. Rust verifies it against the native session. */
+export interface AccountScope {
+  readonly profileId: string;
+  readonly serverUrl: string;
+  readonly accountId: string;
+}
+
 export interface ProfileInput {
   id?: string;
   name: string;
@@ -173,6 +180,8 @@ export type AuthLifecycleStatus =
 export interface AuthStatusView {
   profile?: Profile;
   status: AuthLifecycleStatus;
+  /** Opaque, local-only handle for forgetting a credential while the server is offline. */
+  logout_ticket?: string;
   session?: AuthSessionView;
   credential_kind?: "pat" | "session";
   error?: ApiErrorPayload;
@@ -221,6 +230,8 @@ export interface NativeThemeRequest {
 
 export interface UpdaterStatus {
   configured: boolean;
+  /** Enabled only by a supported native installation with an authenticated channel. */
+  check_on_startup?: boolean;
   channel: string;
   current_version: string;
   status: string;
@@ -274,24 +285,26 @@ export interface NativeBridge {
   profileSetActive(profileId: string): Promise<ProfilesView>;
   serverTest(serverUrl: string): Promise<ConnectionTest>;
   authStatus(profileId?: string): Promise<AuthStatusView>;
-  authLoginPat(profileId: string, token: string): Promise<AuthStatusView>;
-  authLoginPassword(profileId: string, email: string, password: string): Promise<AuthStatusView>;
-  authLogout(profileId: string | undefined, revoke: boolean): Promise<AuthStatusView>;
-  authRequestPasswordReset(profileId: string, email: string): Promise<AuthPasswordForgotResult>;
+  authLoginPat(profileId: string, token: string, serverUrl: string): Promise<AuthStatusView>;
+  authLoginPassword(profileId: string, email: string, password: string, serverUrl: string): Promise<AuthStatusView>;
+  authLogout(profileId: string | undefined, revoke: boolean, owner?: AccountScope, logoutTicket?: string): Promise<AuthStatusView>;
+  authRequestPasswordReset(profileId: string, email: string, serverUrl: string): Promise<AuthPasswordForgotResult>;
   authResetPassword(
     profileId: string,
     token: string,
     newPassword: string,
+    serverUrl: string,
   ): Promise<AuthPasswordResetResult>;
   authAcceptInvite(
     profileId: string,
     token: string,
     displayName: string,
     password: string,
+    serverUrl: string,
   ): Promise<AuthInviteAcceptResult>;
-  apiRequest(profileId: string | undefined, request: ProxyRequest): Promise<ApiResponse>;
-  eventsOpen(request: SseOpenRequest, onMessage: (message: SseStreamMessage) => void): Promise<() => void>;
-  eventsCloseAll(): Promise<number>;
+  apiRequest(profileId: string | undefined, request: ProxyRequest, owner?: AccountScope): Promise<ApiResponse>;
+  eventsOpen(request: SseOpenRequest, onMessage: (message: SseStreamMessage) => void, owner: AccountScope): Promise<() => void>;
+  eventsCloseAll(owner: AccountScope): Promise<number>;
   windowSetTheme(request: NativeThemeRequest): Promise<void>;
   windowOpen(label: WindowLabel): Promise<void>;
   windowControl(action: WindowControlAction, label: WindowLabel): Promise<void>;
@@ -304,7 +317,7 @@ export interface NativeBridge {
     needsAttention: number,
   ): Promise<{ unread: number; needs_attention: number }>;
   updaterStatus(): Promise<UpdaterStatus>;
-  updaterCheck(): Promise<DesktopUpdateCheck>;
+  updaterCheck(startup?: boolean): Promise<DesktopUpdateCheck>;
   updaterInstall(offerId: string): Promise<void>;
   updaterInstallResult(offerId: string): Promise<DesktopInstallResult | null>;
   updaterReady(requestId: string, ready: boolean): Promise<void>;

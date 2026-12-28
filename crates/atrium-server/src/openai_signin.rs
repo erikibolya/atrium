@@ -5,8 +5,8 @@ use crate::api::http::{conflict_error, database_error, forbidden_error, parse_pa
 use crate::audit::{AuditActor, AuditRecord};
 use crate::auth::{Principal, RequestContext};
 use crate::worker_api::http::{
-    ensure_bound_worker, json_response, malformed_body_error, read_json_body, require_bound_worker,
-    require_protocol_header,
+    check_control_scope, ensure_bound_worker, json_response, malformed_body_error, read_json_body,
+    require_bound_worker, require_protocol_header, worker_credential,
 };
 use crate::{ApiError, ApiResult, AppState};
 use atrium_contracts::auth::GlobalRole;
@@ -16,9 +16,11 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
 use serde_json::json;
+use sqlx::{PgConnection, Postgres, Transaction};
 use std::collections::HashMap;
+use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 pub(crate) fn router() -> axum::Router<AppState> {
@@ -33,12 +35,15 @@ pub(crate) fn router() -> axum::Router<AppState> {
 
 pub(crate) type SignIns = Mutex<HashMap<Uuid, Contact>>;
 
+#[derive(Default, Clone)]
 pub(crate) struct Contact {
-    seen: OffsetDateTime,
+    writes: Arc<Mutex<()>>,
+    seen: Option<OffsetDateTime>,
     required: bool,
     attempt: Option<Attempt>,
 }
 
+#[derive(Clone)]
 struct Attempt {
     id: Uuid,
     session: Uuid,
@@ -62,18 +67,33 @@ impl Attempt {
 
 impl Contact {
     fn online(&self, now: OffsetDateTime) -> bool {
-        now - self.seen < Duration::seconds(40)
+        self.seen
+            .is_some_and(|seen| now - seen < Duration::seconds(40))
+    }
+
+    // Copy just this worker's committed state. An audit can block without
+    // exposing a provisional code or holding up other workers and the list.
+    async fn edit(state: &AppState, id: Uuid) -> (OwnedMutexGuard<()>, Self) {
+        let writes = contacts(state).await.entry(id).or_default().writes.clone();
+        let guard = writes.lock_owned().await;
+        let snapshot = contacts(state).await[&id].clone();
+        (guard, snapshot)
     }
 }
 
 async fn contacts(state: &AppState) -> tokio::sync::MutexGuard<'_, HashMap<Uuid, Contact>> {
-    let now = state.auth().now();
     let mut map = state.openai_signins.lock().await;
+    let now = state.auth().now();
     map.retain(|_, contact| {
         if contact.attempt.as_ref().is_some_and(|a| a.expires <= now) {
             contact.attempt = None;
         }
-        now - contact.seen < Duration::hours(1)
+        // A writer or waiter keeps the same serialization lock across the
+        // database transaction, including during initial registration.
+        Arc::strong_count(&contact.writes) > 1
+            || contact
+                .seen
+                .is_some_and(|seen| now - seen < Duration::hours(1))
     });
     map
 }
@@ -131,31 +151,51 @@ async fn list(State(state): State<AppState>, principal: Principal) -> ApiResult<
     Ok(json_response(StatusCode::OK, &json!({"items":items})))
 }
 
-async fn registered(state: &AppState, id: Uuid) -> ApiResult<()> {
-    sqlx::query_scalar::<_, Uuid>("SELECT id FROM workers WHERE id=$1 AND revoked_at IS NULL")
-        .bind(id)
-        .fetch_optional(state.pool())
-        .await
-        .map_err(|e| database_error(&e))?
-        .map(|_| ())
-        .ok_or_else(ApiError::not_found)
+async fn registered(conn: &mut PgConnection, id: Uuid) -> ApiResult<()> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM workers WHERE id=$1 AND revoked_at IS NULL FOR SHARE",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| database_error(&e))?
+    .map(|_| ())
+    .ok_or_else(ApiError::not_found)
+}
+
+// A worker poll must never refresh the owner's session. Hold the session and
+// account through commit and compare their deadline after the last lock wait.
+async fn owner_deadline(
+    state: &AppState,
+    conn: &mut PgConnection,
+    session: Uuid,
+) -> ApiResult<Option<OffsetDateTime>> {
+    sqlx::query_scalar(
+        "SELECT LEAST(s.expires_at, s.last_seen_at + $2::interval)
+           FROM sessions s JOIN accounts a ON a.id=s.account_id
+          WHERE s.id=$1 AND s.revoked_at IS NULL AND a.status='active'
+            AND a.global_role='owner' FOR SHARE OF s,a",
+    )
+    .bind(session)
+    .bind(state.auth().config().session_idle_timeout)
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| database_error(&e))
 }
 
 async fn audit(
-    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
     context: &RequestContext,
     actor: AuditActor,
     worker: Uuid,
     action: &str,
 ) -> ApiResult<()> {
-    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
     record_audit_in_tx(
-        &mut tx,
+        tx,
         context,
         AuditRecord::custom(actor, action).with_target_ref("worker", worker),
     )
-    .await?;
-    tx.commit().await.map_err(|e| database_error(&e))
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -172,16 +212,23 @@ async fn start(
     let session = owner(&principal)?;
     let _: Start = read_json_body(request, 128).await?;
     let worker = parse_path_uuid(&worker)?;
-    registered(&state, worker).await?;
-    let now = state.auth().now();
-    let mut map = contacts(&state).await;
-    let contact = map
-        .get_mut(&worker)
-        .filter(|c| c.online(now))
-        .ok_or_else(|| conflict_error("This worker is not available for device sign-in."))?;
+    let (_guard, mut contact) = Contact::edit(&state, worker).await;
+    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
+    let offline = || conflict_error("This worker is not available for device sign-in.");
+    if !contact.online(state.auth().now()) {
+        registered(tx.as_mut(), worker).await?;
+        return Err(offline());
+    }
     if let Some(attempt) = &contact.attempt
         && attempt.pending()
+        && let Some(end) = owner_deadline(&state, tx.as_mut(), attempt.session).await?
+        && end.min(attempt.expires) > state.auth().now()
     {
+        registered(tx.as_mut(), worker).await?;
+        let now = state.auth().now();
+        if end.min(attempt.expires) <= now || !contact.online(now) {
+            return Err(offline());
+        }
         return if attempt.session == session {
             Ok(attempt.view())
         } else {
@@ -189,13 +236,23 @@ async fn start(
         };
     }
     audit(
-        &state,
+        &mut tx,
         &context,
         require_actor(&principal)?.audit_actor(),
         worker,
         "worker.openai_requested",
     )
     .await?;
+    registered(tx.as_mut(), worker).await?;
+    let deadline = owner_deadline(&state, tx.as_mut(), session).await?;
+    let now = state.auth().now();
+    if deadline.is_none_or(|end| end <= now) {
+        return Err(forbidden_error());
+    }
+    if !contact.online(now) {
+        return Err(offline());
+    }
+    tx.commit().await.map_err(|e| database_error(&e))?;
     let attempt = Attempt {
         id: Uuid::now_v7(),
         session,
@@ -205,6 +262,7 @@ async fn start(
     };
     let view = attempt.view();
     contact.attempt = Some(attempt);
+    state.openai_signins.lock().await.insert(worker, contact);
     Ok(view)
 }
 
@@ -215,12 +273,14 @@ async fn status(
 ) -> ApiResult<Response> {
     let session = owner(&principal)?;
     let worker = parse_path_uuid(&worker)?;
-    registered(&state, worker).await?;
+    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
+    registered(tx.as_mut(), worker).await?;
+    let deadline = owner_deadline(&state, tx.as_mut(), session).await?;
     contacts(&state)
         .await
         .get(&worker)
         .and_then(|c| c.attempt.as_ref())
-        .filter(|a| a.session == session)
+        .filter(|a| a.session == session && deadline.is_some_and(|end| end > state.auth().now()))
         .map(Attempt::view)
         .ok_or_else(ApiError::not_found)
 }
@@ -233,10 +293,10 @@ async fn exchange(
 ) -> ApiResult<Response> {
     let bound = require_bound_worker(&principal)?;
     require_protocol_header(request.headers())?;
+    let credential = worker_credential(&state, &principal, request.headers())?;
     let report: Report = read_json_body(request, 512).await?;
     ensure_bound_worker(bound, report.worker_id)?;
     let worker = bound.as_uuid();
-    registered(&state, worker).await?;
     let polling = matches!(report.state, Phase::Idle | Phase::Required);
     if polling != report.request_id.is_none()
         || (report.state == Phase::Verifying) != report.code.is_some()
@@ -244,25 +304,60 @@ async fn exchange(
     {
         return Err(malformed_body_error());
     }
-    let now = state.auth().now();
-    let mut map = contacts(&state).await;
-    let contact = map.entry(worker).or_insert(Contact {
-        seen: now,
-        required: false,
-        attempt: None,
-    });
-    contact.seen = now;
+    let (_guard, mut contact) = Contact::edit(&state, worker).await;
+    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
     if polling {
         contact.required = report.state == Phase::Required;
     }
-    let reply = |request_id| json_response(StatusCode::OK, &Directive { request_id });
-    let Some(attempt) = contact
+    let mut directive = Directive { request_id: None };
+    let mut attempt_deadline = None;
+    let required = contact.required;
+    if let Some(attempt) = contact
         .attempt
         .as_mut()
         .filter(|a| a.pending() && (polling || report.request_id == Some(a.id)))
-    else {
-        return Ok(reply(None));
-    };
+    {
+        if let Some(success) = apply_report(attempt, report, polling)? {
+            let action = if success {
+                "worker.openai_connected"
+            } else {
+                "worker.openai_failed"
+            };
+            audit(
+                &mut tx,
+                &context,
+                AuditActor::worker(worker),
+                worker,
+                action,
+            )
+            .await?;
+            contact.required = !success;
+        } else {
+            directive.request_id = Some(attempt.id);
+        }
+        let owner = owner_deadline(&state, tx.as_mut(), attempt.session).await?;
+        attempt_deadline =
+            Some(owner.map_or_else(|| state.auth().now(), |end| end.min(attempt.expires)));
+    }
+    registered(tx.as_mut(), worker).await?;
+    check_control_scope(tx.as_mut(), &credential, "worker:heartbeat").await?;
+    let now = credential.now();
+    if attempt_deadline.is_some_and(|end| end <= now) {
+        tx.rollback().await.map_err(|e| database_error(&e))?;
+        contact.attempt = None;
+        contact.required = required;
+        directive.request_id = None;
+    } else {
+        tx.commit().await.map_err(|e| database_error(&e))?;
+    }
+    contact.seen = Some(now);
+    state.openai_signins.lock().await.insert(worker, contact);
+    Ok(json_response(StatusCode::OK, &directive))
+}
+
+/// Returns the outcome for a terminal report. Changes remain private until the
+/// audit and both sides of the rendezvous have been checked.
+fn apply_report(attempt: &mut Attempt, report: Report, polling: bool) -> ApiResult<Option<bool>> {
     // The worker serializes its requests. An ordinary poll after it sent a
     // code means it restarted and no longer owns that device callback.
     let phase = if polling && attempt.code.is_some() {
@@ -284,17 +379,10 @@ async fn exchange(
             if success && attempt.code.is_none() {
                 return Err(conflict_error("Device verification was not started."));
             }
-            let action = if success {
-                "worker.openai_connected"
-            } else {
-                "worker.openai_failed"
-            };
-            audit(&state, &context, AuditActor::worker(worker), worker, action).await?;
-            contact.required = !success;
             attempt.state = if success { "connected" } else { "failed" };
             attempt.code = None;
-            return Ok(reply(None));
+            return Ok(Some(success));
         }
     }
-    Ok(reply(Some(attempt.id)))
+    Ok(None)
 }

@@ -2,6 +2,7 @@ import * as React from "react";
 import { AlertTriangle, Boxes, Clock, RotateCw } from "lucide-react";
 import { Badge, Button, Select, cn } from "@atrium/ui";
 import { localizedError } from "./errors";
+import { GenerationQueue } from "./GenerationQueue";
 import { canGenerateFromBrief, generationStateBadge, shortId, writeDeniedMessage } from "./helpers";
 import { useStudioI18n } from "./i18n";
 import type { StudioPermissions } from "./permissions";
@@ -16,10 +17,13 @@ import type {
 export interface GenerationPanelProps {
   study: DesignStudyDetailView;
   jobs: DesignGenerationJobView[];
+  renderActive?: boolean;
   variants: DesignVariantDetailView[];
   permissions: StudioPermissions;
   onRetryGeneration: (jobId: string) => Promise<DesignGenerationResponse>;
   onRequestGeneration: (variantCount: 2 | 3) => Promise<DesignGenerationResponse>;
+  onRunOnlyGeneration: (jobId: string, studyRevision: number, loopRevision: number) => Promise<void>;
+  configureDesigner?: (() => void) | null;
 }
 
 function progressPercent(state: DesignGenerationJobState): number {
@@ -52,10 +56,13 @@ export function effectiveGenerationState(
 export function GenerationPanel({
   study,
   jobs,
+  renderActive = false,
   variants,
   permissions,
   onRetryGeneration,
   onRequestGeneration,
+  onRunOnlyGeneration,
+  configureDesigner,
 }: GenerationPanelProps) {
   const i18n = useStudioI18n();
   const { t } = i18n;
@@ -75,8 +82,8 @@ export function GenerationPanel({
   );
   const latestJob = study.generation_job_id
     ? sortedJobs.find((job) => job.id === study.generation_job_id)
-    : sortedJobs[0];
-  const canStart = canGenerateFromBrief(study, permissions) &&
+    : study.generation_failure_code ? undefined : sortedJobs[0];
+  const canStart = !renderActive && canGenerateFromBrief(study, permissions) &&
     !jobs.some((job) => job.state === "queued" || job.state === "running");
   const state = canStart ? undefined : effectiveGenerationState(study, latestJob);
   if (!canStart && !state) return null;
@@ -84,8 +91,26 @@ export function GenerationPanel({
   const failureClass = latestJob?.failure_class ?? study.generation_failure_class;
   const failureCode = latestJob?.failure_code ?? study.generation_failure_code;
   const failureMessage = latestJob?.failure_message ?? study.generation_failure_message;
+  const needsDesignerModel = failureCode === "designer_model_required" ||
+    (failureCode === "opencode_config_invalid" &&
+      failureMessage?.includes("Managed sign-in requires an explicit provider/model"));
+  const planHint = failureCode === "capture_unavailable"
+    ? t("studio.captureUnavailable")
+    : failureCode === "generation_payload_too_large"
+    ? t("studio.generation.tooLarge")
+    : failureCode === "generation_plan_invalid" || failureCode === "generation_plan_unreadable"
+      ? t("studio.generation.checkPlan") : null;
   const failed = state === "failed";
-  const retryable = failed && latestJob?.state === "failed" && latestJob.retryable;
+  const retryable = failed && !renderActive && study.state === "generation_failed" &&
+    study.generation_retryable !== false && latestJob?.state === "failed" && latestJob.retryable &&
+    (!study.active_round_id || study.active_round_id === latestJob.round_id);
+  const timeoutMs = failureCode === "timeout" || failureCode === "opencode_timeout"
+    ? latestJob?.limits?.wall_timeout_ms : undefined;
+  const timeLimit = timeoutMs && Number.isSafeInteger(timeoutMs) && timeoutMs > 0
+    ? timeoutMs % 60_000 === 0
+      ? `${i18n.formatNumber(timeoutMs / 60_000)} min`
+      : `${i18n.formatNumber(timeoutMs / 1000)} s`
+    : null;
   const snapshot = latestJob?.metadata?.availability;
   const availability = snapshot && typeof snapshot === "object" ? snapshot : null;
   const waitingFor = availability && "generation" in availability ? availability.generation : null;
@@ -99,7 +124,7 @@ export function GenerationPanel({
   const variantTarget = latestJob?.variants.length ?? (roundVariants.length || 3);
   const readyCount = roundVariants.filter((variant) => variant.state === "ready").length;
   const canRequestAgain =
-    permissions.canWriteDesign &&
+    !renderActive && permissions.canWriteDesign &&
     (study.state === "variants_ready" || study.state === "generation_failed");
 
   const handleRetry = async () => {
@@ -134,7 +159,7 @@ export function GenerationPanel({
       data-generation-state={state ?? "idle"}
       role="region"
       aria-label={t("studio.generation.region")}
-      className="shrink-0 border-b border-subtle bg-panel px-2.5 py-1.5"
+      className="max-h-[45vh] shrink-0 overflow-y-auto border-b border-subtle bg-panel px-2.5 py-1.5 [overflow-wrap:anywhere]"
     >
       <div className="flex flex-wrap items-center gap-1.5">
         <h3 className="inline-flex items-center gap-1 text-xs font-semibold uppercase tracking-wide text-secondary">
@@ -276,12 +301,12 @@ export function GenerationPanel({
           <p className="text-xs text-muted">{t("studio.generation.reviewHint")}</p>
         ) : null}
         {state === "queued" && latestJob ? (
-          <p role="status" className="text-xs text-secondary">
-            {waitingFor === "loop_paused" ? t("studio.generation.paused")
-              : waitingFor === "task_only" ? t("studio.generation.restricted")
-              : waitingFor === "designer_model_unavailable" ? t("studio.generation.missingModel")
-              : latestJob.command_id ? t("studio.generation.claim") : t("studio.generation.dispatch")}
-          </p>
+          <GenerationQueue
+            study={study}
+            job={latestJob}
+            canSelect={permissions.canRunOnlyGeneration}
+            onSelect={onRunOnlyGeneration}
+          />
         ) : null}
         {(state === "queued" || failed) && availability ? (
           <div role="status" className="text-xs text-warning">
@@ -305,30 +330,53 @@ export function GenerationPanel({
           >
             <span className="inline-flex items-center gap-1 font-semibold">
               <AlertTriangle className="size-3" aria-hidden="true" />
-              {t("studio.generation.failure")}
+              {needsDesignerModel ? t("studio.generation.modelRequired") : t("studio.generation.failure")}
             </span>
-            <span>
-              {t("studio.generation.failureClass")}:{" "}
-              <span className="font-mono" data-generation-failure-class={failureClass ?? "unknown"}>
-                {failureClass ?? "—"}
-              </span>
-            </span>
-            {failureCode ? (
-              <span>
-                {t("studio.generation.failureCode")}:{" "}
-                <span className="font-mono">{failureCode}</span>
-              </span>
-            ) : null}
-            {failureMessage ? (
-              <span className="whitespace-pre-wrap break-words text-secondary">
-                {failureMessage}
-              </span>
-            ) : null}
-            <span className="text-secondary">
-              {failureClass === "infrastructure"
-                ? t("studio.generation.failureInfra")
+            {failureMessage && !needsDesignerModel && !planHint && (
+              <span className="whitespace-pre-wrap break-words text-secondary">{failureMessage}</span>
+            )}
+            {timeLimit && (
+              <p className="text-secondary">
+                <strong>{t("studio.generation.sessionLimit", { limit: timeLimit })}</strong>
+                {canRequestAgain && <>
+                  {retryable && ` ${t("studio.generation.retryLimit")}`}
+                  {` ${t("studio.generation.newLimit", { action: t("studio.generation.request") })}`}
+                </>}
+              </p>
+            )}
+            <p className="text-secondary">
+              {needsDesignerModel ? t(configureDesigner === null ? "studio.generation.askManager"
+                : configureDesigner ? "studio.generation.editModel" : "studio.generation.setModel")
+                : planHint ? planHint
+                : failureClass === "configuration" ? t("studio.generation.failureConfig")
+                : failureClass === "infrastructure" ? t("studio.generation.failureInfra")
                 : t("studio.generation.failureTask")}
-            </span>
+            </p>
+            {needsDesignerModel && configureDesigner && (
+              <Button variant="secondary" size="sm" className="justify-self-start" onClick={configureDesigner}>
+                {t("studio.generation.configureDesigner")}
+              </Button>
+            )}
+            <details className="break-words text-secondary">
+              <summary className="cursor-pointer font-medium">{t("studio.generation.details")}</summary>
+              <div className="mt-1 grid gap-1">
+                <span>
+                  {t("studio.generation.failureClass")}:{" "}
+                  <span className="font-mono" data-generation-failure-class={failureClass ?? "unknown"}>
+                    {failureClass ?? "—"}
+                  </span>
+                </span>
+                {failureCode && (
+                  <span>
+                    {t("studio.generation.failureCode")}:{" "}
+                    <span className="font-mono">{failureCode}</span>
+                  </span>
+                )}
+                {failureMessage && (needsDesignerModel || planHint) && (
+                  <span className="whitespace-pre-wrap">{failureMessage}</span>
+                )}
+              </div>
+            </details>
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
               {retryable ? (
                 permissions.canWriteDesign ? (
@@ -350,7 +398,7 @@ export function GenerationPanel({
                     {writeDeniedMessage(i18n, permissions.writeDeniedReason)}
                   </span>
                 )
-              ) : (
+              ) : !needsDesignerModel && (
                 <span className="text-secondary" data-generation-retry-unavailable="true">
                   {t("studio.generation.retryNotAvailable")}
                 </span>

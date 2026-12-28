@@ -34,16 +34,17 @@ export function writeRecovery(operation: () => Promise<void>, failed: () => void
 }
 
 export function createRecoveryWriter(storage: CaptureDraftStorage, failed: () => void) {
-  let id: string | null = null;
+  type Copy = { id: string; revision: string | null };
+  let current: Copy | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let save: ((copyId: string) => Promise<void>) | undefined;
+  let save: ((copy: Copy) => Promise<void>) | undefined;
 
   function flush() {
     clearTimeout(timer);
     if (save) {
-      const copyId = id ??= newUuidV7();
+      const copy = current ??= { id: newUuidV7(), revision: null };
       const persist = save;
-      writeRecovery(() => persist(copyId), failed);
+      writeRecovery(() => persist(copy), failed);
     }
     save = undefined;
   }
@@ -51,27 +52,31 @@ export function createRecoveryWriter(storage: CaptureDraftStorage, failed: () =>
   function discard() {
     clearTimeout(timer);
     save = undefined;
-    const previous = id;
-    id = null;
-    if (previous) writeRecovery(() => storage.delete(previous), failed);
+    const previous = current;
+    current = null;
+    if (previous) writeRecovery(async () => {
+      if (previous.revision) await storage.delete(previous.id, previous.revision);
+    }, failed);
   }
 
   return {
     flush,
     discard,
-    resume(savedId: string) {
+    resume(savedId: string, revision: string) {
       discard();
-      id = savedId;
+      current = { id: savedId, revision };
     },
     schedule(key: Promise<string | null>, project: string | null, draft: DesktopCaptureDraft, patch: DraftEditPatch, now: Date) {
       clearTimeout(timer);
-      save = async (copyId) => {
+      save = async (copy) => {
         const marker = await key;
         if (!marker) throw new Error("Invalid recovery scope");
-        const edited = applyDraftEdits(draft, patch, now).draft;
-        await storage.save({
-          ...edited, draft_id: copyId, idempotency_key: `${marker}:${project ?? ""}`, receipt: null, upload_state: "local",
-        });
+        const { media_data_url, ...edited } = applyDraftEdits(draft, patch, now).draft;
+        const result = await storage.save({
+          ...edited, draft_id: copy.id, idempotency_key: `${marker}:${project ?? ""}`, receipt: null, upload_state: "local",
+          ...(copy.revision ? {} : { media_data_url }),
+        }, copy.revision);
+        copy.revision = result.revision;
       };
       timer = setTimeout(flush, 350);
     },

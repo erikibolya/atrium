@@ -51,8 +51,6 @@ export const MAX_DRAFT_RETRY_COUNT = 100;
 export const MAX_DRAFT_ERROR_MESSAGE_LENGTH = MAX_LAST_ERROR_LENGTH;
 const MAX_MEDIA_DATA_URL_LENGTH = Math.ceil((MAX_VIDEO_BYTES * 4) / 3) + 128;
 const IDEMPOTENCY_PREFIX = "desktop-capture:";
-const PNG_DATA_URL_PATTERN = /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/;
-const VIDEO_DATA_URL_PATTERN = /^data:video\/(?:webm|mp4);base64,[A-Za-z0-9+/]+={0,2}$/;
 const RFC3339_ANY_OFFSET_PATTERN = RFC3339_MS_UTC_PATTERN;
 const PRINTABLE_KEY_PATTERN = /^[\x20-\x7e]{1,200}$/;
 
@@ -98,14 +96,12 @@ export function parseMediaDataUrl(dataUrl: string): ParsedDataUrl | null {
   const mime = match[1]!;
   const base64 = match[2]!;
   if (base64.length % 4 !== 0) return null;
-  let decodedBytes = decodedBase64Length(base64);
-  try {
-    const decoded = atob(base64);
-    decodedBytes = decoded.length;
-  } catch {
-    return null;
-  }
-  return { mime, base64, decodedBytes };
+  // The alphabet, padding position and length are already checked. Only
+  // the last quartet can have unused bits. Avoid decoding the whole video
+  // just to validate the metadata on every edit, save and retry.
+  const tail = base64.slice(-4);
+  if (tail.endsWith("=") && btoa(atob(tail)) !== tail) return null;
+  return { mime, base64, decodedBytes: decodedBase64Length(base64) };
 }
 
 function decodedBase64Length(base64: string): number {
@@ -166,7 +162,7 @@ function isPositiveInt(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
 
-function isValidRfc3339Ms(value: unknown): value is string {
+export function isValidRfc3339Ms(value: unknown): value is string {
   if (typeof value !== "string" || !RFC3339_ANY_OFFSET_PATTERN.test(value)) return false;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
@@ -555,10 +551,10 @@ export function validateDesktopDraft(input: unknown): CaptureDraftValidation {
     if (!parsed) {
       makeIssue(issues, "/media_data_url", "invalid_format", "media_data_url must be a base64 media data URL.");
     } else if (kind === "screenshot") {
-      if (!PNG_DATA_URL_PATTERN.test(input.media_data_url)) {
+      if (parsed.mime !== "image/png") {
         makeIssue(issues, "/media_data_url", "invalid_format", "Screenshot media_data_url must be a PNG data URL.");
       }
-    } else if (kind === "video" && !VIDEO_DATA_URL_PATTERN.test(input.media_data_url)) {
+    } else if (kind === "video" && parsed.mime !== "video/webm" && parsed.mime !== "video/mp4") {
       makeIssue(issues, "/media_data_url", "invalid_format", "Video media_data_url must be a WebM or MP4 data URL.");
     }
     if (parsed && isRecord(input.media)) {
@@ -621,6 +617,9 @@ export function validateDesktopDraft(input: unknown): CaptureDraftValidation {
   }
   validateLastErrorInto(input.last_error, issues);
   validateReceiptInto(input.receipt, issues);
+  if ((input.upload_state === "uploaded") !== (input.receipt !== null)) {
+    makeIssue(issues, "/receipt", "invalid_format", "Only an uploaded draft must have a receipt.");
+  }
   if (issues.length > 0) return { ok: false, issues };
   return { ok: true, value: input as unknown as DesktopCaptureDraft };
 }
@@ -673,15 +672,10 @@ export function createScreenshotDraft(
   options: CreateDraftOptions,
 ): DesktopCaptureDraft {
   assertProjectTaskIds(options.projectId ?? null, options.taskId ?? null);
-  if (snapshot.mime !== "image/png" || !PNG_DATA_URL_PATTERN.test(snapshot.image_data_url)) {
+  const parsed = parseMediaDataUrl(snapshot.image_data_url);
+  if (snapshot.mime !== "image/png" || parsed?.mime !== "image/png") {
     throw new CaptureDraftValidationError([
       { path: "/media_data_url", code: "invalid_format", message: "Snapshot must be a PNG data URL." },
-    ]);
-  }
-  const parsed = parseMediaDataUrl(snapshot.image_data_url);
-  if (!parsed) {
-    throw new CaptureDraftValidationError([
-      { path: "/media_data_url", code: "invalid_format", message: "Snapshot PNG data URL is invalid." },
     ]);
   }
   if (parsed.decodedBytes > MAX_IMAGE_BYTES) {
@@ -758,7 +752,7 @@ export function createVideoDraft(
     ]);
   }
   const parsed = parseMediaDataUrl(video.media_data_url);
-  if (!parsed || !VIDEO_DATA_URL_PATTERN.test(video.media_data_url) || parsed.mime !== video.mime) {
+  if (!parsed || parsed.mime !== video.mime) {
     throw new CaptureDraftValidationError([
       { path: "/media_data_url", code: "invalid_format", message: "Video media data URL is invalid." },
     ]);
@@ -822,8 +816,8 @@ export interface DraftEditPatch {
 }
 
 /**
- * Applies user edits to a draft. Submitted captures are immutable: editing an uploaded draft
- * forks a new local draft with a new draft id/idempotency key (never mutates the receipt).
+ * A server may already have accepted an in-flight capture. Give any edits a new
+ * local draft id and idempotency key, keeping the receipt with the original.
  * Editing a queued/failed draft returns it to local state so it must be submitted again.
  */
 export function applyDraftEdits(
@@ -834,7 +828,7 @@ export function applyDraftEdits(
 ): { draft: DesktopCaptureDraft; forked: boolean } {
   assertValidDesktopDraft(draft);
   assertProjectTaskIds(patch.project_id, patch.task_id);
-  const forked = draft.upload_state === "uploaded";
+  const forked = draft.upload_state === "uploaded" || draft.upload_state === "uploading";
   const nowText = now.toISOString();
   const base: DesktopCaptureDraft = forked
     ? {

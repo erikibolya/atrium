@@ -14,6 +14,7 @@ import {
   Textarea,
 } from "@atrium/ui";
 import { newIdempotencyKey } from "../../lib/api/idempotency";
+import { WorkspaceEmpty } from "../WorkspaceHeader";
 import { localizedError, isNetworkError, isRevokedError } from "./errors";
 import { studyStateBadge, writeDeniedMessage } from "./helpers";
 import { useStudioI18n } from "./i18n";
@@ -99,7 +100,7 @@ export function StudyListView({
   React.useLayoutEffect(() => {
     setCreating(false);
     return () => { activeRequest.current = null; };
-  }, [api, project.id]);
+  }, [api, project.id, permissions.canWriteDesign]);
 
   React.useEffect(() => {
     const version = ++listVersion.current;
@@ -228,9 +229,9 @@ export function StudyListView({
       <div
         role="toolbar"
         aria-label={t("studio.studies.heading")}
-        className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-subtle bg-toolbar px-2 py-1.5"
+        className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-panel px-3 py-2"
       >
-        <h2 className="text-base font-semibold text-primary">{t("studio.studies.heading")}</h2>
+        <h2 className="text-sm font-semibold text-primary">{t("studio.studies.heading")}</h2>
         <div className="relative ml-1 inline-flex items-center">
           <Search className="pointer-events-none absolute left-1.5 size-3 text-muted" aria-hidden="true" />
           <Input
@@ -295,7 +296,7 @@ export function StudyListView({
         </p>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-auto p-2">
+      <div className="min-h-0 flex-1 overflow-auto bg-canvas p-3">
         {loading ? (
           <div role="status" className="flex items-center justify-center p-6 text-xs text-secondary">
             {t("studio.studies.loading")}
@@ -333,28 +334,13 @@ export function StudyListView({
             </div>
           </div>
         ) : studies.length === 0 ? (
-          <div
+          <WorkspaceEmpty
             data-studies-state={filtered ? "empty-filtered" : "empty"}
-            className="grid max-w-sm gap-2 rounded-md border border-dashed border-default bg-panel p-4 text-xs text-secondary"
-          >
-            <p className="inline-flex items-center gap-1.5 font-medium text-primary">
-              <FilePlus2 className="size-4 text-muted" aria-hidden="true" />
-              {filtered ? t("studio.studies.emptyFiltered") : t("studio.studies.empty")}
-            </p>
-            {!filtered && permissions.canWriteDesign ? (
-              <div>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={openDraft}
-                  className="motion-reduce:transition-none"
-                >
-                  <Plus className="size-3.5" aria-hidden="true" />
-                  {t("studio.studies.new")}
-                </Button>
-              </div>
-            ) : null}
-          </div>
+            icon={filtered ? Search : FilePlus2}
+            title={filtered ? t("studio.studies.emptyFiltered") : t("studio.studies.empty")}
+            description={filtered ? t("studio.studies.filterHint")
+              : permissions.canWriteDesign ? t("studio.studies.emptyHint") : undefined}
+          />
         ) : (
           <div className="grid gap-2">
             <ul className="grid gap-1.5" data-studies-list="true">
@@ -446,6 +432,11 @@ export function StudyListView({
                 required
               />
             </label>
+            {!permissions.canWriteDesign ? (
+              <p role="alert" className="text-xs text-warning">
+                {writeDeniedMessage(i18n, permissions.writeDeniedReason)}
+              </p>
+            ) : null}
             {validationError ? (
               <p role="alert" className="text-xs text-danger">
                 {validationError}
@@ -472,7 +463,7 @@ export function StudyListView({
             <Button
               variant="primary"
               onClick={() => void submitCreate()}
-              disabled={creating}
+              disabled={creating || !permissions.canWriteDesign}
               className="motion-reduce:transition-none"
             >
               {creating ? t("studio.studies.creating") : t("studio.studies.create")}

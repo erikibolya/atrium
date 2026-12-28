@@ -514,6 +514,201 @@ async fn brief_auth_matrix_and_archived_project() {
 }
 
 #[tokio::test]
+async fn brief_late_revocation_cannot_create() {
+    late_brief_write("create").await;
+}
+#[tokio::test]
+async fn brief_late_revocation_cannot_edit() {
+    late_brief_write("update").await;
+}
+#[tokio::test]
+async fn brief_late_revocation_cannot_restore() {
+    late_brief_write("restore").await;
+}
+#[tokio::test]
+async fn brief_late_revocation_cannot_archive() {
+    late_brief_write("archive").await;
+}
+#[tokio::test]
+async fn brief_late_revocation_cannot_classify() {
+    late_brief_write("classification").await;
+}
+#[tokio::test]
+async fn brief_late_revocation_cannot_submit() {
+    late_brief_write("review/submit").await;
+}
+#[tokio::test]
+async fn brief_late_revocation_cannot_approve() {
+    late_brief_write("review/approve").await;
+}
+#[tokio::test]
+async fn brief_late_revocation_cannot_request_changes() {
+    late_brief_write("review/request-changes").await;
+}
+
+async fn late_brief_write(action: &str) {
+    let Some(db) = migrated_test_db_or_skip("brief_late_write").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "editor", owner).await;
+    let session = login(&app, "owner@example.test").await;
+    let brief = create_brief(&app, project, &session).await;
+    let root = format!("/api/v1/projects/{project}/briefs");
+    let path = format!("{root}/{}", brief["id"].as_str().unwrap());
+    let mut revision = 1;
+    if matches!(
+        action,
+        "review/approve" | "review/request-changes" | "restore"
+    ) {
+        let response = if action == "restore" {
+            send_json(
+                &app,
+                Method::PATCH,
+                &path,
+                headers_with(&session, &[]),
+                Some(&json!({"title":"Editing"})),
+            )
+            .await
+        } else {
+            send_json(
+                &app,
+                Method::POST,
+                &format!("{path}/review/submit"),
+                headers_with(&session, &[]),
+                Some(&json!({"expected_revision":1})),
+            )
+            .await
+        };
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        revision = 2;
+    }
+    let (method, url, body) = match action {
+        "create" => (Method::POST, root, brief_body("Second brief")),
+        "update" => (Method::PATCH, path, json!({"title":"Updated"})),
+        "restore" => (
+            Method::POST,
+            format!("{path}/revisions/1/restore"),
+            json!({}),
+        ),
+        "classification" => (
+            Method::PATCH,
+            format!("{path}/classification"),
+            json!({"expected_revision":1,"is_primary":true,"is_reference":false}),
+        ),
+        "review/request-changes" => (
+            Method::POST,
+            format!("{path}/{action}"),
+            json!({"feedback":"Fix spacing"}),
+        ),
+        _ => (Method::POST, format!("{path}/{action}"), json!({})),
+    };
+    let snapshot = async || {
+        sqlx::query_scalar::<_,Value>(
+        "SELECT jsonb_build_array((SELECT jsonb_agg(to_jsonb(d) ORDER BY d.id) FROM brief_documents d WHERE d.project_id=$1),
+            (SELECT count(*) FROM brief_revisions WHERE project_id=$1),
+            (SELECT count(*) FROM brief_reviews WHERE project_id=$1),
+            (SELECT count(*) FROM events WHERE project_id=$1),
+            (SELECT count(*) FROM audit_events WHERE project_id=$1))"
+    ).bind(project).fetch_one(&app.pool).await.unwrap()
+    };
+    let before = snapshot().await;
+    let response = support::db::during_write(
+        &app.pool,
+        "audit_events",
+        send_json(
+            &app,
+            method,
+            &url,
+            headers_with(&session, &[("if-match", &format!("W/\"{revision}\""))]),
+            Some(&body),
+        ),
+        async {
+            sqlx::query("UPDATE sessions SET revoked_at=now() WHERE account_id=$1 RETURNING id")
+                .bind(owner)
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED, "{action}");
+    assert_eq!(snapshot().await, before);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn brief_conversion_uses_one_current_approver_for_all_new_nodes_and_preserves_replay() {
+    let Some(db) = migrated_test_db_or_skip("brief_conversion_approval").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let member = seed_account(&app.pool, "author@example.test", "member").await;
+    let project = seed_project(&app.pool, "conversion", owner).await;
+    add_membership(&app.pool, project, member, "member", owner).await;
+    let session = login(&app, "author@example.test").await;
+    let brief = create_brief(&app, project, &session).await;
+    let id = brief["id"].as_str().unwrap();
+    let root = format!("/api/v1/projects/{project}/briefs/{id}/convert");
+    let preview = send_json(
+        &app,
+        Method::POST,
+        &format!("{root}/preview"),
+        headers_with(&session, &[]),
+        Some(&json!({"node_ids":["goal","task"]})),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::OK);
+    let submit = async || {
+        send_json(
+            &app,
+            Method::POST,
+            &format!("{root}/commit"),
+            headers_with(
+                &session,
+                &[("if-match", "W/\"1\""), ("idempotency-key", "pair")],
+            ),
+            Some(&json!({"drafts":preview.body["drafts"]})),
+        )
+        .await
+    };
+    let set = async |approver: Option<Uuid>| {
+        sqlx::query("UPDATE project_memberships SET task_approver_id=$3 WHERE project_id=$1 AND account_id=$2 RETURNING role")
+            .bind(project).bind(member).bind(approver).fetch_one(&app.pool).await.unwrap();
+    };
+    let stale =
+        support::db::during_write(&app.pool, "brief_node_links", submit(), set(Some(owner))).await;
+    stale.assert_error(StatusCode::CONFLICT, "conflict");
+    let counts = async || {
+        sqlx::query_as::<_,(i64,i64,i64,i64,i64)>(
+        "SELECT (SELECT count(*) FROM tasks),(SELECT count(*) FROM brief_node_links),
+            (SELECT count(*) FROM audit_events WHERE action='brief.converted'),
+            (SELECT count(*) FROM events WHERE type='brief.converted'),(SELECT count(*) FROM worker_commands)"
+    ).fetch_one(&app.pool).await.unwrap()
+    };
+    assert_eq!(counts().await, (0, 0, 0, 0, 0));
+    let saved = submit().await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.text);
+    assert!(
+        saved.body["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["pending_approver_id"] == owner.to_string()
+                && task["status"] == "backlog")
+    );
+    set(None).await;
+    let replay = submit().await;
+    assert_eq!(replay.status, StatusCode::OK);
+    assert_eq!(replay.body["replayed"], true);
+    assert_eq!(replay.body["tasks"], saved.body["tasks"]);
+    assert_eq!(counts().await, (2, 2, 1, 1, 0));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn brief_conversion_preview_and_commit_create_backlog_tasks_idempotently() {
     let Some(db) = migrated_test_db_or_skip("brief_conversion_commit").await else {
         return;

@@ -514,6 +514,44 @@ async fn run_v2_review(
     (server, execution)
 }
 
+#[test]
+fn v2_review_completes_on_a_one_mib_stack() {
+    // The Windows executable's main stack is smaller than the test harness.
+    std::thread::Builder::new()
+        .name("review-http".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (server, execution) = run_v2_review(FakeServerConfig::default()).await;
+                    assert_eq!(execution.status, CommandResultStatus::Succeeded);
+                    assert_eq!(
+                        server
+                            .requests()
+                            .iter()
+                            .filter(|r| r.path.ends_with("/prompt"))
+                            .count(),
+                        2
+                    );
+                    assert_eq!(
+                        expect_run_result(&execution)
+                            .reviewer
+                            .as_ref()
+                            .unwrap()
+                            .verdict,
+                        Some(atrium_contracts::domain::ReviewVerdict::Approve)
+                    );
+                });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn v2_reviewer_restricts_a_mutation_capable_primary_only_for_review() {
     let (server, execution) = run_v2_review(FakeServerConfig::default()).await;

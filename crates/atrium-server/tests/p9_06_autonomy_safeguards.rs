@@ -683,6 +683,38 @@ async fn autonomy_feature_review_is_human_only_audited_and_enforces_decisions() 
     .await;
     missing_note.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
 
+    // A logout while the final audit waits must roll back both decisions,
+    // including the already written merge command.
+    let short = login(&app, "p906-review-manager@example.test").await;
+    let path = decision_path(approve_task);
+    let body = json!({"decision":"approve","run_id":approve_run});
+    let expired = support::db::during_write(
+        &app.pool,
+        "autonomy_decisions",
+        send_json(
+            &app,
+            Method::POST,
+            &path,
+            short.mutation_headers(),
+            Some(&body),
+        ),
+        async {
+            sqlx::query("UPDATE sessions SET revoked_at=$2 WHERE id=$1 RETURNING id")
+                .bind(short.session_id)
+                .bind(dt("2026-03-28T10:10:00.000Z"))
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    assert_eq!(expired.status, StatusCode::UNAUTHORIZED, "{}", expired.text);
+    let waiting:bool=sqlx::query_scalar(
+        "SELECT status='waiting_for_approval' AND NOT EXISTS(SELECT FROM review_decisions WHERE run_id=$1 AND source='human')
+            AND NOT EXISTS(SELECT FROM worker_commands WHERE run_id=$1 AND kind='merge_run') FROM runs WHERE id=$1")
+        .bind(approve_run).fetch_one(&app.pool).await.unwrap();
+    assert!(waiting);
+
     // Request changes requeues the task and is idempotent for the same decision.
     let changes = send_json(
         &app,

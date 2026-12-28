@@ -121,6 +121,7 @@ export interface SubmissionInfo {
 }
 
 export interface BoardChildView extends SubmissionInfo {
+  pending_dependency_count?: number;
   id: string;
   parent_id?: string;
   title: string;
@@ -135,6 +136,7 @@ export interface BoardChildView extends SubmissionInfo {
 }
 
 export interface BoardCardView extends SubmissionInfo {
+  pending_dependency_count?: number;
   id: string;
   title: string;
   description?: string;
@@ -284,6 +286,7 @@ export interface TaskFeedbackView {
   last_feedback_signature?: string;
   same_signature_streak: number;
   needs_attention_reason?: string;
+  unblock_guidance?: "evidence" | "revised_scope" | "extra_attempts";
   attempts_used: number;
   max_attempts: number;
   infrastructure_attempts: number;
@@ -410,7 +413,8 @@ export interface DeleteTaskResponse {
 export interface PermanentDeleteProjectInput {
   confirmation: string;
   replacement_project_id?: string;
-  expected_revision?: number;
+  expected_replacement_revision?: number;
+  expected_revision: number;
 }
 
 export interface PermanentDeleteTaskInput {
@@ -495,7 +499,7 @@ export interface UpdateProjectInput {
 
 export interface DeleteProjectResponse {
   deleted: boolean;
-  project_id?: string;
+  project_id: string;
 }
 
 export interface SplitChildDraftRequest {
@@ -507,10 +511,10 @@ export interface SplitChildDraftRequest {
   priority?: number;
   parent_id?: string;
 }
-export interface SplitTaskRequest {
-  children: SplitChildDraftRequest[];
-  expected_revision?: number;
-}
+export type SplitTaskRequest = { expected_revision?: number } & (
+  | { children: SplitChildDraftRequest[]; findings?: never }
+  | { findings: ReviewFinding[]; children?: never }
+);
 export interface SplitChildView {
   key: string;
   task: TaskView;
@@ -545,6 +549,8 @@ export interface RunView {
   worker_id?: string;
   agent_id?: string;
   temporary_agent_id?: string;
+  /** Suspended review released the desk; the run keeps its original assignment for history. */
+  agent_released_at?: string;
   status: RunStatus;
   failure_class?: string;
   failure_reason?: string;
@@ -553,6 +559,8 @@ export interface RunView {
   base_commit?: string;
   head_commit?: string;
   merge_commit?: string;
+  /** Active while a previous merge may have advanced Git and its original inputs cannot be verified. */
+  merge_evidence_held_at?: string;
   verify_command?: string;
   verify_exit_code?: number;
   verify_output?: string;
@@ -591,6 +599,7 @@ export interface FailureSummaryView {
   reason: string;
   message?: string;
   provider_auth_required?: boolean;
+  merge_reconciliation_required?: boolean;
 }
 
 export interface ReviewSummaryView {
@@ -1749,8 +1758,15 @@ export interface ReadyWaitIncidentView {
   resolution?: "picked_up" | "legitimate_wait" | "cleared";
 }
 
+export interface ReadyHoldView {
+  reason: "deadline" | "preview_only" | "preview_paused" | "working_hours";
+  ready_count: number;
+  preview_revision?: number;
+}
+
 export interface ReadyWaitView {
   project_id: string;
+  hold?: ReadyHoldView;
   evaluated_at: string;
   threshold_ms: number;
   state: ReadyWaitState;
@@ -1759,6 +1775,8 @@ export interface ReadyWaitView {
   total_ready_count: number;
   long_waiting_count: number;
   primary_task_count: number;
+  design_waiting_count?: number;
+  capture_waiting_count?: number;
   primary_oldest_ready_at?: string;
   primary_oldest_wait_ms?: number;
   oldest_ready_at?: string;
@@ -2061,6 +2079,7 @@ export interface GoalAcceptance {
     service?: { environment: string; operation: string; import: boolean };
     environment_id: string | null;
     deployment_id?: string | null;
+    deployment_commit?: string | null;
     outcome: string | null;
     reported_at: string | null;
     last_success: string | null;
@@ -2088,8 +2107,8 @@ export interface HubApi {
   }): Promise<ProjectView>;
   updateProject(projectId: string, input: UpdateProjectInput): Promise<ProjectView>;
   archiveProject(projectId: string, expectedRevision: number): Promise<ProjectView>;
-  restoreProject(projectId: string, expectedRevision?: number): Promise<ProjectView>;
-  deleteProject(projectId: string): Promise<DeleteProjectResponse | void>;
+  restoreProject(projectId: string, expectedRevision: number): Promise<ProjectView>;
+  deleteProject(projectId: string, expectedRevision: number): Promise<DeleteProjectResponse>;
   permanentlyDeleteProject(
     projectId: string,
     input: PermanentDeleteProjectInput,
@@ -2107,7 +2126,7 @@ export interface HubApi {
   getTask(taskId: string): Promise<TaskView>;
   updateTask(taskId: string, input: UpdateTaskInput): Promise<TaskView>;
   updateRetryGuidance(taskId: string, input: UpdateRetryGuidanceInput): Promise<TaskView>;
-  deleteTask(taskId: string): Promise<DeleteTaskResponse>;
+  deleteTask(taskId: string, expectedRevision: number): Promise<DeleteTaskResponse>;
   permanentlyDeleteTask(
     taskId: string,
     input: PermanentDeleteTaskInput,
@@ -2151,7 +2170,7 @@ export interface HubApi {
   ): Promise<TaskCancelResponse>;
   unblockTask(taskId: string, input: UnblockRequest): Promise<UnblockResponse>;
   splitTask(taskId: string, input: SplitTaskRequest): Promise<SplitTaskResponse>;
-  submitReview(runId: string, input: ReviewSubmitRequest): Promise<ReviewSubmitResponse>;
+  submitReview(runId: string, input: ReviewSubmitRequest, expectedRevision: number): Promise<ReviewSubmitResponse>;
   cancelRun(runId: string, reason: string | undefined, expectedRevision: number): Promise<RunCancelResponse>;
   listKnowledge(
     projectId: string,
@@ -2254,6 +2273,7 @@ export interface HubApi {
     input: PutProjectScheduleInput,
   ): Promise<ProjectScheduleView>;
   getReadyWait(projectId: string): Promise<ReadyWaitView>;
+  resumeProjectQueue(projectId: string, revision: number, deadline: string): Promise<void>;
   listAutonomySchedules(
     projectId: string,
     query?: { state?: string; cadence?: string },

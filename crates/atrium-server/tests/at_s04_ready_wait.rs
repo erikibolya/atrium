@@ -1613,6 +1613,165 @@ async fn older_legitimate_wait_alongside_newer_actionable_task_bounds_incident()
 }
 
 #[tokio::test]
+async fn expired_and_stopped_loops_never_blame_the_worker_for_unclaimable_work() {
+    let Some(db) = migrated_test_db_or_skip("ready_wait_expired").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project) = seed_account_project(pool, "ready-expired").await;
+    let service = SupervisorService::with_config(pool.clone(), config_with_threshold(60));
+    seed_task(pool, project, "Deferred", "ready", None, 0).await;
+    service.check_ready_wait(fixed(65)).await.unwrap();
+    assert!(
+        service
+            .project_ready_wait(project, fixed(65))
+            .await
+            .unwrap()
+            .alert
+    );
+    for (state, deadline) in [("stopped", None), ("active", Some(fixed(70)))] {
+        sqlx::query(
+            "UPDATE project_loops SET state=$2,deadline_at=$3,
+                    stop_reason=CASE WHEN $2='stopped' THEN 'deadline' END,
+                    stopped_at=CASE WHEN $2='stopped' THEN $4 END WHERE project_id=$1",
+        )
+        .bind(project)
+        .bind(state)
+        .bind(deadline)
+        .bind(fixed(70))
+        .execute(pool)
+        .await
+        .unwrap();
+        service.check_ready_wait(fixed(70)).await.unwrap();
+        let view = service
+            .project_ready_wait(project, fixed(70))
+            .await
+            .unwrap();
+        assert_eq!(view.total_ready_count, 1);
+        assert!(!view.alert, "{state}: {:?}", view.cause);
+        assert!(view.open_incident.is_none());
+        assert_eq!(view.state, ReadyWaitState::Suppressed);
+        assert!(view.summary.contains("stopped"));
+        let hold = &serde_json::to_value(&view).unwrap()["hold"];
+        assert_eq!(hold["reason"], "deadline");
+        assert_eq!(hold["ready_count"], 1);
+        assert!(hold["preview_revision"].is_null());
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM supervisor_ready_incidents WHERE project_id=$1 AND status='resolved'",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn ready_wait_tracks_explicit_dependencies_until_done_even_after_cancellation() {
+    let Some(db) = migrated_test_db_or_skip("ready_wait_explicit_edges").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project) = seed_account_project(pool, "ready-edges").await;
+    let service = SupervisorService::with_config(pool.clone(), config_with_threshold(60));
+    let first = seed_task(pool, project, "Required", "blocked", None, 0).await;
+    let second = seed_task(pool, project, "Dependent", "ready", None, 0).await;
+    sqlx::query(
+        "INSERT INTO task_dependencies(task_id,depends_on_task_id,project_id) VALUES($1,$2,$3)",
+    )
+    .bind(second)
+    .bind(first)
+    .bind(project)
+    .execute(pool)
+    .await
+    .unwrap();
+    for (at, status) in [(61, "blocked"), (62, "cancelled"), (63, "done")] {
+        sqlx::query("UPDATE tasks SET status=$2 WHERE id=$1")
+            .bind(first)
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+        service.check_ready_wait(fixed(at)).await.unwrap();
+        let view = service
+            .project_ready_wait(project, fixed(at))
+            .await
+            .unwrap();
+        assert_eq!(view.total_ready_count, 1);
+        if status == "done" {
+            assert_eq!(view.cause, Some(WireCause::WorkerUnavailable));
+            assert_eq!(incident_count(pool).await, 1);
+        } else {
+            assert_eq!(view.cause, Some(WireCause::Dependencies), "{status}");
+            assert!(!view.alert);
+            assert_eq!(incident_count(pool).await, 0);
+        }
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn ready_wait_excludes_work_held_by_an_operator_selection() {
+    let Some(db) = migrated_test_db_or_skip("ready_wait_selection").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project) = seed_account_project(pool, "ready-selection").await;
+    let service = SupervisorService::with_config(pool.clone(), config_with_threshold(60));
+    let _held = seed_task(pool, project, "Held", "ready", None, 0).await;
+    let selected = seed_task(pool, project, "Recent", "ready", None, 50).await;
+    sqlx::query("UPDATE project_loops SET only_task_id=$2,deadline_at=$3 WHERE project_id=$1")
+        .bind(project)
+        .bind(selected)
+        .bind(fixed(900))
+        .execute(pool)
+        .await
+        .unwrap();
+    service.check_ready_wait(fixed(61)).await.unwrap();
+    let view = service
+        .project_ready_wait(project, fixed(61))
+        .await
+        .unwrap();
+    assert_eq!(view.total_ready_count, 1);
+    assert_eq!(view.long_waiting_count, 0);
+    assert_eq!(incident_count(pool).await, 0);
+    service.check_ready_wait(fixed(120)).await.unwrap();
+    let view = service
+        .project_ready_wait(project, fixed(120))
+        .await
+        .unwrap();
+    assert!(view.alert);
+    assert_eq!(view.open_incident.unwrap().task_ids.len(), 1);
+    sqlx::query(
+        "UPDATE project_loops SET only_task_id=NULL,only_generation_job_id=$2,
+                 generation_attempts_used=0 WHERE project_id=$1",
+    )
+    .bind(project)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await
+    .unwrap();
+    service.check_ready_wait(fixed(125)).await.unwrap();
+    let view = service
+        .project_ready_wait(project, fixed(125))
+        .await
+        .unwrap();
+    assert_eq!(view.total_ready_count, 0);
+    assert!(!view.alert);
+    assert!(view.open_incident.is_none());
+    let held: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tasks WHERE project_id=$1 AND status='ready'")
+            .bind(project)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(held, 2);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn backlog_pause_and_legitimate_waits_do_not_raise_false_alarms() {
     let Some(db) =
         migrated_test_db_or_skip("backlog_pause_and_legitimate_waits_do_not_alert").await
@@ -1771,6 +1930,104 @@ async fn backlog_pause_and_legitimate_waits_do_not_raise_false_alarms() {
 
     drop(service);
     db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn ready_diagnostics_planning_and_drain_share_the_heartbeat_deadline() {
+    let Some(db) = migrated_test_db_or_skip("ats04_heartbeat_boundary").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project) = seed_account_project(pool, "ats04-boundary").await;
+    seed_worker(pool, "boundary", 1, 0, &[project]).await;
+    let task = seed_task(pool, project, "Ready", "ready", None, 0).await;
+    let service = SupervisorService::with_config(
+        pool.clone(),
+        SupervisorConfig {
+            worker_offline_after: Duration::from_secs(30),
+            ..config_with_threshold(10)
+        },
+    );
+    let active = service
+        .project_ready_wait(project, fixed(29))
+        .await
+        .unwrap();
+    assert!(
+        active.explanation.contains("free slots: 1"),
+        "{}",
+        active.explanation
+    );
+    assert_eq!(
+        service
+            .deploy_drain_status(fixed(29))
+            .await
+            .unwrap()
+            .active_workers,
+        1
+    );
+    // A row locked by some other transaction can still say 'idle' after
+    // recovery. Every capacity calculation must apply the time cutoff itself.
+    let expired = service
+        .project_ready_wait(project, fixed(30))
+        .await
+        .unwrap();
+    assert_eq!(expired.cause, Some(WireCause::WorkerUnavailable));
+    assert_eq!(
+        service
+            .deploy_drain_status(fixed(30))
+            .await
+            .unwrap()
+            .active_workers,
+        0
+    );
+    let tick = service.tick(fixed(30)).await.unwrap();
+    assert_eq!(tick.deploy_drain.active_workers, 0);
+    let pending: bool = sqlx::query_scalar(
+        "SELECT status='ready' AND attempts_used=0 AND NOT EXISTS
+         (SELECT FROM worker_commands WHERE task_id=$1) FROM tasks WHERE id=$1",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(pending);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn capacity_override_matches_the_claim_limit_in_ready_diagnostics() {
+    let Some(db) = migrated_test_db_or_skip("ats04_override").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project) = seed_account_project(pool, "ats04-override").await;
+    let worker = seed_worker(pool, "ats04-override-worker", 3, 0, &[project]).await;
+    seed_task(pool, project, "Ready", "ready", None, 0).await;
+    let service = SupervisorService::with_config(pool.clone(), config_with_threshold(60));
+    for (limit, expected) in [(1, 1), (4, 3)] {
+        sqlx::query("UPDATE workers SET capacity_override=$1 WHERE id=$2")
+            .bind(limit)
+            .bind(worker)
+            .execute(pool)
+            .await
+            .unwrap();
+        let view = service
+            .project_ready_wait(project, fixed(61))
+            .await
+            .unwrap();
+        assert!(
+            view.explanation
+                .contains(&format!("free slots: {expected}")),
+            "{}",
+            view.explanation
+        );
+        assert!(
+            view.explanation
+                .contains(&format!("project in flight: 0/{expected}"))
+        );
+    }
+    assert_eq!(incident_count(pool).await, 0);
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]
@@ -2013,6 +2270,52 @@ async fn ready_wait_http_endpoint_is_project_scoped_and_returns_explanation() {
     assert_eq!(owner_response.body["task_ids"][0], task.to_string());
     assert_eq!(owner_response.body["primary_task_count"], 1);
     assert_eq!(owner_response.body["primary_oldest_wait_ms"], 400_000);
+    assert!(owner_response.body["hold"].is_null());
+
+    // Filtering out unrelated queue entries must never make the queue look
+    // empty or resumed. The diagnostic only exposes counts and loop revision.
+    let preview = Uuid::now_v7();
+    sqlx::query("INSERT INTO project_loops(project_id,state,only_generation_job_id,generation_attempts_used,revision,deadline_at,updated_at)
+        VALUES ($1,'active',$2,0,9,$3,$4)
+        ON CONFLICT(project_id) DO UPDATE SET only_generation_job_id=$2,generation_attempts_used=0,
+            state='active',revision=9,deadline_at=$3,updated_at=$4")
+        .bind(project).bind(preview).bind(fixed(600)).bind(now).execute(&app.pool).await.unwrap();
+    let read = async || {
+        send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/projects/{project}/supervisor/ready-wait"),
+            owner_session.read_headers(),
+            None,
+        )
+        .await
+    };
+    let active = read().await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.text);
+    assert_eq!(active.body["total_ready_count"], 0);
+    assert_eq!(
+        active.body["hold"],
+        serde_json::json!({"reason":"preview_only","ready_count":1})
+    );
+    assert!(!active.text.contains(&preview.to_string()));
+    assert!(!active.text.contains(&task.to_string()));
+    for (revision, scheduled) in [(10_i64, true), (11, false)] {
+        sqlx::query("UPDATE project_loops SET state='paused', revision=$2, paused_by_schedule=$3 WHERE project_id=$1")
+            .bind(project).bind(revision).bind(scheduled).execute(&app.pool).await.unwrap();
+        let paused = read().await;
+        assert_eq!(paused.status, StatusCode::OK);
+        let hold = &paused.body["hold"];
+        assert_eq!(hold["ready_count"], 1);
+        if scheduled {
+            assert_eq!(hold["reason"], "working_hours");
+            assert!(hold["preview_revision"].is_null());
+        } else {
+            assert_eq!(hold["reason"], "preview_paused");
+            assert_eq!(hold["preview_revision"], revision);
+        }
+        assert!(!paused.text.contains(&preview.to_string()));
+        assert!(!paused.text.contains(&task.to_string()));
+    }
 
     let stranger_response = send(
         &app,

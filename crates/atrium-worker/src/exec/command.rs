@@ -31,7 +31,13 @@ const READER_CHANNEL_CAPACITY: usize = 16;
 /// Cooperative cancellation token shared with a running command.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
-    inner: Arc<AtomicBool>,
+    inner: Arc<CancelState>,
+}
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
 }
 
 impl CancelToken {
@@ -43,13 +49,25 @@ impl CancelToken {
 
     /// Requests cancellation; idempotent and safe to call from any thread/callback.
     pub fn cancel(&self) {
-        self.inner.store(true, Ordering::SeqCst);
+        if !self.inner.cancelled.swap(true, Ordering::SeqCst) {
+            self.inner.notify.notify_waiters();
+        }
     }
 
     /// Returns true once cancellation has been requested.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.inner.load(Ordering::SeqCst)
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Waits for cancellation, including cancellation from blocking Git code.
+    pub(crate) async fn cancelled(&self) {
+        // Create the waiter before checking the flag: notify_waiters also
+        // wakes Notified futures that have been created but not yet polled.
+        let notified = self.inner.notify.notified();
+        if !self.is_cancelled() {
+            notified.await;
+        }
     }
 }
 
@@ -229,6 +247,7 @@ impl fmt::Debug for CommandSpec {
 pub struct RunOptions {
     cancel: Option<CancelToken>,
     stream: Option<StreamCallback>,
+    expected_stdout_line: Option<String>,
 }
 
 impl fmt::Debug for RunOptions {
@@ -237,6 +256,7 @@ impl fmt::Debug for RunOptions {
             .debug_struct("RunOptions")
             .field("cancel", &self.cancel)
             .field("stream", &self.stream.is_some())
+            .field("expected_stdout_line", &self.expected_stdout_line.is_some())
             .finish()
     }
 }
@@ -259,6 +279,11 @@ impl RunOptions {
     #[must_use]
     pub fn with_stream(mut self, callback: StreamCallback) -> Self {
         self.stream = Some(callback);
+        self
+    }
+
+    pub(crate) fn expect_stdout_line(mut self, expected: &str) -> Self {
+        self.expected_stdout_line = Some(expected.to_owned());
         self
     }
 }
@@ -317,6 +342,8 @@ pub struct CommandResult {
     pub duration: Duration,
     /// Bounded, redacted stdout.
     pub stdout: BoundedOutput,
+    /// An exact comparison result only. Never return unredacted stdout.
+    pub(crate) stdout_matches: bool,
     /// Bounded, redacted stderr.
     pub stderr: BoundedOutput,
 }
@@ -583,6 +610,7 @@ impl CommandRunner {
                 cancelled: true,
                 duration: started.elapsed(),
                 stdout: BoundedOutput::default(),
+                stdout_matches: false,
                 stderr: BoundedOutput::default(),
             });
         }
@@ -869,6 +897,11 @@ fn spawn_and_wait(
     join_reader(stdout_thread, join_deadline);
     join_reader(stderr_thread, join_deadline);
 
+    let stdout_matches = eof[0]
+        && options
+            .expected_stdout_line
+            .as_deref()
+            .is_some_and(|expected| stdout_capture.matches_line(expected));
     let stdout = stdout_capture.finish();
     let stderr = stderr_capture.finish();
     Ok(CommandResult {
@@ -877,6 +910,7 @@ fn spawn_and_wait(
         cancelled,
         duration: started.elapsed(),
         stdout,
+        stdout_matches,
         stderr,
     })
 }
@@ -929,7 +963,8 @@ fn spawn_reader<R: Read + Send + 'static>(
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
+                    // A read error is not positive evidence of a complete line.
+                    Err(_) => return,
                 }
             }
             let _ = sender.send(ReaderEvent::Eof(stream));

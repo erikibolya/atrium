@@ -18,6 +18,7 @@ use atrium_contracts::updates::{
     UpdateSignatureVerifier, UpdateVerificationFailure, UpdateVerificationRequest,
     WorkerBuildReport, evaluate_stale_build, verify_fixture_signature, verify_signed_update,
 };
+use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{CommandEnvelope, CommandError, CommandPayload};
 
 use crate::config::{build_commit, worker_version};
@@ -413,24 +414,22 @@ impl WorkerBuildProfile {
         evaluate_stale_build(&self.report(), expected)
     }
 
-    /// Returns a typed infrastructure command error when a `design.render` command must be blocked.
+    /// Both Design commands need a current binary. Only manual rendering
+    /// loads the registered renderer adapters.
     #[must_use]
     pub fn design_render_gate_error(
         &self,
         expected: &PlatformExpectation,
         command: &CommandEnvelope,
     ) -> Option<CommandError> {
-        if !matches!(
-            command.payload,
-            CommandPayload::DesignRender(_) | CommandPayload::DesignGenerate(_)
-        ) {
-            return None;
-        }
+        let manual = match command.payload {
+            CommandPayload::DesignRender(_) => true,
+            CommandPayload::DesignGenerate(_) => false,
+            _ => return None,
+        };
         let evaluation = self.evaluate(expected);
-        if evaluation.design_render_allowed {
-            return None;
-        }
-        Some(renderer_stale_command_error(&evaluation))
+        (evaluation.stale_build || (manual && !evaluation.design_render_allowed))
+            .then(|| renderer_stale_command_error(&evaluation))
     }
 }
 
@@ -441,7 +440,7 @@ pub fn renderer_stale_command_error(evaluation: &StaleBuildEvaluation) -> Comman
         "renderer_stale_build",
         ProtocolFailureClass::Infrastructure,
         false,
-        "Worker build or renderer adapters are stale; design.render is blocked until updated.",
+        "The Design command requires a compatible worker build and applicable renderer adapters.",
     );
     error.details.insert(
         "stale_build".to_owned(),
@@ -464,18 +463,5 @@ pub fn manifest_matches_expectation(
     manifest: &UpdateManifest,
     expected: &PlatformExpectation,
 ) -> bool {
-    let report = WorkerBuildReport {
-        version: manifest.target_version.clone(),
-        build_commit: manifest.expected_commit.clone(),
-        renderers: manifest
-            .renderers
-            .iter()
-            .map(|renderer| RendererRegistration {
-                name: renderer.name,
-                adapter_version: renderer.adapter_version.clone(),
-                protocol_versions: renderer.protocol_versions.clone(),
-            })
-            .collect(),
-    };
-    !evaluate_stale_build(&report, expected).degraded
+    manifest.validate().is_ok() && manifest.target_issue(expected).is_none()
 }

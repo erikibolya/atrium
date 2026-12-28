@@ -615,8 +615,8 @@ async fn cli_backup_verify_manifest_hashes_counts_tamper_and_redaction() {
     assert!(!missing_env.stderr.contains("TEST_P703_UNSET_ENV="));
 
     // restore-drill with a missing tool exits 7 and cleans up its disposable DB entirely.
-    let drill_usage_before = drill_database_count(&db.pool).await;
-    let blocked_drill = run_cli(
+    let blocked_drill = run_restore_drill(
+        &db,
         &[
             "ops",
             "backup",
@@ -629,7 +629,8 @@ async fn cli_backup_verify_manifest_hashes_counts_tamper_and_redaction() {
             "definitely-not-a-real-pg-restore-binary-p703",
         ],
         &db_env,
-    );
+    )
+    .await;
     assert_eq!(
         blocked_drill.status,
         Some(7),
@@ -639,20 +640,67 @@ async fn cli_backup_verify_manifest_hashes_counts_tamper_and_redaction() {
     );
     assert!(blocked_drill.stderr.contains("pg_restore is not available"));
     assert!(!blocked_drill.stderr.contains("postgres://"));
-    assert_eq!(drill_database_count(&db.pool).await, drill_usage_before);
 
     let _ = fixture.dump_bytes;
     let _ = std::fs::remove_dir_all(&fixture.backup_dir);
     db.cleanup().await;
 }
 
-async fn drill_database_count(pool: &PgPool) -> i64 {
+async fn drill_databases(pool: &PgPool) -> Vec<i64> {
     sqlx::query_scalar(
-        "SELECT count(*) FROM pg_database WHERE datname LIKE 'atrium_restore_drill_%'",
+        "SELECT oid::bigint FROM pg_database
+         WHERE starts_with(datname::text, 'atrium_restore_drill_') ORDER BY oid",
     )
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await
-    .expect("count drill dbs")
+    .expect("list drill databases")
+}
+
+async fn run_restore_drill(db: &TestDatabase, args: &[&str], envs: &[(&str, &str)]) -> CliResult {
+    // pg_database spans the whole cluster. Lock on the common admin database:
+    // advisory locks on the two private fixture databases would never contend.
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&db.admin_url)
+        .await
+        .expect("connect to shared test admin database");
+    let mut guard = admin.begin().await.expect("begin drill inventory check");
+    sqlx::query("SET LOCAL lock_timeout = '60s'")
+        .execute(&mut *guard)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('atrium:test:restore-drill',0))")
+        .execute(&mut *guard)
+        .await
+        .expect("lock restore-drill inventory");
+    let before = drill_databases(&db.pool).await;
+    assert_drill_is_exclusive(db).await;
+    let result = run_cli(args, envs);
+    assert_eq!(drill_databases(&db.pool).await, before);
+    guard.commit().await.expect("release restore-drill lock");
+    admin.close().await;
+    result
+}
+
+// A second test process using the same admin database must not be able to
+// start its drill between the two observations, even with its own fixture DB.
+async fn assert_drill_is_exclusive(db: &TestDatabase) {
+    let other = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&db.admin_url)
+        .await
+        .expect("second admin connection");
+    let available: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('atrium:test:restore-drill',0))",
+    )
+    .fetch_one(&other)
+    .await
+    .expect("probe concurrent drill");
+    other.close().await;
+    assert!(
+        !available,
+        "concurrent drill could change the cleanup inventory"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -809,8 +857,8 @@ async fn cli_backup_create_blocked_and_restore_drill_when_pg_tools_available() {
     assert!(verify_result.valid && verify_result.database.artifacts_healthy);
     assert_eq!(verify_result.artifacts.verified, 1);
 
-    let drill_before = drill_database_count(&db.pool).await;
-    let drilled = run_cli(
+    let drilled = run_restore_drill(
+        &db,
         &[
             "--json",
             "ops",
@@ -824,7 +872,8 @@ async fn cli_backup_create_blocked_and_restore_drill_when_pg_tools_available() {
             &pg_restore,
         ],
         &db_env,
-    );
+    )
+    .await;
     assert_eq!(
         drilled.status,
         Some(0),
@@ -845,7 +894,6 @@ async fn cli_backup_create_blocked_and_restore_drill_when_pg_tools_available() {
     assert_eq!(verification.verified_blobs, 1);
     assert_eq!(verification.missing_blobs, 0);
     assert_eq!(verification.hash_mismatches, 0);
-    assert_eq!(drill_database_count(&db.pool).await, drill_before);
     assert!(!drilled.stdout.contains("postgres://"));
     assert!(
         !drilled

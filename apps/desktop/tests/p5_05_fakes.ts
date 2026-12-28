@@ -4,7 +4,6 @@ import {
   createMemoryDraftStorage,
   type CaptureApi,
   type CaptureApiErrorPayload,
-  type CaptureDraftStorage,
   type CaptureProvider,
   type CaptureReceipt,
   type CaptureRuntimeContext,
@@ -237,6 +236,7 @@ export function createFakeProvider(options: FakeProviderOptions = {}): FakeProvi
     async startVideo(request) {
       calls.startVideo.push(request);
       if (options.videoError) throw options.videoError;
+      return crypto.randomUUID();
     },
     async stopVideo() {
       calls.stopVideo += 1;
@@ -335,9 +335,7 @@ export function createFakeApi(options: FakeApiOptions = {}): FakeApi {
   };
 }
 
-export function createFakeStorage(initial: DesktopCaptureDraft[] = []): CaptureDraftStorage & {
-  snapshot(): DesktopCaptureDraft[];
-} {
+export function createFakeStorage(initial: DesktopCaptureDraft[] = []) {
   return createMemoryDraftStorage(initial);
 }
 

@@ -3,7 +3,7 @@
  * queued/failed draft counts without reaching into CaptureModule internals.
  */
 
-import type { CaptureDraftStorage, DesktopCaptureDraft } from "../../modules/capture/types";
+import type { CaptureDraftStorage } from "../../modules/capture/types";
 
 export interface WatchedCaptureStorage {
   /** Storage adapter passed to CaptureModule and read by the shell projection. */
@@ -24,18 +24,17 @@ export function createWatchedCaptureStorage(storage: CaptureDraftStorage): Watch
   };
   return {
     storage: {
-      list(): Promise<DesktopCaptureDraft[]> {
-        return storage.list();
-      },
-      load(draftId: string): Promise<DesktopCaptureDraft | null> {
-        return storage.load(draftId);
-      },
-      async save(draft: DesktopCaptureDraft): Promise<void> {
-        await storage.save(draft);
+      list: () => storage.list(),
+      load: id => storage.load(id),
+      // These private revisions never change the rail's queued/failed counts.
+      studyRequest: (...args) => storage.studyRequest(...args),
+      async save(draft, expectedRevision) {
+        const result = await storage.save(draft, expectedRevision);
         notify();
+        return result;
       },
-      async delete(draftId: string): Promise<void> {
-        await storage.delete(draftId);
+      async delete(draftId, expectedRevision) {
+        await storage.delete(draftId, expectedRevision);
         notify();
       },
     },

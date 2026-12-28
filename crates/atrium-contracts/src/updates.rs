@@ -25,7 +25,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{LeaseId, ProjectId, RunId, Sha256Hash, TaskId, WorkerId};
-use crate::renderer::{RENDERER_PROTOCOL_VERSION, RendererAdapter, RendererRegistration};
+use crate::renderer::{
+    MAX_RENDERER_PROTOCOLS, RENDERER_PROTOCOL_VERSION, RendererAdapter, RendererRegistration,
+    validate_adapter_versions,
+};
 use crate::time::Timestamp;
 use crate::validation::{Validate, ValidationIssue, push_bounds, push_required_text};
 use crate::worker::{WorkerDesiredState, WorkerRestartPolicy, WorkerUpdateCommandPayload};
@@ -128,7 +131,7 @@ pub struct PlatformExpectation {
     /// Expected worker/platform version (semver). `None` when not configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<String>,
-    /// Expected worker/platform build commit (full 40/64 hex). `None` when not configured.
+    /// Expected worker commit. Diagnostics accept a hex prefix; updates require the full 40/64 digits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_commit: Option<String>,
     /// Expected first-party renderer adapter versions/protocol versions. Empty when not configured.
@@ -199,9 +202,7 @@ pub fn commit_is_unknown(value: &str) -> bool {
 /// Returns true when `value` is a full lowercase/uppercase 40- or 64-character hex commit id.
 #[must_use]
 pub fn is_full_commit_oid(value: &str) -> bool {
-    let trimmed = value.trim();
-    (trimmed.len() == 40 || trimmed.len() == 64)
-        && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Result of comparing reported and expected values.
@@ -294,16 +295,31 @@ pub struct SemVer {
 }
 
 impl SemVer {
+    fn valid_identifiers(raw: &str, prerelease: bool) -> bool {
+        raw.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !(prerelease
+                    && part.len() > 1
+                    && part.starts_with('0')
+                    && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+    }
+
     /// Parses a strict semantic version (numeric major.minor.patch with optional suffix).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() > 64 {
+        if raw.is_empty() || raw.len() > 64 {
             return None;
         }
-        let (without_build, _build) = trimmed
+        let (without_build, build) = raw
             .split_once('+')
-            .map_or((trimmed, None), |(left, right)| (left, Some(right)));
+            .map_or((raw, None), |(left, right)| (left, Some(right)));
+        if build.is_some_and(|ids| !Self::valid_identifiers(ids, false)) {
+            return None;
+        }
         let (core, prerelease) = without_build
             .split_once('-')
             .map_or((without_build, None), |(left, right)| (left, Some(right)));
@@ -321,13 +337,7 @@ impl SemVer {
         }) {
             return None;
         }
-        if let Some(pre) = prerelease
-            && (pre.is_empty()
-                || pre.len() > 32
-                || !pre
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-'))
-        {
+        if prerelease.is_some_and(|pre| pre.len() > 32 || !Self::valid_identifiers(pre, true)) {
             return None;
         }
         Some(Self {
@@ -339,16 +349,18 @@ impl SemVer {
     }
 }
 
-/// Compares reported version against expected version, treating unknown/invalid as unknown.
+/// Compare build identities including optional metadata; this is an equality
+/// check, independent of semantic version precedence.
 #[must_use]
 pub fn compare_version(actual: &str, expected: &str) -> ValueComparison {
     let actual = actual.trim();
     if actual.is_empty() || actual.eq_ignore_ascii_case("unknown") {
         return ValueComparison::Unknown;
     }
-    let (Some(actual), Some(expected)) = (SemVer::parse(actual), SemVer::parse(expected)) else {
+    let expected = expected.trim();
+    if SemVer::parse(actual).is_none() || SemVer::parse(expected).is_none() {
         return ValueComparison::Unknown;
-    };
+    }
     if actual == expected {
         ValueComparison::Match
     } else {
@@ -459,7 +471,7 @@ pub fn evaluate_stale_build(
                 });
                 continue;
             };
-            if actual.adapter_version.trim() != expected_adapter.adapter_version.trim() {
+            if actual.adapter_version != expected_adapter.adapter_version {
                 renderer_status = Freshness::Stale;
                 renderer_stale = true;
                 reasons.push(StaleReason {
@@ -536,9 +548,12 @@ pub struct UpdateWorkerArtifact {
 pub struct UpdateRendererArtifact {
     /// First-party adapter name.
     pub name: RendererAdapter,
-    /// Adapter version.
+    /// Adapter semantic version, including any build metadata.
+    #[schemars(length(min = 1, max = 64))]
     pub adapter_version: String,
-    /// Supported renderer protocol versions.
+    /// Distinct positive protocol major versions. A bundle must support version 1.
+    #[schemars(with = "Vec<std::num::NonZeroU32>")]
+    #[schemars(length(min = 1, max = MAX_RENDERER_PROTOCOLS), extend("uniqueItems" = true))]
     pub protocol_versions: Vec<u32>,
     /// HTTPS artifact URL (no embedded credentials).
     pub artifact_url: String,
@@ -583,6 +598,7 @@ pub struct UpdateManifest {
     /// Worker artifact entry.
     pub worker: UpdateWorkerArtifact,
     /// First-party renderer artifacts (must include all [`FIRST_PARTY_RENDERERS`] once each).
+    #[schemars(length(equal = 3), extend("uniqueItems" = true))]
     pub renderers: Vec<UpdateRendererArtifact>,
     /// Dependency bundle artifacts (must be non-empty, unique names).
     pub dependencies: Vec<UpdateDependencyArtifact>,
@@ -628,7 +644,7 @@ impl Validate for UpdateManifest {
             ));
         }
         validate_worker_artifact(&mut issues, "/worker", &self.worker);
-        if self.worker.version.trim() != self.target_version.trim() {
+        if self.worker.version != self.target_version {
             issues.push(ValidationIssue::body(
                 "/worker/version",
                 "invalid_value",
@@ -652,20 +668,12 @@ impl Validate for UpdateManifest {
                     "Renderer adapters must be unique.",
                 ));
             }
-            if renderer.adapter_version.trim().is_empty() || renderer.adapter_version.len() > 64 {
-                issues.push(ValidationIssue::body(
-                    format!("{path}/adapter_version"),
-                    "invalid_format",
-                    "Adapter version must be 1..=64 characters.",
-                ));
-            }
-            if renderer.protocol_versions.is_empty() || renderer.protocol_versions.contains(&0) {
-                issues.push(ValidationIssue::body(
-                    format!("{path}/protocol_versions"),
-                    "invalid_value",
-                    "Protocol versions must be non-empty positive integers.",
-                ));
-            }
+            validate_adapter_versions(
+                &mut issues,
+                &path,
+                &renderer.adapter_version,
+                &renderer.protocol_versions,
+            );
             if !renderer
                 .protocol_versions
                 .contains(&RENDERER_PROTOCOL_VERSION)
@@ -750,6 +758,54 @@ impl Validate for UpdateManifest {
 }
 
 impl UpdateManifest {
+    /// Compare a validated release to the configured target. Prefix matching
+    /// is for identifying running workers only; updates require the full pin.
+    #[must_use]
+    pub fn target_issue(&self, expected: &PlatformExpectation) -> Option<ValidationIssue> {
+        let Some(pin) = expected.expected_commit.as_deref() else {
+            return Some(ValidationIssue::body(
+                "/expected_commit",
+                "required",
+                "Server ATRIUM_EXPECTED_COMMIT is not configured.",
+            ));
+        };
+        if !is_full_commit_oid(pin) || self.expected_commit != pin {
+            return Some(ValidationIssue::body(
+                "/signed_manifest/manifest/expected_commit",
+                "invalid_value",
+                "Update manifest expected_commit must match the full server commit.",
+            ));
+        }
+        if expected
+            .expected_version
+            .as_ref()
+            .is_some_and(|version| version != &self.target_version)
+        {
+            return Some(ValidationIssue::body(
+                "/signed_manifest/manifest/target_version",
+                "invalid_value",
+                "Update target_version must match the configured expected version.",
+            ));
+        }
+        let compatible = expected.expected_renderers.iter().all(|required| {
+            self.renderers.iter().any(|adapter| {
+                adapter.name == required.name
+                    && adapter.adapter_version == required.adapter_version
+                    && required
+                        .protocol_versions
+                        .iter()
+                        .all(|v| adapter.protocol_versions.contains(v))
+            })
+        });
+        (!compatible).then(|| {
+            ValidationIssue::body(
+                "/signed_manifest/manifest/renderers",
+                "invalid_value",
+                "Update renderers must provide the configured adapter versions and protocols.",
+            )
+        })
+    }
+
     /// Returns the expected component hash map keyed by `worker`, `renderer:<adapter>` and
     /// `dependency:<name>`.
     #[must_use]
@@ -1078,14 +1134,14 @@ pub fn verify_signed_update(
     if now_ms >= signed.manifest.expires_at.unix_millis() {
         return Err(UpdateVerificationFailure::ExpiredManifest);
     }
-    if !semver_identity(request.expected_version, &signed.manifest.target_version)
+    if request.expected_version != signed.manifest.target_version
         || signed.manifest.worker.version != signed.manifest.target_version
     {
         return Err(UpdateVerificationFailure::TargetVersionMismatch);
     }
-    let expected_commit = request.expected_commit.trim().to_ascii_lowercase();
-    if !is_full_commit_oid(&expected_commit)
-        || expected_commit != signed.manifest.expected_commit
+    if !request
+        .expected_commit
+        .eq_ignore_ascii_case(&signed.manifest.expected_commit)
         || signed.manifest.worker.commit != signed.manifest.expected_commit
     {
         return Err(UpdateVerificationFailure::ExpectedCommitMismatch);
@@ -1115,7 +1171,6 @@ pub fn verify_update_payload_matches_manifest(
     if payload.target_version != manifest.target_version
         || !payload
             .expected_commit
-            .trim()
             .eq_ignore_ascii_case(&manifest.expected_commit)
         || payload.artifact_url != manifest.worker.artifact_url
         || payload.sha256 != manifest.worker.sha256
@@ -1148,13 +1203,6 @@ pub fn verify_staged_bundle_hashes(
         }
     }
     Ok(())
-}
-
-fn semver_identity(left: &str, right: &str) -> bool {
-    match (SemVer::parse(left), SemVer::parse(right)) {
-        (Some(left), Some(right)) => left == right,
-        _ => left.trim() == right.trim(),
-    }
 }
 
 fn validate_worker_artifact(
@@ -1488,6 +1536,104 @@ impl fmt::Display for UpdateStateError {
 
 impl std::error::Error for UpdateStateError {}
 
+/// Checkout sync execution mode.
+///
+/// `direct` is the standard P3-09 path (a non-force fast-forward push to the project's
+/// non-protected default branch). `protected_integration` is the explicit owner-configured path
+/// for a protected integration branch (for example `dev` behind Gitea branch protection): the
+/// worker pushes the exact approved commit to a deterministic integration branch, the server
+/// idempotently opens/re-finds a Gitea pull request to the protected base branch and verifies its
+/// actual merge, and the worker verifies via fetch/ancestry that the updated base branch contains
+/// the approved commit.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutSyncMode {
+    /// Standard direct non-force push to the non-protected default branch.
+    #[default]
+    Direct,
+    /// Protected integration branch via deterministic branch, Gitea PR and merge verification.
+    ProtectedIntegration,
+}
+
+impl CheckoutSyncMode {
+    /// Stable wire/DB name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::ProtectedIntegration => "protected_integration",
+        }
+    }
+
+    /// Parses a persisted/wire mode.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "direct" => Some(Self::Direct),
+            "protected_integration" => Some(Self::ProtectedIntegration),
+            _ => None,
+        }
+    }
+}
+
+/// Checkout sync phase within a protected integration job.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutSyncPhase {
+    /// Worker pushes the exact approved commit to the integration branch (or direct branch).
+    #[default]
+    Push,
+    /// Pull request was verified merged by the server; worker fetches and proves ancestry.
+    VerifyMerge,
+}
+
+impl CheckoutSyncPhase {
+    /// Stable wire/DB name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::VerifyMerge => "verify_merge",
+        }
+    }
+
+    /// Parses a persisted/wire phase.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "push" => Some(Self::Push),
+            "verify_merge" => Some(Self::VerifyMerge),
+            _ => None,
+        }
+    }
+}
+
 /// Checkout sync job lifecycle state.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -1498,7 +1644,10 @@ pub enum CheckoutSyncStatus {
     Queued,
     /// Claimed/running by a worker lease.
     Running,
-    /// Reviewed commit is present on the configured remote branch.
+    /// Protected integration branch was pushed and the Gitea pull request is awaiting CI/merge.
+    AwaitingMerge,
+    /// Reviewed commit is present on the configured remote branch (and, in protected mode,
+    /// included in the protected base branch by verified fetch/ancestry).
     Succeeded,
     /// Failed after bounded retries or non-retryable infrastructure failure.
     Failed,
@@ -1515,6 +1664,7 @@ impl CheckoutSyncStatus {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::AwaitingMerge => "awaiting_merge",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Skipped => "skipped",
@@ -1528,6 +1678,7 @@ impl CheckoutSyncStatus {
         match value {
             "queued" => Some(Self::Queued),
             "running" => Some(Self::Running),
+            "awaiting_merge" => Some(Self::AwaitingMerge),
             "succeeded" => Some(Self::Succeeded),
             "failed" => Some(Self::Failed),
             "skipped" => Some(Self::Skipped),
@@ -1555,6 +1706,7 @@ impl CheckoutSyncStatus {
             (self, to),
             (Self::Queued, Self::Queued)
                 | (Self::Running, Self::Running)
+                | (Self::AwaitingMerge, Self::AwaitingMerge)
                 | (Self::Succeeded, Self::Succeeded)
                 | (Self::Failed, Self::Failed)
                 | (Self::Skipped, Self::Skipped)
@@ -1567,11 +1719,16 @@ impl CheckoutSyncStatus {
             (Self::Queued, Self::Running | Self::Skipped | Self::Failed)
                 | (
                     Self::Running,
-                    Self::Succeeded
+                    Self::AwaitingMerge
+                        | Self::Succeeded
                         | Self::Skipped
                         | Self::Failed
                         | Self::NeedsAttention
                         | Self::Queued
+                )
+                | (
+                    Self::AwaitingMerge,
+                    Self::Queued | Self::NeedsAttention | Self::Failed
                 )
                 | (Self::Failed, Self::Queued)
         ) {
@@ -1580,6 +1737,250 @@ impl CheckoutSyncStatus {
             Err("invalid checkout sync transition")
         }
     }
+}
+
+/// Default deterministic integration branch prefix for protected integration sync.
+pub const DEFAULT_PROTECTED_INTEGRATION_BRANCH_PREFIX: &str = "atrium/integration";
+/// Project settings key holding the explicit checkout-sync configuration.
+pub const PROJECT_CHECKOUT_SYNC_SETTINGS_KEY: &str = "checkout_sync";
+
+/// Explicit project checkout-sync configuration stored in `projects.settings.checkout_sync`.
+///
+/// Absence of the key keeps the standard direct mode. Setting `mode = protected_integration`
+/// requires an active global owner/admin (and an owner-authorized Gitea secret binding for the
+/// exact project/destination) plus the Gitea provider configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectCheckoutSyncConfig {
+    /// Sync mode (`direct` or `protected_integration`).
+    pub mode: CheckoutSyncMode,
+    /// Optional deterministic integration branch prefix (default `atrium/integration`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_branch_prefix: Option<String>,
+    /// Gitea repository/API configuration required in `protected_integration` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitea: Option<GiteaPullRequestConfig>,
+}
+
+/// Non-secret Gitea pull-request configuration for protected integration sync.
+///
+/// Only a non-secret `secret_ref` is accepted; the value is resolved server-side through the
+/// owner-authorized `environment_secret_bindings` row for the exact project destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GiteaPullRequestConfig {
+    /// Gitea base URL (http/https, no credentials/query/fragment).
+    pub base_url: String,
+    /// Gitea repository (`owner/repo`).
+    pub repository: String,
+    /// Non-secret secret reference (`secret://...`, `env://...`, `vault://...`, `ref://...`).
+    pub secret_ref: String,
+    /// Explicit opt-in to arm Gitea native auto-merge (`merge_when_checks_succeed`).
+    #[serde(default)]
+    pub auto_merge: bool,
+}
+
+fn valid_git_branch_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 200
+        && value != "@"
+        && !value.starts_with('-')
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.ends_with('.')
+        && !value.contains("..")
+        && !value.contains("@{")
+        && !value.contains("//")
+        && !value.contains('\0')
+        && value.chars().all(|character| {
+            !character.is_control()
+                && !character.is_whitespace()
+                && !matches!(
+                    character,
+                    '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '\u{7f}'
+                )
+        })
+        && value.split('/').all(|component| {
+            !component.is_empty()
+                && !component.starts_with('.')
+                && !component.ends_with('.')
+                && !component.to_ascii_lowercase().ends_with(".lock")
+        })
+}
+
+/// Derives the deterministic integration branch name for an exact approved commit.
+///
+/// The branch is always `<prefix>/<lowercase full target commit>`; retries/restarts derive the
+/// exact same branch and no foreign commits are ever included.
+///
+/// # Errors
+///
+/// Returns `(code, message)` when the prefix is invalid/protected or the commit is not a full oid.
+pub fn protected_integration_branch_name(
+    prefix: Option<&str>,
+    target_commit: &str,
+) -> Result<String, (&'static str, &'static str)> {
+    let commit = target_commit.trim().to_ascii_lowercase();
+    if !is_full_commit_oid(&commit) {
+        return Err((
+            "local_commit_mismatch",
+            "Reviewed target commit must be a full commit id.",
+        ));
+    }
+    let prefix = prefix
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_PROTECTED_INTEGRATION_BRANCH_PREFIX)
+        .trim_end_matches('/');
+    if !valid_git_branch_name(prefix) || is_protected_sync_branch(prefix) {
+        return Err((
+            "invalid_branch",
+            "Protected integration branch prefix is invalid.",
+        ));
+    }
+    let branch = format!("{prefix}/{commit}");
+    if !valid_git_branch_name(&branch) || is_protected_sync_branch(&branch) {
+        return Err((
+            "invalid_branch",
+            "Protected integration branch name is invalid.",
+        ));
+    }
+    Ok(branch)
+}
+
+/// Validates a protected integration branch configuration.
+///
+/// The integration branch must be a safe non-protected branch and must never equal the protected
+/// base branch (`dev` or the project default branch) or `main`/`master`.
+///
+/// # Errors
+///
+/// Returns `(code, message)` when either branch is invalid or protected.
+pub fn validate_protected_integration_branches(
+    base_branch: &str,
+    integration_branch: &str,
+) -> Result<(), (&'static str, &'static str)> {
+    let base = base_branch.trim();
+    let integration = integration_branch.trim();
+    if is_protected_sync_branch(base) || is_protected_sync_branch(integration) {
+        return Err((
+            "protected_branch",
+            "Protected integration sync must never push main or master.",
+        ));
+    }
+    if !valid_git_branch_name(base) {
+        return Err((
+            "invalid_branch",
+            "Protected base branch is not a valid git branch name.",
+        ));
+    }
+    if !valid_git_branch_name(integration) {
+        return Err((
+            "invalid_branch",
+            "Integration branch is not a valid git branch name.",
+        ));
+    }
+    if base == integration {
+        return Err((
+            "protected_branch",
+            "Protected integration sync must never push directly to the base branch.",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an explicit project checkout-sync configuration.
+///
+/// # Errors
+///
+/// Returns validation issues for an unsupported mode, invalid/protected branch prefix, raw
+/// secrets, malformed URLs/repository names, or missing Gitea configuration.
+pub fn validate_project_checkout_sync_config(
+    config: &ProjectCheckoutSyncConfig,
+) -> Result<(), Vec<ValidationIssue>> {
+    let mut issues = Vec::new();
+    let prefix = config
+        .integration_branch_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_PROTECTED_INTEGRATION_BRANCH_PREFIX);
+    if config.mode == CheckoutSyncMode::ProtectedIntegration {
+        if protected_integration_branch_name(Some(prefix), &"0".repeat(64)).is_err() {
+            issues.push(ValidationIssue::body(
+                "/settings/checkout_sync/integration_branch_prefix",
+                "invalid_format",
+                "Integration branch prefix must be a safe non-protected git branch prefix.",
+            ));
+        }
+        let Some(gitea) = &config.gitea else {
+            issues.push(ValidationIssue::body(
+                "/settings/checkout_sync/gitea",
+                "required",
+                "Protected integration sync requires Gitea pull-request configuration.",
+            ));
+            return Err(issues);
+        };
+        if atrium_core::environments::validate_environment_url(gitea.base_url.trim()).is_err()
+            || !gitea.base_url.trim().starts_with("http")
+        {
+            issues.push(ValidationIssue::body(
+                "/settings/checkout_sync/gitea/base_url",
+                "invalid_format",
+                "Gitea base URL must be an http(s) URL without credentials, query or fragment.",
+            ));
+        }
+        if !valid_gitea_repository(&gitea.repository) {
+            issues.push(ValidationIssue::body(
+                "/settings/checkout_sync/gitea/repository",
+                "invalid_format",
+                "Gitea repository must be a safe owner/repo value.",
+            ));
+        }
+        let secret_ref = gitea.secret_ref.trim();
+        if atrium_core::environments::looks_like_raw_secret(secret_ref)
+            || !atrium_core::environments::is_allowed_secret_reference(secret_ref)
+        {
+            issues.push(ValidationIssue::body(
+                "/settings/checkout_sync/gitea/secret_ref",
+                "forbidden_secret",
+                "Use a non-secret secret reference such as secret://...",
+            ));
+        }
+    } else if config.gitea.is_some() {
+        issues.push(ValidationIssue::body(
+            "/settings/checkout_sync/gitea",
+            "invalid_value",
+            "Gitea pull-request configuration requires protected_integration mode.",
+        ));
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues)
+    }
+}
+
+/// Parses and validates `projects.settings.checkout_sync` (absent means standard direct mode).
+///
+/// # Errors
+///
+/// Returns validation issues when the stored settings object is malformed or invalid.
+pub fn parse_project_checkout_sync_config(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<ProjectCheckoutSyncConfig>, Vec<ValidationIssue>> {
+    let Some(raw) = settings.get(PROJECT_CHECKOUT_SYNC_SETTINGS_KEY) else {
+        return Ok(None);
+    };
+    let config: ProjectCheckoutSyncConfig = serde_json::from_value(raw.clone()).map_err(|_| {
+        vec![ValidationIssue::body(
+            "/settings/checkout_sync",
+            "invalid_format",
+            "Checkout sync settings are malformed.",
+        )]
+    })?;
+    validate_project_checkout_sync_config(&config)?;
+    Ok(Some(config))
 }
 
 /// Checkout sync failure classification.
@@ -1632,11 +2033,23 @@ pub fn classify_sync_failure(error_code: &str, retryable: bool) -> (SyncFailureC
         | "local_remote_not_allowed"
         | "unsafe_scheme"
         | "remote_config_error"
+        | "remote_repository_mismatch"
         | "remote_diverged"
         | "non_fast_forward"
         | "merge_conflict"
         | "local_commit_mismatch"
-        | "remote_changed" => (SyncFailureClass::NeedsAttention, false),
+        | "remote_changed"
+        | "integration_branch_conflict"
+        | "integration_branch_moved"
+        | "sync_mode_stale"
+        | "sync_config_invalid"
+        | "sync_target_changed"
+        | "repository_mapping_mismatch"
+        | "review_evidence_missing"
+        | "approved_merge_invalid"
+        | "merge_history_mismatch"
+        | "pull_request_repository_mismatch"
+        | "pull_request_discovery_incomplete" => (SyncFailureClass::NeedsAttention, false),
         _ if retryable => (SyncFailureClass::Infrastructure, true),
         _ => (SyncFailureClass::Infrastructure, false),
     }
@@ -1754,7 +2167,10 @@ pub fn validate_remote_url(url: &str, policy: RemoteUrlPolicy) -> Result<(), Rem
         if scheme != "ssh" || host_port.contains('@') {
             return Err(RemoteUrlError::EmbeddedCredentials);
         }
-        if userinfo.is_empty() || userinfo.contains(':') {
+        if userinfo.is_empty()
+            || userinfo.contains(':')
+            || atrium_core::environments::looks_like_raw_secret(userinfo)
+        {
             return Err(RemoteUrlError::EmbeddedCredentials);
         }
         if userinfo.len() > 64
@@ -1785,6 +2201,243 @@ pub fn validate_remote_url(url: &str, policy: RemoteUrlPolicy) -> Result<(), Rem
         return Err(RemoteUrlError::InvalidFormat);
     }
     Ok(())
+}
+
+/// Parses a network URL into `(scheme, authority, path)` rejecting queries, fragments and unsafe
+/// characters. Path is returned without a leading slash.
+fn split_canonical_url(raw: &str) -> Option<(String, &str, &str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if scheme.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let (authority, path) = rest
+        .find('/')
+        .map_or((rest, ""), |index| (&rest[..index], &rest[index + 1..]));
+    if authority.is_empty() {
+        return None;
+    }
+    Some((scheme.to_ascii_lowercase(), authority, path))
+}
+
+pub(crate) fn parse_host_port(
+    authority: &str,
+    allow_ssh_userinfo: bool,
+) -> Option<(String, Option<u16>)> {
+    let host_port = if let Some((userinfo, host_port)) = authority.split_once('@') {
+        if !allow_ssh_userinfo
+            || host_port.contains('@')
+            || userinfo.is_empty()
+            || userinfo.contains(':')
+            || atrium_core::environments::looks_like_raw_secret(userinfo)
+            || userinfo.len() > 64
+            || userinfo.starts_with('-')
+            || !userinfo
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return None;
+        }
+        host_port
+    } else {
+        authority
+    };
+    if host_port.is_empty() || host_port.starts_with('-') || host_port.ends_with('-') {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = rest[..close].parse::<std::net::Ipv6Addr>().ok()?;
+        let after = &rest[close + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            let port = after.strip_prefix(':')?;
+            Some(port.parse::<u16>().ok().filter(|port| *port > 0)?)
+        };
+        (format!("[{host}]"), port)
+    } else if let Some((host, port)) = host_port.split_once(':') {
+        if port.contains(':') {
+            return None;
+        }
+        (
+            host.to_owned(),
+            Some(port.parse::<u16>().ok().filter(|port| *port > 0)?),
+        )
+    } else {
+        (host_port.to_owned(), None)
+    };
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.contains("..") {
+        return None;
+    }
+    if !host.starts_with('[')
+        && !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some((host, port))
+}
+
+fn has_git_lock_suffix(segment: &str) -> bool {
+    std::path::Path::new(segment)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lock"))
+}
+
+fn normalize_git_path(path: &str) -> Option<String> {
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    if trimmed.is_empty()
+        || !trimmed.is_ascii()
+        || trimmed.starts_with('.')
+        || trimmed.contains("//")
+        || trimmed.contains('@')
+        || trimmed.contains('%')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+        || trimmed.split('/').any(|segment| {
+            segment.is_empty()
+                || segment == "."
+                || segment == ".."
+                || segment.starts_with('.')
+                || has_git_lock_suffix(segment)
+        })
+    {
+        return None;
+    }
+    let mut normalized = trimmed.to_owned();
+    if normalized.len() >= 4 && normalized[normalized.len() - 4..].eq_ignore_ascii_case(".git") {
+        normalized.truncate(normalized.len() - 4);
+    }
+    if normalized.is_empty() || normalized.ends_with('/') {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// A Gitea repository is exactly two literal path components. The same
+/// identity is used for the API, owner binding and Git URL comparison.
+#[must_use]
+pub fn valid_gitea_repository(repository: &str) -> bool {
+    normalize_gitea_repository(repository).is_some()
+}
+
+fn normalize_gitea_repository(repository: &str) -> Option<String> {
+    let trimmed = repository;
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains("..")
+        || trimmed.contains('@')
+        || trimmed.contains('%')
+        || trimmed.matches('/').count() != 1
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+        || trimmed.split('/').any(|part| {
+            part.is_empty()
+                || part.starts_with('.')
+                || has_git_lock_suffix(part)
+                || !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        })
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Verifies that a project Git repository URL canonically maps to the configured Gitea
+/// repository (`base_url` + `owner/repo`).
+///
+/// Supported destinations:
+/// - `http(s)://host[:port][/<gitea-base-path>]/owner/repo[.git]` matching the Gitea base URL
+///   scheme, host, port and optional base path;
+/// - `ssh://[user@]host[:port]/owner/repo[.git]` matching the Gitea base URL host (SSH uses its
+///   own transport port, so an explicit SSH port is accepted without being compared to the HTTP
+///   base port).
+///
+/// Missing, malformed, credentialed (HTTP) or ambiguous identities fail closed with `false`.
+#[must_use]
+pub fn gitea_repository_matches_git_url(
+    git_url: &str,
+    gitea_base_url: &str,
+    gitea_repository: &str,
+) -> bool {
+    let Some(repository) = normalize_gitea_repository(gitea_repository) else {
+        return false;
+    };
+    let Some((base_scheme, base_authority, base_path)) = split_canonical_url(gitea_base_url) else {
+        return false;
+    };
+    if !matches!(base_scheme.as_str(), "http" | "https") {
+        return false;
+    }
+    let Some((base_host, base_port_raw)) = parse_host_port(base_authority, false) else {
+        return false;
+    };
+    let base_port = match (base_scheme.as_str(), base_port_raw) {
+        ("http", Some(80)) | ("https", Some(443)) => None,
+        (_, port) => port,
+    };
+    let base_prefix = base_path.strip_suffix('/').unwrap_or(base_path);
+    if !base_prefix.is_empty()
+        && (normalize_git_path(&format!("{base_prefix}/placeholder")).is_none()
+            || base_prefix.contains('@')
+            || base_prefix.contains('%'))
+    {
+        return false;
+    }
+    let Some((git_scheme, git_authority, git_path)) = split_canonical_url(git_url) else {
+        return false;
+    };
+    let Some(git_path) = normalize_git_path(git_path) else {
+        return false;
+    };
+    match git_scheme.as_str() {
+        "ssh" => {
+            let Some((git_host, _)) = parse_host_port(git_authority, true) else {
+                return false;
+            };
+            git_host == base_host && git_path.to_ascii_lowercase() == repository
+        }
+        "http" | "https" => {
+            if git_scheme != base_scheme {
+                return false;
+            }
+            let Some((git_host, git_port_raw)) = parse_host_port(git_authority, false) else {
+                return false;
+            };
+            let git_port = match (git_scheme.as_str(), git_port_raw) {
+                ("http", Some(80)) | ("https", Some(443)) => None,
+                (_, port) => port,
+            };
+            if git_host != base_host || git_port != base_port {
+                return false;
+            }
+            if base_prefix.is_empty() {
+                git_path.eq_ignore_ascii_case(&repository)
+            } else {
+                git_path
+                    .strip_prefix(&format!("{base_prefix}/"))
+                    .is_some_and(|rest| rest.eq_ignore_ascii_case(&repository))
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Sync branch validation error.
@@ -2169,15 +2822,23 @@ pub struct WorkerUpdateJobResponse {
 pub struct WorkerUpdateStateReport {
     /// Bound worker id.
     pub worker_id: WorkerId,
+    /// Attempt from the most recent claim. A v1 report without this field
+    /// can only acknowledge the first delivery.
+    #[serde(
+        default = "first_update_attempt",
+        skip_serializing_if = "is_first_update_attempt"
+    )]
+    #[schemars(extend("minimum" = 1, "default" = 1))]
+    pub attempt: u32,
     /// Reported state (`verified|draining|installed|restarted|failed`).
     pub status: UpdateJobStatus,
-    /// Installed version when installed.
+    /// Exact signed target version on installation, including build metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_version: Option<String>,
     /// Whether active leases were drained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drained: Option<bool>,
-    /// Whether restart was scheduled/requested.
+    /// Required on every `installed` (false) and `restarted` (true) report, including retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_scheduled: Option<bool>,
     /// Typed failure code when failed.
@@ -2188,9 +2849,28 @@ pub struct WorkerUpdateStateReport {
     pub error_message: Option<String>,
 }
 
+const fn first_update_attempt() -> u32 {
+    1
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes a reference to skip_serializing_if predicates"
+)]
+const fn is_first_update_attempt(attempt: &u32) -> bool {
+    *attempt == first_update_attempt()
+}
+
 impl Validate for WorkerUpdateStateReport {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
+        if self.attempt == 0 {
+            issues.push(ValidationIssue::body(
+                "/attempt",
+                "out_of_range",
+                "Update delivery attempts start at one.",
+            ));
+        }
         if self.status == UpdateJobStatus::Requested {
             issues.push(ValidationIssue::body(
                 "/status",
@@ -2265,6 +2945,45 @@ pub struct CheckoutSyncJobView {
     /// Remote head evidence on success/attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_head: Option<String>,
+    /// Execution mode (`direct` or `protected_integration`).
+    #[serde(default)]
+    pub sync_mode: CheckoutSyncMode,
+    /// Current protected-integration phase (`push` or `verify_merge`).
+    #[serde(default)]
+    pub sync_phase: CheckoutSyncPhase,
+    /// Deterministic integration branch in protected mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_branch: Option<String>,
+    /// Protected base branch (`dev`/default branch) the PR targets; never pushed to directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_base_branch: Option<String>,
+    /// Gitea pull request number in protected mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_number: Option<u64>,
+    /// Gitea pull request URL in protected mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_url: Option<String>,
+    /// Exact approved/local merge commit SHA the worker pushed to the integration branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_merge_commit: Option<String>,
+    /// Actual remote merge commit SHA reported/verified for the Gitea pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_merge_commit: Option<String>,
+    /// Immutable reviewed run base commit snapshot carried in the dispatch lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_base_commit: Option<String>,
+    /// Immutable reviewed run head commit snapshot carried in the dispatch lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_head_commit: Option<String>,
+    /// Whether native Gitea auto-merge was explicitly enabled in project configuration.
+    #[serde(default)]
+    pub auto_merge: bool,
+    /// Whether native Gitea auto-merge was successfully armed for the pull request.
+    #[serde(default)]
+    pub auto_merge_armed: bool,
+    /// Timestamp when fetch/ancestry merge verification succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_verified_at: Option<Timestamp>,
     /// Last typed error code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_code: Option<String>,
@@ -2287,12 +3006,34 @@ pub struct CheckoutSyncJobListResponse {
     pub items: Vec<CheckoutSyncJobView>,
 }
 
+/// An interactive operator explicitly requests one global reconciliation sweep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutSyncReconcileRequest {}
+
+/// Outcome counters for one protected integration reconciliation sweep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProtectedIntegrationReconcileReport {
+    /// Awaiting-merge jobs inspected.
+    pub polled_jobs: u32,
+    /// Verified PR merges queued for ancestry checks.
+    pub merged_jobs: u32,
+    /// Jobs for which Gitea rejected native auto-merge.
+    pub rejected_jobs: u32,
+    /// Jobs blocked by a changed target, missing approval or other terminal issue.
+    pub needs_attention_jobs: u32,
+}
+
 /// Worker claim request for checkout sync jobs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerCheckoutSyncClaimRequest {
     /// Bound worker id.
     pub worker_id: WorkerId,
+    /// Worker understands the integration-only push and read-only verification
+    /// phases. Absent on direct-only workers, which must not receive these jobs.
+    #[serde(default)]
+    pub protected_integration_v1: bool,
 }
 
 impl Validate for WorkerCheckoutSyncClaimRequest {
@@ -2316,14 +3057,44 @@ pub struct WorkerCheckoutSyncJobDispatch {
     /// Optional run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
-    /// Target branch (non-protected default branch only).
+    /// Default branch. In protected mode this is a PR base, never a push destination.
     pub target_branch: String,
     /// Exact reviewed commit to sync.
     pub target_commit: String,
+    /// Authorized project repository URL that the worker must match against the effective
+    /// `origin` fetch and push destinations before any Git network operation.
+    pub repository_url: String,
+    /// Execution mode (`direct` or `protected_integration`).
+    #[serde(default)]
+    pub sync_mode: CheckoutSyncMode,
+    /// Phase the claimed worker must execute (`push` or `verify_merge`).
+    #[serde(default)]
+    pub sync_phase: CheckoutSyncPhase,
+    /// Deterministic integration branch in protected mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_branch: Option<String>,
+    /// Protected base branch (`dev`/default branch) targeted by the pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_base_branch: Option<String>,
+    /// Exact approved/local merge commit SHA pushed to the integration branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_merge_commit: Option<String>,
+    /// Actual remote merge commit SHA confirmed by Gitea before ancestry verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_merge_commit: Option<String>,
+    /// Immutable reviewed run base commit snapshot for protected integration validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_base_commit: Option<String>,
+    /// Immutable reviewed run head commit snapshot for protected integration validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_head_commit: Option<String>,
     /// Lease id UUID string.
     pub lease_id: String,
     /// Opaque lease credential (never log).
     pub lease_token: String,
+    /// Server clock at claim, used with expiry to bound Git work independently of clock skew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_issued_at: Option<Timestamp>,
     /// Lease expiry.
     pub lease_expires_at: Timestamp,
     /// Attempt number.
@@ -2345,6 +3116,8 @@ pub struct WorkerCheckoutSyncClaimResponse {
 pub enum CheckoutSyncResultStatus {
     /// Sync succeeded/idempotent.
     Succeeded,
+    /// Protected integration branch was pushed and awaits Gitea pull request merge/CI.
+    AwaitingMerge,
     /// Sync failed (classification carried in fields).
     Failed,
     /// Sync skipped (no remote configured).
@@ -2361,7 +3134,7 @@ pub struct WorkerCheckoutSyncResultRequest {
     pub lease_id: LeaseId,
     /// Lease credential.
     pub lease_token: String,
-    /// Terminal result status.
+    /// Terminal/phase result status.
     pub status: CheckoutSyncResultStatus,
     /// Remote ref evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2369,6 +3142,19 @@ pub struct WorkerCheckoutSyncResultRequest {
     /// Remote head evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_head: Option<String>,
+    /// Deterministic integration branch pushed by the worker (protected mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_branch: Option<String>,
+    /// Exact approved/local merge commit SHA pushed to the integration branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_merge_commit: Option<String>,
+    /// Actual remote merge commit SHA fetched and ancestry-verified by the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_merge_commit: Option<String>,
+    /// True only when the worker fetched the protected base branch and proved via ancestry that
+    /// it contains both the approved commit and the reported remote merge commit.
+    #[serde(default)]
+    pub ancestry_verified: bool,
     /// Typed error code for failure/skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
@@ -2413,6 +3199,29 @@ impl Validate for WorkerCheckoutSyncResultRequest {
                 "Remote ref must be a refs/heads/... reference.",
             ));
         }
+        if let Some(branch) = self.integration_branch.as_deref()
+            && (!valid_git_branch_name(branch) || is_protected_sync_branch(branch))
+        {
+            issues.push(ValidationIssue::body(
+                "/integration_branch",
+                "invalid_format",
+                "Integration branch must be a safe non-protected git branch name.",
+            ));
+        }
+        for (path, value) in [
+            ("/local_merge_commit", self.local_merge_commit.as_deref()),
+            ("/remote_merge_commit", self.remote_merge_commit.as_deref()),
+        ] {
+            if let Some(commit) = value
+                && !is_full_commit_oid(commit)
+            {
+                issues.push(ValidationIssue::body(
+                    path,
+                    "invalid_format",
+                    "Commit must be a full 40 or 64 hex commit id.",
+                ));
+            }
+        }
         if let Some(code) = self.error_code.as_deref() {
             validate_safe_token(&mut issues, "/error_code", code, 128);
         }
@@ -2425,11 +3234,32 @@ impl Validate for WorkerCheckoutSyncResultRequest {
                 "Error message must be at most 1000 characters.",
             ));
         }
-        if self.status == CheckoutSyncResultStatus::Succeeded && self.remote_head.is_none() {
+        let success = matches!(
+            self.status,
+            CheckoutSyncResultStatus::Succeeded | CheckoutSyncResultStatus::AwaitingMerge
+        );
+        if success && self.remote_head.is_none() {
             issues.push(ValidationIssue::body(
                 "/remote_head",
                 "required",
-                "Succeeded sync results must report the verified remote head.",
+                "Succeeded/awaiting-merge sync results must report the verified remote head.",
+            ));
+        }
+        if (success
+            && (self.retryable
+                || self.error_code.is_some()
+                || self.error_message.is_some()
+                || self.classification.is_some()))
+            || (!success
+                && (self.integration_branch.is_some()
+                    || self.local_merge_commit.is_some()
+                    || self.remote_merge_commit.is_some()
+                    || self.ancestry_verified))
+        {
+            issues.push(ValidationIssue::body(
+                "/status",
+                "invalid_value",
+                "Checkout sync result cannot combine a failure and proof of success.",
             ));
         }
         if self.status == CheckoutSyncResultStatus::Failed && self.error_code.is_none() {
@@ -2705,6 +3535,30 @@ mod tests {
     }
 
     #[test]
+    fn invalid_version_metadata_cannot_pass_the_expected_version_check() {
+        for invalid in [
+            "0.2.0+",
+            "0.2.0++two",
+            "0.2.0+build..1",
+            "0.2.0+secret=value",
+            "0.2.0+non ascii",
+            "0.2.0-rc..2",
+            "0.2.0-01",
+            "0.2.0-rc.02",
+        ] {
+            assert!(SemVer::parse(invalid).is_none(), "{invalid}");
+            assert_eq!(compare_version(invalid, "0.2.0"), ValueComparison::Unknown);
+        }
+        for valid in ["0.2.0+2026.01", "0.2.0-rc.1+build-1", "0.2.0-0.alpha.2"] {
+            assert!(SemVer::parse(valid).is_some(), "{valid}");
+        }
+        assert_eq!(
+            compare_version("0.2.0+a", "0.2.0+b"),
+            ValueComparison::Mismatch
+        );
+    }
+
+    #[test]
     fn version_and_commit_comparison_unknown_is_honest() {
         assert_eq!(compare_version("0.2.0", "0.2.0"), ValueComparison::Match);
         assert_eq!(compare_version("0.2.0", "0.2.1"), ValueComparison::Mismatch);
@@ -2799,6 +3653,40 @@ mod tests {
         assert_eq!(unconfigured.renderer_status, Freshness::Unknown);
         assert!(!unconfigured.stale_build);
         assert!(unconfigured.design_render_allowed);
+    }
+
+    #[test]
+    fn update_bundles_cannot_install_an_invalid_renderer_registration() {
+        for (version, protocols) in [
+            ("unknown", vec![1]),
+            ("0.1.0", vec![1, 1]),
+            ("0.1.0", (1..=200).collect()),
+        ] {
+            let mut manifest = fixture_manifest();
+            manifest.renderers[0].adapter_version = version.to_owned();
+            manifest.renderers[0].protocol_versions = protocols;
+            assert!(
+                manifest
+                    .validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|issue| issue.path.starts_with("/renderers/0/"))
+            );
+        }
+    }
+
+    #[test]
+    fn signed_manifest_rejects_noncanonical_build_identities() {
+        for padded in [" 0.2.0", "0.2.0 ", "0.2.0\n"] {
+            let mut manifest = fixture_manifest();
+            manifest.target_version = padded.to_owned();
+            manifest.worker.version = padded.to_owned();
+            assert!(manifest.validate().is_err());
+        }
+        let mut manifest = fixture_manifest();
+        manifest.expected_commit.push(' ');
+        manifest.worker.commit.clone_from(&manifest.expected_commit);
+        assert!(manifest.validate().is_err());
     }
 
     #[test]
@@ -2911,14 +3799,16 @@ mod tests {
             UpdateVerificationFailure::ExpectedCommitMismatch
         );
         // Wrong version.
-        let bad_version_req = UpdateVerificationRequest {
-            expected_version: "0.3.0",
-            ..request.clone()
-        };
-        assert_eq!(
-            verify_signed_update(&bad_version_req, &keys, &verifier).expect_err("version"),
-            UpdateVerificationFailure::TargetVersionMismatch
-        );
+        for expected_version in ["0.3.0", "0.2.0+another", "0.2.0 "] {
+            let bad_version_req = UpdateVerificationRequest {
+                expected_version,
+                ..request.clone()
+            };
+            assert_eq!(
+                verify_signed_update(&bad_version_req, &keys, &verifier).expect_err("version"),
+                UpdateVerificationFailure::TargetVersionMismatch
+            );
+        }
         // Expired manifest.
         let expired_req = UpdateVerificationRequest {
             now: ts(1_800_000_600_000),
@@ -2940,6 +3830,206 @@ mod tests {
             manifest.worker.sha256.as_str().to_owned(),
         );
         assert!(verify_staged_bundle_hashes(&manifest, &hashes).is_ok());
+    }
+
+    #[test]
+    fn protected_integration_branch_and_project_config_validation() {
+        let commit = "a".repeat(40);
+        assert_eq!(
+            protected_integration_branch_name(None, &commit).expect("branch"),
+            format!("atrium/integration/{commit}")
+        );
+        assert_eq!(
+            protected_integration_branch_name(Some("atrium/custom"), &commit).expect("branch"),
+            format!("atrium/custom/{commit}")
+        );
+        for prefix in [
+            "main",
+            "master",
+            "refs/heads/main",
+            "bad..prefix",
+            "-bad",
+            "",
+        ] {
+            if prefix.is_empty() {
+                assert_eq!(
+                    protected_integration_branch_name(Some(prefix), &commit).expect("default"),
+                    format!("atrium/integration/{commit}")
+                );
+            } else {
+                assert!(
+                    protected_integration_branch_name(Some(prefix), &commit).is_err(),
+                    "prefix {prefix} must be rejected"
+                );
+            }
+        }
+        assert!(protected_integration_branch_name(None, "not-a-sha").is_err());
+        assert!(validate_protected_integration_branches("dev", "atrium/integration/x").is_ok());
+        assert!(validate_protected_integration_branches("dev", "dev").is_err());
+        assert!(validate_protected_integration_branches("main", "atrium/x").is_err());
+        assert!(validate_protected_integration_branches("dev", "master").is_err());
+
+        let valid = serde_json::json!({
+            "checkout_sync": {
+                "mode": "protected_integration",
+                "integration_branch_prefix": "atrium/integration",
+                "gitea": {
+                    "base_url": "https://gitea.example.invalid",
+                    "repository": "org/repo",
+                    "secret_ref": "secret://atrium/gitea-token",
+                    "auto_merge": false
+                }
+            }
+        });
+        let settings = valid.as_object().expect("object").clone();
+        let parsed = parse_project_checkout_sync_config(&settings)
+            .expect("parse")
+            .expect("config");
+        assert_eq!(parsed.mode, CheckoutSyncMode::ProtectedIntegration);
+        assert!(!parsed.gitea.expect("gitea").auto_merge);
+
+        let raw_secret = serde_json::json!({
+            "checkout_sync": {
+                "mode": "protected_integration",
+                "gitea": {
+                    "base_url": "https://gitea.example.invalid",
+                    "repository": "org/repo",
+                    "secret_ref": "raw-token"
+                }
+            }
+        });
+        assert!(
+            parse_project_checkout_sync_config(raw_secret.as_object().expect("object")).is_err()
+        );
+        let missing_gitea = serde_json::json!({
+            "checkout_sync": { "mode": "protected_integration" }
+        });
+        assert!(
+            parse_project_checkout_sync_config(missing_gitea.as_object().expect("object")).is_err()
+        );
+        assert!(
+            parse_project_checkout_sync_config(&serde_json::Map::new())
+                .expect("absent")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn gitea_repository_mapping_rejects_ambiguous_and_non_ascii_paths_without_panicking() {
+        for path in ["org/čabc", "/org/repo", "org/repo//", "org/repo.git//"] {
+            assert!(
+                !gitea_repository_matches_git_url(
+                    &format!("ssh://git@gitea.example.invalid:2222/{path}"),
+                    "https://gitea.example.invalid",
+                    "org/repo",
+                ),
+                "{path}"
+            );
+        }
+        assert!(!gitea_repository_matches_git_url(
+            "https://gitea.example.invalid/OTHER/org/repo.git",
+            "https://gitea.example.invalid/other",
+            "org/repo",
+        ));
+    }
+
+    #[test]
+    fn gitea_repository_mapping_accepts_canonical_http_and_ssh_and_rejects_mismatches() {
+        assert!(gitea_repository_matches_git_url(
+            "https://gitea.example.invalid/org/repo.git",
+            "https://gitea.example.invalid",
+            "org/repo"
+        ));
+        assert!(gitea_repository_matches_git_url(
+            "https://gitea.example.invalid/gitea/org/repo",
+            "https://gitea.example.invalid/gitea/",
+            "ORG/Repo"
+        ));
+        assert!(gitea_repository_matches_git_url(
+            "https://gitea.example.invalid:443/org/repo.git",
+            "https://gitea.example.invalid",
+            "org/repo"
+        ));
+        assert!(gitea_repository_matches_git_url(
+            "ssh://git@gitea.example.invalid:2222/org/repo.git",
+            "https://gitea.example.invalid",
+            "org/repo"
+        ));
+        assert!(gitea_repository_matches_git_url(
+            "ssh://git@127.0.0.1:2222/org/repo.git",
+            "http://127.0.0.1:3000",
+            "org/repo"
+        ));
+        // Repository mismatch (org/A vs org/B) and host/port/scheme mismatches fail closed.
+        for (git_url, base_url, repo) in [
+            (
+                "https://gitea.example.invalid/org/A.git",
+                "https://gitea.example.invalid",
+                "org/B",
+            ),
+            (
+                "ssh://git@gitea.example.invalid:2222/org/A.git",
+                "https://gitea.example.invalid",
+                "org/B",
+            ),
+            (
+                "https://other.example.invalid/org/repo.git",
+                "https://gitea.example.invalid",
+                "org/repo",
+            ),
+            (
+                "http://gitea.example.invalid/org/repo.git",
+                "https://gitea.example.invalid",
+                "org/repo",
+            ),
+            (
+                "https://gitea.example.invalid:8443/org/repo.git",
+                "https://gitea.example.invalid",
+                "org/repo",
+            ),
+            (
+                "https://gitea.example.invalid/other/org/repo.git",
+                "https://gitea.example.invalid",
+                "org/repo",
+            ),
+            (
+                "/tmp/local-repo.git",
+                "https://gitea.example.invalid",
+                "org/repo",
+            ),
+            (
+                "https://user:secret@gitea.example.invalid/org/repo.git",
+                "https://gitea.example.invalid",
+                "org/repo",
+            ),
+            (
+                "https://gitea.example.invalid/org/repo.git?token=x",
+                "https://gitea.example.invalid",
+                "org/repo",
+            ),
+        ] {
+            assert!(
+                !gitea_repository_matches_git_url(git_url, base_url, repo),
+                "{git_url} must not map to {base_url} {repo}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_state_reports_preserve_v1_and_bind_redeliveries() {
+        let legacy = serde_json::json!({"worker_id":"0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e0d","status":"verified"});
+        let mut report: WorkerUpdateStateReport = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(report.attempt, 1);
+        assert_eq!(serde_json::to_value(&report).unwrap(), legacy);
+        report.attempt = 2;
+        let next = serde_json::to_value(&report).unwrap();
+        assert_eq!(next["attempt"], 2);
+        assert_eq!(
+            serde_json::from_value::<WorkerUpdateStateReport>(next).unwrap(),
+            report
+        );
+        report.attempt = 0;
+        assert_eq!(report.validation_issues()[0].path, "/attempt");
     }
 
     #[test]
@@ -2975,10 +4065,25 @@ mod tests {
                 .transition(CheckoutSyncStatus::Queued)
                 .is_err()
         );
+        assert!(
+            CheckoutSyncStatus::Running
+                .transition(CheckoutSyncStatus::AwaitingMerge)
+                .is_ok()
+        );
+        assert!(
+            CheckoutSyncStatus::AwaitingMerge
+                .transition(CheckoutSyncStatus::Queued)
+                .is_ok()
+        );
+        assert!(
+            CheckoutSyncStatus::AwaitingMerge
+                .transition(CheckoutSyncStatus::Succeeded)
+                .is_err()
+        );
     }
 
     #[test]
-    fn remote_url_and_branch_allowlists_reject_unsafe_targets() {
+    fn remote_url_allowlist_rejects_unsafe_targets() {
         let prod = RemoteUrlPolicy { allow_local: false };
         assert!(validate_remote_url("https://git.example.invalid/org/repo.git", prod).is_ok());
         assert!(validate_remote_url("ssh://git.example.invalid/org/repo.git", prod).is_ok());
@@ -2987,6 +4092,18 @@ mod tests {
             validate_remote_url("ssh://git@git.example.org:2222/atrium/repo.git", prod).is_ok()
         );
         assert!(validate_remote_url("ssh://deploy@git.example.invalid/org/repo.git", prod).is_ok());
+        assert_eq!(
+            validate_remote_url(
+                "ssh://ghp_PRIVATE_SENTINEL@git.example.invalid/org/repo.git",
+                prod
+            ),
+            Err(RemoteUrlError::EmbeddedCredentials)
+        );
+        assert!(!gitea_repository_matches_git_url(
+            "ssh://ghp_PRIVATE_SENTINEL@git.example.invalid/org/repo.git",
+            "https://git.example.invalid",
+            "org/repo"
+        ));
         assert_eq!(
             validate_remote_url(
                 "ssh://git:TEST_SECRET@git.example.org:2222/org/repo.git",
@@ -3055,7 +4172,36 @@ mod tests {
         );
         let local = RemoteUrlPolicy { allow_local: true };
         assert!(validate_remote_url("/tmp/repo.git", local).is_ok());
+    }
 
+    #[test]
+    fn repository_metadata_keeps_legacy_formats_without_authorizing_publication() {
+        use crate::validation::is_valid_repository_url;
+        for value in [
+            "https://git.example.test/org/repo",
+            "http://localhost:3000/org/repo.git",
+            "git@host.example.test:org/repo.git",
+            "ssh://git@[::1]:2222/org/repo.git",
+            "file:///srv/atrium/project-a.git",
+            "file:///D:/dev/repo.git",
+        ] {
+            assert!(is_valid_repository_url(value), "{value}");
+        }
+        for value in [
+            "ssh://git:secret@repo.example.test/org/repo.git",
+            "ssh://ghp_PRIVATE_SENTINEL@repo.example.test/org/repo.git",
+            "https://host.example.test/org/repo.git?ticket=PRIVATE_SENTINEL",
+            "git@host.example.test:org/ghp_PRIVATE_SENTINEL",
+            "file://username@host/repo",
+            "ssh://git@[-not-an-address]:2222/org/repo.git",
+            "https://[::1]:0/org/repo",
+        ] {
+            assert!(!is_valid_repository_url(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn branch_allowlist_rejects_unsafe_targets() {
         assert!(validate_sync_branch("dev", "dev").is_ok());
         for bad in ["main", "master", "MAIN", "refs/heads/master"] {
             assert_eq!(

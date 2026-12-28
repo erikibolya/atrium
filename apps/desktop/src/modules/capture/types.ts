@@ -132,6 +132,8 @@ export interface CaptureThumbnail {
   captured_at: string;
 }
 
+export type CaptureNavigationLock = "recording" | "media" | null;
+
 export interface CaptureVideoStartRequest {
   source_id: string;
   /** Explicit user consent is mandatory before recording starts. */
@@ -159,9 +161,10 @@ export interface CaptureProvider {
   listSources(): Promise<CaptureDisplaySource[]>;
   captureSnapshot(request: CaptureSnapshotRequest): Promise<CaptureSnapshot>;
   captureThumbnail(request: CaptureThumbnailRequest): Promise<CaptureThumbnail>;
-  startVideo(request: CaptureVideoStartRequest): Promise<void>;
-  stopVideo(): Promise<CaptureVideoResult>;
-  cancelVideo(): Promise<void>;
+  /** The session ID is local to the initiating window and never saved in a draft. */
+  startVideo(request: CaptureVideoStartRequest): Promise<string>;
+  stopVideo(recordingId: string): Promise<CaptureVideoResult>;
+  cancelVideo(recordingId: string): Promise<void>;
 }
 
 export type DesktopDraftKind = "screenshot" | "video";
@@ -256,11 +259,34 @@ export type CaptureDraftValidation =
   | { ok: true; value: DesktopCaptureDraft }
   | { ok: false; issues: CaptureDraftIssue[] };
 
+/** Revision and upload ownership belong to local storage only. */
+export interface SavedCaptureDraft {
+  draft: DesktopCaptureDraft;
+  revision: string;
+  upload_active: boolean;
+}
+
+export type CaptureDraftSummary = Omit<SavedCaptureDraft, "draft"> &
+  Pick<DesktopCaptureDraft, "draft_id" | "project_id" | "upload_state">;
+export type DraftWrite = Omit<DesktopCaptureDraft, "media_data_url"> & { media_data_url?: string };
+
+export type StudyOperation =
+  | { kind: "begin" | "replace_expired" }
+  | { kind: "confirm"; request_id: string };
+
+export interface StudyRequest {
+  revision: string;
+  request_id: string;
+}
+
 export interface CaptureDraftStorage {
-  list(): Promise<DesktopCaptureDraft[]>;
-  load(draftId: string): Promise<DesktopCaptureDraft | null>;
-  save(draft: DesktopCaptureDraft): Promise<void>;
-  delete(draftId: string): Promise<void>;
+  list(): Promise<CaptureDraftSummary[]>;
+  load(draftId: string): Promise<SavedCaptureDraft | null>;
+  /** Omit media bytes for a metadata-only update. Null revision means create-only. */
+  save(draft: DraftWrite, expectedRevision: string | null): Promise<CaptureDraftSummary>;
+  /** Private replay state. The uploaded evidence and its receipt stay immutable. */
+  studyRequest(draftId: string, captureId: string, expectedRevision: string, operation: StudyOperation): Promise<StudyRequest>;
+  delete(draftId: string, expectedRevision: string): Promise<void>;
 }
 
 export interface CaptureUploadMetadataMedia {
@@ -288,6 +314,8 @@ export interface CaptureUploadMetadata {
 }
 
 export interface CaptureUploadRequest {
+  draft_id: string;
+  revision: string;
   project_id: string;
   task_id: string | null;
   idempotency_key: string;
@@ -340,11 +368,13 @@ export interface CaptureApi {
   conversation?(projectId: string, captureId: string, request?: CaptureQuestion): Promise<Conversation>;
   uploadCapture(request: CaptureUploadRequest): Promise<CaptureUploadResult>;
   createTaskFromCapture(input: {
+    project_id: string;
     capture_id: string;
     idempotency_key: string;
     request: CreateTaskFromCaptureInput;
   }): Promise<CaptureTaskReceipt>;
   attachCapture(input: {
+    project_id: string;
     capture_id: string;
     idempotency_key: string;
     request: AttachCaptureInput;
@@ -396,6 +426,7 @@ export interface CaptureApiErrorPayload {
   retryable?: boolean;
   request_id?: string | null;
   retry_after_ms?: number | null;
+  recording_ended?: boolean;
   details?: unknown;
 }
 

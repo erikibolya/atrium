@@ -359,6 +359,7 @@ async fn agent_ext_view(
     let active_run = sqlx::query(
         "SELECT id, task_id, status, dispatched_model FROM runs \
          WHERE agent_id = $1 AND status IN ('starting', 'running', 'waiting_for_approval') \
+           AND design_agent_released_at IS NULL \
            AND ($2::uuid[] IS NULL OR (task_id IN (SELECT id FROM tasks \
                WHERE project_id=$3 AND team_id=ANY($2) AND deleted_at IS NULL) \
                AND array_remove(ARRAY[agent_team_id,reviewer_team_id],NULL) <@ $2)) \

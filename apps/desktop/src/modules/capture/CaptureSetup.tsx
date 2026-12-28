@@ -104,6 +104,7 @@ export interface CaptureSetupProps {
   onSelectSource: (id: string) => void;
   onRetrySources: () => void;
   captureBusy: boolean;
+  draftBusy?: boolean;
   captureError: unknown;
   onCapture: () => void;
   importBusy?: boolean;
@@ -115,7 +116,7 @@ export interface CaptureSetupProps {
   onRegionInvalid: () => void;
   videoConsent: boolean;
   onVideoConsentChange: (value: boolean) => void;
-  recording: { startedAt: number; elapsedMs: number } | null;
+  recording: { startedAt: number; elapsedMs: number; sourceName: string } | null;
   videoBusy: boolean;
   videoError: unknown;
   onStartVideo: () => void;
@@ -149,6 +150,7 @@ export function CaptureSetup({
   onSelectSource,
   onRetrySources,
   captureBusy,
+  draftBusy = false,
   captureError,
   onCapture,
   importBusy = false,
@@ -170,9 +172,7 @@ export function CaptureSetup({
   const { t, formatBytes, formatDuration } = useCaptureI18n();
   const pickerRef = React.useRef<HTMLDivElement | null>(null);
   const importInputRef = React.useRef<HTMLInputElement | null>(null);
-  const [drag, setDrag] = React.useState<{ start: Point; end: Point } | null>(null);
-  const dragRef = React.useRef<{ start: Point; end: Point } | null>(null);
-  dragRef.current = drag;
+  const [drag, setDrag] = React.useState<{ pointerId: number; start: Point; end: Point } | null>(null);
 
   const [thumbnails, setThumbnails] = React.useState<Record<string, SourceThumbnailState>>({});
   const [pageVisible, setPageVisible] = React.useState<boolean>(() =>
@@ -193,20 +193,28 @@ export function CaptureSetup({
     [sources, wantedKind],
   );
   const selectedSource = modeSources.find((source) => source.id === selectedSourceId) ?? null;
+  const sourceAspect = selectedSource ? selectedSource.bounds.width / selectedSource.bounds.height : 16 / 9;
+  React.useLayoutEffect(() => {
+    setDrag(null);
+  }, [selectedSource, mode]);
   const screenshotsAvailable = capabilities
     ? capabilities.screenshots && (mode !== "region" || capabilities.regions) && (mode !== "window" || capabilities.windows)
     : false;
   const unavailable = Boolean(capabilities && !capabilities.screenshots);
-  const isUnavailable = unavailable || (mode === "region" && capabilities !== null && !capabilities.regions);
-  const modeSourceIdsKey = React.useMemo(
-    () => modeSources.map((source) => source.id).join(","),
-    [modeSources],
+  const canRecord = capabilities?.video.available === true;
+  const setupBusy = videoBusy || captureBusy || importBusy || draftBusy;
+  const modes = (["screen", "window", "region"] as const).filter(item =>
+    item === "screen" || (item === "window" ? capabilities?.windows : capabilities?.screenshots && capabilities.regions)
   );
+  // Source identifiers can be reused by the next provider or enumeration.
+  React.useLayoutEffect(() => {
+    setThumbnails({});
+  }, [provider, sources]);
   const thumbnailsEnabled =
     Boolean(provider) &&
     typeof provider?.captureThumbnail === "function" &&
-    !isUnavailable &&
     screenshotsAvailable &&
+    !recording && !videoBusy &&
     !capabilitiesLoading &&
     !sourcesLoading &&
     !sourcesError &&
@@ -277,7 +285,7 @@ export function CaptureSetup({
         timer = null;
       }
     };
-  }, [provider, thumbnailsEnabled, pageVisible, mode, modeSourceIdsKey]);
+  }, [provider, thumbnailsEnabled, pageVisible, mode, modeSources]);
 
   const previewFor = (source: CaptureDisplaySource): string | null =>
     thumbnails[source.id]?.dataUrl ?? source.preview_data_url ?? null;
@@ -294,9 +302,10 @@ export function CaptureSetup({
   };
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || drag || setupBusy || !selectedSource) return;
     const start = pickerPoint(event.clientX, event.clientY);
-    setDrag({ start, end: start });
+    onRegionChange(null);
+    setDrag({ pointerId: event.pointerId, start, end: start });
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
@@ -305,17 +314,15 @@ export function CaptureSetup({
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    const active = dragRef.current;
-    if (!active) return;
-    setDrag({ ...active, end: pickerPoint(event.clientX, event.clientY) });
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    setDrag({ ...drag, end: pickerPoint(event.clientX, event.clientY) });
   };
 
   const handlePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
-    const active = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
     setDrag(null);
-    if (!active) return;
     const end = pickerPoint(event.clientX, event.clientY);
-    const rect = dragNormalizedRect(active.start, end);
+    const rect = dragNormalizedRect(drag.start, end);
     if (isValidRegion(rect) && rect.width > 0.001 && rect.height > 0.001) {
       onRegionChange(rect);
     } else {
@@ -326,6 +333,45 @@ export function CaptureSetup({
   const previewRegion = drag ? dragNormalizedRect(drag.start, drag.end) : region;
   const selectedPercent = region ? regionToPercent(region) : null;
 
+  if (recording) {
+    // Keep stop/cancel visible even on short screens or when the provider
+    // loses access to the current source after recording has begun.
+    return (
+      <section
+        aria-label={t("capture.video.title")}
+        className="min-h-0 flex-1 overflow-auto bg-canvas p-4"
+        data-testid="capture-setup"
+      >
+        <div className="mx-auto max-w-3xl space-y-3 rounded-md border border-subtle bg-panel p-3">
+          <p role="status" data-testid="capture-recording-status" className="flex flex-wrap items-center gap-2 text-sm font-medium">
+            <span
+              data-testid="capture-recording-indicator"
+              aria-label={t("capture.video.indicator")}
+              className="inline-block size-2.5 rounded-full bg-danger"
+            />
+            <span aria-live="off" className="tabular-nums text-danger">
+              {t("capture.video.recording", { elapsed: formatDuration(recording.elapsedMs) })}
+            </span>
+            <span className="min-w-0 truncate" title={recording.sourceName}>{recording.sourceName}</span>
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button autoFocus size="sm" disabled={videoBusy} onClick={onStopVideo}>
+              {t("capture.video.stop")}
+            </Button>
+            <Button variant="secondary" size="sm" disabled={videoBusy} onClick={onCancelVideo}>
+              {t("capture.video.cancel")}
+            </Button>
+          </div>
+          {videoError ? (
+            <p role="alert" className="text-sm text-danger" data-testid="capture-video-error">
+              {t("capture.video.stopUnconfirmed")}
+            </p>
+          ) : null}
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section
       aria-label={t("capture.setup.title")}
@@ -334,17 +380,18 @@ export function CaptureSetup({
     >
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
         <div>
-          <h1 className="text-base font-semibold text-primary">{t("capture.setup.title")}</h1>
-          <p className="mt-0.5 text-xs text-secondary">{t("capture.setup.subtitle")}</p>
+          <h2 className="text-base font-semibold text-primary">{t("capture.setup.title")}</h2>
+          {!unavailable && <p className="mt-1 text-sm text-secondary">{t("capture.setup.subtitle")}</p>}
         </div>
 
+        {(!unavailable || canRecord) && (
         <div className="rounded-md border border-subtle bg-panel p-3 shadow-[var(--atrium-shadow-panel)]">
-          <div className="flex flex-wrap items-center gap-2">
+          {modes.length > 1 && <div className="mb-3 flex flex-wrap items-center gap-2">
             <span id="capture-mode-label" className="text-xs font-semibold uppercase tracking-wide text-muted">
               {t("capture.mode.label")}
             </span>
-            <div role="group" aria-labelledby="capture-mode-label" className="inline-flex rounded-sm border border-subtle bg-toolbar p-0.5">
-              {(["screen", "window", "region"] as const).map((item) => {
+            <div role="group" aria-labelledby="capture-mode-label" className="inline-flex flex-wrap rounded-sm border border-subtle bg-toolbar p-0.5">
+              {modes.map((item) => {
                 const active = mode === item;
                 return (
                   <button
@@ -352,6 +399,7 @@ export function CaptureSetup({
                     type="button"
                     aria-pressed={active}
                     data-mode={item}
+                    disabled={setupBusy}
                     onClick={() => onModeChange(item)}
                     className={cn(
                       "inline-flex h-6 items-center gap-1.5 rounded-sm px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
@@ -372,9 +420,9 @@ export function CaptureSetup({
                 );
               })}
             </div>
-          </div>
+          </div>}
 
-          <div className="mt-3">
+          <div>
             <h2 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
               {t("capture.sources.aria")}
             </h2>
@@ -391,15 +439,6 @@ export function CaptureSetup({
                   <RefreshCw className="size-3" aria-hidden="true" />
                   {t("capture.sources.retry")}
                 </Button>
-              </div>
-            ) : isUnavailable ? (
-              <div
-                role="status"
-                data-testid="capture-unavailable"
-                className="rounded-sm border border-warning-border bg-warning-bg px-2 py-1.5 text-xs text-warning"
-              >
-                <p className="font-medium">{t("capture.sources.unavailable")}</p>
-                <p className="mt-0.5 text-secondary">{t("capture.sources.unavailableBody")}</p>
               </div>
             ) : sourcesLoading ? (
               <p role="status" className="flex items-center gap-2 text-xs text-secondary">
@@ -437,6 +476,7 @@ export function CaptureSetup({
                         type="button"
                         aria-pressed={active}
                         data-source-id={source.id}
+                        disabled={setupBusy}
                         onClick={() => onSelectSource(source.id)}
                         className={cn(
                           "flex w-full flex-col gap-1.5 rounded-sm border p-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
@@ -500,7 +540,7 @@ export function CaptureSetup({
             )}
           </div>
 
-          {mode === "region" && !isUnavailable && capabilities ? (
+          {mode === "region" && screenshotsAvailable ? (
             <div className="mt-3 rounded-sm border border-subtle bg-panel-raised p-2">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-primary">{t("capture.region.title")}</h3>
@@ -515,6 +555,8 @@ export function CaptureSetup({
                   ? t("capture.region.hint")
                   : t("capture.region.previewMissing")}
               </p>
+              {/* Pointer coordinates and the overlay must share the source's full
+                  content box. Letterboxing inside a 16:9 picker shifts the crop. */}
               <div
                 ref={pickerRef}
                 role="group"
@@ -524,8 +566,10 @@ export function CaptureSetup({
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
-                onPointerCancel={() => setDrag(null)}
-                className="relative mt-2 aspect-video w-full cursor-crosshair touch-none overflow-hidden rounded-sm border border-default bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                onPointerCancel={event => { if (drag?.pointerId === event.pointerId) setDrag(null); }}
+                onLostPointerCapture={event => { if (drag?.pointerId === event.pointerId) setDrag(null); }}
+                className="relative mx-auto mt-2 w-full cursor-crosshair touch-none overflow-hidden rounded-sm bg-canvas ring-1 ring-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                style={{ aspectRatio: sourceAspect, maxWidth: `calc(min(48dvh, 30rem) * ${sourceAspect})` }}
               >
                 {selectedPreviewUrl && selectedSource ? (
                   <img
@@ -533,7 +577,7 @@ export function CaptureSetup({
                     src={selectedPreviewUrl}
                     alt={selectedSource.title}
                     draggable={false}
-                    className="pointer-events-none absolute inset-0 h-full w-full select-none object-contain"
+                    className="pointer-events-none absolute inset-0 h-full w-full select-none object-fill"
                   />
                 ) : (
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-2 text-center text-xs text-muted">
@@ -572,11 +616,11 @@ export function CaptureSetup({
             </div>
           ) : null}
 
-          <div className="mt-3 flex flex-wrap items-center gap-2">
+          {!unavailable && <div className="mt-3 flex flex-wrap items-center gap-2">
             <Button
               variant="primary"
               size="sm"
-              disabled={captureBusy || !screenshotsAvailable}
+              disabled={setupBusy || !screenshotsAvailable || capabilitiesLoading || sourcesLoading}
               onClick={onCapture}
               data-testid="capture-capture-button"
             >
@@ -592,8 +636,9 @@ export function CaptureSetup({
                 {captureErrorLabel(t, captureError)}
               </p>
             ) : null}
-          </div>
+          </div>}
         </div>
+        )}
 
         <div
           data-testid="capture-import-panel"
@@ -601,9 +646,9 @@ export function CaptureSetup({
         >
           <div className="flex flex-wrap items-center gap-2">
             <ImagePlus className="size-4 text-brand" aria-hidden="true" />
-            <h2 className="text-xs font-semibold text-primary">{t("capture.import.title")}</h2>
+            <h2 className="text-sm font-semibold text-primary">{t("capture.import.title")}</h2>
           </div>
-          <p className="mt-1 text-xs text-secondary">{t("capture.import.hint")}</p>
+          <p className="mt-1 text-sm text-secondary">{t("capture.import.hint")}</p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <input
               ref={importInputRef}
@@ -613,7 +658,8 @@ export function CaptureSetup({
               accept={SCREENSHOT_IMPORT_ACCEPT}
               aria-label={t("capture.import.inputLabel")}
               className="sr-only"
-              disabled={importBusy || !onImportFile}
+              tabIndex={-1}
+              disabled={setupBusy || !onImportFile}
               onChange={(event) => {
                 const file = event.target.files?.[0] ?? null;
                 event.target.value = "";
@@ -621,9 +667,9 @@ export function CaptureSetup({
               }}
             />
             <Button
-              variant="secondary"
-              size="xs"
-              disabled={importBusy || !onImportFile}
+              variant={unavailable ? "primary" : "secondary"}
+              size="sm"
+              disabled={setupBusy || !onImportFile}
               onClick={() => importInputRef.current?.click()}
               data-testid="capture-import-button"
             >
@@ -646,12 +692,22 @@ export function CaptureSetup({
           ) : null}
         </div>
 
-        <div className="rounded-md border border-subtle bg-panel p-3 shadow-[var(--atrium-shadow-panel)]">
-          <div className="flex flex-wrap items-center gap-2">
-            <Video className="size-4 text-brand" aria-hidden="true" />
-            <h2 className="text-xs font-semibold text-primary">{t("capture.video.title")}</h2>
-            {!capabilities ? null : capabilities.video.available ? (
-              <Badge variant="outline">
+        {capabilities && (unavailable || !canRecord) && (
+          <div role="status" className="flex items-start gap-2 text-xs leading-relaxed text-secondary">
+            <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+            <div>
+              {unavailable && <p data-testid="capture-unavailable">{t("capture.sources.unavailable")}</p>}
+              {!canRecord && <p data-testid="capture-video-unavailable">{t("capture.video.unavailable")}</p>}
+            </div>
+          </div>
+        )}
+
+        {canRecord && capabilities && mode !== "region" && (
+          <div className="rounded-md border border-subtle bg-panel p-3 shadow-[var(--atrium-shadow-panel)]">
+            <div className="flex flex-wrap items-center gap-2">
+              <Video className="size-4 text-brand" aria-hidden="true" />
+              <h2 className="text-sm font-semibold text-primary">{t("capture.video.title")}</h2>
+              <Badge variant="outline" className="whitespace-normal">
                 {t("capture.video.caps", {
                   duration: formatDuration(capabilities.video.max_duration_ms),
                   width: capabilities.video.max_width,
@@ -660,53 +716,13 @@ export function CaptureSetup({
                   size: formatBytes(capabilities.video.max_bytes),
                 })}
               </Badge>
-            ) : null}
-          </div>
-          {!capabilities ? null : !capabilities.video.available ? (
-            <p className="mt-2 text-xs text-muted" data-testid="capture-video-unavailable">
-              {t("capture.video.unavailable")}
-            </p>
-          ) : recording ? (
-            <div className="mt-2 space-y-2">
-              <p
-                role="status"
-                data-testid="capture-recording-status"
-                className="inline-flex items-center gap-2 text-xs font-medium text-danger"
-              >
-                <span
-                  data-testid="capture-recording-indicator"
-                  aria-label={t("capture.video.indicator")}
-                  className="inline-block size-2.5 rounded-full bg-danger"
-                />
-                {t("capture.video.recording", {
-                  elapsed: formatDuration(recording.elapsedMs),
-                })}
-              </p>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant="primary"
-                  size="xs"
-                  disabled={videoBusy}
-                  onClick={onStopVideo}
-                >
-                  {t("capture.video.stop")}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  disabled={videoBusy}
-                  onClick={onCancelVideo}
-                >
-                  {t("capture.video.cancel")}
-                </Button>
-              </div>
             </div>
-          ) : (
             <div className="mt-2 space-y-2">
               <label className="flex items-start gap-2 text-xs text-secondary">
                 <input
                   type="checkbox"
                   checked={videoConsent}
+                  disabled={setupBusy || !selectedSource || capabilitiesLoading || sourcesLoading}
                   onChange={(event) => onVideoConsentChange(event.target.checked)}
                   className="mt-0.5 size-3.5 accent-[var(--atrium-brand)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                 />
@@ -715,7 +731,7 @@ export function CaptureSetup({
               <Button
                 variant="secondary"
                 size="xs"
-                disabled={!videoConsent || videoBusy}
+                disabled={!videoConsent || setupBusy || !selectedSource || capabilitiesLoading || sourcesLoading}
                 onClick={onStartVideo}
                 data-testid="capture-video-start"
               >
@@ -723,13 +739,13 @@ export function CaptureSetup({
                 {t("capture.video.start")}
               </Button>
             </div>
-          )}
-          {videoError ? (
-            <p role="alert" className="mt-2 text-xs text-danger" data-testid="capture-video-error">
-              {captureErrorLabel(t, videoError)}
-            </p>
-          ) : null}
-        </div>
+            {videoError ? (
+              <p role="alert" className="mt-2 text-xs text-danger" data-testid="capture-video-error">
+                {captureErrorLabel(t, videoError)}
+              </p>
+            ) : null}
+          </div>
+        )}
       </div>
     </section>
   );

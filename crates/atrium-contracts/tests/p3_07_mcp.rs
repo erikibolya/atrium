@@ -231,6 +231,13 @@ fn mcp_tool_schema_export_is_deterministic_and_fresh() {
         .unwrap()["outputSchema"]
         .clone();
     assert!(project_list_output["$defs"].get("ProjectView").is_some());
+    let runs = tools
+        .iter()
+        .find(|tool| tool["name"] == "atrium_run_list")
+        .unwrap();
+    assert!(
+        runs["outputSchema"]["$defs"]["RunView"]["properties"]["agent_released_at"].is_object()
+    );
     let run_evidence_output = tools
         .iter()
         .find(|tool| tool["name"] == "atrium_run_evidence_get")
@@ -238,6 +245,9 @@ fn mcp_tool_schema_export_is_deterministic_and_fresh() {
         .clone();
     assert_eq!(run_evidence_output["title"], "RunEvidenceView");
     assert!(run_evidence_output["properties"]["artifacts"].is_object());
+    let recovery = &run_evidence_output["$defs"]["FailureSummaryView"]["properties"]["merge_reconciliation_required"];
+    assert_eq!(recovery["type"], "boolean");
+    assert_eq!(recovery["default"], false);
     let knowledge_output = tools
         .iter()
         .find(|tool| tool["name"] == "atrium_knowledge_list")

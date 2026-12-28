@@ -174,6 +174,26 @@ fn event_type_and_stream_id_parsing() {
 }
 
 #[test]
+fn project_lifecycle_and_capture_holds_have_registered_payloads() {
+    for (wire, schema) in [
+        ("project.restored", "ProjectEventPayload"),
+        ("project.deleted", "ProjectEventPayload"),
+        ("project.permanently_deleted", "ProjectEventPayload"),
+        ("task.deleted", "TaskDeletedPayload"),
+        ("task.permanently_deleted", "TaskDeletedPayload"),
+        ("capture.evidence_missing", "CaptureEvidencePayload"),
+        ("capture.evidence_restored", "CaptureEvidencePayload"),
+    ] {
+        assert!(
+            EVENT_CATALOG
+                .iter()
+                .any(|entry| entry.event_type.as_str() == wire && entry.payload_schema == schema),
+            "{wire}"
+        );
+    }
+}
+
+#[test]
 fn event_catalog_covers_every_known_event_type() {
     assert_eq!(EVENT_CATALOG.len(), KnownEventType::ALL.len());
     for known in KnownEventType::ALL {
@@ -184,6 +204,22 @@ fn event_catalog_covers_every_known_event_type() {
         assert_eq!(entry.version, 1);
         assert_ne!(entry.payload_schema, "");
         assert_eq!(entry.event_type.version(), entry.version);
+    }
+}
+
+#[test]
+fn design_handoff_changes_share_the_typed_project_event() {
+    for event in [
+        "design.handoff_created",
+        "design.handoff_pending_rebuild",
+        "design.handoff_restored",
+    ] {
+        let entry = EVENT_CATALOG
+            .iter()
+            .find(|row| row.event_type.as_str() == event)
+            .unwrap_or_else(|| panic!("missing catalog entry for {event}"));
+        assert_eq!(entry.version, 1);
+        assert_eq!(entry.payload_schema, "DesignHandoffEventPayload");
     }
 }
 
@@ -252,6 +288,7 @@ fn stream_reset_and_payload_families_roundtrip() {
         temporary_agent_id: None,
     });
     roundtrip(&RunStatusChangedPayload {
+        task_id: Some(id(TASK_ID)),
         from_status: RunStatus::Running,
         to_status: RunStatus::Failed,
         failure_class: Some(FailureClass::Infrastructure),
@@ -259,6 +296,7 @@ fn stream_reset_and_payload_families_roundtrip() {
     });
     roundtrip(&RunEventPayload {
         run_id: id(RUN_ID),
+        task_id: Some(id(TASK_ID)),
         event_type: EventType::parse("run.log").unwrap(),
         summary: Some("bounded summary".to_owned()),
         agent_id: None,

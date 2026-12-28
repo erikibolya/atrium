@@ -476,7 +476,8 @@ fn build_generation_prompt(
     prompt.push_str("\nStudy title:\n");
     prompt.push_str(&content_redaction.redact_text(&payload.study_title));
     prompt.push_str("\n\nStudy brief:\n");
-    prompt.push_str(&content_redaction.redact_text(&payload.brief));
+    let brief = atrium_core::design::designer_brief(&payload.brief, &payload.study_title);
+    prompt.push_str(&content_redaction.redact_text(&brief));
     prompt.push_str("\n\nCapture annotations/notes:\n");
     if payload.annotations.is_empty() {
         prompt.push_str("(none)\n");
@@ -492,15 +493,10 @@ fn build_generation_prompt(
         prompt.push_str("(none)\n");
     } else {
         for evidence in &payload.visual_evidence {
-            let artifact_id = evidence
-                .artifact_id
-                .map_or_else(|| "(none)".to_owned(), |id| id.to_string());
             let _ = writeln!(
                 prompt,
-                "- label={} mime={} artifact_id={} note={}",
+                "- label={} note={}",
                 content_redaction.redact_text(&evidence.label),
-                evidence.mime.as_deref().unwrap_or("unknown"),
-                artifact_id,
                 content_redaction.redact_text(&evidence.note)
             );
         }
@@ -848,8 +844,7 @@ impl DesignGenerationHandler {
         }
 
         context.events.emit_phase("opencode").await;
-        let timeout_ms = payload.limits.wall_timeout_ms.clamp(1, 600_000);
-        let wall_timeout = Duration::from_millis(timeout_ms);
+        let wall_timeout = Duration::from_millis(payload.limits.wall_timeout_ms);
         let config = session_runtime_config(&context, wall_timeout, None);
         let runtime = match (self.provider)(&config, context.services.runner()) {
             Ok(runtime) => runtime,

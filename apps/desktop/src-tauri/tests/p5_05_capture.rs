@@ -35,7 +35,16 @@ use atrium_desktop_lib::capture::upload::{
 use atrium_desktop_lib::capture::{format_unix_ms_rfc3339, unix_ms_now};
 use atrium_desktop_lib::BackendState;
 use serde_json::{json, Value};
+use tauri::test::{
+    get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
+};
+use tauri::{
+    ipc::CallbackFn, webview::InvokeRequest, Manager, WebviewWindow, WebviewWindowBuilder,
+};
 use uuid::Uuid;
+
+#[path = "p5_05_capture/accounts.rs"]
+mod accounts;
 
 const PROJECT_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00";
 const TASK_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e44";
@@ -159,6 +168,8 @@ struct FakeCaptureBackend {
     fail_sources: bool,
     invalid_source: bool,
     bad_image: bool,
+    wrong_mode: bool,
+    wrong_source: bool,
     bad_thumbnail: bool,
     oversized_thumbnail: bool,
     mismatched_thumbnail: bool,
@@ -170,6 +181,8 @@ impl FakeCaptureBackend {
             fail_sources: false,
             invalid_source: false,
             bad_image: false,
+            wrong_mode: false,
+            wrong_source: false,
             bad_thumbnail: false,
             oversized_thumbnail: false,
             mismatched_thumbnail: false,
@@ -226,8 +239,16 @@ impl CaptureBackend for FakeCaptureBackend {
             logical_width: 800,
             logical_height: 600,
             scale_factor: 1.25,
-            mode: request.mode.clone(),
-            source_id: request.source_id.clone(),
+            mode: if self.wrong_mode {
+                "screen".to_owned()
+            } else {
+                request.mode.clone()
+            },
+            source_id: if self.wrong_source {
+                Some("other".to_owned())
+            } else {
+                request.source_id.clone()
+            },
             source_name: "Display 1".to_string(),
         })
     }
@@ -275,6 +296,8 @@ struct FakeVideoBackend {
     started: AtomicBool,
     stopped: AtomicBool,
     cancelled: AtomicBool,
+    fail_stop: AtomicBool,
+    fail_cancel: AtomicBool,
     return_invalid: bool,
 }
 
@@ -284,6 +307,8 @@ impl FakeVideoBackend {
             started: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            fail_stop: AtomicBool::new(false),
+            fail_cancel: AtomicBool::new(false),
             return_invalid: false,
         }
     }
@@ -311,6 +336,9 @@ impl VideoBackend for FakeVideoBackend {
     }
 
     fn stop(&self) -> CaptureResult<CapturedVideo> {
+        if self.fail_stop.swap(false, Ordering::SeqCst) {
+            return Err(CaptureCommandError::new("backend_busy", "Stop failed."));
+        }
         self.stopped.store(true, Ordering::SeqCst);
         Ok(CapturedVideo {
             mime: if self.return_invalid {
@@ -332,6 +360,9 @@ impl VideoBackend for FakeVideoBackend {
     }
 
     fn cancel(&self) -> CaptureResult<()> {
+        if self.fail_cancel.swap(false, Ordering::SeqCst) {
+            return Err(CaptureCommandError::new("backend_busy", "Cancel failed."));
+        }
         self.cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -717,6 +748,29 @@ fn fake_backend_captures_validated_snapshot_and_rejects_bad_backend_output() {
 }
 
 #[test]
+fn snapshot_requires_the_chosen_capture_mode_and_source() {
+    for wrong_source in [true, false] {
+        let state = CaptureState::with_parts(
+            Arc::new(FakeCaptureBackend {
+                wrong_source,
+                wrong_mode: !wrong_source,
+                ..FakeCaptureBackend::ok()
+            }),
+            Arc::new(UnavailableVideoBackend),
+            Arc::new(UnavailableHotkeyRegistrar),
+            DraftStore::new(temp_dir("mismatch")),
+            Arc::new(|| 0),
+        );
+        let result = state.capture_snapshot(&SnapshotRequest {
+            mode: "region".to_owned(),
+            source_id: Some("screen-1".to_owned()),
+            region: Some(RectF::new(0.1, 0.1, 0.25, 0.25)),
+        });
+        assert_eq!(result.unwrap_err().code, "invalid_source");
+    }
+}
+
+#[test]
 fn capture_thumbnail_validates_source_id_output_bounds_and_errors() {
     let now = Arc::new(AtomicU64::new(1_700_000_000_000));
     let video = Arc::new(FakeVideoBackend::new());
@@ -807,6 +861,174 @@ fn capture_thumbnail_validates_source_id_output_bounds_and_errors() {
     );
 }
 
+fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, body: Value) -> Result<Value, Value> {
+    get_ipc_response(
+        window,
+        InvokeRequest {
+            cmd: command.to_owned(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: window.url().expect("local capture window URL"),
+            body: tauri::ipc::InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_owned(),
+        },
+    )
+    .map(|body| body.deserialize().unwrap())
+}
+
+#[test]
+fn video_ipc_requires_the_initiating_window_and_current_recording() {
+    use atrium_desktop_lib::capture::commands;
+
+    let dir = temp_dir("video-ipc");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let video = Arc::new(FakeVideoBackend::new());
+    let app = mock_builder()
+        .manage(BackendState::new(
+            dir.clone(),
+            Arc::new(MemoryCredentialBackend::new()),
+        ))
+        .manage(state_with_fakes(dir, now, video.clone()))
+        .invoke_handler(tauri::generate_handler![
+            commands::capture_video_start,
+            commands::capture_video_stop,
+            commands::capture_video_cancel,
+        ])
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let hub = WebviewWindowBuilder::new(&app, "hub", Default::default())
+        .build()
+        .unwrap();
+    let other = WebviewWindowBuilder::new(&app, "capture", Default::default())
+        .build()
+        .unwrap();
+    let state = app.state::<CaptureState>();
+    let start = || {
+        invoke(
+            &hub,
+            "capture_video_start",
+            json!({
+                "request": {"source_id":"screen-1","consent":true}
+            }),
+        )
+        .unwrap()
+    };
+    let first = start();
+    let args = json!({"recordingId":first["recording_id"],"window":"hub"});
+    for command in ["capture_video_stop", "capture_video_cancel"] {
+        assert!(invoke(&other, command, args.clone()).is_err());
+        assert!(invoke(&hub, command, json!({})).is_err());
+        assert!(state.recording());
+    }
+    assert!(!video.stopped.load(Ordering::SeqCst));
+    assert!(!video.cancelled.load(Ordering::SeqCst));
+    assert!(
+        invoke(&hub, "capture_video_stop", args.clone()).unwrap()["media_data_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:video/webm;")
+    );
+    let next = start();
+    assert_ne!(first["recording_id"], next["recording_id"]);
+    for command in ["capture_video_stop", "capture_video_cancel"] {
+        assert!(invoke(&hub, command, args.clone()).is_err());
+        assert!(state.recording());
+    }
+    assert!(!video.cancelled.load(Ordering::SeqCst));
+    let cancel = json!({"recordingId":next["recording_id"]});
+    assert_eq!(
+        invoke(&hub, "capture_video_cancel", cancel).unwrap()["recording"],
+        false
+    );
+    assert!(!state.recording());
+    assert!(video.cancelled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn video_keeps_ownership_and_blocks_restart_until_the_backend_confirms_shutdown() {
+    let now = Arc::new(AtomicU64::new(1_000));
+    let video = Arc::new(FakeVideoBackend::new());
+    let state = state_with_fakes(temp_dir("video-retry"), now.clone(), video.clone());
+    let request = VideoStartRequest {
+        source_id: "screen-1".to_string(),
+        consent: true,
+        max_duration_ms: Some(5_000),
+        width: None,
+        height: None,
+        fps: None,
+    };
+    let id = state
+        .video_start("hub", &request)
+        .unwrap()
+        .recording_id
+        .unwrap();
+    video.fail_stop.store(true, Ordering::SeqCst);
+    assert_eq!(
+        state.video_stop("hub", &id).unwrap_err().code,
+        "backend_busy"
+    );
+    assert!(state.recording());
+    assert_eq!(
+        state.video_start("brief", &request).unwrap_err().code,
+        "video_already_recording"
+    );
+    video.fail_cancel.store(true, Ordering::SeqCst);
+    assert_eq!(
+        state.video_cancel("hub", &id).unwrap_err().code,
+        "backend_busy"
+    );
+    assert!(state.recording());
+    now.store(7_000, Ordering::SeqCst);
+    video.fail_cancel.store(true, Ordering::SeqCst);
+    assert_eq!(
+        state.video_stop("hub", &id).unwrap_err().code,
+        "backend_busy"
+    );
+    assert!(state.recording());
+    assert_eq!(
+        state.video_stop("hub", &id).unwrap_err().code,
+        "video_duration_exceeded"
+    );
+    assert!(!state.recording());
+    assert!(video.cancelled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn video_checks_the_actual_result_against_the_consented_limits() {
+    let state = state_with_fakes(
+        temp_dir("video-limits"),
+        Arc::new(AtomicU64::new(1_000)),
+        Arc::new(FakeVideoBackend::new()),
+    );
+    for (duration, width, height, fps, error) in [
+        (500, 1280, 720, 30, "video_duration_exceeded"),
+        (1000, 800, 720, 30, "video_limit_exceeded"),
+        (1000, 1280, 360, 30, "video_limit_exceeded"),
+        (1000, 1280, 720, 15, "video_limit_exceeded"),
+    ] {
+        let id = state
+            .video_start(
+                "hub",
+                &VideoStartRequest {
+                    source_id: "screen-1".to_string(),
+                    consent: true,
+                    max_duration_ms: Some(duration),
+                    width: Some(width),
+                    height: Some(height),
+                    fps: Some(fps),
+                },
+            )
+            .unwrap()
+            .recording_id
+            .unwrap();
+        let rejection = state.video_stop("hub", &id).unwrap_err();
+        assert_eq!(rejection.code, error);
+        assert_eq!(json!(rejection)["recording_ended"], true);
+        assert!(!state.recording());
+    }
+}
+
 #[test]
 fn video_session_requires_consent_caps_and_cleans_up() {
     let now = Arc::new(AtomicU64::new(1_000));
@@ -822,7 +1044,7 @@ fn video_session_requires_consent_caps_and_cleans_up() {
     };
     assert_eq!(
         state
-            .video_start(&start(false, None, None))
+            .video_start("hub", &start(false, None, None))
             .unwrap_err()
             .code,
         "consent_required"
@@ -830,29 +1052,30 @@ fn video_session_requires_consent_caps_and_cleans_up() {
     assert!(!video.started.load(Ordering::SeqCst));
     assert_eq!(
         state
-            .video_start(&start(true, Some(4000), None))
+            .video_start("hub", &start(true, Some(4000), None))
             .unwrap_err()
             .code,
         "video_limit_exceeded"
     );
     assert_eq!(
         state
-            .video_start(&start(true, None, Some(60)))
+            .video_start("hub", &start(true, None, Some(60)))
             .unwrap_err()
             .code,
         "video_limit_exceeded"
     );
     assert_eq!(
         state
-            .video_start(&start(true, Some(0), None))
+            .video_start("hub", &start(true, Some(0), None))
             .unwrap_err()
             .code,
         "video_limit_exceeded"
     );
 
     let status = state
-        .video_start(&start(true, Some(1280), Some(30)))
+        .video_start("hub", &start(true, Some(1280), Some(30)))
         .unwrap();
+    let id = status.recording_id.unwrap();
     assert!(status.recording);
     assert!(
         state.recording(),
@@ -863,54 +1086,506 @@ fn video_session_requires_consent_caps_and_cleans_up() {
     assert!(video.started.load(Ordering::SeqCst));
     assert_eq!(
         state
-            .video_start(&start(true, None, None))
+            .video_start("hub", &start(true, None, None))
             .unwrap_err()
             .code,
         "video_already_recording"
     );
 
     now.store(2_000, Ordering::SeqCst);
-    let result = state.video_stop().unwrap();
+    let result = state.video_stop("hub", &id).unwrap();
     assert!(!state.recording());
     assert_eq!(result.mime, "video/webm");
     assert_eq!(result.duration_ms, 1_000);
     assert_eq!(result.width, 1280);
     assert!(result.media_data_url.starts_with("data:video/webm;base64,"));
     assert!(video.stopped.load(Ordering::SeqCst));
-    assert_eq!(state.video_stop().unwrap_err().code, "video_not_recording");
+    assert_eq!(
+        state.video_stop("hub", &id).unwrap_err().code,
+        "video_not_recording"
+    );
 
     // Duration cap is checked against the injected clock and cancels the backend.
-    state.video_start(&start(true, None, None)).unwrap();
+    let id = state
+        .video_start("hub", &start(true, None, None))
+        .unwrap()
+        .recording_id
+        .unwrap();
     now.store(2_000 + 120_001, Ordering::SeqCst);
     assert_eq!(
-        state.video_stop().unwrap_err().code,
+        state.video_stop("hub", &id).unwrap_err().code,
         "video_duration_exceeded"
     );
     assert!(video.cancelled.load(Ordering::SeqCst));
 
     // Explicit cancel returns to idle idempotently.
-    state.video_start(&start(true, None, None)).unwrap();
-    let cancelled = state.video_cancel().unwrap();
+    let id = state
+        .video_start("hub", &start(true, None, None))
+        .unwrap()
+        .recording_id
+        .unwrap();
+    let cancelled = state.video_cancel("hub", &id).unwrap();
     assert!(!state.recording());
     assert!(!cancelled.recording);
-    assert!(state.video_cancel().unwrap().started_at_ms.is_none());
+    assert!(state
+        .video_cancel("hub", &id)
+        .unwrap()
+        .started_at_ms
+        .is_none());
 
     // Invalid backend output is rejected.
     let bad_video = Arc::new(FakeVideoBackend::invalid());
     let bad_state = state_with_fakes(temp_dir("badvideo"), Arc::new(AtomicU64::new(0)), bad_video);
-    bad_state.video_start(&start(true, None, None)).unwrap();
-    assert_eq!(bad_state.video_stop().unwrap_err().code, "invalid_capture");
+    let id = bad_state
+        .video_start("hub", &start(true, None, None))
+        .unwrap()
+        .recording_id
+        .unwrap();
+    assert_eq!(
+        bad_state.video_stop("hub", &id).unwrap_err().code,
+        "invalid_capture"
+    );
 
     // Unavailable backend fails closed even with consent.
     let unavailable = CaptureState::new(temp_dir("video-unavailable"));
     assert_eq!(
         unavailable
-            .video_start(&start(true, None, None))
+            .video_start("hub", &start(true, None, None))
             .unwrap_err()
             .code,
         "video_capture_unavailable"
     );
     assert!(unavailable.capabilities().video.max_duration_ms > 0);
+}
+
+#[test]
+fn draft_ipc_isolates_accounts_profiles_and_origins_and_leaves_unowned_files_intact() {
+    use atrium_desktop_lib::capture::commands;
+    use atrium_desktop_lib::commands::compute_auth_status;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir = temp_dir("account-drafts");
+    let legacy = DraftStore::new(dir.clone());
+    let legacy_id = new_draft_id();
+    legacy
+        .save_draft(draft_value(&legacy_id, &tiny_png()))
+        .unwrap();
+    let legacy_before = legacy.load_draft(&legacy_id).unwrap().unwrap();
+    let credentials = Arc::new(MemoryCredentialBackend::new());
+    let app = mock_builder()
+        .manage(BackendState::new(dir.clone(), credentials.clone()))
+        .manage(CaptureState::new(dir.clone()))
+        .invoke_handler(tauri::generate_handler![
+            commands::capture_draft_save,
+            commands::capture_draft_load,
+            commands::capture_draft_list,
+            commands::capture_draft_delete,
+        ])
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = WebviewWindowBuilder::new(&app, "capture", Default::default())
+        .build()
+        .unwrap();
+    let state = app.state::<BackendState>();
+    let a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let authenticate = |listener: &TcpListener, profile_id: &str, account_id: &str| {
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let profile = Profile::with_id(Some(profile_id), "Test profile", &url).unwrap();
+        state
+            .update_settings(|settings| {
+                settings.upsert_profile(profile.clone())?;
+                settings.active_profile_id = Some(profile.id.clone());
+                Ok(())
+            })
+            .unwrap();
+        credentials
+            .set(
+                &profile.id,
+                &StoredCredential::Pat {
+                    token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+                },
+            )
+            .unwrap();
+        let body = json!({
+            "account": {"id": account_id, "status": "active"},
+            "principal": {"kind":"pat", "account_id":account_id},
+        })
+        .to_string();
+        let server = listener.try_clone().unwrap();
+        let response = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut request = [0; 4096];
+            let n = socket.read(&mut request).unwrap();
+            assert!(request[..n].starts_with(b"GET /api/v1/auth/me "));
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let status = tauri::async_runtime::block_on(compute_auth_status(None, &state, &profile));
+        response.join().unwrap();
+        assert_eq!(status.status, "authenticated");
+        json!({"profileId": profile_id, "serverUrl": url, "accountId": account_id})
+    };
+    let first = new_draft_id();
+    let other = new_draft_id();
+    let owner = authenticate(&a, "one", &first);
+    let list = |scope: &Value| invoke(&window, "capture_draft_list", json!({"owner":scope}));
+    assert_eq!(
+        list(&owner).unwrap(),
+        json!([]),
+        "a new account must not inherit legacy drafts"
+    );
+    assert!(invoke(&window, "capture_draft_list", json!({})).is_err());
+    let id = new_draft_id();
+    let mut draft = draft_value(&id, &tiny_png());
+    draft["summary"] = json!("Account-specific queued image");
+    let save = |scope: &Value, value: &Value| {
+        invoke(
+            &window,
+            "capture_draft_save",
+            json!({"owner":scope,"draft":value}),
+        )
+    };
+    let load = |scope: &Value| {
+        invoke(
+            &window,
+            "capture_draft_load",
+            json!({"owner":scope, "draftId":id}),
+        )
+    };
+    let delete = |scope: &Value, revision: &Value| {
+        invoke(
+            &window,
+            "capture_draft_delete",
+            json!({"owner":scope, "draftId":id, "expectedRevision":revision}),
+        )
+    };
+    let original = save(&owner, &draft).unwrap();
+    assert_eq!(list(&owner).unwrap()[0]["upload_state"], "queued");
+    assert_eq!(load(&owner).unwrap()["draft"]["summary"], draft["summary"]);
+    assert!(invoke(
+        &window,
+        "capture_draft_load",
+        json!({"owner":owner, "draftId":legacy_id})
+    )
+    .unwrap()
+    .is_null());
+    for (server, profile, account) in [
+        (&a, "one", &other),
+        (&a, "two", &first),
+        (&b, "one", &first),
+    ] {
+        let next = authenticate(server, profile, account);
+        assert_eq!(list(&next).unwrap(), json!([]));
+        assert!(load(&next).unwrap().is_null());
+        for result in [
+            list(&owner),
+            load(&owner),
+            save(&owner, &draft),
+            delete(&owner, &original["revision"]),
+        ] {
+            assert_eq!(result.unwrap_err()["code"], "account_changed");
+        }
+        let mut own_copy = draft.clone();
+        own_copy["summary"] = json!("Independent copy");
+        let saved = save(&next, &own_copy).unwrap();
+        assert_eq!(load(&next).unwrap()["draft"]["summary"], "Independent copy");
+        delete(&next, &saved["revision"]).unwrap();
+        assert!(load(&next).unwrap().is_null());
+    }
+    let returned = authenticate(&a, "one", &first);
+    assert_eq!(
+        load(&returned).unwrap()["draft"]["summary"],
+        draft["summary"]
+    );
+    credentials
+        .set(
+            "one",
+            &StoredCredential::Pat {
+                token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+            },
+        )
+        .unwrap();
+    assert_eq!(list(&owner).unwrap_err()["code"], "account_changed");
+    credentials.delete("one").unwrap();
+    assert!(load(&owner).is_err());
+    assert!(delete(&owner, &original["revision"]).is_err());
+    assert_eq!(
+        legacy.load_draft(&legacy_id).unwrap().unwrap(),
+        legacy_before
+    );
+    assert_eq!(legacy.list_drafts().unwrap().len(), 1);
+}
+
+#[test]
+fn a_reopened_store_recovers_an_interrupted_upload_but_a_clone_cannot_reclaim_it() {
+    let root = temp_dir("draft-interrupted");
+    let store = DraftStore::new(root.clone());
+    let id = new_draft_id();
+    let mut draft = draft_value(&id, &tiny_png());
+    let queued = store.save_draft(draft.clone()).unwrap();
+    draft["upload_state"] = json!("uploading");
+    let upload = store
+        .save_revision("capture", draft, Some(&queued.revision))
+        .unwrap();
+    assert!(
+        store
+            .clone()
+            .load_revision(&id)
+            .unwrap()
+            .unwrap()
+            .upload_active
+    );
+    drop(store);
+    let reopened = DraftStore::new(root);
+    let saved = reopened.load_revision(&id).unwrap().unwrap();
+    assert!(!saved.upload_active);
+    assert_eq!(saved.revision, upload.revision);
+    assert_eq!(
+        saved.draft["idempotency_key"],
+        format!("desktop-capture:{id}")
+    );
+    let mut draft = saved.draft;
+    draft["upload_state"] = json!("queued");
+    let recovered = reopened
+        .save_revision("hub", draft, Some(&saved.revision))
+        .unwrap();
+    assert_eq!(recovered.upload_state, "queued");
+    assert_eq!(
+        reopened.load_draft(&id).unwrap().unwrap()["idempotency_key"],
+        format!("desktop-capture:{id}")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_sharing_violation_during_replace_retains_the_original_json_and_immutable_media() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let store = DraftStore::new(temp_dir("draft-sharing"));
+    let id = new_draft_id();
+    let mut draft = draft_value(&id, &tiny_png());
+    let saved = store.save_draft(draft.clone()).unwrap();
+    let dir = store.root().join(&id);
+    let bytes = std::fs::read(dir.join("draft.json")).unwrap();
+    let hold = |name| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join(name))
+            .unwrap()
+    };
+    let metadata = hold("draft.json");
+    draft["summary"] = json!("Revised note");
+    draft.as_object_mut().unwrap().remove("media_data_url");
+    assert_eq!(
+        store
+            .save_revision("hub", draft.clone(), Some(&saved.revision))
+            .unwrap_err()
+            .code,
+        "draft_store_failed"
+    );
+    assert_eq!(std::fs::read(dir.join("draft.json")).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    drop(metadata);
+    let _media = hold("media.bin");
+    store
+        .save_revision("hub", draft, Some(&saved.revision))
+        .unwrap();
+    let stored = store.load_draft(&id).unwrap().unwrap();
+    assert_eq!(stored["summary"], "Revised note");
+    assert_eq!(stored["media_data_url"], png_data_url(&tiny_png()));
+}
+
+#[test]
+fn reserving_a_queued_upload_preserves_the_saved_intent_and_excludes_recovery_copies() {
+    let store = DraftStore::new(temp_dir("draft-intent"));
+    let id = new_draft_id();
+    let draft = draft_value(&id, &tiny_png());
+    let saved = store.save_draft(draft.clone()).unwrap();
+    for (field, value) in [
+        ("project_id", json!(new_draft_id())),
+        ("summary", json!("Changed after consent")),
+        (
+            "idempotency_key",
+            json!(format!("desktop-capture:{}", new_draft_id())),
+        ),
+        ("trace_json", Value::Null),
+    ] {
+        let mut next = draft.clone();
+        next["upload_state"] = json!("uploading");
+        next[field] = value;
+        assert_eq!(
+            store
+                .save_revision("capture", next, Some(&saved.revision))
+                .unwrap_err()
+                .code,
+            "draft_changed"
+        );
+    }
+    let mut recovery = draft_value(&new_draft_id(), &tiny_png());
+    recovery["idempotency_key"] = json!("capture-recovery:v1:local:project");
+    assert_eq!(
+        store.save_draft(recovery.clone()).unwrap_err().code,
+        "invalid_draft"
+    );
+    recovery["upload_state"] = json!("local");
+    let copy = store.save_draft(recovery.clone()).unwrap();
+    recovery["upload_state"] = json!("queued");
+    recovery["idempotency_key"] = json!(format!("desktop-capture:{}", new_draft_id()));
+    assert!(store
+        .save_revision("capture", recovery, Some(&copy.revision))
+        .is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_removal_keeps_both_draft_files_for_the_next_open() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for locked in ["draft.json", "media.bin"] {
+        let store = DraftStore::new(temp_dir("draft-delete"));
+        let id = new_draft_id();
+        let saved = store.save_draft(draft_value(&id, &tiny_png())).unwrap();
+        let before = store.load_draft(&id).unwrap().unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(store.root().join(&id).join(locked))
+            .unwrap();
+        let delete = || store.delete_draft("capture", &id, Some(&saved.revision));
+        assert_eq!(delete().unwrap_err().code, "draft_store_failed");
+        drop(file);
+        assert_eq!(store.load_draft(&id).unwrap().unwrap(), before);
+        delete().unwrap();
+        assert!(store.list_drafts().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(store.root()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn list_cleans_only_temporary_draft_files_owned_by_the_store_after_interruption() {
+    let store = DraftStore::new(temp_dir("draft-cleanup"));
+    let id = new_draft_id();
+    let draft = draft_value(&id, &tiny_png());
+    store.save_draft(draft).unwrap();
+    let before = store.load_draft(&id).unwrap().unwrap();
+    let temp_file = format!(".draft.json.{}.tmp", Uuid::new_v4());
+    let live_dir = store.root().join(&id);
+    std::fs::write(live_dir.join(&temp_file), b"interrupted update").unwrap();
+    let foreign = store.root().join(".creating-manual");
+    std::fs::create_dir(&foreign).unwrap();
+    std::fs::write(foreign.join("media.bin"), b"keep").unwrap();
+    let unrelated = store.root().join(format!(".deleting-{}", Uuid::new_v4()));
+    std::fs::create_dir(&unrelated).unwrap();
+    std::fs::write(unrelated.join("other.txt"), b"keep").unwrap();
+    std::fs::write(unrelated.join("media.bin"), b"keep too").unwrap();
+    for prefix in [".creating-", ".deleting-"] {
+        let interrupted = store.root().join(format!("{prefix}{}", Uuid::new_v4()));
+        std::fs::create_dir(&interrupted).unwrap();
+        std::fs::write(interrupted.join(&temp_file), b"incomplete").unwrap();
+        std::fs::write(interrupted.join("media.bin"), tiny_png()).unwrap();
+        assert_eq!(store.list_drafts().unwrap().len(), 1);
+        assert!(!interrupted.exists());
+        assert_eq!(store.load_draft(&id).unwrap().unwrap(), before);
+    }
+    assert!(!live_dir.join(temp_file).exists());
+    assert_eq!(std::fs::read(foreign.join("media.bin")).unwrap(), b"keep");
+    assert_eq!(std::fs::read(unrelated.join("other.txt")).unwrap(), b"keep");
+    assert_eq!(
+        std::fs::read(unrelated.join("media.bin")).unwrap(),
+        b"keep too"
+    );
+}
+
+#[test]
+fn delete_refuses_unknown_files_inside_a_draft_before_removing_either_part() {
+    let store = DraftStore::new(temp_dir("draft-unknown-file"));
+    let id = new_draft_id();
+    let saved = store.save_draft(draft_value(&id, &tiny_png())).unwrap();
+    let before = store.load_draft(&id).unwrap().unwrap();
+    let keep = store.root().join(&id).join("other.txt");
+    std::fs::write(&keep, b"keep").unwrap();
+    assert!(store
+        .delete_draft("capture", &id, Some(&saved.revision))
+        .is_err());
+    assert_eq!(store.load_draft(&id).unwrap().unwrap(), before);
+    assert_eq!(std::fs::read(keep).unwrap(), b"keep");
+}
+
+#[cfg(windows)]
+#[test]
+fn readonly_media_is_not_partially_removed_or_left_behind() {
+    let store = DraftStore::new(temp_dir("draft-readonly"));
+    let id = new_draft_id();
+    let saved = store.save_draft(draft_value(&id, &tiny_png())).unwrap();
+    let before = store.load_draft(&id).unwrap().unwrap();
+    let file = store.root().join(&id).join("media.bin");
+    let original = std::fs::metadata(&file).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&file, readonly).unwrap();
+    let remove = || store.delete_draft("capture", &id, Some(&saved.revision));
+    assert_eq!(remove().unwrap_err().code, "draft_store_failed");
+    assert_eq!(store.load_draft(&id).unwrap().unwrap(), before);
+    std::fs::set_permissions(&file, original).unwrap();
+    remove().unwrap();
+    assert_eq!(std::fs::read_dir(store.root()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_stored_draft_cannot_point_at_another_id_or_different_media() {
+    for changed in ["directory", "truncated", "same_size"] {
+        let store = DraftStore::new(temp_dir("draft-identity"));
+        let id = new_draft_id();
+        let other = new_draft_id();
+        let png = tiny_png();
+        store.save_draft(draft_value(&id, &png)).unwrap();
+        let dir = store.root().join(&id);
+        let media = dir.join("media.bin");
+        let lookup = match changed {
+            "directory" => {
+                std::fs::rename(dir, store.root().join(&other)).unwrap();
+                &other
+            }
+            "truncated" => {
+                std::fs::write(media, &png[..8]).unwrap();
+                &id
+            }
+            _ => {
+                let mut bytes = png;
+                bytes[10] ^= 1;
+                std::fs::write(media, bytes).unwrap();
+                &id
+            }
+        };
+        assert!(store.load_draft(lookup).is_err(), "accepted {changed}");
+        if changed != "same_size" {
+            assert!(store.list_drafts().unwrap().is_empty(), "listed {changed}");
+        }
+    }
+}
+
+#[test]
+fn a_rejected_resave_leaves_the_original_media_and_metadata_together() {
+    let store = DraftStore::new(temp_dir("draft-unchanged"));
+    let id = new_draft_id();
+    let mut png = tiny_png();
+    let saved = store.save_draft(draft_value(&id, &png)).unwrap();
+    let original = store.load_draft(&id).unwrap().unwrap();
+    let dir = store.root().join(&id);
+    let metadata = std::fs::read(dir.join("draft.json")).unwrap();
+    // The old two-step save would replace media.bin and then fail writing metadata.
+    std::fs::create_dir(dir.join(".draft.json.tmp")).unwrap();
+    png[10] ^= 1;
+    assert_eq!(
+        store
+            .save_revision("capture", draft_value(&id, &png), Some(&saved.revision))
+            .unwrap_err()
+            .code,
+        "draft_media_changed"
+    );
+    assert_eq!(std::fs::read(dir.join("draft.json")).unwrap(), metadata);
+    assert_eq!(std::fs::read(dir.join("media.bin")).unwrap(), tiny_png());
+    assert_eq!(store.load_draft(&id).unwrap().unwrap(), original);
 }
 
 #[test]
@@ -982,9 +1657,13 @@ fn draft_store_redacts_bounds_and_contains_paths() {
         assert!(store.load_draft(bad_id).is_err());
     }
     assert!(store.load_draft(&new_draft_id()).unwrap().is_none());
-    store.delete_draft(&draft_id).unwrap();
+    store
+        .delete_draft("capture", &draft_id, Some(&summary.revision))
+        .unwrap();
     assert!(store.load_draft(&draft_id).unwrap().is_none());
-    store.delete_draft(&draft_id).unwrap();
+    store
+        .delete_draft("capture", &draft_id, Some(&summary.revision))
+        .unwrap();
     assert!(store.list_drafts().unwrap().is_empty());
 
     #[cfg(unix)]
@@ -1055,7 +1734,16 @@ fn draft_store_rejects_oversize_bad_media_unknown_fields_and_quota() {
 
     let mut bad_state = draft_value(&id1, &png);
     bad_state["upload_state"] = json!("uploaded");
-    store.save_draft(bad_state).unwrap();
+    assert_eq!(
+        store.save_draft(bad_state).unwrap_err().code,
+        "invalid_draft"
+    );
+    let mut stale_receipt = draft_value(&id1, &png);
+    stale_receipt["receipt"] = json!({"capture_id":new_draft_id(), "round_id":new_draft_id()});
+    assert_eq!(
+        store.save_draft(stale_receipt).unwrap_err().code,
+        "invalid_draft"
+    );
 
     let small_metadata = DraftStore::with_limits(
         dir.join("small-meta"),
@@ -1099,14 +1787,16 @@ fn draft_store_rejects_oversize_bad_media_unknown_fields_and_quota() {
         },
     );
     let id4 = new_draft_id();
-    quota.save_draft(draft_value(&id4, &png)).unwrap();
+    let saved = quota.save_draft(draft_value(&id4, &png)).unwrap();
     let id5 = new_draft_id();
     assert_eq!(
         quota.save_draft(draft_value(&id5, &png)).unwrap_err().code,
         "draft_quota_exceeded"
     );
     // Updating the existing draft is allowed at quota.
-    quota.save_draft(draft_value(&id4, &png)).unwrap();
+    quota
+        .save_revision("capture", draft_value(&id4, &png), Some(&saved.revision))
+        .unwrap();
     assert_eq!(quota.list_drafts().unwrap().len(), 1);
 }
 
@@ -1318,11 +2008,67 @@ fn multipart_upload_envelope_redacts_and_orders_parts() {
 }
 
 #[tokio::test]
+async fn delayed_auth_rejection_cannot_sign_out_the_new_account() {
+    use atrium_desktop_lib::commands::compute_auth_status;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let profile = Profile::with_id(Some("local"), "Local", &url).unwrap();
+    let credentials = Arc::new(MemoryCredentialBackend::new());
+    let state = BackendState::new(temp_dir("auth-switch"), credentials.clone());
+    state
+        .update_settings(|settings| {
+            settings.upsert_profile(profile.clone())?;
+            settings.active_profile_id = Some(profile.id.clone());
+            Ok(())
+        })
+        .unwrap();
+    let replacement = StoredCredential::Pat {
+        token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+    };
+    credentials
+        .set(
+            "local",
+            &StoredCredential::Pat {
+                token: format!("atr_pat_TEST_{}", Uuid::new_v4().simple()),
+            },
+        )
+        .unwrap();
+    let keys = credentials.clone();
+    let next = replacement.clone();
+    let response = std::thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        let mut request = [0; 4096];
+        let n = socket.read(&mut request).unwrap();
+        assert!(request[..n].starts_with(b"GET /api/v1/auth/me "));
+        keys.set("local", &next).unwrap();
+        write!(
+            socket,
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    });
+    let result = compute_auth_status(None, &state, &profile).await;
+    response.join().unwrap();
+    assert_ne!(result.status, "authenticated");
+    assert_eq!(result.error.unwrap().code, "account_changed");
+    assert_eq!(credentials.get("local").unwrap(), Some(replacement));
+}
+
+#[tokio::test]
 async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids() {
+    use atrium_desktop_lib::identity::AccountScope;
     let config_dir = temp_dir("backend-config");
     let credentials = Arc::new(MemoryCredentialBackend::new());
     let state = BackendState::new(config_dir, credentials.clone());
     let profile = Profile::with_id(Some("local"), "Local", "http://127.0.0.1:9").unwrap();
+    let owner = AccountScope {
+        profile_id: profile.id.clone(),
+        server_url: profile.server_url.clone(),
+        account_id: new_draft_id(),
+    };
     state
         .update_settings(|settings| {
             settings.upsert_profile(profile.clone())?;
@@ -1332,7 +2078,7 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
         .unwrap();
 
     let request = valid_upload_request();
-    let error = atrium_desktop_lib::capture::upload::perform_upload(None, &state, None, request)
+    let error = atrium_desktop_lib::capture::upload::perform_upload(None, &state, &owner, request)
         .await
         .unwrap_err();
     assert_eq!(error.code, "auth_required");
@@ -1347,11 +2093,21 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
             },
         )
         .unwrap();
+    // A keyring entry alone does not prove which account owns a queued draft.
+    let unverified = atrium_desktop_lib::capture::upload::perform_upload(
+        None,
+        &state,
+        &owner,
+        valid_upload_request(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unverified.code, "account_changed");
     // With a credential present, invalid request payloads still fail before network.
     let mut bad_request = valid_upload_request();
     bad_request.project_id = "not-a-uuid".to_string();
     let error =
-        atrium_desktop_lib::capture::upload::perform_upload(None, &state, None, bad_request)
+        atrium_desktop_lib::capture::upload::perform_upload(None, &state, &owner, bad_request)
             .await
             .unwrap_err();
     assert_eq!(error.code, "invalid_request");
@@ -1359,7 +2115,7 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
     let create_error = atrium_desktop_lib::capture::upload::perform_create_task(
         None,
         &state,
-        None,
+        &owner,
         "../bad",
         "key-1",
         &json!({ "title": "Fix overlap", "kind": "visual_task" }),
@@ -1371,7 +2127,7 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
     let bad_queue = atrium_desktop_lib::capture::upload::perform_create_task(
         None,
         &state,
-        None,
+        &owner,
         CAPTURE_ID,
         "key-queue",
         &json!({ "title": "Fix overlap", "queue": "yes" }),
@@ -1383,7 +2139,7 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
     let attach_error = atrium_desktop_lib::capture::upload::perform_attach_capture(
         None,
         &state,
-        None,
+        &owner,
         CAPTURE_ID,
         "key-2",
         &json!({ "task_id": "bad" }),
@@ -1407,7 +2163,10 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
     let intake = atrium_desktop_lib::capture::upload::perform_create_task(
         None,
         &missing_cred_state,
-        None,
+        &AccountScope {
+            profile_id: profile2.id,
+            ..owner
+        },
         CAPTURE_ID,
         "key-3",
         &json!({

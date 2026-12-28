@@ -75,6 +75,17 @@ impl From<sqlx::Error> for QueueError {
     }
 }
 
+// Audit and state share one transaction. Keep the SQLSTATE until the
+// caller has decided whether to defer this candidate or fail the operation.
+impl From<crate::audit::AuditError> for QueueError {
+    fn from(error: crate::audit::AuditError) -> Self {
+        match error {
+            crate::audit::AuditError::Database(db) => Self::Database(db),
+            _ => Self::Internal("audit write failed"),
+        }
+    }
+}
+
 impl From<crate::auth::TokenError> for QueueError {
     fn from(_: crate::auth::TokenError) -> Self {
         Self::TokenGeneration
@@ -115,6 +126,9 @@ impl From<QueueError> for ApiError {
                 tracing::error!(context, "stored queue row is malformed");
                 ApiError::internal_error()
             }
+            QueueError::Database(error) if lock_unavailable(&error) => {
+                crate::api::http::lock_error(&error)
+            }
             QueueError::Database(error) => {
                 tracing::error!(
                     error = %crate::audit::redact_log_message(&error.to_string()),
@@ -132,6 +146,11 @@ impl From<QueueError> for ApiError {
             }
         }
     }
+}
+
+/// Row contention, including NOWAIT and the transaction-local recovery lock timeout.
+pub(crate) fn lock_unavailable(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("55P03"))
 }
 
 /// Returns true when PostgreSQL reported a unique constraint/index violation (`23505`).

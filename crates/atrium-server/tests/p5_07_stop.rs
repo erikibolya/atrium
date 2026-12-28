@@ -41,6 +41,55 @@ async fn stop_request(
 }
 
 #[tokio::test]
+async fn stop_respects_both_revision_preconditions_even_on_replay() {
+    let Some(db) = migrated_test_db_or_skip("stop_revision").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "stop-revision", owner).await;
+    let session = login(&app, "owner@example.test").await;
+    let task = create_task(
+        &app.pool,
+        project,
+        owner,
+        atrium_core::TaskKind::VisualTask,
+        "Stop once",
+    )
+    .await;
+    let revision = async || {
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM tasks WHERE id=$1")
+            .bind(task)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap()
+    };
+    for replay in [false, true] {
+        let current = revision().await;
+        let mut stale = session.mutation_headers();
+        stale.insert(
+            "if-match",
+            format!("W/\"{}\"", current + 1).parse().unwrap(),
+        );
+        let body = json!({"expected_revision":current,"reason":"Check the inputs"});
+        let response = stop_request(&app, task, stale, &body).await;
+        response.assert_error(StatusCode::CONFLICT, "revision_conflict");
+        assert_eq!(revision().await, current);
+        let response = stop_request(&app, task, session.mutation_headers(), &body).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        assert_eq!(response.body["replayed"], replay);
+        assert_eq!(response.body["task"]["status"], "cancelled");
+    }
+    assert_eq!(
+        event_payloads(&app.pool, project, "task.stop_requested")
+            .await
+            .len(),
+        1
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn stop_cancels_active_run_via_core_and_is_idempotent() {
     let Some(db) =
         migrated_test_db_or_skip("stop_cancels_active_run_via_core_and_is_idempotent").await

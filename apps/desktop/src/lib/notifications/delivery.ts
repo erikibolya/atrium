@@ -135,10 +135,12 @@ export class NotificationDelivery {
     if (this.isSeen(item.id, event.id)) {
       return { inserted: true, osShown: false, fallback: false, reason: "duplicate", item };
     }
-    const preferences = this.options.getPreferences();
     const permission = await this.getPermission();
+    // Permission prompts and OS delivery may complete after a visibility change.
+    const stillVisible = () => this.options.store.getState().items.includes(item);
+    if (!stillVisible()) return NO_DELIVERY;
     const decision = decideOsNotification({
-      preferences,
+      preferences: this.options.getPreferences(),
       permission,
       now: this.now(),
       notificationId: item.id,
@@ -156,6 +158,7 @@ export class NotificationDelivery {
         await this.options.native.notificationShow(copy);
         return { inserted: true, osShown: true, fallback: false, reason: "allowed", item };
       } catch {
+        if (!stillVisible()) return NO_DELIVERY;
         this.options.onFallback?.(item, "permission_unavailable");
         return {
           inserted: true,

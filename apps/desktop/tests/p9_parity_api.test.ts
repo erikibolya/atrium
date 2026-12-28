@@ -63,6 +63,28 @@ function makeCapturingFetch(handler: (call: CapturedCall) => unknown) {
 }
 
 describe("P9 parity HubApi client (teams, roles, agents, budgets, boosts, schedule, memberships)", () => {
+  it.each(["listTeams", "listRoles", "listAgents"] as const)(
+    "rejects foreign, duplicate and incomplete later pages before returning %s", async list => {
+      const first = { listTeams: makeTeam(), listRoles: makeRole(), listAgents: makeAgent() }[list];
+      for (const second of [
+        { items: [{ ...first, id: "second", project_id: "another" }], has_more: false },
+        { items: [first], has_more: false },
+        { items: [{ ...first, id: "second" }], has_more: true, next_cursor: "second" },
+        { items: [], has_more: true },
+      ]) {
+        const api = createHubApi(async req => ({ ok: true, status: 200,
+          body: req.query?.cursor ? second : { items: [first], has_more: true, next_cursor: "second" },
+        }));
+        await expect(api[list](PROJECT_ID)).rejects.toMatchObject({ code: "invalid_server_response" });
+      }
+    },
+  );
+
+  it("requires the server's 204 for roster deletion", async () => {
+    const api = createHubApi(async () => ({ ok: true, status: 200, body: { deleted: false } }));
+    await expect(api.deleteAgent(PROJECT_ID, AGENT_ID)).rejects.toMatchObject({ code: "invalid_server_response" });
+  });
+
   it("builds the exact parity routes, filters and expected-revision bodies", async () => {
     const team = makeTeam();
     const role = makeRole();

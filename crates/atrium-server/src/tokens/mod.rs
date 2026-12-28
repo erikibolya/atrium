@@ -34,6 +34,7 @@
 
 mod access;
 mod auth;
+pub(crate) mod grant;
 mod handlers_agent;
 mod handlers_pat;
 mod http;

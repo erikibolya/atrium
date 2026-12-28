@@ -7,6 +7,10 @@ escalation disabled.
 
 ## Behavior
 
+- A failed process can emit a long prefix of successful test output before the error.
+  Require a failure diagnostic in the available text before deriving a verification
+  hypothesis. Runner progress, test names, pass/fail counters and a truncation marker
+  alone leave the escalation available. The next actionable error can still qualify.
 - Project policy lives in `projects.settings.escalation`:
 
   ```json
@@ -66,8 +70,8 @@ escalation disabled.
   intervening spend. If revalidation fails, the row is marked consumed-but-not-applied with
   `invalidated_at` / `invalidation_reason` (`0076_escalation_revalidation.sql`), a
   `run.escalation_skipped` event with `phase: dispatch_revalidation` is appended to the triggering
-  run, the retry proceeds on the normal model, and the durable row still prevents a second
-  escalation.
+  run and the durable row still prevents a second escalation. The normal model may proceed
+  only when its own reservation passes the current gate.
 - Infrastructure failures (including timed-out verification with substantive partial output,
   which stays on the refunded infrastructure retry budget), configuration failures and review
   rejections never escalate; failed verification evidence attached to a non-verification task
@@ -87,11 +91,17 @@ escalation disabled.
   manual retry cannot reuse the approval. The ledger remains unique per task.
 - Routing checks the same task, team role and reviewer capability requirements as ordinary
   dispatch. A single live claim token must cover the project and any team restriction. Capacity
-  is evaluated per worker, including its override and current leases.
+  is evaluated per worker, including its override and current leases. A heartbeat reaching
+  the configured offline threshold makes the worker ineligible, even during claim preparation.
 - AT-S02 settles the failed attempt before admitting the retry. Under the project lock, dispatch
   raises that retry's whole-run reservation to the maximum of its existing amount and the recorded
   and current policy estimates. It retains the reservation's token estimate, expiry and run binding.
   The estimate never becomes a second spend entry. An exhausted token limit prevents escalation.
+- When a claim or supervisor tick cancels an unfunded retry, the same transaction retires the
+  override for that exact command with `budget_insufficient`. Project limits leave the task
+  waiting, task limits block it and an expired reservation requires fresh admission. None of
+  these cases creates a run or spends another task attempt. A later funded command uses the
+  normal model. A temporary lock defers cancellation without discarding the override.
 - The implementation keeps the assigned desk, team, instructions and role. A temporary desk uses
   its inherited role for the comparison. The worker receives the override with source `escalation`;
   the server records the same `dispatched_model`. Review selection and correction limits are unchanged.
@@ -104,7 +114,9 @@ escalation disabled.
   fallback conditions and bounded cost estimates.
 - `atrium-server/tests/at_s05_escalation_db.rs`: PostgreSQL retry lifecycle, restart, A/B/A history,
   rejection, infrastructure, unavailable models, routing changes, policy revocation and concurrent
-  budget claims, run-scoped reservation and revision events.
+  budget claims, run-scoped reservation and revision events. `intervening_token_exhaustion_invalidates_pending_escalation_before_dispatch`
+  covers a funded normal retry at the exact limit. `unfunded_retry_invalidates_its_escalation_before_fresh_admission`
+  checks both admission paths, a task cap, expiry, a single skip event and the restored claim.
 - `atrium-server/tests/at_s03_role_model_instructions.rs`: HTTP worker registration, claim and run
   detail with the selected desk, independent reviewer and persisted dispatch model.
 - `atrium-contracts/tests/worker_protocol.rs`, `atrium-worker/tests/p2_02_config.rs` and

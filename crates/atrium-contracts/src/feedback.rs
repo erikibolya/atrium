@@ -88,6 +88,18 @@ pub struct FeedbackDecisionView {
     pub created_at: Timestamp,
 }
 
+/// Human input required by the unblock gate at the displayed task revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UnblockGuidance {
+    /// An owner must supply evidence for the next review.
+    Evidence,
+    /// A reviewer must describe the revised scope before any further attempt.
+    RevisedScope,
+    /// A scope change is required only when granting additional attempts.
+    ExtraAttempts,
+}
+
 /// Task feedback summary and review-decision history returned by `GET /api/v1/tasks/{task_id}/feedback`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskFeedbackView {
@@ -110,6 +122,9 @@ pub struct TaskFeedbackView {
     /// Why the task currently needs human attention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_attention_reason: Option<String>,
+    /// The server rechecks this requirement under the task lock at unblock time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unblock_guidance: Option<UnblockGuidance>,
     /// Normal agent attempts spent.
     pub attempts_used: u32,
     /// Maximum normal agent attempts.
@@ -626,6 +641,7 @@ mod tests {
             last_feedback_signature: Some("a".repeat(64)),
             same_signature_streak: 2,
             needs_attention_reason: Some("same_signature".to_owned()),
+            unblock_guidance: Some(UnblockGuidance::RevisedScope),
             attempts_used: 3,
             max_attempts: 3,
             infrastructure_attempts: 1,

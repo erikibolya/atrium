@@ -19,18 +19,9 @@
 //! P3-06 [`AuditReportCompletionHook`] wraps the completion chain and, before that transition,
 //! requires a valid structured report, persists it transactionally in `audit_reports` with
 //! `audit.report_created` event/audit rows, and converts missing/malformed reports into a typed
-//! `audit_report_invalid` configuration block (no fake Done). The orchestrator installs it in
-//! `AppState`:
-//!
-//! ```ignore
-//! // crates/atrium-server/src/lib.rs
-//! worker_completion_hook: Arc::new(audit_tasks::AuditReportCompletionHook::new()),
-//! ```
-//!
-//! which wraps P3-04's `BudgetSpendCompletionHook` (and therefore P2-06's run/review hook) so
-//! spend ledger accounting keeps working. Alternatively call
-//! [`record_audit_report_after_completion`] inside the shared completion hook before the P2-06
-//! audit Done branch.
+//! `audit_report_invalid` configuration block. Both the standalone hook and the
+//! [`crate::orchestrator_completion::OrchestratorCompletionHook`] installed by
+//! `AppState` settle usage from the original receipt before validating the report.
 
 pub mod completion;
 mod handlers;

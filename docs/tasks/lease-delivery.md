@@ -36,9 +36,109 @@ existing infrastructure budget.
 The server caps each extension at the configured lease TTL (default 120 s).
 The periodic sweep recovers each command after its expiry or one TTL without
 its own renewal, whichever comes first. The worker's separate offline threshold
-(default 300 s) only controls presence. The supervisor uses the same sliding
-deadline for Design render and generation. Their dedicated recovery handlers
+(default 300 s) controls presence and eligibility for new assignments. The worker
+becomes ineligible at `last_heartbeat_at + ATRIUM_WORKER_OFFLINE_AFTER_MS`.
+Claims check this deadline again before commit, including after a wait to store a
+prompt or fund a private Capture turn. A returning worker must send a heartbeat.
+The supervisor uses the same sliding lease deadline for Design render and generation.
+Their dedicated recovery handlers
 reconcile study rounds and budget reservations without waiting for another claim.
+
+## Delivery under contention
+
+The server checks a worker's registration, the original bearer credential and
+its current scopes and project grants again before committing a claim or result.
+A team-restricted worker must still cover the task and the original builder and
+reviewer assignments. Design and Capture need project-wide credentials.
+Registration, heartbeat, event delivery, renewal and uploads check the grants
+for their own operation. Rotating a secret invalidates a request still carrying
+the previous secret, even when the token ID stays the same.
+
+- **Claim:** a busy command, project or budget can defer one candidate while a
+  shared worker looks for work elsewhere. The same transaction builds the
+  assignment, records both prompts, validates the selected evidence, checks the
+  original reservation and rechecks the loop, work schedule and deploy drain.
+  Failure to store a required prompt rolls back the claim.
+- **Recovery:** the sweep uses a fixed time and advances by effective deadline
+  and command ID, including across a full page of busy jobs. Each candidate
+  has its own savepoint. A lock conflict defers that candidate until another
+  pass; a database constraint error is surfaced. A lost task lease refunds
+  the attempt. A private Capture turn always requires a new user request.
+  When evidence changes during a sweep, roll back that batch and recheck
+  once against the current clock. A second change defers those leases until
+  the next sweep. Other batches can still proceed.
+- **Merge recovery:** a lost merge lease leaves the Git outcome uncertain.
+  Preserve the original approval, run and retry. A missing historical input
+  fingerprint blocks delivery, even with readable files. Inspect the Git
+  history and the original evidence. A task in this state must leave room
+  for other work. Only a verified claim of the same retry may report
+  `merge.evidence_verified`. Terminal failures clear `merge_evidence_held_at`
+  and record `merge.failed` at the terminal revision.
+- **Unavailable merge:** an archived project, a task kind ineligible for
+  merge or a changed existing-commit verification can stop a retry. After
+  an issued lease, record `merge_reconciliation_required`, fail the run
+  and keep the original approval and verify output. Preserve the merge
+  diagnostic in the receipt and event. A legacy audit already in Review
+  has one recovery transition to Blocked. Check the target branch before
+  [authorizing a new run](AT-S17.md#unknown-merge-outcome). The same check
+  applies after a final timeout or lease loss exhausts merge retries.
+- **Studio drafts after upgrade:** cancel a queued implementation command for
+  a supporting Design task and release its reservation. An issued lease cannot
+  renew or publish. On expiry, refund the attempt, block the obsolete run and
+  preserve the draft. Standalone historical Design tasks keep human review.
+- **Publication:** if a lease expires while saving a result, the server undoes
+  the provisional state, review and follow-up commands. An authenticated
+  late delivery can settle observed usage against its original command once.
+  Loss of project access or `worker:result` also prevents settlement. A
+  terminal replay must match the receipt and cannot run completion hooks again.
+- **Verification:** event and upload requests require a live lease. Artifact
+  metadata, proof rounds, events, audit and idempotency records share the
+  transaction. Staged bytes are checked before promotion and the lease is
+  checked again after storage I/O.
+
+### Temporary delivery conflicts
+
+The server can return a retryable `409 conflict` when PostgreSQL reports
+`55P03` and the transaction has rolled back. The response includes
+`error.retryable: true`, a positive `error.details.retry_after_ms` and
+`Retry-After`. A claim, revision conflict, rejected receipt or `lease_lost`
+cannot use this signal. The worker accepts it for event batches, command
+results, lease heartbeats, checkout results and multipart artifact delivery.
+Keep the original lease, command, sequence and body. Stop on cancellation,
+revocation or expiry.
+
+The renderer can retry a busy upload up to three times. Before connecting,
+it opens a regular file with one link, checks its size and verifies its SHA-256
+against the manifest. Each attempt keeps that handle open and records one
+digest per 64 KiB block. The worker checks each buffer again before writing
+it to the socket. If a block changes, the worker closes the incomplete request
+without sending that block. Reading, attempts and waits share one timeout.
+A lost response leaves the upload outcome unknown; the renderer reports an
+infrastructure error and leaves recovery to the server. `studio-live` holds
+the fifth upload at a real database lock, checks the first four receipts,
+then verifies six committed artifacts for the same preview.
+
+### Maintenance and worker handoff
+
+`live_worker_leases` includes command and Git leases. A Git job increases the
+worker's active lease count without using a command slot. Deployment drain
+also counts active push observations, with distinct project totals. New
+checkout claims, automatic alpha dispatch, PR reconciliation and provider
+polls wait. An in-flight operation still needs its original authorization
+and deadline. A completed drain requires a current active window, zero work
+and no timeout. Reopen the confirmation if Ops reports a revision conflict.
+
+An active signed update withholds new assignments. The worker polls the
+update endpoint independently of ordinary claims and serializes installation
+with local checkout, chat and cleanup. After a lost final response it keeps
+all work paused until the same terminal POST is acknowledged, including
+under disk pressure. Loss of update authorization during handoff stops the
+process. A denied optional poll before receiving an update disables update
+polling. A process crash loses pending receipts; see the
+[operator guide](../../deploy/wsl/P3-09-UPDATES.md#3-signed-update-schedule-drain-and-restart-handoff).
+
+Run the PostgreSQL tests listed under [Queue admission and recovery](../TESTING.md#queue-admission-and-recovery)
+to exercise these cases with real competing writers.
 
 ### Follow-up to `663f3a1`: one lost command on a live worker
 

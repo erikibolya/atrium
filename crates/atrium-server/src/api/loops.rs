@@ -9,8 +9,8 @@
 
 use atrium_contracts::ids::{AccountId, ProjectId, TaskId};
 use atrium_contracts::ops::{
-    LoopActionRequest, LoopCounts, LoopStopRequest, ProjectLoopState as WireProjectLoopState,
-    ProjectLoopStopReason, ProjectLoopView,
+    GenerationSelection, LoopActionRequest, LoopCounts, LoopStopRequest,
+    ProjectLoopState as WireProjectLoopState, ProjectLoopStopReason, ProjectLoopView,
 };
 use atrium_core::{TaskKind, TaskStatus};
 use axum::Router;
@@ -22,8 +22,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::access::{
-    authorize_project, authorize_project_conn, check_pat_project, lock_and_authorize_project,
-    map_queue_error, require_actor,
+    MutationCredential, authorize_project, authorize_project_conn, check_pat_project,
+    lock_and_authorize_project, map_queue_error, require_actor,
 };
 use crate::api::http::{
     check_expected_revision, conflict_error, database_error, datetime_from_timestamp,
@@ -32,7 +32,9 @@ use crate::api::http::{
 };
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
+use crate::design::artifacts::Inspection;
 use crate::error::{ApiError, ApiResult};
+use crate::queue::evidence::{self, Guard};
 use crate::queue::model::LoopSelection;
 use crate::queue::{
     ProjectLoopRecord, ProjectLoopState, ProjectLoopTransitionOptions, QueueService,
@@ -120,6 +122,14 @@ fn loop_view(
                         .is_ok()
             })
             .map(TaskId::from_uuid),
+        only_generation_job_id: record
+            .only_generation_job_id
+            .filter(|_| {
+                principal.team_ids.is_empty()
+                    && check_pat_project(principal, record.project_id, &["design:read"], false)
+                        .is_ok()
+            })
+            .map(atrium_contracts::design::DesignGenerationJobId::from_uuid),
         state: loop_state_view(record.state),
         counts,
         pause_reason: record.pause_reason.clone(),
@@ -169,6 +179,85 @@ async fn get_loop(
     )
 }
 
+async fn select_generation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &super::access::Actor<'_>,
+    project_id: Uuid,
+    selection: GenerationSelection,
+    inspection: &mut Inspection<'_>,
+    now: time::OffsetDateTime,
+) -> ApiResult<LoopSelection> {
+    if actor.principal.session_id().is_none() || !actor.principal.team_ids.is_empty() {
+        return Err(forbidden_error());
+    }
+    authorize_project_conn(
+        tx.as_mut(),
+        actor,
+        project_id,
+        Capability::DesignWrite,
+        &["design:write"],
+    )
+    .await?;
+    let id = selection.job_id.as_uuid();
+    // Lock both the current study and its immutable generation plan. Fail fast
+    // when dispatch or an edit holds either row in the opposite lock order.
+    let study_id: Uuid = sqlx::query_scalar(
+        "SELECT j.study_id \
+         FROM design_generation_jobs j JOIN design_studies s ON s.id=j.study_id AND s.project_id=j.project_id \
+         WHERE j.project_id=$1 AND j.id=$2 FOR UPDATE OF j,s NOWAIT",
+    )
+    .bind(project_id).bind(id)
+    .fetch_optional(tx.as_mut()).await
+    .map_err(|error| super::http::lock_error(&error))?
+    .ok_or_else(ApiError::not_found)?;
+    let attempts = crate::design::generation::validate_selection_in_tx(
+        tx, actor, project_id, study_id, selection, inspection, now,
+    )
+    .await?;
+    Ok(LoopSelection::Generation(id, attempts))
+}
+
+async fn select_task(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &super::access::Actor<'_>,
+    current: &ProjectLoopRecord,
+    task_id: Uuid,
+    verify_existing: bool,
+) -> ApiResult<crate::queue::TaskRecord> {
+    let project_id = current.project_id;
+    let task = if verify_existing {
+        super::verify_existing::lock_target(tx, actor, task_id, Some(project_id)).await?
+    } else {
+        sqlx::query("SELECT id FROM tasks WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL FOR UPDATE NOWAIT")
+            .bind(task_id)
+            .bind(project_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|error| super::http::lock_error(&error))?
+            .ok_or_else(ApiError::not_found)?;
+        crate::queue::tx::load_task_in_tx(tx, task_id)
+            .await
+            .map_err(map_queue_error)?
+            .filter(|task| task.project_id == project_id)
+            .ok_or_else(ApiError::not_found)?
+    };
+    // Approval leaves the task in Review until its merge finishes. Only the
+    // current selection can renew that window, without a new admission.
+    let renew_review = task.status == TaskStatus::Review
+        && current.only_task_id == Some(task_id)
+        && !verify_existing;
+    if (task.status != TaskStatus::Ready && !renew_review)
+        || task.kind != TaskKind::Implementation
+        || !matches!(task.role_key.as_deref(), None | Some("programmer" | "qa"))
+    {
+        return Err(conflict_error(
+            "Select a ready implementation task for a programmer or QA agent.",
+        ));
+    }
+    Ok(task)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn resume_options(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     actor: &super::access::Actor<'_>,
@@ -176,21 +265,41 @@ async fn resume_options(
     body: &LoopActionRequest,
     target: ProjectLoopState,
     expected: Option<u64>,
+    inspection: &mut Inspection<'_>,
     now: time::OffsetDateTime,
 ) -> ApiResult<(
     ProjectLoopTransitionOptions,
     Option<crate::queue::TaskRecord>,
+    Guard,
 )> {
     let project_id = current.project_id;
     let deadline_at = match (target, body.deadline_at) {
         (ProjectLoopState::Active, Some(value)) => Some(datetime_from_timestamp(value)?),
         _ => None,
     };
-    let selection = match (body.only_task_id, body.resume_all_tasks) {
-        (None, false) => LoopSelection::Preserve,
-        (Some(task), false) => LoopSelection::Only(task.as_uuid()),
-        (None, true) => LoopSelection::All,
-        (Some(_), true) => return Err(conflict_error("Choose a single task or all tasks.")),
+    if (body.only_task_id.is_some() || body.only_generation.is_some())
+        && !deadline_at.is_some_and(|until| until > now && until <= now + time::Duration::days(1))
+    {
+        return Err(conflict_error(
+            "Set a future deadline within 24 hours for the selection.",
+        ));
+    }
+    let selection = match (
+        body.only_task_id,
+        body.only_generation,
+        body.resume_all_tasks,
+    ) {
+        (None, None, false) => LoopSelection::Preserve,
+        (Some(task), None, false) => LoopSelection::Only(task.as_uuid()),
+        (None, None, true) => LoopSelection::All,
+        (None, Some(generation), false) => {
+            select_generation(tx, actor, project_id, generation, inspection, now).await?
+        }
+        _ => {
+            return Err(conflict_error(
+                "Choose one task, one generation or all tasks.",
+            ));
+        }
     };
     if body.verify_existing.is_some() && !matches!(selection, LoopSelection::Only(_)) {
         return Err(conflict_error(
@@ -209,7 +318,10 @@ async fn resume_options(
                 "Pause or stop the loop first and resume with the current revision.",
             ));
         }
-        if !actor.principal.team_ids.is_empty() {
+        if !actor.principal.team_ids.is_empty()
+            || ((selection == LoopSelection::All || current.only_generation_job_id.is_some())
+                && actor.principal.session_id().is_none())
+        {
             return Err(forbidden_error());
         }
         authorize_project_conn(
@@ -221,44 +333,14 @@ async fn resume_options(
         )
         .await?;
     }
-    let selected = if let LoopSelection::Only(task_id) = selection {
-        if !deadline_at.is_some_and(|until| until > now && until <= now + time::Duration::days(1)) {
-            return Err(conflict_error(
-                "Set a future deadline within 24 hours for the selected task.",
-            ));
-        }
-        let task = if body.verify_existing.is_some() {
-            super::verify_existing::lock_target(tx, actor, task_id, Some(project_id)).await?
-        } else {
-            sqlx::query("SELECT id FROM tasks WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL FOR UPDATE NOWAIT")
-                .bind(task_id)
-                .bind(project_id)
-                .fetch_optional(tx.as_mut())
-                .await
-                .map_err(|error| super::http::lock_error(&error))?
-                .ok_or_else(ApiError::not_found)?;
-            crate::queue::tx::load_task_in_tx(tx, task_id)
-                .await
-                .map_err(map_queue_error)?
-                .filter(|task| task.project_id == project_id)
-                .ok_or_else(ApiError::not_found)?
-        };
-        // Approval leaves the task in Review until its merge finishes. Only the
-        // current selection can renew that window, without a new admission.
-        let renew_review = task.status == TaskStatus::Review
-            && current.only_task_id == Some(task_id)
-            && body.verify_existing.is_none();
-        if (task.status != TaskStatus::Ready && !renew_review)
-            || task.kind != TaskKind::Implementation
-            || !matches!(task.role_key.as_deref(), None | Some("programmer" | "qa"))
-        {
-            return Err(conflict_error(
-                "Select a ready implementation task for a programmer or QA agent.",
-            ));
-        }
-        Some(task)
+    let (selected, guard) = if let LoopSelection::Only(task_id) = selection {
+        let task = select_task(tx, actor, current, task_id, body.verify_existing.is_some()).await?;
+        let guard = evidence::require(tx, inspection.require_store()?, &task, now)
+            .await
+            .map_err(map_queue_error)?;
+        (Some(task), guard)
     } else {
-        None
+        (None, Guard::default())
     };
     let options = ProjectLoopTransitionOptions {
         selection,
@@ -266,7 +348,27 @@ async fn resume_options(
         stop_detail: None,
         deadline_at,
     };
-    Ok((options, selected))
+    Ok((options, selected, guard))
+}
+
+// A selected start (including an explicit switch back to all tasks) needs
+// an open window through commit. An unrestricted deadline edit can set a
+// past cutoff: claims respect it and the next tick records the deadline stop.
+fn check_start_window(
+    updated: &ProjectLoopRecord,
+    selection: LoopSelection,
+    checked: time::OffsetDateTime,
+) -> ApiResult<()> {
+    let selected_start = selection != LoopSelection::Preserve
+        || updated.only_task_id.is_some()
+        || updated.only_generation_job_id.is_some();
+    if updated.state == ProjectLoopState::Active
+        && selected_start
+        && updated.deadline_at.is_none_or(|end| end <= checked)
+    {
+        return Err(conflict_error("The requested start window has expired."));
+    }
+    Ok(())
 }
 
 async fn set_loop_state(
@@ -280,6 +382,7 @@ async fn set_loop_state(
     let actor = require_actor(principal)?;
     let project_id = parse_path_uuid(project_id)?;
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(principal, request.headers())?;
     let mut tx = state
         .pool()
         .begin()
@@ -311,8 +414,18 @@ async fn set_loop_state(
         .ok_or_else(ApiError::not_found)?;
     check_expected_revision(body.expected_revision, if_match, current.revision)?;
     let expected = body.expected_revision.or(if_match);
-    let (options, selected) =
-        resume_options(&mut tx, &actor, &current, &body, target, expected, now).await?;
+    let mut inspection = Inspection::locked(Some(state.artifact_store()));
+    let (options, selected, guard) = resume_options(
+        &mut tx,
+        &actor,
+        &current,
+        &body,
+        target,
+        expected,
+        &mut inspection,
+        now,
+    )
+    .await?;
     let updated = crate::supervisor::apply_project_loop_transition_in_tx(
         &mut tx,
         project_id,
@@ -326,11 +439,31 @@ async fn set_loop_state(
     .map_err(ApiError::from)?;
     // The resumed loop is visible to us alone until the pin and its audit are
     // committed. On any failure the selection, deadline and queue stay as they were.
-    if let Some((task, pin)) = selected.zip(body.verify_existing) {
-        Box::pin(super::verify_existing::admit(
-            &mut tx, &actor, context, task, &pin, None, now,
-        ))
+    let admission = if let Some((task, pin)) = selected.zip(body.verify_existing) {
+        Some(
+            Box::pin(super::verify_existing::admit(
+                &mut tx, &actor, context, task, &pin, None, now,
+            ))
+            .await?,
+        )
+    } else {
+        None
+    };
+    inspection.verify_files().await?;
+    guard.verify_files().await?;
+    let checked = credential
+        .check(
+            state,
+            tx.as_mut(),
+            project_id,
+            Capability::ProjectLoopManage,
+        )
         .await?;
+    check_start_window(&updated, options.selection, checked)?;
+    inspection.ensure_current(checked)?;
+    guard.ensure_current(checked)?;
+    if let Some(admission) = admission {
+        admission.check_window(&mut tx, checked).await?;
     }
     tx.commit().await.map_err(|error| database_error(&error))?;
     crate::supervisor::wake(crate::supervisor::WakeReason::LoopChanged);
@@ -404,6 +537,7 @@ async fn stop_loop(
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let if_match = parse_if_match(request.headers())?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let mut tx = state
         .pool()
         .begin()
@@ -447,6 +581,14 @@ async fn stop_loop(
     )
     .await
     .map_err(ApiError::from)?;
+    credential
+        .check(
+            &state,
+            tx.as_mut(),
+            project_id,
+            Capability::ProjectLoopManage,
+        )
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     crate::supervisor::wake(crate::supervisor::WakeReason::LoopChanged);
     let counts = load_loop_counts(&state, project_id).await?;

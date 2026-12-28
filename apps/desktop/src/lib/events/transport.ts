@@ -9,7 +9,7 @@
  */
 
 import { AtriumApiError, parseErrorEnvelope, toAtriumApiError } from "../api/errors";
-import type { NativeBridge, SseOpenRequest } from "../runtime/types";
+import type { AccountScope, NativeBridge, SseOpenRequest } from "../runtime/types";
 
 export interface SseTransportRequest {
   streamId: string;
@@ -34,6 +34,7 @@ export interface SseTransport {
 /** Tauri bridge transport: Rust proxy owns credentials and forwards raw SSE text chunks. */
 export function createBridgeSseTransport(
   bridge: Pick<NativeBridge, "eventsOpen">,
+  owner: AccountScope,
 ): SseTransport {
   return {
     async open(request, handlers) {
@@ -53,7 +54,7 @@ export function createBridgeSseTransport(
             // Mid-stream error: end the stream so the client reconnects with backoff.
             handlers.onClosed(message.error.status ?? null);
           }
-        });
+        }, owner);
         return () => {
           try {
             close();

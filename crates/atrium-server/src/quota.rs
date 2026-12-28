@@ -11,7 +11,9 @@ use crate::{
     auth::Principal,
     authz::Capability,
     error::{ApiError, ApiResult},
-    worker_api::http::{require_bound_worker, require_protocol_header},
+    queue::delivery::EVENT_SCOPES,
+    tokens::grant::Check,
+    worker_api::http::{delivery_error_after, require_bound_worker, require_protocol_header},
 };
 use atrium_contracts::quota::{
     Boundary, Edge, Manual, Phase, Pool, Reading, Report, Role, Status, View, Window, summarize,
@@ -97,6 +99,7 @@ async fn report(
 ) -> ApiResult<Response> {
     let worker = require_bound_worker(&principal)?;
     require_protocol_header(req.headers())?;
+    let credential = crate::worker_api::http::worker_credential(&state, &principal, req.headers())?;
     let command = parse_path_uuid(&id)?;
     let input: Report = read_json_body_with_limit(req, 8192).await?;
     let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
@@ -113,7 +116,7 @@ async fn report(
     if !principal
         .project_ids
         .iter()
-        .any(|id| id.as_uuid() == scope.project_id)
+        .any(|id| id.as_uuid() == scope.command.project_id)
     {
         return Err(ApiError::not_found());
     }
@@ -127,12 +130,16 @@ async fn report(
     )
     .bind(input.run_id)
     .bind(scope.task_id)
-    .bind(scope.project_id)
+    .bind(scope.command.project_id)
     .bind(principal.allowed_team_ids())
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| database_error(&e))?
     .ok_or_else(invalid)?;
+    scope
+        .command
+        .authorize_active(&mut tx, &credential, EVENT_SCOPES, Check::Observe)
+        .await?;
     let model = if orchestration { agent } else { reviewer }
         .map(|m| crate::runs::evidence::redact_bounded(&m, 256));
     if !valid_report(
@@ -144,6 +151,9 @@ async fn report(
         return Err(invalid());
     }
     let after = input.edge == Edge::After;
+    // Both new and replayed readings can collide with a heartbeat during the
+    // final grant check. Leave room for retries within the worker's 500 ms.
+    let delivery_error = |error| delivery_error_after(error, 40);
     // Lease validation holds the command row lock through this insert. Compare only the
     // original report: supplementation in the other table must not invalidate a replay.
     let existing: Vec<StoredBoundary> = sqlx::query_as(
@@ -161,6 +171,11 @@ async fn report(
             return Err(conflict_error("Inconsistent phase boundary."));
         }
         if stored.after_phase == after {
+            scope
+                .command
+                .authorize_active(&mut tx, &credential, EVENT_SCOPES, Check::Delivery)
+                .await
+                .map_err(delivery_error)?;
             return json_ok(&(), None);
         }
     }
@@ -176,6 +191,11 @@ async fn report(
     .execute(&mut *tx)
     .await
     .map_err(|e| database_error(&e))?;
+    scope
+        .command
+        .authorize_active(&mut tx, &credential, EVENT_SCOPES, Check::Delivery)
+        .await
+        .map_err(delivery_error)?;
     tx.commit().await.map_err(|e| database_error(&e))?;
     json_ok(&(), None)
 }

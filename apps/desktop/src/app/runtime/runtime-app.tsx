@@ -9,7 +9,7 @@ import { SettingsProvider, useSettings } from "../../lib/settings/SettingsContex
 import type { DesktopRuntime, DesktopSettings } from "../../lib/runtime/types";
 import { syncThemeToNative } from "../../lib/theme/native";
 import type { WindowLabel } from "../window";
-import { RuntimeShell } from "./runtime-shell";
+import { RuntimeShell, type RuntimeShellProps } from "./runtime-shell";
 import { DesktopUpdates } from "./desktop-updates";
 
 export interface RuntimeAppProps {
@@ -25,43 +25,20 @@ export function RuntimeApp({
   locale: localeOverride,
   initialSettings,
 }: RuntimeAppProps) {
-  const queryClient = React.useMemo(
-    () =>
-      new QueryClient({
-        defaultOptions: {
-          queries: {
-            retry: false,
-            refetchOnWindowFocus: false,
-            staleTime: 5_000,
-          },
-        },
-      }),
-    [],
-  );
-
   return (
-    <QueryClientProvider client={queryClient}>
-      <SettingsProvider bridge={runtime.native} initialSettings={initialSettings}>
-        <RuntimeProviders
-          windowLabel={windowLabel}
-          runtime={runtime}
-          queryClient={queryClient}
-          localeOverride={localeOverride}
-        />
-      </SettingsProvider>
-    </QueryClientProvider>
+    <SettingsProvider bridge={runtime.native} initialSettings={initialSettings}>
+      <RuntimeProviders windowLabel={windowLabel} runtime={runtime} localeOverride={localeOverride} />
+    </SettingsProvider>
   );
 }
 
 function RuntimeProviders({
   windowLabel,
   runtime,
-  queryClient,
   localeOverride,
 }: {
   windowLabel: WindowLabel;
   runtime: DesktopRuntime;
-  queryClient: QueryClient;
   localeOverride?: Locale;
 }) {
   const { settings, update } = useSettings();
@@ -94,19 +71,17 @@ function RuntimeProviders({
 
   return (
     <I18nProvider locale={locale} onLocaleChange={onLocaleChange}>
-      <ToastProvider>
-        <TooltipProvider delayDuration={300}>
-          <ThemeProvider
-            preference={settings.theme_preference}
-            onPreferenceChange={onPreferenceChange}
-            onThemeChange={onThemeChange}
-          >
-            <DesktopUpdates native={runtime.native} windowLabel={windowLabel}>
-              <AuthGate windowLabel={windowLabel} runtime={runtime} queryClient={queryClient} />
-            </DesktopUpdates>
-          </ThemeProvider>
-        </TooltipProvider>
-      </ToastProvider>
+      <TooltipProvider delayDuration={300}>
+        <ThemeProvider
+          preference={settings.theme_preference}
+          onPreferenceChange={onPreferenceChange}
+          onThemeChange={onThemeChange}
+        >
+          <DesktopUpdates native={runtime.native} windowLabel={windowLabel}>
+            <AuthGate windowLabel={windowLabel} runtime={runtime} />
+          </DesktopUpdates>
+        </ThemeProvider>
+      </TooltipProvider>
     </I18nProvider>
   );
 }
@@ -114,11 +89,9 @@ function RuntimeProviders({
 function AuthGate({
   windowLabel,
   runtime,
-  queryClient,
 }: {
   windowLabel: WindowLabel;
   runtime: DesktopRuntime;
-  queryClient: QueryClient;
 }) {
   const cleanupRef = React.useRef<() => void>(() => undefined);
   const handleAuthCleared = React.useCallback(() => {
@@ -129,7 +102,6 @@ function AuthGate({
       <AuthenticatedGate
         windowLabel={windowLabel}
         runtime={runtime}
-        queryClient={queryClient}
         cleanupRef={cleanupRef}
       />
     </AuthProvider>
@@ -139,24 +111,46 @@ function AuthGate({
 function AuthenticatedGate({
   windowLabel,
   runtime,
-  queryClient,
   cleanupRef,
 }: {
   windowLabel: WindowLabel;
   runtime: DesktopRuntime;
-  queryClient: QueryClient;
   cleanupRef: React.MutableRefObject<() => void>;
 }) {
   const auth = useAuth();
-  if (auth.phase === "authenticated" && auth.session && auth.profile) {
+  const profileId = auth.profile?.id;
+  const serverUrl = auth.profile?.server_url;
+  const accountId = auth.session?.account.id;
+  const owner = React.useMemo(
+    () => profileId && serverUrl && accountId ? Object.freeze({ profileId, serverUrl, accountId }) : null,
+    [profileId, serverUrl, accountId],
+  );
+  if (auth.phase === "authenticated" && owner && owner.profileId === auth.activeProfileId) {
     return (
-      <RuntimeShell
+      <AccountWorkspace
+        key={JSON.stringify(owner)}
+        owner={owner}
         windowLabel={windowLabel}
         runtime={runtime}
-        queryClient={queryClient}
         cleanupRef={cleanupRef}
       />
     );
   }
   return <LoginScreen />;
+}
+
+// Keep late writes from an old workspace out of the new account's UI and cache,
+// including switches initiated by another desktop window.
+function AccountWorkspace(props: Omit<RuntimeShellProps, "queryClient">) {
+  const [queryClient] = React.useState(() => new QueryClient({
+    defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, staleTime: 5_000 } },
+  }));
+  React.useEffect(() => () => queryClient.clear(), [queryClient]);
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ToastProvider>
+        <RuntimeShell {...props} queryClient={queryClient} />
+      </ToastProvider>
+    </QueryClientProvider>
+  );
 }

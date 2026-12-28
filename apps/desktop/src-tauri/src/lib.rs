@@ -17,6 +17,7 @@ pub mod capture;
 pub mod commands;
 pub mod deeplink;
 pub mod events;
+pub mod identity;
 pub mod notifications;
 pub mod prototype;
 pub mod security;
@@ -45,6 +46,7 @@ pub struct BackendState {
     settings: Mutex<Settings>,
     store: SettingsStore,
     credentials: Arc<dyn CredentialBackend>,
+    accounts: Mutex<identity::Accounts>,
     api: ApiClient,
     streams: Arc<StreamRegistry>,
     exit_requested: AtomicBool,
@@ -62,6 +64,7 @@ impl BackendState {
             settings: Mutex::new(settings),
             store,
             credentials,
+            accounts: Mutex::default(),
             api: ApiClient::new(),
             streams: Arc::new(StreamRegistry::new()),
             exit_requested: AtomicBool::new(false),
@@ -204,14 +207,23 @@ fn emit_to_ui<R: tauri::Runtime, T: serde::Serialize + Clone>(
 }
 
 /// Revokes local credentials/streams after a 401 and notifies every window to clear caches.
-pub fn handle_revocation(app: &AppHandle, state: &BackendState, profile_id: &str) {
-    let _ = state.credentials().delete(profile_id);
-    state.streams().cancel_profile(profile_id);
+pub fn handle_revocation<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &BackendState,
+    profile: &auth::Profile,
+    credential: &auth::StoredCredential,
+) -> bool {
+    let account_id = match state.forget_credential(profile, Some(credential)) {
+        Ok(identity::ForgetOutcome::Changed) => return false,
+        Ok(identity::ForgetOutcome::Removed(id)) => id,
+        Err(_) => None,
+    };
     emit_to_ui(
         app,
         "atrium://auth-revoked",
-        serde_json::json!({ "profile_id": profile_id }),
+        serde_json::json!({ "profile_id": profile.id, "account_id":account_id, "server_url": profile.server_url }),
     );
+    true
 }
 
 fn brief_original_filename(
@@ -361,6 +373,7 @@ pub fn run() {
             capture::commands::capture_draft_save,
             capture::commands::capture_draft_load,
             capture::commands::capture_draft_list,
+            capture::commands::capture_draft_study,
             capture::commands::capture_draft_delete,
             capture::commands::capture_upload,
             capture::commands::capture_conversation,

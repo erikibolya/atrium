@@ -2,10 +2,101 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { DesktopUpdates } from "../src/app/runtime/desktop-updates";
 import { I18nProvider } from "../src/lib/i18n";
-import { SETTINGS_EVENTS, type DesktopInstallResult } from "../src/lib/runtime/types";
+import { SETTINGS_EVENTS, type DesktopInstallResult, type DesktopUpdateCheck } from "../src/lib/runtime/types";
 import { createFakeRuntime } from "./helpers/fake-runtime";
 
 afterEach(() => { vi.useRealTimers(); });
+
+const startupStatus = {
+  configured: true, check_on_startup: true, channel: "dev", current_version: "0.1.7", status: "updater_configured",
+};
+const available: DesktopUpdateCheck = {
+  ...startupStatus, status: "update_available",
+  offer: { id: "linux", version: "0.1.8", notes: "Signed Linux update", size_bytes: 4096 },
+};
+
+function discover(check: () => Promise<DesktopUpdateCheck>, label: "hub" | "brief" = "hub", startup = true) {
+  const { bridge, emit } = createFakeRuntime();
+  bridge.updaterStatus = async () => ({ ...startupStatus, check_on_startup: startup });
+  const request = vi.fn(check);
+  bridge.updaterCheck = request;
+  const install = vi.fn(async () => { throw { code: "update_hash_mismatch", message: "Invalid" }; });
+  bridge.updaterInstall = install;
+  const view = render(
+    <I18nProvider locale="en">
+      <DesktopUpdates native={bridge} windowLabel={label}><main><textarea aria-label="Draft" /></main></DesktopUpdates>
+    </I18nProvider>,
+  );
+  return { request, install, emit, ...view };
+}
+
+it("offers the signed Linux update on Hub startup and requires confirmation before installing", async () => {
+  const { request, install } = discover(async () => available);
+  expect(await screen.findByText("Signed Linux update")).toBeVisible();
+  expect(screen.getByText("Atrium 0.1.8 is available (4 KB)")).toBeVisible();
+  expect(request).toHaveBeenCalledExactlyOnceWith(true);
+  const button = screen.getByRole("button", { name: "Install and restart" });
+  expect(button).toBeDisabled();
+  expect(install).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("checkbox", { name: /saved my work/i }));
+  fireEvent.click(button);
+  expect(await screen.findByRole("alert")).toHaveTextContent("update_hash_mismatch");
+  expect(install).toHaveBeenCalledExactlyOnceWith("linux");
+});
+
+it("keeps other windows and builds without startup discovery quiet", async () => {
+  for (const [label, enabled] of [["brief", true], ["hub", false]] as const) {
+    const app = discover(async () => available, label, enabled);
+    await act(async () => {});
+    expect(app.request).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    app.unmount();
+  }
+});
+
+it("keeps current, unreachable and rejected channels silent at startup but reports manual errors", async () => {
+  for (const code of ["", "update_network", "update_signature_invalid"]) {
+    const app = discover(async () => {
+      if (code) throw { code, message: "Failed" };
+      return { ...startupStatus, status: "updater_current", offer: null };
+    });
+    await act(async () => {});
+    expect(app.request).toHaveBeenCalledExactlyOnceWith(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    if (code) {
+      await act(async () => app.emit(SETTINGS_EVENTS.checkUpdates, null));
+      expect(screen.getByRole("alert")).toHaveTextContent(code);
+    }
+    app.unmount();
+  }
+});
+
+it("does not interrupt a draft or steal focus when the startup reply arrives", async () => {
+  let resolve!: (value: DesktopUpdateCheck) => void;
+  const app = discover(() => new Promise(done => { resolve = done; }));
+  await act(async () => {});
+  const draft = screen.getByLabelText("Draft");
+  draft.focus();
+  fireEvent.change(draft, { target: { value: "private changes" } });
+  await act(async () => resolve(available));
+  expect(draft).toHaveFocus();
+  expect(draft).toHaveValue("private changes");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(app.install).not.toHaveBeenCalled();
+});
+
+it("reuses a pending startup check for the tray and never reopens a dismissed dialog", async () => {
+  let resolve!: (value: DesktopUpdateCheck) => void;
+  const app = discover(() => new Promise(done => { resolve = done; }));
+  await act(async () => {});
+  await act(async () => app.emit(SETTINGS_EVENTS.checkUpdates, null));
+  expect(screen.getByRole("dialog")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  await act(async () => resolve(available));
+  expect(app.request).toHaveBeenCalledExactlyOnceWith(true);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(app.install).not.toHaveBeenCalled();
+});
 
 async function startInstall() {
   vi.useFakeTimers();

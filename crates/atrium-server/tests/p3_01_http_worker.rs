@@ -7,6 +7,7 @@
 
 mod p2_07_support;
 mod p3_04_support;
+mod p3_09_support;
 mod support;
 
 use std::fmt::Write as _;
@@ -648,6 +649,125 @@ async fn claim_http(app: &WorkerApp, token: &str, worker_id: Uuid) -> Option<Cla
     }
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
     Some(serde_json::from_value(response.body).expect("claim response"))
+}
+
+#[tokio::test]
+async fn scheduled_worker_update_interrupts_dispatch_and_waits_for_existing_commands() {
+    let Some(db) = migrated_test_db_or_skip("p301_worker_update").await else {
+        return;
+    };
+    let app = WorkerApp::new(&db);
+    let pool = &app.pool;
+    let owner = seed_worker_account(pool, "p301-upgrade@example.test", "owner").await;
+    let project = seed_worker_project(pool, "p301-upgrade", owner).await;
+    sqlx::query("UPDATE projects SET verify_command='verify.sh' WHERE id=$1")
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+    let scopes = [ALL_WORKER_SCOPES, &["worker:update"]].concat();
+    let token = create_agent_token(pool, owner, &[project], &scopes).await;
+    let key = "p301-worker-upgrade";
+    let (worker, _) = register_worker_http(&app, &token, key, 2).await;
+    let supervisor = SupervisorService::new(pool.clone());
+    for i in 1..=2 {
+        sqlx::query("INSERT INTO tasks (id,project_id,title,status) VALUES ($1,$2,$3,'ready')")
+            .bind(Uuid::now_v7())
+            .bind(project)
+            .bind(format!("Work {i}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        supervisor.tick(OffsetDateTime::now_utc()).await.unwrap();
+    }
+    let leased = claim_http(&app, &token, worker).await.unwrap().command;
+    let count = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM worker_commands WHERE status='queued' AND attempt=0",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(count().await, 1);
+    let service = atrium_server::updates::UpdateJobService::new(pool.clone());
+    let scheduled = service
+        .schedule(
+            &[worker],
+            &p3_09_support::fixture_signed_update("upd-command-1"),
+            atrium_server::queue::QueueActor::User(owner),
+            Some(owner),
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+    let id = &scheduled[0].0.job_id;
+    let update = async || {
+        send_worker_json(
+            &app,
+            Method::POST,
+            "/api/v1/worker/update-jobs/claim",
+            worker_headers(&token),
+            Some(&json!({"worker_id":worker})),
+        )
+        .await
+    };
+    let heartbeat = heartbeat_http(&app, &token, worker, WorkerRuntimeStatus::Busy).await;
+    let other = claim_http(&app, &token, worker).await;
+    let pending = update().await;
+    let maintenance = supervisor
+        .deploy_drain_status(OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert_eq!(maintenance.active_workers, 0);
+    assert_eq!(maintenance.active_leases, 1);
+    assert_eq!(
+        (heartbeat.desired_state, other.is_none(), pending.status),
+        (WorkerDesiredState::Update, true, StatusCode::NO_CONTENT)
+    );
+    assert_eq!(heartbeat.cancel_requested.len(), 0);
+    assert_eq!(count().await, 1);
+    let (reregistered, registration) = register_worker_http(&app, &token, key, 2).await;
+    assert_eq!(reregistered, worker);
+    assert_eq!(registration.desired_state, WorkerDesiredState::Update);
+    // An expired command may still be awaiting recovery. It no longer authorizes work.
+    sqlx::query("UPDATE worker_commands SET lease_expires_at=now() WHERE id=$1")
+        .bind(leased.command_id.as_uuid())
+        .execute(pool)
+        .await
+        .unwrap();
+    let dispatch = update().await;
+    assert_eq!(dispatch.status, StatusCode::OK, "{}", dispatch.text);
+    assert_eq!(dispatch.body["job"]["job_id"], *id);
+    assert_eq!(dispatch.body["job"]["attempt"], 1);
+    let failed = send_worker_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/worker/update-jobs/{id}/state"),
+        worker_headers(&token),
+        Some(&json!({"worker_id":worker,"status":"failed",
+            "error_code":"update_failed","error_message":"Fixture rejection"})),
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::OK, "{}", failed.text);
+    let resumed = heartbeat_http(&app, &token, worker, WorkerRuntimeStatus::Idle).await;
+    assert_eq!(resumed.desired_state, WorkerDesiredState::Run);
+    // The first claim also recovers the expired command. Both the original
+    // waiting task and the refunded task should now have a fresh lease.
+    let first = claim_http(&app, &token, worker).await.unwrap().command;
+    let second = claim_http(&app, &token, worker).await.unwrap().command;
+    assert_ne!(first.task_id, second.task_id);
+    assert!([first.task_id, second.task_id].contains(&leased.task_id));
+    assert_ne!(first.command_id, leased.command_id);
+    assert_ne!(second.command_id, leased.command_id);
+    let attempts: (i32, i32) =
+        sqlx::query_as("SELECT attempts_used, infra_attempts FROM tasks WHERE id=$1")
+            .bind(leased.task_id.unwrap().as_uuid())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, (1, 1));
+    assert_eq!(count().await, 0);
 }
 
 #[tokio::test]

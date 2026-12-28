@@ -10,6 +10,20 @@ import { fileURLToPath } from "node:url";
 
 export const REPO_ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 export const PLATFORM_TARGET = "windows-x86_64-nsis";
+export const LINUX_TARGET = "linux-x86_64-elf";
+
+export function artifactName(target, version) {
+  if (target === PLATFORM_TARGET) return `Atrium_${version}_x64-setup.exe`;
+  if (target === LINUX_TARGET) return `Atrium_${version}_linux-x86_64.bin`;
+  throw new Error("unsupported desktop target");
+}
+
+function checkTargetPath(url, target, suffix) {
+  if (target !== PLATFORM_TARGET && target !== LINUX_TARGET) throw new Error("unsupported desktop target");
+  if ((target === LINUX_TARGET) !== url.pathname.endsWith(`/linux-x86_64${suffix}`)) {
+    throw new Error("channel path does not match the desktop target");
+  }
+}
 export const CHANNEL_MANIFEST_SCHEMA_VERSION = 1;
 export const IDENTIFIER = "dev.erikibolya.atrium";
 export const PRODUCT_NAME = "Atrium";
@@ -248,7 +262,7 @@ export function loadChannelTemplates(root = REPO_ROOT) {
   return result;
 }
 
-export function resolveChannelConfig(root, channel, env = {}) {
+export function resolveChannelConfig(root, channel, env = {}, target = PLATFORM_TARGET) {
   ensureChannel(channel);
   const templates = loadChannelTemplates(root);
   const upper = channel.toUpperCase();
@@ -266,6 +280,7 @@ export function resolveChannelConfig(root, channel, env = {}) {
     if (!url.pathname.endsWith(`/${channel}/latest.json`)) {
       throw new Error(`endpoint path must end with /${channel}/latest.json`);
     }
+    checkTargetPath(url, target, `/${channel}/latest.json`);
     const other = channel === "dev" ? "stable" : "dev";
     if (url.pathname.includes(`/${other}/`)) {
       throw new Error(`endpoint must not reference ${other} channel artifacts`);
@@ -280,6 +295,7 @@ export function resolveChannelConfig(root, channel, env = {}) {
     if (!url.pathname.endsWith(`/${channel}/`)) {
       throw new Error(`artifact base URL path must end with /${channel}/`);
     }
+    checkTargetPath(url, target, `/${channel}/`);
     const other = channel === "dev" ? "stable" : "dev";
     if (url.pathname.includes(`/${other}/`)) {
       throw new Error(`artifact base URL must not reference ${other} channel artifacts`);
@@ -424,7 +440,8 @@ export function commitsMatch(expected, actual) {
   return long.startsWith(short);
 }
 
-export function validateManifestObject(manifest) {
+export function validateManifestObject(manifest, target = PLATFORM_TARGET) {
+  if (target !== PLATFORM_TARGET && target !== LINUX_TARGET) return ["unsupported desktop target"];
   const errors = [];
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
     return ["manifest must be a JSON object"];
@@ -457,12 +474,12 @@ export function validateManifestObject(manifest) {
     errors.push("platforms must be an object");
   } else {
     const platformKeys = Object.keys(manifest.platforms);
-    if (platformKeys.length !== 1 || platformKeys[0] !== PLATFORM_TARGET) {
-      errors.push(`platforms must contain exactly ${PLATFORM_TARGET}`);
+    if (platformKeys.length !== 1 || platformKeys[0] !== target) {
+      errors.push(`platforms must contain exactly ${target}`);
     }
-    const platform = manifest.platforms[PLATFORM_TARGET];
+    const platform = manifest.platforms[target];
     if (!platform || typeof platform !== "object" || Array.isArray(platform)) {
-      errors.push(`platform ${PLATFORM_TARGET} entry is missing`);
+      errors.push(`platform ${target} entry is missing`);
     } else {
       const platformAllowed = ["url", "signature", "sha256", "size_bytes"];
       for (const key of Object.keys(platform)) {
@@ -473,10 +490,11 @@ export function validateManifestObject(manifest) {
       }
       try {
         const url = validateHttpsUrl(platform.url);
-        const filename = encodeURIComponent(`Atrium_${manifest.version}_x64-setup.exe`);
+        const filename = encodeURIComponent(artifactName(target, manifest.version));
         const suffix = `/${manifest.channel}/${filename}`;
+        checkTargetPath(url, target, suffix);
         const other = manifest.channel === "dev" ? "stable" : "dev";
-        if (url.href !== platform.url || !url.href.endsWith(suffix) ||
+        if (url.href !== platform.url || url.search || !url.pathname.endsWith(suffix) || !url.href.endsWith(suffix) ||
             url.pathname.includes(`/${other}/`) || url.pathname.slice(0, -suffix.length).includes("%")) {
           throw new Error("expected the exact channel and versioned x64 installer path");
         }
@@ -507,13 +525,14 @@ export function validateManifestObject(manifest) {
   return errors;
 }
 
-export function assertValidManifest(manifest) {
-  const errors = validateManifestObject(manifest);
+export function assertValidManifest(manifest, target = PLATFORM_TARGET) {
+  const errors = validateManifestObject(manifest, target);
   if (errors.length > 0) throw new Error(`invalid channel manifest: ${errors.join("; ")}`);
   return manifest;
 }
 
 export function buildChannelManifest({
+  target = PLATFORM_TARGET,
   channel,
   version,
   commit,
@@ -533,7 +552,7 @@ export function buildChannelManifest({
     pub_date: pubDate ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
     notes: String(notes),
     platforms: {
-      [PLATFORM_TARGET]: {
+      [target]: {
         url: String(url ?? "").trim(),
         signature: String(signature ?? "").trim(),
         sha256,
@@ -541,14 +560,14 @@ export function buildChannelManifest({
       },
     },
   };
-  return assertValidManifest(manifest);
+  return assertValidManifest(manifest, target);
 }
 
 export function verifyChannelManifestObject(
   manifest,
-  { channel, expectedVersion, expectedCommit, artifactPath } = {},
+  { channel, expectedVersion, expectedCommit, artifactPath, target = PLATFORM_TARGET } = {},
 ) {
-  assertValidManifest(manifest);
+  assertValidManifest(manifest, target);
   const errors = [];
   if (channel !== undefined && manifest.channel !== ensureChannel(channel)) {
     errors.push(`manifest channel ${manifest.channel} does not match expected ${channel}`);
@@ -558,16 +577,21 @@ export function verifyChannelManifestObject(
   }
   if (expectedCommit === undefined || String(expectedCommit).trim() === "") {
     errors.push("explicit expected commit is required");
-  } else if (!commitsMatch(expectedCommit, manifest.commit)) {
+  } else if (target === LINUX_TARGET ? expectedCommit !== manifest.commit : !commitsMatch(expectedCommit, manifest.commit)) {
     errors.push(`manifest commit ${manifest.commit} does not match expected ${expectedCommit}`);
   }
-  const platform = manifest.platforms[PLATFORM_TARGET];
+  const platform = manifest.platforms[target];
   if (!artifactPath) {
     errors.push("artifact path is required for hash verification");
   } else if (!fs.existsSync(artifactPath)) {
     errors.push("artifact file does not exist");
   } else {
     const bytes = fs.readFileSync(artifactPath);
+    if (target === LINUX_TARGET && (path.basename(artifactPath) !== artifactName(target, manifest.version) ||
+        bytes.length < 64 || bytes.subarray(0, 7).toString("hex") !== "7f454c46020101" ||
+        ![2, 3].includes(bytes.readUInt16LE(16)) || bytes.readUInt16LE(18) !== 62)) {
+      errors.push("expected a versioned Linux x86_64 ELF executable");
+    }
     if (bytes.length !== platform.size_bytes) {
       errors.push(`artifact size ${bytes.length} does not match manifest ${platform.size_bytes}`);
     }

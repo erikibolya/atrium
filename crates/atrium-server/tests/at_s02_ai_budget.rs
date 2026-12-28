@@ -1164,6 +1164,299 @@ async fn same_phase_model_call_reservations_and_changed_source_replay_settle_onc
 }
 
 #[tokio::test]
+async fn keyed_first_allows_only_a_distinct_reserved_call_to_arrive_generically() {
+    let Some(db) = migrated_test_db_or_skip("s02_keyed_first").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project, task) = seed_project_task(pool, "s02-keyed-first").await;
+    let run = seed_run(pool, task, 1).await;
+    let now = fixed_now();
+    set_limits(pool, project, Some(10_000), now).await;
+    let reserve = |key: &'static str, phase, estimate| async move {
+        let mut tx = pool.begin().await.unwrap();
+        let decision = reserve_model_call_in_tx(
+            &mut tx,
+            &ModelCallReservationRequest {
+                phase,
+                ..reservation_request(project, task, Some(run), key, estimate, now)
+            },
+        )
+        .await
+        .unwrap()
+        .decision();
+        assert_eq!(decision, CoreDecision::Allow);
+        tx.commit().await.unwrap();
+    };
+    let keyed = |key: &'static str, usage| async move {
+        let mut tx = pool.begin().await.unwrap();
+        let result = settle_model_call_in_tx(
+            &mut tx,
+            &ModelCallSettlementRequest {
+                reservation_key: key.to_owned(),
+                usage,
+                source: None,
+                occurred_at: now + Duration::seconds(1),
+                actor: None,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        result
+    };
+    let generic = |usage| async move {
+        let mut tx = pool.begin().await.unwrap();
+        let mut result = record_run_phase_usage_in_tx(
+            &mut tx,
+            project,
+            task,
+            run,
+            1,
+            &[RunPhaseUsage::new("run_usage", usage, true, true)],
+            now + Duration::seconds(2),
+            None,
+        )
+        .await?;
+        tx.commit().await.unwrap();
+        Ok::<_, BudgetError>(result.pop().unwrap())
+    };
+    let a = "agent:keyed-first-a";
+    let b = "agent:keyed-first-b";
+    let usage_a = ReportedUsage::known(40, 20, 60);
+    let usage_b = ReportedUsage::known(50, 30, 70);
+    reserve(a, ModelCallPhase::Agent, priced_agent_estimate()).await;
+    reserve(
+        "reviewer:other-phase",
+        ModelCallPhase::Reviewer,
+        priced_reviewer_estimate(),
+    )
+    .await;
+    let first = keyed(a, usage_a).await;
+    assert!(!first.replayed);
+    // An unused reviewer slot cannot authorize a conflicting programmer report.
+    assert!(matches!(
+        generic(usage_b).await,
+        Err(BudgetError::IdempotencyConflict(_))
+    ));
+    assert_run_ledger_counts(pool, run, 1, 60, a, "conflict").await;
+    reserve(b, ModelCallPhase::Agent, priced_agent_estimate()).await;
+    assert!(generic(usage_a).await.unwrap().replayed);
+    assert_eq!(reservation_link_state(pool, b).await.0, "active");
+    let second = generic(usage_b).await.expect("unreported same-phase call");
+    assert!(!second.replayed);
+    assert_ne!(second.entry.id, first.spend.entry.id);
+    assert_run_ledger_counts(pool, run, 2, 130, b, "generic").await;
+    for (key, usage, id) in [
+        (a, usage_a, first.spend.entry.id),
+        (b, usage_b, second.entry.id),
+    ] {
+        let confirmation = keyed(key, usage).await;
+        assert!(confirmation.replayed);
+        assert_eq!(confirmation.spend.entry.id, id);
+        assert_eq!(
+            reservation_link_state(pool, key).await,
+            ("consumed".into(), Some("completed".into()), Some(id), false)
+        );
+    }
+    let duplicate = generic(usage_b).await.unwrap();
+    assert!(duplicate.replayed);
+    assert_eq!(duplicate.entry.id, second.entry.id);
+    // There is only one generic identity. Even with spare capacity, a changed
+    // payload under that identity needs its own reservation key.
+    let c = "agent:keyed-first-c";
+    reserve(c, ModelCallPhase::Agent, priced_agent_estimate()).await;
+    assert!(matches!(
+        generic(ReportedUsage::known(90, 50, 101)).await,
+        Err(BudgetError::IdempotencyConflict(_))
+    ));
+    assert_eq!(reservation_link_state(pool, c).await.0, "active");
+    assert_eq!(
+        reservation_link_state(pool, "reviewer:other-phase").await.0,
+        "active"
+    );
+    assert_run_ledger_counts(pool, run, 2, 130, b, "repeat").await;
+}
+
+#[tokio::test]
+async fn keyed_first_late_usage_stays_on_its_own_run_phase_and_releases_once() {
+    let Some(db) = migrated_test_db_or_skip("s02_keyed_late").await else {
+        return;
+    };
+    let pool = db.pool();
+    let now = fixed_now();
+    let usage_a = ReportedUsage::known(40, 20, 60);
+    let usage_b = ReportedUsage::known(50, 30, 70);
+    for (label, phase, source, estimate) in [
+        (
+            "cancelled",
+            ModelCallPhase::Agent,
+            "run_usage",
+            priced_agent_estimate(),
+        ),
+        (
+            "expired",
+            ModelCallPhase::Reviewer,
+            "reviewer_usage",
+            priced_reviewer_estimate(),
+        ),
+    ] {
+        let (_, project, task) = seed_project_task(pool, &format!("late-{label}")).await;
+        let run = seed_run(pool, task, 1).await;
+        set_limits(pool, project, Some(10_000), now).await;
+        let a = format!("{label}-a");
+        let b = format!("{label}-b");
+        let c = format!("{label}-c");
+        let d = format!("{label}-d");
+        let reserve = |key: String, run_id, at| async move {
+            let mut tx = pool.begin().await.unwrap();
+            let outcome = reserve_model_call_in_tx(
+                &mut tx,
+                &ModelCallReservationRequest {
+                    phase,
+                    ..reservation_request(project, task, run_id, &key, estimate, at)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.decision(), CoreDecision::Allow);
+            tx.commit().await.unwrap();
+        };
+        let settle = |key: String, usage, at| async move {
+            let mut tx = pool.begin().await.unwrap();
+            let result = settle_model_call_in_tx(
+                &mut tx,
+                &ModelCallSettlementRequest {
+                    reservation_key: key,
+                    usage,
+                    source: None,
+                    occurred_at: at,
+                    actor: None,
+                },
+            )
+            .await?;
+            tx.commit().await.unwrap();
+            Ok::<_, BudgetError>(result)
+        };
+        let late = now + Duration::minutes(32);
+        let generic = |usage, complete| async move {
+            let mut tx = pool.begin().await.unwrap();
+            let mut result = record_run_phase_usage_in_tx(
+                &mut tx,
+                project,
+                task,
+                run,
+                1,
+                &[RunPhaseUsage::new(source, usage, complete, complete)],
+                late,
+                None,
+            )
+            .await?;
+            tx.commit().await.unwrap();
+            Ok::<_, BudgetError>(result.pop().unwrap())
+        };
+        reserve(a.clone(), Some(run), now).await;
+        let first = settle(a.clone(), usage_a, now).await.unwrap();
+        assert!(!first.replayed);
+        reserve(d.clone(), None, now).await;
+        // A task-only reservation is not evidence for a new report on this run.
+        assert!(matches!(
+            generic(usage_b, true).await,
+            Err(BudgetError::IdempotencyConflict(_))
+        ));
+        assert_eq!(reservation_link_state(pool, &d).await.0, "active");
+        reserve(b.clone(), Some(run), now).await;
+        let released = if label == "cancelled" {
+            let mut tx = pool.begin().await.unwrap();
+            let at = now + Duration::seconds(1);
+            assert!(cancel_model_call_in_tx(&mut tx, &b, at).await.unwrap());
+            tx.commit().await.unwrap();
+            at
+        } else {
+            let at = now + Duration::minutes(31);
+            assert_eq!(
+                release_expired_reservations(pool, project, at)
+                    .await
+                    .unwrap(),
+                2
+            );
+            at
+        };
+        let next = seed_run(pool, task, 2).await;
+        reserve(c.clone(), Some(next), late).await;
+        // Admission also sweeps the expired task-only estimate, independently
+        // of late usage on the first attempt.
+        let before = reservation_link_state(pool, &d).await;
+        assert_eq!(
+            before,
+            ("released".into(), Some("expired".into()), None, false)
+        );
+        let (left, right) = tokio::join!(generic(usage_b, true), generic(usage_b, true));
+        let (left, right) = (left.unwrap(), right.unwrap());
+        assert_ne!(left.replayed, right.replayed);
+        assert_eq!(left.entry.id, right.entry.id);
+        assert_ne!(first.spend.entry.id, left.entry.id);
+        assert_eq!(
+            reservation_link_state(pool, &b).await,
+            (
+                "released".into(),
+                Some(label.into()),
+                Some(left.entry.id),
+                true
+            )
+        );
+        let confirmed = settle(b.clone(), usage_b, late).await.unwrap();
+        assert!(confirmed.replayed);
+        assert_eq!(confirmed.spend.entry.id, left.entry.id);
+        assert_eq!(
+            reservation_link_state(pool, &b).await,
+            (
+                "released".into(),
+                Some(label.into()),
+                Some(left.entry.id),
+                false
+            )
+        );
+        let at: OffsetDateTime = sqlx::query_scalar(
+            "SELECT released_at FROM budget_reservations WHERE reservation_key=$1",
+        )
+        .bind(&b)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(at, released);
+        assert!(matches!(
+            generic(usage_b, false).await,
+            Err(BudgetError::IdempotencyConflict(_))
+        ));
+        assert!(matches!(
+            settle(a.clone(), usage_b, late).await,
+            Err(BudgetError::IdempotencyConflict(_))
+        ));
+        assert!(matches!(
+            settle(b.clone(), usage_a, late).await,
+            Err(BudgetError::IdempotencyConflict(_))
+        ));
+        assert_eq!(
+            reservation_link_state(pool, &a).await,
+            (
+                "consumed".into(),
+                Some("completed".into()),
+                Some(first.spend.entry.id),
+                false
+            )
+        );
+        assert_eq!(
+            reservation_link_state(pool, &c).await,
+            ("active".into(), None, None, false)
+        );
+        assert_eq!(reservation_link_state(pool, &d).await, before);
+        assert_run_ledger_counts(pool, run, 2, 130, label, "late").await;
+        assert_run_ledger_counts(pool, next, 0, 0, label, "next").await;
+    }
+}
+
+#[tokio::test]
 async fn generic_first_with_two_same_phase_reservations_settles_two_rows_once() {
     let Some(db) = migrated_test_db_or_skip(
         "generic_first_with_two_same_phase_reservations_settles_two_rows_once",
@@ -7252,6 +7545,411 @@ async fn cancellation_after_agent_and_reviewer_preserves_usage_once_on_duplicate
 }
 
 #[tokio::test]
+async fn requeue_rechecks_pricing_and_preserves_known_zero() {
+    let Some(db) = migrated_test_db_or_skip("s02_requeue_prices").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project, task) = seed_project_task(pool, "requeue-prices").await;
+    let now = fixed_now();
+    configure_priced_ai_budget(pool, project).await;
+    sqlx::query("UPDATE projects SET settings=settings #- '{ai_budget,pricing}' WHERE id=$1")
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+    let queue = QueueService::new(pool.clone());
+    let request = QueueTaskRequest {
+        task_id: task,
+        expected_revision: None,
+        payload: None,
+        priority: None,
+        actor: QueueActor::System,
+        now,
+    };
+    let command = queue.queue_task(&request).await.unwrap().command.id;
+    sqlx::query(
+        "UPDATE projects SET settings=jsonb_set(settings,'{ai_budget,pricing}',$2) WHERE id=$1",
+    )
+    .bind(project)
+    .bind(json!({"input_micros_per_million_tokens":0,"output_micros_per_million_tokens":0}))
+    .execute(pool)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let replay = queue.queue_task(&request).await.unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.command.id, command);
+    }
+    let state: Vec<(String, bool, i64, i64)> = sqlx::query_as(
+        "SELECT status,cost_known,cost_micros,tokens FROM budget_reservations
+         WHERE task_id=$1 ORDER BY status",
+    )
+    .bind(task)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        state,
+        [
+            ("active".to_owned(), true, 0, 90),
+            ("released".to_owned(), false, 0, 90)
+        ]
+    );
+    set_limits(pool, project, Some(89), now).await;
+    configure_priced_ai_budget(pool, project).await;
+    assert!(matches!(
+        queue.queue_task(&request).await,
+        Err(QueueError::BudgetUnavailable(_))
+    ));
+    let denied: bool = sqlx::query_scalar(
+        "SELECT c.status='cancelled' AND t.status='ready' AND t.attempts_used=0
+         AND EXISTS(SELECT FROM budget_waits WHERE task_id=t.id AND cleared_at IS NULL)
+         AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=t.id AND status='active')
+         FROM worker_commands c JOIN tasks t ON t.id=c.task_id WHERE c.id=$1",
+    )
+    .bind(command)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(denied);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_separate_call_cannot_clear_a_whole_run_budget_wait() {
+    let Some(db) = migrated_test_db_or_skip("s02_distinct_call").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project, task) = seed_project_task(pool, "distinct-call").await;
+    let now = fixed_now();
+    configure_priced_ai_budget(pool, project).await;
+    set_limits(pool, project, Some(90), now).await;
+    let mut tx = pool.begin().await.unwrap();
+    let separate = GateRequest::new(project, now)
+        .with_task(task)
+        .with_call_estimate(
+            &priced_reviewer_estimate(),
+            Some("separate-reviewer".to_owned()),
+        );
+    assert_eq!(
+        gate_and_reserve_in_tx(&mut tx, &separate)
+            .await
+            .unwrap()
+            .decision(),
+        CoreDecision::Allow
+    );
+    assert_eq!(
+        ensure_run_admission_reservation_in_tx(&mut tx, project, task, now)
+            .await
+            .unwrap(),
+        CoreDecision::Wait
+    );
+    // A replay of this separate phase neither pays for the waiting run nor
+    // makes its Hub explanation obsolete.
+    let replay = gate_and_reserve_in_tx(&mut tx, &separate).await.unwrap();
+    assert_eq!(replay.decision(), CoreDecision::Allow);
+    assert!(!replay.wait_cleared, "the queued run still needs 90 micros");
+    tx.commit().await.unwrap();
+    for (offset, limit) in [(1, 119), (2, 120)] {
+        let at = now + Duration::seconds(offset);
+        set_limits(pool, project, Some(limit), at).await;
+        let status = BudgetStatusService::new(pool.clone())
+            .status(project, Some(task), at)
+            .await
+            .unwrap();
+        assert_eq!(status.waits.len(), usize::from(limit < 120));
+        assert_eq!(status.project_remaining_micros, Some(limit - 30));
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_queue_admissions_wait_for_a_price_edit_before_locking_tasks() {
+    let Some(db) = migrated_test_db_or_skip("s02_enqueue_price").await else {
+        return;
+    };
+    let pool = db.pool();
+    let now = fixed_now();
+    let queue = QueueService::new(pool.clone());
+    for explicit in [false, true] {
+        let (_, project, task) =
+            seed_project_task(pool, &format!("price-enqueue-{explicit}")).await;
+        configure_priced_ai_budget(pool, project).await;
+        set_limits(pool, project, Some(90), now).await;
+        let mut writer = pool.begin().await.unwrap();
+        sqlx::query("UPDATE projects SET settings=jsonb_set(settings,'{ai_budget,reviewer_input_tokens}','21') WHERE id=$1")
+            .bind(project).execute(writer.as_mut()).await.unwrap();
+        let enqueue = async {
+            if explicit {
+                queue
+                    .queue_task(&QueueTaskRequest {
+                        task_id: task,
+                        expected_revision: None,
+                        payload: None,
+                        priority: None,
+                        actor: QueueActor::System,
+                        now,
+                    })
+                    .await
+                    .map(|outcome| outcome.command.id)
+            } else {
+                queue
+                    .enqueue_run_task(&EnqueueRunTaskRequest {
+                        task_id: task,
+                        idempotency_key: None,
+                        payload: json!({}),
+                        priority: None,
+                        actor: QueueActor::System,
+                        now,
+                    })
+                    .await
+                    .map(|outcome| outcome.command.id)
+            }
+        };
+        tokio::pin!(enqueue);
+        tokio::select! {
+            early=&mut enqueue => panic!("admission skipped the pricing lock: {early:?}"),
+            ()=wait_for_lock_wait(pool,"FROM projects",Some(false),"admission pricing lock") => {}
+        }
+        sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE NOWAIT")
+            .bind(task)
+            .fetch_one(writer.as_mut())
+            .await
+            .expect("enqueue holds task before price lock");
+        writer.commit().await.unwrap();
+        assert!(matches!(
+            enqueue.await,
+            Err(QueueError::BudgetUnavailable(_))
+        ));
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT attempts_used=0 AND status='ready'
+             AND EXISTS(SELECT FROM budget_waits WHERE task_id=$1 AND cleared_at IS NULL)
+             AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=$1)
+             AND NOT EXISTS(SELECT FROM worker_commands WHERE task_id=$1)
+             FROM tasks WHERE id=$1",
+        )
+        .bind(task)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(waiting);
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_claim_must_observe_the_committing_price_before_locking_a_task() {
+    let Some(db) = migrated_test_db_or_skip("s02_price_writer").await else {
+        return;
+    };
+    let pool = db.pool();
+    let now = fixed_now();
+    let (_, project, task) = seed_project_task(pool, "price-writer").await;
+    configure_priced_ai_budget(pool, project).await;
+    set_limits(pool, project, Some(90), now).await;
+    let worker = seed_worker_at(pool, "price-writer", now).await;
+    let queue = QueueService::new(pool.clone());
+    queue
+        .queue_task(&QueueTaskRequest {
+            task_id: task,
+            expected_revision: None,
+            payload: None,
+            priority: None,
+            actor: QueueActor::System,
+            now,
+        })
+        .await
+        .unwrap();
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE projects SET settings=jsonb_set(settings,'{ai_budget,reviewer_input_tokens}','21') WHERE id=$1")
+        .bind(project).execute(writer.as_mut()).await.unwrap();
+    let request = ClaimContext {
+        worker_id: worker,
+        allowed_project_ids: vec![project],
+        supported_kinds: vec![CommandKind::RunTask],
+        available_slots: 1,
+        now: now + Duration::seconds(1),
+    };
+    let claim = queue.claim_next(&request);
+    tokio::pin!(claim);
+    tokio::select! {
+        early = &mut claim => panic!("worker skipped the pricing lock: {:?}",early.map(|c|c.is_some())),
+        () = wait_for_lock_wait(pool,"FROM projects",Some(false),"worker pricing lock") => {}
+    }
+    // A limits writer reconciles task waits after locking the project.
+    sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE NOWAIT")
+        .bind(task)
+        .fetch_one(writer.as_mut())
+        .await
+        .expect("claim took task before project");
+    writer.commit().await.unwrap();
+    assert!(claim.await.unwrap().is_none());
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT attempts_used=0 AND status='ready'
+         AND EXISTS(SELECT FROM budget_waits WHERE task_id=$1 AND cleared_at IS NULL)
+         AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=$1 AND status='active')
+         FROM tasks WHERE id=$1",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(waiting);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn claim_cannot_spend_an_obsolete_estimate_between_ticks() {
+    let Some(db) = migrated_test_db_or_skip("claim_reprice").await else {
+        return;
+    };
+    let pool = db.pool();
+    let queue = QueueService::new(pool.clone());
+    let now = fixed_now();
+    for (index, change) in ["price", "project", "task", "affordable"]
+        .into_iter()
+        .enumerate()
+    {
+        let (_, project, task) = seed_project_task(pool, &format!("claim-price-{index}")).await;
+        configure_priced_ai_budget(pool, project).await;
+        set_limits(pool, project, Some(90), now).await;
+        let worker = seed_worker_at(pool, &format!("claim-price-{index}"), now).await;
+        let queued = queue
+            .queue_task(&QueueTaskRequest {
+                task_id: task,
+                expected_revision: None,
+                payload: None,
+                priority: None,
+                actor: QueueActor::System,
+                now,
+            })
+            .await
+            .unwrap();
+        let edited = now + Duration::seconds(1);
+        match change {
+            "task" => set_limits_with_task(pool, project, task, Some(90), Some(89), edited).await,
+            "project" => set_limits(pool, project, Some(89), edited).await,
+            _ => {
+                let price: i64 = if change == "affordable" {
+                    500_000
+                } else {
+                    2_000_000
+                };
+                sqlx::query("UPDATE projects SET settings=jsonb_set(settings,
+                     '{ai_budget,pricing,input_micros_per_million_tokens}',to_jsonb($2::bigint)) WHERE id=$1")
+                    .bind(project).bind(price).execute(pool).await.unwrap();
+            }
+        }
+        let claim = queue
+            .claim_next(&ClaimContext {
+                worker_id: worker,
+                allowed_project_ids: vec![project],
+                supported_kinds: vec![CommandKind::RunTask],
+                available_slots: 1,
+                now: now + Duration::seconds(2),
+            })
+            .await
+            .unwrap();
+        if change == "affordable" {
+            let claim = claim.expect("cheaper command is still authorized");
+            assert_eq!(claim.command.id, queued.command.id);
+            let rows: Vec<(i64, i64, Uuid)> = sqlx::query_as(
+                "SELECT cost_micros,tokens,run_id FROM budget_reservations
+                 WHERE task_id=$1 AND status='active'",
+            )
+            .bind(task)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            assert_eq!(rows, [(60, 90, claim.run.unwrap().id)]);
+        } else {
+            assert!(claim.is_none(), "started paid work after {change} changed");
+            let state:(String,bool,bool)=sqlx::query_as(
+                "SELECT t.status, EXISTS(SELECT FROM budget_waits WHERE task_id=t.id AND cleared_at IS NULL),
+                  t.attempts_used=0 AND c.status='cancelled' AND c.finished_at IS NOT NULL AND c.claimed_at IS NULL
+                  AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=t.id AND status='active')
+                  AND NOT EXISTS(SELECT FROM runs WHERE task_id=t.id)
+                 FROM tasks t JOIN worker_commands c ON c.task_id=t.id WHERE c.id=$1")
+                .bind(queued.command.id).fetch_one(pool).await.unwrap();
+            assert_eq!(
+                state,
+                (
+                    if change == "task" { "blocked" } else { "ready" }.to_owned(),
+                    change != "task",
+                    true
+                )
+            );
+        }
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn claiming_a_run_keeps_the_estimate_through_the_first_lease() {
+    let Some(db) = migrated_test_db_or_skip("s02_first_lease").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project, task) = seed_project_task(pool, "first-lease").await;
+    let queue = QueueService::new(pool.clone());
+    let now = fixed_now();
+    configure_priced_ai_budget(pool, project).await;
+    set_limits(pool, project, Some(90), now).await;
+    let worker = seed_worker_at(pool, "first-lease", now).await;
+    queue
+        .queue_task(&QueueTaskRequest {
+            task_id: task,
+            expected_revision: None,
+            payload: None,
+            priority: None,
+            actor: QueueActor::System,
+            now,
+        })
+        .await
+        .unwrap();
+    let original = now + Duration::seconds(2);
+    sqlx::query(
+        "UPDATE budget_reservations SET expires_at=$2 WHERE task_id=$1 AND status='active'",
+    )
+    .bind(task)
+    .bind(original)
+    .execute(pool)
+    .await
+    .unwrap();
+    let claim = queue
+        .claim_next(&ClaimContext {
+            worker_id: worker,
+            allowed_project_ids: vec![project],
+            supported_kinds: vec![CommandKind::RunTask],
+            available_slots: 1,
+            now: original - Duration::milliseconds(1),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let expiry: OffsetDateTime = sqlx::query_scalar(
+        "SELECT expires_at FROM budget_reservations WHERE run_id=$1 AND status='active'",
+    )
+    .bind(claim.run.unwrap().id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(expiry, claim.lease_expires_at);
+    let second = seed_task(pool, project, "Another full run").await;
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        ensure_run_admission_reservation_in_tx(&mut tx, project, second, original)
+            .await
+            .unwrap(),
+        CoreDecision::Wait
+    );
+    tx.commit().await.unwrap();
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn delayed_execution_after_reservation_expiry_is_not_claimed_until_reserved() {
     let Some(db) = migrated_test_db_or_skip(
         "delayed_execution_after_reservation_expiry_is_not_claimed_until_reserved",
@@ -8189,6 +8887,75 @@ async fn cancellation_wins_race_with_result_delivery_and_settles_usage_once() {
     .await
     .expect("spend events");
     assert_eq!(events, 2);
+}
+
+#[tokio::test]
+async fn failure_before_a_session_serializes_release_and_readmission_with_pricing() {
+    let Some(db) = migrated_test_db_or_skip("s02-no-session-pricing").await else {
+        return;
+    };
+    let app = TestApp::new(&db);
+    let pool = db.pool();
+    let (_, project, task) = seed_project_task(pool, "s02-no-session-pricing").await;
+    let now = fixed_now();
+    configure_priced_ai_budget(pool, project).await;
+    set_limits(pool, project, Some(90), now).await;
+    let worker = seed_worker_at(pool, "s02-no-session-worker", now).await;
+    SupervisorService::new(pool.clone())
+        .tick(now)
+        .await
+        .unwrap();
+    let queue = QueueService::new(pool.clone());
+    let claimed = queue
+        .claim_next(&ClaimContext {
+            worker_id: worker,
+            allowed_project_ids: vec![project],
+            supported_kinds: vec![CommandKind::RunTask],
+            available_slots: 1,
+            now: now + Duration::seconds(1),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let request = CompleteCommandRequest {
+        command_id: claimed.command.id,
+        worker_id: worker,
+        lease_id: claimed.lease_id,
+        lease_token: claimed.lease_token.clone(),
+        idempotency_key: Some(claimed.command.idempotency_key.clone()),
+        status: CommandCompletionStatus::Failed,
+        result: Some(
+            json!({"failure":{"reason":"worktree_failed","classification":"infrastructure",
+            "message":"Worktree unavailable before start.","retryable":true,
+            "diagnostics":{"model_session_started":false}}}),
+        ),
+        error: Some(
+            json!({"code":"worktree_failed","classification":"infrastructure",
+            "message":"Worktree unavailable before start.","retryable":true}),
+        ),
+        usage: None,
+        artifacts: Vec::new(),
+        started_at: Some(now + Duration::seconds(1)),
+        finished_at: Some(now + Duration::seconds(2)),
+        now: now + Duration::seconds(3),
+    };
+    let complete = || queue.complete_command(&request, app.state.worker_completion_hook());
+    let result = support::db::with_project_reader(pool, project, task, complete())
+        .await
+        .unwrap();
+    assert!(!result.replayed);
+    assert!(complete().await.unwrap().replayed);
+    assert_eq!(spend_summary(pool, project).await, (0, 0));
+    let persisted:bool=sqlx::query_scalar(
+        "SELECT t.status='ready' AND t.attempts_used=0 AND t.infra_attempts=1
+         AND (SELECT count(*) FROM worker_commands WHERE task_id=t.id AND status='queued')=1
+         AND (SELECT count(*) FROM budget_reservations WHERE task_id=t.id AND status='active' AND run_id IS NULL)=1
+         AND (SELECT count(*) FROM budget_reservations WHERE task_id=t.id AND status='released' AND released_reason='completed' AND run_id=$2)=1
+         FROM tasks t WHERE t.id=$1"
+    ).bind(task).bind(claimed.command.run_id).fetch_one(pool).await.unwrap();
+    assert!(persisted);
+    drop(app);
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]
@@ -9445,6 +10212,41 @@ async fn assert_run_phase_race_loser_capacity(
 }
 
 #[tokio::test]
+async fn model_phase_waits_for_budget_writers_before_locking_evidence_or_reservations() {
+    let Some(db) = migrated_test_db_or_skip("s02_phase_lock_order").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (setup, _) = seed_run_phase_race(pool, "s02-phase-order", false).await;
+    let queue = QueueService::new(pool.clone());
+    for phase in ["agent", "reviewer"] {
+        let renewal = RenewLeaseRequest {
+            command_id: setup.claimed.command.id,
+            worker_id: setup.worker,
+            lease_id: setup.claimed.lease_id,
+            lease_token: setup.claimed.lease_token.clone(),
+            extend_ms: Some(120_000),
+            now: setup.renewal_at,
+        };
+        let granted = support::db::with_project_reader(
+            pool,
+            setup.project,
+            setup.task,
+            Box::pin(queue.renew_lease_with_phase(&renewal, Some(phase))),
+        )
+        .await
+        .unwrap();
+        let covered: bool = sqlx::query_scalar(
+            "SELECT b.status='active' AND b.expires_at>=c.lease_expires_at AND c.lease_expires_at=$2
+             FROM worker_commands c JOIN budget_reservations b ON b.run_id=c.run_id
+             WHERE c.id=$1 AND b.phase='run'",
+        ).bind(renewal.command_id).bind(granted.expires_at).fetch_one(pool).await.unwrap();
+        assert!(covered, "phase {phase} lost its budget coverage");
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_expiry_competing_admission_blocks_run_phase_authorization() {
     let Some(db) = migrated_test_db_or_skip(
         "concurrent_expiry_competing_admission_blocks_run_phase_authorization",
@@ -9485,7 +10287,7 @@ async fn concurrent_expiry_competing_admission_blocks_run_phase_authorization() 
             async move {
                 wait_for_lock_wait(
                     &wait_pool,
-                    "budget_reservations",
+                    "FROM projects",
                     Some(false),
                     "run phase authorization racing expiry",
                 )
@@ -9571,9 +10373,9 @@ async fn run_phase_authorization_winning_expiry_race_keeps_reservation_covering_
                 start.notify_one();
                 wait_for_lock_wait(
                     &wait_pool,
-                    "budget_reservations",
+                    "FROM projects",
                     Some(false),
-                    "competing admission waiting on run reservation",
+                    "competing admission waiting on the authorizing project",
                 )
                 .await;
                 release_advisory_lock(&mut pause_conn, pause_key)

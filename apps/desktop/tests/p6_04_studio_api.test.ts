@@ -393,7 +393,7 @@ describe("Studio injectable API adapter (P4-06 wire contract)", () => {
       STUDIO_PROJECT_ID,
       STUDIO_STUDY_ID,
       STUDIO_VARIANT_A_ID,
-      { decision: "reject_variant", feedback: "Needs work" },
+      { decision: "reject_variant", feedback: "Needs work", expected_variant_revision: 3 },
       5,
       "idem-vd-1",
     );
@@ -404,6 +404,7 @@ describe("Studio injectable API adapter (P4-06 wire contract)", () => {
     expect(JSON.parse(String(variantDecisionCall?.init.body))).toEqual({
       decision: "reject_variant",
       feedback: "Needs work",
+      expected_variant_revision: 3,
       expected_revision: 5,
     });
     expect((variantDecisionCall?.init.headers as Record<string, string>)["Idempotency-Key"]).toBe(

@@ -281,6 +281,92 @@ fn sandbox_config_and_process_plan_are_explicitly_dev_only() {
 }
 
 #[cfg(unix)]
+#[test]
+fn bubblewrap_probe_checks_the_launch_namespaces_and_never_binds_the_host_root() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = unique_temp("bwrap-probe");
+    let config = SandboxConfig {
+        mode: RendererSandboxMode::Bubblewrap,
+        bwrap_bin: root.join("bwrap"),
+        docker_bin: root.join("no-docker"),
+        ..SandboxConfig::default()
+    };
+    // This host allows user and network namespaces but blocks an operation
+    // required by the real renderer. Do not return diagnostic output verbatim.
+    fs::write(
+        &config.bwrap_bin,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "bubblewrap 0.11.0"; exit 0; fi
+printf '%s\n' "$@" > "$0.args"
+for arg in "$@"; do
+  if [ "$arg" = "--unshare-pid" ] && [ ! -f "$0.allow" ]; then
+    echo "denied for PRIVATE_SENTINEL" >&2
+    exit 1
+  fi
+done
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&config.bwrap_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let denied = probe_sandbox_capabilities(&config).bubblewrap;
+    assert!(
+        !denied.available,
+        "a partial probe advertised an unusable sandbox"
+    );
+    assert_eq!(denied.version.as_deref(), Some("0.11.0"));
+    assert!(!denied.reason.unwrap().contains("PRIVATE_SENTINEL"));
+    let dir = root.join("work");
+    fs::create_dir(&dir).unwrap();
+    let workspace = RenderWorkspace::create(&dir).unwrap();
+    let request = request(
+        "abc123",
+        RenderAction::Render,
+        RendererAdapter::StaticHtml,
+        serde_json::Map::new(),
+    );
+    let adapter = std::env::current_exe().unwrap();
+    let err = build_sandbox_launch(&config, &workspace, &request, &adapter, &[]).unwrap_err();
+    assert_eq!(err.kind, RendererErrorKind::SandboxUnavailable);
+    assert!(!err.message.contains("PRIVATE_SENTINEL"));
+    fs::write(root.join("bwrap.allow"), "").unwrap();
+    let launch = build_sandbox_launch(&config, &workspace, &request, &adapter, &[]).unwrap();
+    assert!(launch.security_boundary && !launch.dev_only);
+    let args = fs::read_to_string(root.join("bwrap.args")).unwrap();
+    let probe = args.lines().collect::<Vec<_>>();
+    for flag in [
+        "--unshare-user",
+        "--unshare-net",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--ro-bind",
+        "/usr",
+    ] {
+        assert!(probe.contains(&flag), "probe is missing {flag}");
+        assert!(
+            launch.args.iter().any(|arg| arg == flag),
+            "launch is missing {flag}"
+        );
+    }
+    assert!(!probe.contains(&"/"));
+    assert!(!probe.contains(&"--bind"));
+    assert!(!args.contains(&root.to_string_lossy()[..]));
+    assert!(!args.contains(&adapter.to_string_lossy()[..]));
+    drop(workspace);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn bubblewrap_real_containment_when_available() {
     use std::path::Path;

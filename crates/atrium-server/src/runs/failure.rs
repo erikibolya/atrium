@@ -5,6 +5,7 @@
 //! this module persists the resulting statuses with the P2-01 guarded transaction helpers and
 //! emits events/audit atomically.
 
+use atrium_contracts::runs::FailureSummaryView;
 use atrium_contracts::worker::{CommandError, RunTaskFailure};
 use atrium_core::{
     AttemptBudget, FailureReason, RunFailureClassifier, RunStatus, TaskStatus,
@@ -19,12 +20,11 @@ use crate::queue::QueueActor;
 use crate::queue::parse_failure_reason;
 use crate::queue::rows::{TASK_COLUMNS, map_task_row};
 use crate::queue::tx::{
-    enqueue_run_task_in_tx, ensure_project_loop_in_tx, lock_run_in_tx, lock_task_in_tx,
+    enqueue_retry_in_tx, ensure_project_loop_in_tx, lock_run_in_tx, lock_task_in_tx,
     record_audit_in_tx, transition_run_in_tx, transition_task_in_tx,
 };
 use crate::queue::{
-    EnqueueRunTaskRequest, NewEvent, QueueError, RunTransitionInput, TaskRecord,
-    TaskTransitionInput, append_event_in_tx,
+    NewEvent, QueueError, RunTransitionInput, TaskRecord, TaskTransitionInput, append_event_in_tx,
 };
 use crate::runs::evidence::{append_run_event_in_tx, redact_bounded};
 
@@ -212,13 +212,35 @@ pub(crate) fn stored_result_failure_message(result: &Value) -> Option<String> {
         .filter(|text| !text.trim().is_empty())
 }
 
+/// HTTP and MCP need the same diagnosis even if the latest event page is
+/// incomplete. Only the server's command history establishes a merge attempt.
+pub(crate) async fn failure_summary(
+    pool: &PgPool,
+    run: &crate::queue::RunRecord,
+    result: Option<&Value>,
+) -> Result<Option<FailureSummaryView>, QueueError> {
+    let (Some(class), Some(reason)) = (run.failure_class, run.failure_reason) else {
+        return Ok(None);
+    };
+    let merge_reconciliation_required = class.is_infrastructure()
+        && crate::queue::tx::unconfirmed_merge(pool, run.task_id, Some(run.id)).await?;
+    Ok(Some(FailureSummaryView {
+        class: class.into(),
+        reason: reason.into(),
+        message: result.and_then(stored_result_failure_message),
+        provider_auth_required: run_provider_auth_required_for_evidence(pool, run.id, result)
+            .await?,
+        merge_reconciliation_required,
+    }))
+}
+
 /// Resolves whether a run requires provider re-authentication from structured diagnostics: the
 /// stored worker result envelope first, then the persisted `run.configuration_blocked` event.
 ///
 /// # Errors
 ///
 /// Returns database errors from the event lookup.
-pub(crate) async fn run_provider_auth_required_for_evidence(
+async fn run_provider_auth_required_for_evidence(
     pool: &PgPool,
     run_id: Uuid,
     latest_result: Option<&Value>,
@@ -598,7 +620,14 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
             "Failure run must belong to the task.",
         ));
     }
-    if task.status != TaskStatus::Running {
+    // A review can lose the exact evidence the run was verified
+    // against. Its caller has excluded any merge that has already started.
+    let superseded_review = task.status == TaskStatus::Review
+        && reason == FailureReason::ArtifactIoFailed
+        && actor == QueueActor::System
+        && (task.design_handoff_id.is_some()
+            || crate::visual::evidence::required(tx.as_mut(), task.id).await?);
+    if task.status != TaskStatus::Running && !superseded_review {
         return Err(QueueError::Conflict("Task is not running."));
     }
     if run.status.is_terminal() {
@@ -624,7 +653,7 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
         tx,
         &TaskTransitionInput {
             task_id: task.id,
-            expected_status: Some(TaskStatus::Running),
+            expected_status: Some(task.status),
             expected_revision: Some(task.revision),
             to: if adopted {
                 TaskStatus::Blocked
@@ -655,28 +684,16 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
     )
     .await?;
     let mut next_command_id = None;
-    if updated_task.status == TaskStatus::Ready {
-        match enqueue_run_task_in_tx(
-            tx,
-            &EnqueueRunTaskRequest {
-                task_id: updated_task.id,
-                idempotency_key: None,
-                payload: json!({}),
-                priority: None,
-                actor,
-                now,
-            },
-        )
-        .await
-        {
-            Ok(enqueue) => next_command_id = Some(enqueue.command.id),
-            Err(QueueError::BudgetUnavailable(_)) => {
-                if let Some(refreshed) = lock_task_in_tx(tx, updated_task.id).await? {
-                    updated_task = refreshed;
-                }
-            }
-            Err(error) => return Err(error),
-        }
+    let waiting_for_evidence = crate::queue::evidence::held(tx, &updated_task).await?;
+    let admission_deferred = updated_task.status == TaskStatus::Ready
+        && waiting_for_evidence.is_none()
+        && (updated_task.design_handoff_id.is_some() || superseded_review)
+        && !crate::design::handoff::try_lock_admission(tx, &updated_task).await?;
+    if updated_task.status == TaskStatus::Ready
+        && waiting_for_evidence.is_none()
+        && !admission_deferred
+    {
+        next_command_id = enqueue_retry_in_tx(tx, &mut updated_task, actor, now).await?;
     }
     let outcome = if next_command_id.is_some() {
         "auto_takeover"
@@ -707,6 +724,10 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
                 "Infrastructure budget is exhausted and the task is blocked for a human. Check the worker/connection, then unblock the task."
             } else if outcome == "auto_takeover" {
                 "The task was requeued automatically without consuming a task attempt; a worker will take over."
+            } else if let Some(reason) = waiting_for_evidence {
+                reason
+            } else if admission_deferred {
+                "The task is Ready. The supervisor will retry admission after the concurrent update."
             } else {
                 "No task attempt was consumed (the claimed attempt was refunded) and no replacement command was enqueued because the task is no longer running. Review the task state and worker or infrastructure health."
             },

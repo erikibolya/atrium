@@ -8,7 +8,7 @@
 import type { AtriumApiClient } from "../../lib/api/client";
 import { protectedPreview } from "../../modules/studio/protected-preview";
 import { toAtriumApiError } from "../../lib/api/errors";
-import type { DesktopRuntime } from "../../lib/runtime/types";
+import type { AccountScope, DesktopRuntime } from "../../lib/runtime/types";
 import type { ConnectionState } from "../../lib/events/client";
 import {
   createTauriCaptureModuleDefaults,
@@ -176,12 +176,12 @@ function unavailableCaptureApi(): CaptureApi {
  */
 export function createCaptureDefaultsForRuntime(
   runtime: DesktopRuntime,
-  getProfileId: () => string | null | undefined,
+  owner: AccountScope,
 ): CaptureModuleDefaults {
   if (typeof runtime.invoke === "function") {
     return createTauriCaptureModuleDefaults({
       invoke: runtime.invoke,
-      getProfileId,
+      owner,
     });
   }
   return {

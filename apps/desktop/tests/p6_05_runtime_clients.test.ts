@@ -265,11 +265,14 @@ describe("P6-05 runtime module clients and context mappers", () => {
         return null;
       },
     };
-    const defaults = createCaptureDefaultsForRuntime(runtime, () => "profile-runtime");
+    const owner = { profileId: "profile-runtime", serverUrl: "https://atrium.example.test", accountId: "account-a" };
+    const defaults = createCaptureDefaultsForRuntime(runtime, owner);
     const caps = await defaults.provider.capabilities();
     expect(caps.backend).toBe("test");
     expect(await defaults.storage.list()).toEqual([]);
     const uploaded = await defaults.api.uploadCapture({
+      draft_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9d01",
+      revision: "reserved",
       project_id: RUNTIME_PROJECTS[0].id,
       task_id: null,
       idempotency_key: "idem-upload",
@@ -295,7 +298,9 @@ describe("P6-05 runtime module clients and context mappers", () => {
       "capture_draft_list",
       "capture_upload",
     ]);
-    expect(calls[2]?.args?.profileId).toBe("profile-runtime");
+    expect(calls[1]?.args?.owner).toEqual(owner);
+    expect(calls[2]?.args?.owner).toEqual(owner);
+    expect(calls[2]?.args?.expectedRevision).toBe("reserved");
     const uploadRequest = calls[2]?.args?.request as Record<string, unknown>;
     expect(uploadRequest).toMatchObject({
       project_id: RUNTIME_PROJECTS[0].id,
@@ -306,7 +311,7 @@ describe("P6-05 runtime module clients and context mappers", () => {
     });
 
     // No invoke (preview/jsdom fake runtime) -> fail-closed unavailable provider, no network.
-    const fallback = createCaptureDefaultsForRuntime(fake.runtime, () => "profile-1");
+    const fallback = createCaptureDefaultsForRuntime(fake.runtime, owner);
     const fallbackCaps = await fallback.provider.capabilities();
     expect(fallbackCaps.screenshots).toBe(false);
     expect(fallbackCaps.backend).toBe("unavailable");

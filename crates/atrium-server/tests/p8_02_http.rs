@@ -471,6 +471,156 @@ async fn brief_links_respect_project_and_knowledge_lifecycle() {
 }
 
 #[tokio::test]
+async fn brief_link_writes_cannot_outlive_a_session() {
+    let Some(db) = migrated_test_db_or_skip("brief_link_session").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "references", owner).await;
+    let session = login(&app, "owner@example.test").await;
+    let created = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/briefs"),
+        headers_with(&session, &[]),
+        Some(&brief_body()),
+    )
+    .await;
+    let base = format!(
+        "/api/v1/projects/{project}/briefs/{}/links",
+        created.body["id"].as_str().unwrap()
+    );
+    let target = insert_knowledge(&app.pool, project, owner, "active", "Style", "Background").await;
+    let body = json!({"kind":"knowledge_document","target_id":target});
+    let add = async |session: &p2_07_support::Session| {
+        send_json(
+            &app,
+            Method::POST,
+            &base,
+            headers_with(session, &[]),
+            Some(&body),
+        )
+        .await
+    };
+    let revoke = async || {
+        sqlx::query("UPDATE sessions SET revoked_at=now() WHERE account_id=$1 AND revoked_at IS NULL RETURNING id")
+            .bind(owner).fetch_one(&app.pool).await.unwrap();
+    };
+    let rows = async || {
+        sqlx::query_as::<_,(i64,i64,i64)>(
+        "SELECT (SELECT count(*) FROM brief_links),(SELECT count(*) FROM audit_events WHERE action IN ('brief.link_added','brief.link_removed')),
+         (SELECT count(*) FROM events WHERE type='brief.link_changed')"
+    ).fetch_one(&app.pool).await.unwrap()
+    };
+    let stale = support::db::during_write(&app.pool, "audit_events", add(&session), revoke()).await;
+    assert_eq!(stale.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(rows().await, (0, 0, 0));
+    let next = login(&app, "owner@example.test").await;
+    let saved = add(&next).await;
+    assert_eq!(saved.status, StatusCode::OK);
+    let before = rows().await;
+    assert_eq!(before.0, 1);
+    assert_eq!(before.1, 1);
+    let remove = support::db::during_write(
+        &app.pool,
+        "audit_events",
+        send_json(
+            &app,
+            Method::DELETE,
+            &format!("{base}/{}", saved.body["id"].as_str().unwrap()),
+            headers_with(&next, &[]),
+            None,
+        ),
+        revoke(),
+    )
+    .await;
+    assert_eq!(remove.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(rows().await, before);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn brief_link_creation_replay_and_list_work_with_one_database_connection() {
+    let Some(db) = migrated_test_db_or_skip("brief_link_pool").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let member = seed_account(&app.pool, "member@example.test", "member").await;
+    let project = seed_project(&app.pool, "references", owner).await;
+    add_membership(&app.pool, project, member, "member", owner).await;
+    let session = login(&app, "member@example.test").await;
+    let created = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/briefs"),
+        headers_with(&session, &[]),
+        Some(&brief_body()),
+    )
+    .await;
+    let id = created.body["id"].as_str().unwrap();
+    let brief = format!("/api/v1/projects/{project}/briefs/{id}");
+    let base = format!("{brief}/links");
+    let target = insert_knowledge(&app.pool, project, owner, "active", "Style", "Background").await;
+    let body = json!({"kind":"knowledge_document","target_id":target});
+    let add = async || {
+        send_json(
+            &app,
+            Method::POST,
+            &base,
+            headers_with(&session, &[]),
+            Some(&body),
+        )
+        .await
+    };
+    let saved = support::db::with_one_connection(&app.pool, add()).await;
+    assert_eq!(saved.status, StatusCode::OK);
+    let replay = support::db::with_one_connection(&app.pool, add()).await;
+    assert_eq!(replay.body, saved.body);
+    let list = support::db::with_one_connection(
+        &app.pool,
+        send_json(&app, Method::GET, &base, session.read_headers(), None),
+    )
+    .await;
+    assert_eq!(list.body["items"], json!([saved.body]));
+    let edit = send_json(
+        &app,
+        Method::PATCH,
+        &brief,
+        headers_with(&session, &[]),
+        Some(&json!({"title":"Updated"})),
+    )
+    .await;
+    assert_eq!(edit.status, StatusCode::OK);
+    let old = format!("{base}/{}", saved.body["id"].as_str().unwrap());
+    let stale = send_json(
+        &app,
+        Method::DELETE,
+        &old,
+        headers_with(&session, &[("if-match", "W/\"1\"")]),
+        None,
+    )
+    .await;
+    stale.assert_error(StatusCode::CONFLICT, "revision_conflict");
+    let hidden = send_json(
+        &app,
+        Method::DELETE,
+        &old,
+        headers_with(&session, &[]),
+        None,
+    )
+    .await;
+    hidden.assert_error(StatusCode::NOT_FOUND, "not_found");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM brief_links")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn brief_review_flow_immutable_approved_and_conversion_citations() {
     let Some(db) = migrated_test_db_or_skip("brief_review_flow").await else {
         return;

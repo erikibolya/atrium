@@ -38,6 +38,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 
+[target.'cfg(unix)'.dependencies]
+# Atomic no-follow and nonblocking open for renderer output.
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
 

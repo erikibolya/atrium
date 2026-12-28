@@ -32,7 +32,7 @@ use p7_01_support::{
 use support::db::{TestDatabase, migrated_test_db_or_skip};
 
 const NOW: &str = "2026-12-15T12:35:00.000Z";
-const EXPECTED_COMMIT: &str = "expected-p701-commit";
+const EXPECTED_COMMIT: &str = "abcde0701";
 
 fn init_log_capture() {
     static INIT: OnceLock<()> = OnceLock::new();

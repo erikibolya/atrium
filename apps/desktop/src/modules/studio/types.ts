@@ -71,17 +71,11 @@ export type DesignStudyStatus =
   | "rejected"
   | "failed";
 
-export type DesignStudyState =
-  | "draft"
-  | "brief_approved"
-  | "generating"
-  | "rendering"
-  | "variants_ready"
-  | "revision_requested"
-  | "approved"
-  | "rejected"
-  | "generation_failed"
-  | "archived";
+export const DESIGN_STUDY_STATES = [
+  "draft", "brief_approved", "generating", "rendering", "variants_ready",
+  "revision_requested", "approved", "rejected", "generation_failed", "archived",
+] as const;
+export type DesignStudyState = (typeof DESIGN_STUDY_STATES)[number];
 
 export type DesignRoundState =
   | "draft"
@@ -112,6 +106,12 @@ export type DesignGenerationJobState =
   | "cancelled";
 
 export type RendererAdapter = "static-html" | "playwright-web" | "blazor-static";
+
+/** Project snapshot on the study GET. Older servers and writes may omit it. */
+export interface DesignRenderAvailability {
+  adapters: RendererAdapter[];
+  gate?: "loop_paused" | "outside_schedule" | "task_only" | "generation_only" | "project_inactive";
+}
 
 export type StudioFailureClass =
   | "infrastructure"
@@ -216,6 +216,7 @@ export interface DesignStudyDetailView {
   generation_failure_message?: string;
   /** True when the latest generation failure may be retried. */
   generation_retryable?: boolean;
+  render_availability?: DesignRenderAvailability;
   created_by: string;
   revision: number;
   created_at: string;
@@ -338,6 +339,8 @@ export interface DesignRoundView {
 
 export interface DesignVariantDetailView {
   id: string;
+  /** Rebuilding a preview changes the variant independently of the study. */
+  revision?: number;
   study_id: string;
   round_id: string;
   variant_key: string;
@@ -512,6 +515,7 @@ export interface DesignHandoffView {
 export interface StudioTaskView {
   id: string;
   project_id: string;
+  pending_approver_id?: string | null;
   parent_id?: string;
   title: string;
   description?: string;
@@ -571,6 +575,7 @@ export interface RequestDesignRenderRequest {
 export interface CreateDesignDecisionRequest {
   decision: DesignDecisionKind;
   variant_id?: string;
+  expected_variant_revision?: number;
   feedback?: string;
   expected_revision?: number;
 }
@@ -579,6 +584,7 @@ export type VariantDecisionKind = Exclude<DesignDecisionKind, "approve_brief">;
 
 export interface VariantDecisionRequest {
   decision: VariantDecisionKind;
+  expected_variant_revision?: number;
   feedback?: string;
   expected_revision?: number;
 }
@@ -721,6 +727,10 @@ export interface StudioPreviewDescriptorArtifact {
 export interface StudioPreviewRebuildSummary {
   id?: string;
   state?: string;
+  command_id?: string | null;
+  design_render_job_id?: string | null;
+  attempt?: number;
+  max_attempts?: number;
   retryable?: boolean;
   failure_code?: string;
   failure_message?: string;
@@ -826,6 +836,8 @@ export interface StudioApi {
   getRenderJob(projectId: string, studyId: string, jobId: string): Promise<DesignRenderJobView>;
   /** Lists automatic/explicit AI generation jobs for a study (newest first). */
   listGenerationJobs(projectId: string, studyId: string): Promise<DesignGenerationJobView[]>;
+  /** Authorize one queued preview for a bounded window without admitting any other work. */
+  runOnlyGeneration(projectId: string, jobId: string, studyRevision: number, loopRevision: number): Promise<void>;
   /** Fetches one generation job snapshot. */
   getGenerationJob(
     projectId: string,
@@ -914,6 +926,10 @@ export interface StudioApi {
 
 /** Injected shell runtime context (navigation, session/projects, theme-agnostic). */
 export interface StudioRuntimeContext {
+  /** The enclosing window already provides project selection and protects unsaved work. */
+  projectSelectionInShell?: boolean;
+  /** Opens this project's role settings in place. Null means the account cannot manage roles. */
+  configureDesigner?: (() => void) | null;
   onSelectProject?: (projectId: string) => void;
   /** The shell asks before discarding an unfinished study during navigation. */
   onDraftDirtyChange?: (dirty: boolean) => void;

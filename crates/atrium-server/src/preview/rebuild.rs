@@ -14,6 +14,10 @@
 //! cap. Missing source plans, invalid configs/limits and unavailable adapters become typed
 //! terminal `unrecoverable` jobs without creating worker commands or fake artifacts.
 
+mod comparison;
+mod receipt;
+
+use receipt::{Receipt, acknowledge};
 use std::collections::{BTreeMap, BTreeSet};
 
 use atrium_contracts::common::Metadata;
@@ -28,15 +32,11 @@ use atrium_contracts::preview::{
     PreviewRebuildJobId, PreviewRebuildJobView, PreviewRebuildRequest, PreviewRebuildResponse,
     PreviewRebuildState, PreviewRebuildTrigger, PreviewRecoveryReport,
 };
-use atrium_contracts::renderer::{
-    RENDERER_PROTOCOL_VERSION, RenderAction, RenderLimits, RenderProject, RenderRequest,
-    RenderVariantRequest, RendererAdapter, Viewport,
-};
+use atrium_contracts::renderer::{RendererAdapter, Viewport};
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{CommandError, DesignRenderCommandPayload, DesignRenderResult};
-use atrium_core::design::{classify_render_failure, sanitize_design_text};
+use atrium_core::design::{HandoffReferenceInput, classify_render_failure, sanitize_design_text};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use sqlx::types::Json;
 use sqlx::{Postgres, Row, Transaction};
 use time::{Duration, OffsetDateTime};
@@ -45,19 +45,23 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::api::access::{Actor, map_queue_error, record_audit_in_tx};
 use crate::api::http::{
-    archived_error, body_validation_failed, check_expected_revision, conflict_error,
-    database_error, timestamp_from_datetime,
+    body_validation_failed, check_expected_revision, conflict_error, database_error,
+    timestamp_from_datetime,
 };
+use crate::artifacts::sha256_hex;
 use crate::audit::{AuditActor, AuditOutcome, AuditRecord, AuditRepository};
 use crate::auth::RequestContext;
-use crate::design::artifacts::find_project_artifact_for_manifest;
+use crate::design::artifacts::{Inspection, resolve_manifest};
 use crate::design::model::{JOB_SELECT, RenderJobRecord, map_job_row};
-use crate::design::service::SERVER_RENDER_CAPS;
-use crate::design::worker::finish_completion;
+use crate::design::mutation::DesignWrite;
+use crate::design::service::{checked_render_plan, fits_command_storage, render_plan_hash};
+use crate::design::worker::{
+    finish_completion, render_artifact_kind_label, render_request_for_job,
+};
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::{
-    CommandCompletionStatus, CompleteCommandRequest, CompletionOutcome, NewEvent, QueueActor,
-    QueueError, append_event_in_tx,
+    CommandCompletionStatus, CommandStatus, CompleteCommandRequest, CompletionOutcome, NewEvent,
+    QueueActor, QueueError, append_event_in_tx,
 };
 
 use super::serving::{
@@ -67,7 +71,7 @@ use super::serving::{
 
 fn preview_ref_from_design_artifact(
     role: PreviewArtifactRole,
-    record: &crate::design::artifacts::ArtifactRecord,
+    record: &crate::artifacts::ArtifactRecord,
 ) -> PreviewArtifactRef {
     PreviewArtifactRef {
         role,
@@ -78,13 +82,30 @@ fn preview_ref_from_design_artifact(
     }
 }
 
+// A rebuild dispatch creates both references together. Keep a damaged row
+// available to the worker for settlement, without exposing either foreign ID
+// in an acknowledgement or a variant's preview descriptor.
 const REBUILD_SELECT: &str = concat!(
     "id, project_id, study_id, variant_id, round_id, design_render_job_id, command_id, state, ",
-    "trigger, attempt, max_attempts, retryable, idempotency_key, request_hash, ",
-    "actor_account_id, adapter, source_commit, source_ref, original_artifacts, ",
+    "trigger, attempt, max_attempts, retryable, idempotency_key, ",
+    "adapter, source_commit, source_ref, original_artifacts, ",
     "rebuilt_artifacts, content_hash_equivalent, provenance, attempt_history, failure_class, ",
     "failure_code, failure_message, next_attempt_at, created_by, created_at, updated_at, ",
-    "started_at, finished_at"
+    "started_at, finished_at, ",
+    "CASE WHEN design_render_job_id IS NULL AND command_id IS NULL THEN ",
+    "attempt=0 AND started_at IS NULL AND state IN ('unrecoverable','cancelled') ",
+    "ELSE EXISTS(SELECT FROM design_render_jobs j JOIN worker_commands c ON c.id=j.command_id ",
+    "JOIN design_variants v ON v.id=preview_rebuild_jobs.variant_id AND v.study_id=j.study_id AND v.round_id=j.round_id ",
+    "WHERE j.id=preview_rebuild_jobs.design_render_job_id AND j.study_id=preview_rebuild_jobs.study_id ",
+    "AND j.project_id=preview_rebuild_jobs.project_id AND j.round_id=preview_rebuild_jobs.round_id ",
+    "AND j.adapter=preview_rebuild_jobs.adapter AND NOT j.auto_generated ",
+    "AND j.source_ref IS NOT DISTINCT FROM preview_rebuild_jobs.source_ref ",
+    "AND j.source_commit IS NOT DISTINCT FROM preview_rebuild_jobs.source_commit ",
+    "AND j.idempotency_key='preview.rebuild:'||preview_rebuild_jobs.id::text||':attempt:'||preview_rebuild_jobs.attempt::text ",
+    "AND c.id=preview_rebuild_jobs.command_id AND c.kind='design.render' AND c.idempotency_key=j.idempotency_key ",
+    "AND c.project_id=j.project_id AND c.task_id IS NOT DISTINCT FROM j.task_id AND c.run_id IS NULL ",
+    "AND c.payload->>'request_id'=j.request_id::text AND c.payload#>>'{variants,0,id}'=v.variant_key) ",
+    "END AS dispatch_bound"
 );
 
 const REBUILD_BACKOFF_BASE_SECONDS: i64 = 30;
@@ -100,14 +121,13 @@ pub(crate) struct PreviewRebuildRecord {
     pub round_id: Option<Uuid>,
     pub design_render_job_id: Option<Uuid>,
     pub command_id: Option<Uuid>,
+    dispatch_bound: bool,
     pub state: PreviewRebuildState,
     pub trigger: PreviewRebuildTrigger,
     pub attempt: u32,
     pub max_attempts: u32,
     pub retryable: bool,
     pub idempotency_key: Option<String>,
-    pub request_hash: String,
-    pub actor_account_id: Option<Uuid>,
     pub adapter: RendererAdapter,
     pub source_commit: Option<String>,
     pub source_ref: Option<String>,
@@ -178,8 +198,10 @@ fn map_rebuild_row(row: &sqlx::postgres::PgRow) -> Result<PreviewRebuildRecord, 
     let original_json: Json<Value> = row
         .try_get("original_artifacts")
         .map_err(|_| QueueError::CorruptRow("preview_rebuild_job.original_artifacts"))?;
-    let original_artifacts: Vec<PreviewArtifactRef> = serde_json::from_value(original_json.0)
-        .map_err(|_| QueueError::CorruptRow("preview_rebuild_job.original_artifacts"))?;
+    // An empty baseline is invalid. Keep a damaged array in PostgreSQL for
+    // diagnosis and settle just this job through the normal configuration gate.
+    let original_artifacts: Vec<PreviewArtifactRef> =
+        serde_json::from_value(original_json.0).unwrap_or_default();
     let rebuilt_json: Json<Value> = row
         .try_get("rebuilt_artifacts")
         .map_err(|_| QueueError::CorruptRow("preview_rebuild_job.rebuilt_artifacts"))?;
@@ -230,6 +252,7 @@ fn map_rebuild_row(row: &sqlx::postgres::PgRow) -> Result<PreviewRebuildRecord, 
         command_id: row
             .try_get("command_id")
             .map_err(|_| QueueError::CorruptRow("preview_rebuild_job.command"))?,
+        dispatch_bound: row.try_get("dispatch_bound")?,
         state,
         trigger,
         attempt: u32::try_from(attempt_raw).unwrap_or(0),
@@ -240,12 +263,6 @@ fn map_rebuild_row(row: &sqlx::postgres::PgRow) -> Result<PreviewRebuildRecord, 
         idempotency_key: row
             .try_get("idempotency_key")
             .map_err(|_| QueueError::CorruptRow("preview_rebuild_job.idempotency_key"))?,
-        request_hash: row
-            .try_get("request_hash")
-            .map_err(|_| QueueError::CorruptRow("preview_rebuild_job.request_hash"))?,
-        actor_account_id: row
-            .try_get("actor_account_id")
-            .map_err(|_| QueueError::CorruptRow("preview_rebuild_job.actor"))?,
         adapter,
         source_commit: row
             .try_get("source_commit")
@@ -301,8 +318,18 @@ fn option_timestamp(
     value.map(timestamp_from_datetime).transpose()
 }
 
+fn require_dispatch(record: &PreviewRebuildRecord) -> ApiResult<()> {
+    if !record.dispatch_bound {
+        return Err(conflict_error(
+            "The preview rebuild command could not be verified.",
+        ));
+    }
+    Ok(())
+}
+
 /// Maps a persisted rebuild row to its additive wire view.
 pub(crate) fn rebuild_job_view(record: &PreviewRebuildRecord) -> ApiResult<PreviewRebuildJobView> {
+    require_dispatch(record)?;
     Ok(PreviewRebuildJobView {
         id: PreviewRebuildJobId::from_uuid(record.id),
         project_id: ProjectId::from_uuid(record.project_id),
@@ -355,19 +382,10 @@ pub(crate) async fn latest_job_view(
     row.as_ref()
         .map(map_rebuild_row_api)
         .transpose()?
+        .filter(|record| record.dispatch_bound)
         .as_ref()
         .map(rebuild_job_view)
         .transpose()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
 }
 
 fn unix_millis(now: OffsetDateTime) -> i64 {
@@ -380,8 +398,9 @@ fn rebuild_request_hash(
     account_id: Uuid,
     trigger: PreviewRebuildTrigger,
     request: &PreviewRebuildRequest,
+    if_match: Option<u64>,
 ) -> ApiResult<String> {
-    let value = json!({
+    let mut value = json!({
         "scope": "preview.rebuild.v1",
         "project_id": project_id,
         "variant_id": variant_id,
@@ -390,46 +409,18 @@ fn rebuild_request_hash(
         "expected_revision": request.expected_revision,
         "reason": request.reason,
     });
+    // Keep requests without If-Match compatible with pre-upgrade receipts.
+    if let Some(revision) = if_match {
+        value["if_match"] = json!(revision);
+    }
     let bytes = serde_json::to_vec(&value).map_err(|_| ApiError::internal_error())?;
     Ok(sha256_hex(&bytes))
-}
-
-async fn lock_project_status(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-) -> ApiResult<Option<String>> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 FOR SHARE")
-            .bind(project_id)
-            .fetch_optional(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
-    Ok(status)
-}
-
-async fn lock_variant_context_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-    variant_id: Uuid,
-) -> ApiResult<Option<VariantPreviewContext>> {
-    let sql = format!(
-        "SELECT {VARIANT_CONTEXT_SELECT} FROM design_variants v \
-         JOIN design_studies s ON s.id = v.study_id \
-         WHERE v.id = $1 AND s.project_id = $2 FOR UPDATE OF v, s"
-    );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(variant_id)
-        .bind(project_id)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
-    row.as_ref().map(map_variant_context).transpose()
 }
 
 async fn load_variant_context_for_job_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     variant_id: Uuid,
-) -> ApiResult<Option<VariantPreviewContext>> {
+) -> Result<Option<(VariantPreviewContext, Option<Vec<PreviewArtifactRef>>)>, QueueError> {
     let sql = format!(
         "SELECT {VARIANT_CONTEXT_SELECT} FROM design_variants v \
          JOIN design_studies s ON s.id = v.study_id WHERE v.id = $1 FOR UPDATE OF v"
@@ -437,9 +428,29 @@ async fn load_variant_context_for_job_in_tx(
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(variant_id)
         .fetch_optional(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
-    row.as_ref().map(map_variant_context).transpose()
+        .await?;
+    let Some(row) = row else { return Ok(None) };
+    let mut ctx =
+        map_variant_context(&row).map_err(|_| QueueError::CorruptRow("preview variant context"))?;
+    // Missing links may be the very reason for this rebuild. The succeeded
+    // job, not the remaining subset of metadata, defines what must be restored.
+    let originals = if let Some(published) = crate::design::artifacts::PublishedVariant::load(
+        tx.as_mut(),
+        ctx.project_id,
+        variant_id,
+        true,
+    )
+    .await?
+    {
+        ctx.preview_artifact_id = Some(published.preview);
+        ctx.screenshot_artifact_id = published.screenshot;
+        ctx.metadata
+            .insert("artifacts".to_owned(), Value::Array(published.files));
+        Some(published.originals)
+    } else {
+        None
+    };
+    Ok(Some((ctx, originals)))
 }
 
 async fn load_original_render_job_in_tx(
@@ -451,26 +462,27 @@ async fn load_original_render_job_in_tx(
             "SELECT {JOB_SELECT} FROM design_render_jobs \
              WHERE id = $1 AND project_id = $2 AND study_id = $3"
         );
-        if let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(job_id)
             .bind(ctx.project_id)
             .bind(ctx.study_id)
             .fetch_optional(tx.as_mut())
             .await
-            .map_err(|error| database_error(&error))?
-        {
-            return Ok(Some(map_job_row(&row)?));
-        }
+            .map_err(|error| database_error(&error))?;
+        return row.as_ref().map(map_job_row).transpose();
     }
     let sql = format!(
         "SELECT {JOB_SELECT} FROM design_render_jobs \
          WHERE project_id = $1 AND study_id = $2 AND round_id = $3 AND state = 'succeeded' \
+           AND request_id::text=(SELECT manifest->>'request_id' FROM design_variants WHERE id=$4) \
+           AND idempotency_key NOT LIKE 'preview.rebuild:%' \
          ORDER BY created_at DESC, id DESC LIMIT 1"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(ctx.project_id)
         .bind(ctx.study_id)
         .bind(ctx.round_id)
+        .bind(ctx.variant_id)
         .fetch_optional(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
@@ -547,69 +559,6 @@ async fn original_artifact_refs_in_tx(
         });
     }
     Ok(refs)
-}
-
-fn limits_within_server_caps(limits: &RenderLimits) -> bool {
-    limits.wall_timeout_ms <= SERVER_RENDER_CAPS.wall_timeout_ms
-        && limits.cpu_seconds <= SERVER_RENDER_CAPS.cpu_seconds
-        && limits.memory_bytes <= SERVER_RENDER_CAPS.memory_bytes
-        && limits.address_space_bytes <= SERVER_RENDER_CAPS.address_space_bytes
-        && limits.max_artifacts <= SERVER_RENDER_CAPS.max_artifacts
-        && limits.max_artifact_bytes <= SERVER_RENDER_CAPS.max_artifact_bytes
-        && limits.max_total_artifact_bytes <= SERVER_RENDER_CAPS.max_total_artifact_bytes
-        && limits.max_output_bytes <= SERVER_RENDER_CAPS.max_output_bytes
-}
-
-async fn adapter_worker_available_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-    adapter: &str,
-) -> ApiResult<bool> {
-    let rows = sqlx::query(
-        "SELECT capabilities FROM workers w WHERE w.revoked_at IS NULL AND NOT w.stale_build
-        AND EXISTS (SELECT 1 FROM agent_tokens t JOIN agent_token_projects tp ON tp.token_id=t.id
-          WHERE t.worker_id=w.id AND tp.project_id=$1 AND t.revoked_at IS NULL
-            AND (t.expires_at IS NULL OR t.expires_at > now())
-            AND ('worker:claim'=ANY(t.scopes) OR 'worker:*'=ANY(t.scopes))
-            AND NOT EXISTS (SELECT 1 FROM agent_token_teams tt WHERE tt.token_id=t.id))",
-    )
-    .bind(project_id)
-    .fetch_all(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    for row in rows {
-        let capabilities: Json<Value> = row
-            .try_get("capabilities")
-            .map_err(|_| ApiError::internal_error())?;
-        let capabilities = capabilities.0;
-        let has_kind = capabilities
-            .get("command_kinds")
-            .and_then(Value::as_array)
-            .is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item.as_str() == Some("design.render"))
-            });
-        let has_renderer = capabilities
-            .get("renderers")
-            .and_then(Value::as_array)
-            .is_some_and(|items| {
-                items.iter().any(|item| {
-                    item.get("name").and_then(Value::as_str) == Some(adapter)
-                        && item["protocol_versions"]
-                            .as_array()
-                            .is_some_and(|versions| {
-                                versions.iter().any(|v| {
-                                    v == atrium_contracts::renderer::RENDERER_PROTOCOL_VERSION
-                                })
-                            })
-                })
-            });
-        if has_kind && has_renderer {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -751,8 +700,10 @@ async fn mark_unrecoverable_in_tx(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn dispatch_rebuild_job_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    state: &AppState,
     record: &PreviewRebuildRecord,
     ctx: &VariantPreviewContext,
+    originals: Option<&[PreviewArtifactRef]>,
     original_job: Option<&RenderJobRecord>,
     created_by: Uuid,
     context: Option<&RequestContext>,
@@ -794,7 +745,8 @@ async fn dispatch_rebuild_job_in_tx(
         .await;
     }
     let adapter = job.adapter;
-    if !adapter_worker_available_in_tx(tx, record.project_id, adapter_name(adapter)).await? {
+    let available = crate::design::manual_render(tx.as_mut(), state, record.project_id).await?;
+    if !available.adapters.contains(&adapter) {
         return mark_unrecoverable_in_tx(
             tx,
             record,
@@ -824,25 +776,52 @@ async fn dispatch_rebuild_job_in_tx(
         )
         .await;
     };
-    if !limits_within_server_caps(&job.limits) {
+    let original = checked_render_plan(job).and_then(|plan| {
+        let files = originals?;
+        if files.is_empty()
+            || files.len() != record.original_artifacts.len()
+            || !files
+                .iter()
+                .all(|item| record.original_artifacts.contains(item))
+        {
+            return None;
+        }
+        let manifest = job.result_manifest.as_ref()?;
+        manifest
+            .validate_against(&render_request_for_job(job).ok()?)
+            .ok()?;
+        let variant = plan
+            .variants
+            .iter()
+            .find(|variant| variant.id == ctx.variant_key)?;
+        let rendered = manifest
+            .variants
+            .iter()
+            .find(|variant| variant.id == ctx.variant_key)?;
+        (job.state == atrium_core::design::DesignRenderJobState::Succeeded
+            && job.round_id == ctx.round_id
+            && job.task_id == ctx.task_id
+            && rendered.name == ctx.name
+            && rendered.viewport == viewport
+            && variant.viewport == viewport
+            && variant.theme == ctx.theme
+            && variant.route.as_ref().or(rendered.route.as_ref()) == ctx.route.as_ref())
+        .then_some((plan, variant))
+    });
+    let Some((plan, variant)) = original else {
         return mark_unrecoverable_in_tx(
             tx,
             record,
             ctx,
             "config_invalid",
             "configuration",
-            "Original render limits exceed server caps.",
+            "The original render plan failed its integrity or limit checks.",
             context,
             audit_actor,
             queue_actor,
             now,
         )
         .await;
-    }
-    let output_prefix = if job.output_prefix.trim().is_empty() {
-        format!("design/rebuild/{}", ctx.variant_id)
-    } else {
-        job.output_prefix.clone()
     };
     let request_id = Uuid::now_v7();
     let payload = DesignRenderCommandPayload {
@@ -850,18 +829,16 @@ async fn dispatch_rebuild_job_in_tx(
         adapter,
         source_commit: job.source_commit.clone(),
         source_ref: job.source_ref.clone(),
-        adapter_config: job.adapter_config.clone(),
-        variants: vec![RenderVariantRequest {
-            id: ctx.variant_key.clone(),
-            name: ctx.name.clone(),
-            viewport,
-            route: ctx.route.clone(),
-            theme: ctx.theme.clone(),
-        }],
-        limits: job.limits.clone(),
-        output_prefix: output_prefix.clone(),
+        adapter_config: plan.adapter_config.clone(),
+        variants: vec![variant.clone()],
+        limits: plan.limits.clone(),
+        output_prefix: plan.output_prefix.clone(),
     };
-    if payload.validate().is_err() {
+    if payload.validate().is_err()
+        || !fits_command_storage(tx, &payload)
+            .await
+            .map_err(|error| database_error(&error))?
+    {
         return mark_unrecoverable_in_tx(
             tx,
             record,
@@ -878,16 +855,19 @@ async fn dispatch_rebuild_job_in_tx(
     }
     let active_study_job: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM design_render_jobs \
-         WHERE study_id = $1 AND state IN ('queued', 'running'))",
+         WHERE study_id = $1 AND state IN ('queued', 'running')) OR \
+         EXISTS(SELECT FROM design_generation_jobs WHERE study_id=$1 AND state IN ('queued','running'))",
     )
     .bind(ctx.study_id)
     .fetch_one(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
     if active_study_job {
-        // Another study render/rebuild holds the single active study slot; stay queued and let a
-        // later request/completion dispatch this job.
-        return Ok(record.clone());
+        // There is no independent dispatcher for preview rebuilds. Roll the
+        // submission back, including its receipt, instead of stranding a job.
+        return Err(conflict_error(
+            "A render or preview rebuild is still active.",
+        ));
     }
     let next_attempt = record.attempt.saturating_add(1);
     if next_attempt > record.max_attempts {
@@ -908,11 +888,7 @@ async fn dispatch_rebuild_job_in_tx(
     let design_job_id = Uuid::now_v7();
     let command_id = Uuid::now_v7();
     let payload_value = serde_json::to_value(&payload).map_err(|_| ApiError::internal_error())?;
-    let mut plan_payload = payload.clone();
-    plan_payload.request_id = None;
-    let plan_value = serde_json::to_value(&plan_payload).map_err(|_| ApiError::internal_error())?;
-    let plan_hash =
-        sha256_hex(&serde_json::to_vec(&plan_value).map_err(|_| ApiError::internal_error())?);
+    let plan_hash = render_plan_hash(&payload)?;
     let command_key = format!("preview.rebuild:{}:attempt:{next_attempt}", record.id);
     let variants_json =
         serde_json::to_value(&payload.variants).map_err(|_| ApiError::internal_error())?;
@@ -940,7 +916,7 @@ async fn dispatch_rebuild_job_in_tx(
         .bind(payload.source_ref.as_deref())
         .bind(Json(variants_json))
         .bind(Json(limits_json))
-        .bind(&output_prefix)
+        .bind(&payload.output_prefix)
         .bind(created_by)
         .bind(now)
         .execute(tx.as_mut())
@@ -999,6 +975,15 @@ async fn dispatch_rebuild_job_in_tx(
         .await
         .map_err(|error| database_error(&error))?;
     let updated = map_rebuild_row_api(&row)?;
+    let task:Option<Uuid>=sqlx::query_scalar(
+        "SELECT t.id FROM tasks t JOIN design_handoffs h ON h.id=t.design_handoff_id
+         WHERE h.variant_id=$1 AND h.implementation_task_id=t.id AND t.status IN ('ready','review')")
+        .bind(record.variant_id).fetch_optional(tx.as_mut()).await.map_err(|error|database_error(&error))?;
+    if let Some(task) = task {
+        crate::design::handoff::suspend(tx, task, now)
+            .await
+            .map_err(map_queue_error)?;
+    }
     let payload_event = json!({
         "rebuild_job_id": record.id,
         "variant_id": record.variant_id,
@@ -1064,12 +1049,9 @@ async fn record_requested_event_audit(
     .await
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 async fn request_rebuild_internal(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    write: &DesignWrite<'_>,
     variant_id: Uuid,
     trigger: PreviewRebuildTrigger,
     request: &PreviewRebuildRequest,
@@ -1088,27 +1070,50 @@ async fn request_rebuild_internal(
             ),
         ]));
     }
+    let (state, actor, context, project_id) =
+        (write.state, write.actor, write.context, write.project_id);
+    let (mut tx, mut inspection) = write.begin().await?;
+    // Locate the parent first. Both admission and worker completion lock the
+    // study before its variant. Recheck the parent and manager after the wait.
+    let study_id: Uuid = sqlx::query_scalar(
+        "SELECT v.study_id FROM design_variants v
+        JOIN design_studies s ON s.id=v.study_id WHERE v.id=$1 AND s.project_id=$2",
+    )
+    .bind(variant_id)
+    .bind(project_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?
+    .ok_or_else(ApiError::not_found)?;
+    let study = write.lock_study(&mut tx, study_id).await?;
     let now = state.auth().now();
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
-    let Some(status) = lock_project_status(&mut tx, project_id).await? else {
-        return Err(ApiError::not_found());
-    };
-    if status == "archived" {
-        return Err(archived_error());
-    }
-    let ctx = lock_variant_context_in_tx(&mut tx, project_id, variant_id)
+    crate::design::generation::authorize_render_source(
+        &mut tx,
+        actor,
+        &study,
+        &mut inspection,
+        now,
+    )
+    .await?;
+    let (ctx, originals) = load_variant_context_for_job_in_tx(&mut tx, variant_id)
         .await?
+        .filter(|(ctx, _)| ctx.study_id == study.id && ctx.project_id == project_id)
         .ok_or_else(ApiError::not_found)?;
-    let request_hash =
-        rebuild_request_hash(project_id, variant_id, actor.account_id, trigger, request)?;
-    if let Some(key) = idempotency_key {
+    let request_hash = rebuild_request_hash(
+        project_id,
+        variant_id,
+        actor.account_id,
+        trigger,
+        request,
+        if_match,
+    )?;
+    let key_digest = idempotency_key.map(|key| sha256_hex(key.as_bytes()));
+    let key_hash = key_digest.as_deref();
+    if let Some(key) = key_hash {
         let sql = format!(
-            "SELECT {REBUILD_SELECT} FROM preview_rebuild_jobs \
-             WHERE idempotency_key = $1 FOR UPDATE"
+            "SELECT {REBUILD_SELECT}, k.request_hash AS receipt_hash, k.response_hash FROM preview_rebuild_jobs \
+             JOIN preview_rebuild_idempotency_keys k ON k.job_id=preview_rebuild_jobs.id \
+             WHERE k.key_hash=$1"
         );
         if let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(key)
@@ -1119,32 +1124,48 @@ async fn request_rebuild_internal(
             let existing = map_rebuild_row_api(&row)?;
             if existing.project_id != project_id
                 || existing.variant_id != variant_id
-                || existing.actor_account_id != Some(actor.account_id)
-                || existing.request_hash != request_hash
-                || existing.trigger != trigger
+                || row
+                    .try_get::<&str, _>("receipt_hash")
+                    .map_err(|_| ApiError::internal_error())?
+                    != request_hash
             {
                 return Err(ApiError::new(
                     ErrorCode::IdempotencyConflict,
                     "Idempotency key was reused with a different rebuild request.",
                 ));
             }
-            let job = rebuild_job_view(&existing)?;
-            tx.commit().await.map_err(|error| database_error(&error))?;
-            return Ok(PreviewRebuildResponse {
-                job,
-                replayed: true,
-            });
+            let original = row
+                .try_get("response_hash")
+                .map_err(|_| ApiError::internal_error())?;
+            return acknowledge(
+                tx,
+                write,
+                inspection,
+                &existing,
+                None,
+                &request_hash,
+                Receipt::Replay(original),
+            )
+            .await;
         }
     }
     check_expected_revision(request.expected_revision, if_match, ctx.study_revision)?;
     let variant_eligible = matches!(ctx.state.as_str(), "ready" | "approved");
-    let study_eligible = matches!(ctx.study_state.as_str(), "variants_ready" | "approved");
-    if !variant_eligible || !study_eligible {
+    if !variant_eligible
+        || study.brief_approved_at.is_none()
+        || study.brief_approved_by.is_none()
+        || !crate::design::service::ready_round_matches(&mut tx, &study, ctx.round_id)
+            .await
+            .map_err(map_queue_error)?
+    {
         return Err(conflict_error(
             "Variant cannot be rebuilt in its current state.",
         ));
     }
 
+    crate::design::handoff::guard_rebuild(&mut tx, project_id, variant_id)
+        .await
+        .map_err(crate::api::access::map_queue_error)?;
     // A single active rebuild per variant (partial unique index backstop).
     let active_sql = format!(
         "SELECT {REBUILD_SELECT} FROM preview_rebuild_jobs \
@@ -1158,12 +1179,22 @@ async fn request_rebuild_internal(
         .map_err(|error| database_error(&error))?
     {
         let existing = map_rebuild_row_api(&row)?;
-        let existing = if existing.design_render_job_id.is_none() {
+        // Older versions could leave a first request waiting for the study's
+        // single render slot. Dispatch sets started_at and advances attempt
+        // atomically; losing both links later cannot reopen this path.
+        if existing.state == PreviewRebuildState::Queued
+            && existing.attempt == 0
+            && existing.started_at.is_none()
+            && existing.design_render_job_id.is_none()
+            && existing.command_id.is_none()
+        {
             let original_job = load_original_render_job_in_tx(&mut tx, &ctx).await?;
-            dispatch_rebuild_job_in_tx(
+            let dispatched = dispatch_rebuild_job_in_tx(
                 &mut tx,
+                state,
                 &existing,
                 &ctx,
+                originals.as_deref(),
                 original_job.as_ref(),
                 existing.created_by.unwrap_or(actor.account_id),
                 Some(context),
@@ -1171,16 +1202,28 @@ async fn request_rebuild_internal(
                 actor.queue_actor(),
                 now,
             )
-            .await?
-        } else {
-            existing
-        };
-        let job = rebuild_job_view(&existing)?;
-        tx.commit().await.map_err(|error| database_error(&error))?;
-        return Ok(PreviewRebuildResponse {
-            job,
-            replayed: true,
-        });
+            .await?;
+            return acknowledge(
+                tx,
+                write,
+                inspection,
+                &dispatched,
+                key_hash,
+                &request_hash,
+                Receipt::Started,
+            )
+            .await;
+        }
+        return acknowledge(
+            tx,
+            write,
+            inspection,
+            &existing,
+            key_hash,
+            &request_hash,
+            Receipt::Joined,
+        )
+        .await;
     }
 
     // Reuse a failed retryable job (bounded attempt cap) or return terminal history.
@@ -1195,21 +1238,42 @@ async fn request_rebuild_internal(
         .map_err(|error| database_error(&error))?
     {
         let latest = map_rebuild_row_api(&row)?;
+        // Check before changing state or recording a new receipt. A failed
+        // preflight keeps the last issued attempt until dispatch replaces it.
+        require_dispatch(&latest)?;
+        // A missing renderer consumed no attempt. Only a fresh manual action
+        // after a compatible worker returns may reopen this infrastructure
+        // failure. Keep the existing history and the original attempt ceiling.
+        let restored = latest.state == PreviewRebuildState::Unrecoverable
+            && latest.failure_code.as_deref() == Some("renderer_unavailable")
+            && trigger == PreviewRebuildTrigger::Manual
+            && latest.attempt < latest.max_attempts
+            && crate::design::manual_render(tx.as_mut(), state, project_id)
+                .await?
+                .adapters
+                .contains(&latest.adapter);
         match latest.state {
-            PreviewRebuildState::Failed
-                if latest.retryable && latest.attempt < latest.max_attempts =>
+            PreviewRebuildState::Failed | PreviewRebuildState::Unrecoverable
+                if restored
+                    || (latest.state == PreviewRebuildState::Failed
+                        && latest.retryable
+                        && latest.attempt < latest.max_attempts) =>
             {
                 let backoff_active = trigger != PreviewRebuildTrigger::Manual
                     && latest
                         .next_attempt_at
                         .is_some_and(|next_attempt| next_attempt > now);
                 if backoff_active {
-                    let job = rebuild_job_view(&latest)?;
-                    tx.commit().await.map_err(|error| database_error(&error))?;
-                    return Ok(PreviewRebuildResponse {
-                        job,
-                        replayed: true,
-                    });
+                    return acknowledge(
+                        tx,
+                        write,
+                        inspection,
+                        &latest,
+                        key_hash,
+                        &request_hash,
+                        Receipt::Joined,
+                    )
+                    .await;
                 }
                 let sql = format!(
                     "UPDATE preview_rebuild_jobs SET state = 'queued', trigger = $1, \
@@ -1239,8 +1303,10 @@ async fn request_rebuild_internal(
                 let original_job = load_original_render_job_in_tx(&mut tx, &ctx).await?;
                 let dispatched = dispatch_rebuild_job_in_tx(
                     &mut tx,
+                    state,
                     &requeued,
                     &ctx,
+                    originals.as_deref(),
                     original_job.as_ref(),
                     requeued.created_by.unwrap_or(actor.account_id),
                     Some(context),
@@ -1249,41 +1315,56 @@ async fn request_rebuild_internal(
                     now,
                 )
                 .await?;
-                let job = rebuild_job_view(&dispatched)?;
-                tx.commit().await.map_err(|error| database_error(&error))?;
-                return Ok(PreviewRebuildResponse {
-                    job,
-                    replayed: false,
-                });
+                return acknowledge(
+                    tx,
+                    write,
+                    inspection,
+                    &dispatched,
+                    key_hash,
+                    &request_hash,
+                    Receipt::Started,
+                )
+                .await;
             }
             PreviewRebuildState::Unrecoverable
             | PreviewRebuildState::Cancelled
-            | PreviewRebuildState::Failed => {
-                let job = rebuild_job_view(&latest)?;
-                tx.commit().await.map_err(|error| database_error(&error))?;
-                return Ok(PreviewRebuildResponse {
-                    job,
-                    replayed: true,
-                });
+            | PreviewRebuildState::Failed
+            | PreviewRebuildState::Queued
+            | PreviewRebuildState::Running => {
+                return acknowledge(
+                    tx,
+                    write,
+                    inspection,
+                    &latest,
+                    key_hash,
+                    &request_hash,
+                    Receipt::Joined,
+                )
+                .await;
             }
             PreviewRebuildState::Succeeded => {
-                let gap = inspect_variant_gap(state, &ctx, now).await?;
-                if !gap.missing {
-                    let job = rebuild_job_view(&latest)?;
-                    tx.commit().await.map_err(|error| database_error(&error))?;
-                    return Ok(PreviewRebuildResponse {
-                        job,
-                        replayed: true,
-                    });
+                if crate::design::handoff::verified_variant(
+                    &mut tx,
+                    &mut inspection,
+                    project_id,
+                    study.id,
+                    variant_id,
+                    now,
+                )
+                .await?
+                .is_some()
+                {
+                    return acknowledge(
+                        tx,
+                        write,
+                        inspection,
+                        &latest,
+                        key_hash,
+                        &request_hash,
+                        Receipt::Joined,
+                    )
+                    .await;
                 }
-            }
-            PreviewRebuildState::Queued | PreviewRebuildState::Running => {
-                let job = rebuild_job_view(&latest)?;
-                tx.commit().await.map_err(|error| database_error(&error))?;
-                return Ok(PreviewRebuildResponse {
-                    job,
-                    replayed: true,
-                });
             }
         }
     }
@@ -1302,7 +1383,12 @@ async fn request_rebuild_internal(
         .as_ref()
         .and_then(|job| job.source_ref.clone())
         .or(round_source_ref);
-    let original_artifacts = original_artifact_refs_in_tx(&mut tx, &ctx).await?;
+    let original_artifacts = if let Some(files) = &originals {
+        files.clone()
+    } else {
+        // Retain remaining links for an unrecoverable job's diagnostic record.
+        original_artifact_refs_in_tx(&mut tx, &ctx).await?
+    };
     let job_id = Uuid::now_v7();
     let key = idempotency_key.map(str::to_owned);
     let original_json =
@@ -1347,8 +1433,10 @@ async fn request_rebuild_internal(
     record_requested_event_audit(&mut tx, context, actor, &record, ctx.task_id, false, now).await?;
     let dispatched = dispatch_rebuild_job_in_tx(
         &mut tx,
+        state,
         &record,
         &ctx,
+        originals.as_deref(),
         original_job.as_ref(),
         actor.account_id,
         Some(context),
@@ -1357,31 +1445,28 @@ async fn request_rebuild_internal(
         now,
     )
     .await?;
-    let job = rebuild_job_view(&dispatched)?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    Ok(PreviewRebuildResponse {
-        job,
-        replayed: false,
-    })
+    acknowledge(
+        tx,
+        write,
+        inspection,
+        &dispatched,
+        key_hash,
+        &request_hash,
+        Receipt::Started,
+    )
+    .await
 }
 
 /// Handles `POST /api/v1/projects/{project_id}/design/variants/{variant_id}/rebuild`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn request_manual_rebuild(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    write: &DesignWrite<'_>,
     variant_id: Uuid,
     request: &PreviewRebuildRequest,
     idempotency_key: Option<&str>,
     if_match: Option<u64>,
 ) -> ApiResult<PreviewRebuildResponse> {
     request_rebuild_internal(
-        state,
-        actor,
-        context,
-        project_id,
+        write,
         variant_id,
         PreviewRebuildTrigger::Manual,
         request,
@@ -1392,20 +1477,13 @@ pub(crate) async fn request_manual_rebuild(
 }
 
 async fn record_missing_detected(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    write: &DesignWrite<'_>,
     ctx: &VariantPreviewContext,
     primary_state: PreviewArtifactState,
     missing_count: usize,
 ) -> ApiResult<()> {
-    let now = state.auth().now();
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
+    let (mut tx, inspection) = write.begin().await?;
+    let now = write.state.auth().now();
     let payload = json!({
         "variant_id": ctx.variant_id,
         "study_id": ctx.study_id,
@@ -1415,11 +1493,11 @@ async fn record_missing_detected(
     });
     record_rebuild_event_audit_api(
         &mut tx,
-        Some(context),
-        actor.audit_actor(),
-        actor.queue_actor(),
+        Some(write.context),
+        write.actor.audit_actor(),
+        write.actor.queue_actor(),
         "preview.artifact.missing_detected",
-        project_id,
+        write.project_id,
         ctx.task_id,
         None,
         "design_variant",
@@ -1429,37 +1507,16 @@ async fn record_missing_detected(
         now,
     )
     .await?;
-    tx.commit().await.map_err(|error| database_error(&error))
+    write.commit(tx, inspection).await
 }
 
 /// Scans a project for missing variant artifacts and pending rebuild handoffs, enqueuing rebuilds.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn scan_project_recovery(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
-    project_id: Uuid,
+    write: &DesignWrite<'_>,
 ) -> ApiResult<PreviewRecoveryReport> {
+    let (state, project_id) = (write.state, write.project_id);
     let now = state.auth().now();
-    {
-        let mut conn = state
-            .pool()
-            .acquire()
-            .await
-            .map_err(|error| database_error(&error))?;
-        let status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM projects WHERE id = $1")
-                .bind(project_id)
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(|error| database_error(&error))?;
-        let Some(status) = status else {
-            return Err(ApiError::not_found());
-        };
-        if status == "archived" {
-            return Err(archived_error());
-        }
-    }
     let variant_rows = sqlx::query(
         "SELECT v.id FROM design_variants v \
          JOIN design_studies s ON s.id = v.study_id \
@@ -1507,16 +1564,7 @@ pub(crate) async fn scan_project_recovery(
                 .iter()
                 .filter(|(_, _, state)| !state.is_available())
                 .count();
-            record_missing_detected(
-                state,
-                actor,
-                context,
-                project_id,
-                &ctx,
-                gap.primary_state,
-                missing_count,
-            )
-            .await?;
+            record_missing_detected(write, &ctx, gap.primary_state, missing_count).await?;
             let trigger = if handoff_variants.contains(&variant_id) {
                 PreviewRebuildTrigger::HandoffPendingRebuild
             } else {
@@ -1534,10 +1582,7 @@ pub(crate) async fn scan_project_recovery(
             if let Some(ctx) = load_variant_preview_context(state.pool(), variant_id).await? {
                 let gap = inspect_variant_gap(state, &ctx, now).await?;
                 record_missing_detected(
-                    state,
-                    actor,
-                    context,
-                    project_id,
+                    write,
                     &ctx,
                     gap.primary_state,
                     gap.artifacts
@@ -1553,12 +1598,21 @@ pub(crate) async fn scan_project_recovery(
     let mut jobs = Vec::new();
     let request = PreviewRebuildRequest::default();
     for (variant_id, trigger) in targets {
-        let response = request_rebuild_internal(
-            state, actor, context, project_id, variant_id, trigger, &request, None, None,
-        )
-        .await?;
-        jobs.push(response.job);
+        let response =
+            request_rebuild_internal(write, variant_id, trigger, &request, None, None).await;
+        match response {
+            Ok(response) => jobs.push(response.job),
+            // A gap can exist on a busy or superseded study, or lose its
+            // required source between discovery and admission. Keep the gap
+            // count and let the next scan re-evaluate it from scratch.
+            Err(error) if matches!(error.code(), ErrorCode::Conflict | ErrorCode::NotFound) => {}
+            Err(error) => return Err(error),
+        }
     }
+    // NotFound above can also mean the caller lost project access during the
+    // scan. Check once before exposing the report, including empty scans.
+    let (tx, inspection) = write.begin().await?;
+    write.commit(tx, inspection).await?;
     Ok(PreviewRecoveryReport {
         scanned_variants,
         missing_variants,
@@ -1567,25 +1621,45 @@ pub(crate) async fn scan_project_recovery(
     })
 }
 
-/// Locks the preview rebuild row linked to a design render job for the worker completion hook.
+/// A displaced pointer must neither transfer the claim to another study nor
+/// strand the original rebuild. Resolve the current dispatch by its exact
+/// attempt key, or by both links if the job key itself was damaged.
 pub(crate) async fn lock_preview_rebuild_for_design_job(
     tx: &mut Transaction<'_, Postgres>,
-    design_job_id: Uuid,
+    job: &RenderJobRecord,
 ) -> Result<Option<PreviewRebuildRecord>, QueueError> {
+    let rebuild_id = job
+        .idempotency_key
+        .strip_prefix("preview.rebuild:")
+        .and_then(|key| key.split_once(":attempt:"))
+        .and_then(|(id, _)| Uuid::parse_str(id).ok());
     let sql = format!(
-        "SELECT {REBUILD_SELECT} FROM preview_rebuild_jobs \
-         WHERE design_render_job_id = $1 FOR UPDATE"
+        "SELECT {REBUILD_SELECT} FROM preview_rebuild_jobs
+         WHERE project_id=$1 AND study_id=$2 AND state IN ('queued','running') AND (
+           (id=$3 AND 'preview.rebuild:'||id::text||':attempt:'||attempt::text=$4)
+           OR (design_render_job_id=$5 AND command_id=$6)
+         ) FOR UPDATE"
     );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(design_job_id)
-        .fetch_optional(tx.as_mut())
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(job.project_id)
+        .bind(job.study_id)
+        .bind(rebuild_id)
+        .bind(&job.idempotency_key)
+        .bind(job.id)
+        .bind(job.command_id)
+        .fetch_all(tx.as_mut())
         .await?;
-    row.as_ref().map(map_rebuild_row).transpose()
+    match rows.as_slice() {
+        [row] => map_rebuild_row(row).map(Some),
+        [] => Ok(None),
+        _ => Err(QueueError::CorruptRow("ambiguous preview rebuild")),
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn record_rebuild_failure_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    inspection: &mut Inspection<'_>,
     job: &RenderJobRecord,
     rebuild: &PreviewRebuildRecord,
     raw_code: &str,
@@ -1630,9 +1704,12 @@ pub(crate) async fn record_rebuild_failure_in_tx(
         rebuild.max_attempts,
     );
     let bounded_message = sanitize_design_text(message, 1000);
+    // Only the server can report a bad stored plan. Worker protocol
+    // classifications are limited to infrastructure and task failures.
+    let executed = !cancelled && proposed != Some("configuration");
     let final_state = if cancelled {
         PreviewRebuildState::Cancelled
-    } else if review.retry_allowed && attempt < rebuild.max_attempts {
+    } else if executed && review.retry_allowed && attempt < rebuild.max_attempts {
         PreviewRebuildState::Failed
     } else {
         PreviewRebuildState::Unrecoverable
@@ -1659,7 +1736,7 @@ pub(crate) async fn record_rebuild_failure_in_tx(
     sqlx::query(
         "UPDATE design_render_jobs SET state = $1, failure_class = $2, failure_code = $3, \
          failure_message = $4, retryable = $5, infrastructure_attempts = $6, task_attempts = $7, \
-         finished_at = $8, updated_at = $8 WHERE id = $9",
+         finished_at = $8, updated_at = $8, command_id=$10 WHERE id = $9",
     )
     .bind(if cancelled { "cancelled" } else { "failed" })
     .bind(failure_class_label)
@@ -1667,7 +1744,7 @@ pub(crate) async fn record_rebuild_failure_in_tx(
     .bind(&bounded_message)
     .bind(retry_allowed)
     .bind(
-        i32::try_from(if review.class.is_infrastructure() {
+        i32::try_from(if executed && review.class.is_infrastructure() {
             attempt
         } else {
             job.infrastructure_attempts
@@ -1675,7 +1752,7 @@ pub(crate) async fn record_rebuild_failure_in_tx(
         .unwrap_or(i32::MAX),
     )
     .bind(
-        i32::try_from(if review.class.is_infrastructure() {
+        i32::try_from(if !executed || review.class.is_infrastructure() {
             job.task_attempts
         } else {
             attempt
@@ -1684,6 +1761,7 @@ pub(crate) async fn record_rebuild_failure_in_tx(
     )
     .bind(now)
     .bind(job.id)
+    .bind(job.command_id)
     .execute(tx.as_mut())
     .await?;
     let mut history = rebuild.attempt_history.clone();
@@ -1698,7 +1776,8 @@ pub(crate) async fn record_rebuild_failure_in_tx(
     let sql = format!(
         "UPDATE preview_rebuild_jobs SET state = $1, failure_class = $2, failure_code = $3, \
          failure_message = $4, retryable = $5, next_attempt_at = $6, attempt_history = $7, \
-         finished_at = $8, updated_at = $9 WHERE id = $10 RETURNING {REBUILD_SELECT}"
+         finished_at = $8, updated_at = $9, design_render_job_id=$11, command_id=$12 \
+         WHERE id = $10 RETURNING {REBUILD_SELECT}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(final_state.as_str())
@@ -1711,9 +1790,12 @@ pub(crate) async fn record_rebuild_failure_in_tx(
         .bind(finished_at)
         .bind(now)
         .bind(rebuild.id)
+        .bind(job.id)
+        .bind(job.command_id)
         .fetch_one(tx.as_mut())
         .await?;
     let updated = map_rebuild_row(&row)?;
+    crate::design::handoff::after_failed_rebuild(tx, inspection, rebuild.variant_id, now).await?;
     let actor = worker_id.map_or(QueueActor::System, QueueActor::Worker);
     let audit_actor = worker_id.map_or_else(AuditActor::system, AuditActor::worker);
     let payload = json!({
@@ -1721,6 +1803,7 @@ pub(crate) async fn record_rebuild_failure_in_tx(
         "variant_id": rebuild.variant_id,
         "study_id": rebuild.study_id,
         "design_render_job_id": job.id,
+        "command_id": job.command_id,
         "state": final_state.as_str(),
         "failure_code": failure_code,
         "failure_class": failure_class_label,
@@ -1747,60 +1830,22 @@ pub(crate) async fn record_rebuild_failure_in_tx(
         .with_project_id(rebuild.project_id)
         .with_target_ref("preview_rebuild_job", rebuild.id)
         .with_metadata(payload);
-    AuditRepository::record_in_tx(tx, &record)
-        .await
-        .map_err(|_| QueueError::Internal("preview rebuild failure audit"))?;
+    AuditRepository::record_in_tx(tx, &record).await?;
     Ok(updated)
-}
-
-fn render_request_for_job(job: &RenderJobRecord) -> RenderRequest {
-    let source_commit = job
-        .source_commit
-        .clone()
-        .or_else(|| job.source_ref.clone())
-        .unwrap_or_default();
-    RenderRequest {
-        protocol_version: RENDERER_PROTOCOL_VERSION,
-        request_id: RenderRequestId::from_uuid(job.request_id),
-        action: RenderAction::Render,
-        adapter: job.adapter,
-        adapter_config: job.adapter_config.clone(),
-        project: RenderProject {
-            project_id: ProjectId::from_uuid(job.project_id),
-            source_dir: ".".to_owned(),
-            source_commit,
-        },
-        output_dir: "out".to_owned(),
-        variants: job.variants.clone(),
-        limits: job.limits.clone(),
-    }
-}
-
-fn render_artifact_kind_label(
-    kind: atrium_contracts::renderer::RenderArtifactKind,
-) -> &'static str {
-    use atrium_contracts::renderer::RenderArtifactKind as K;
-    match kind {
-        K::Screenshot => "screenshot",
-        K::PreviewHtml => "preview_html",
-        K::Pdf => "pdf",
-        K::Css => "css",
-        K::Asset => "asset",
-        K::Log => "log",
-        K::Metadata => "metadata",
-    }
 }
 
 /// Completes a rebuild `design.render` command inside the already-locked worker transaction.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn complete_rebuild_command_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    inspection: &mut Inspection<'_>,
     request: &CompleteCommandRequest,
     stored_result: Value,
     job: &RenderJobRecord,
     rebuild: &PreviewRebuildRecord,
     now: OffsetDateTime,
 ) -> Result<CompletionOutcome, QueueError> {
+    inspection.require_store()?;
     if matches!(
         request.status,
         CommandCompletionStatus::Failed | CommandCompletionStatus::Cancelled
@@ -1837,6 +1882,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
         };
         record_rebuild_failure_in_tx(
             tx,
+            inspection,
             job,
             rebuild,
             &code,
@@ -1863,7 +1909,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
     ))?;
     let render_result: DesignRenderResult = serde_json::from_value(result_value)
         .map_err(|_| QueueError::Validation("Malformed design.render result payload."))?;
-    let render_request = render_request_for_job(job);
+    let render_request = render_request_for_job(job)?;
     if render_result
         .manifest
         .validate_against(&render_request)
@@ -1871,6 +1917,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
     {
         record_rebuild_failure_in_tx(
             tx,
+            inspection,
             job,
             rebuild,
             "manifest_invalid",
@@ -1882,14 +1929,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
             now,
         )
         .await?;
-        return finish_completion(
-            tx,
-            request,
-            stored_result,
-            request.status.command_status(),
-            now,
-        )
-        .await;
+        return finish_completion(tx, request, stored_result, CommandStatus::Failed, now).await;
     }
     let manifest = &render_result.manifest;
     for artifact in &render_result.artifacts {
@@ -1905,6 +1945,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
         else {
             record_rebuild_failure_in_tx(
                 tx,
+                inspection,
                 job,
                 rebuild,
                 "manifest_invalid",
@@ -1916,14 +1957,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
                 now,
             )
             .await?;
-            return finish_completion(
-                tx,
-                request,
-                stored_result,
-                request.status.command_status(),
-                now,
-            )
-            .await;
+            return finish_completion(tx, request, stored_result, CommandStatus::Failed, now).await;
         };
         if manifest_artifact.sha256 != artifact.sha256
             || manifest_artifact.size_bytes != artifact.size_bytes
@@ -1931,6 +1965,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
         {
             record_rebuild_failure_in_tx(
                 tx,
+                inspection,
                 job,
                 rebuild,
                 "hash_mismatch",
@@ -1942,63 +1977,36 @@ pub(crate) async fn complete_rebuild_command_in_tx(
                 now,
             )
             .await?;
-            return finish_completion(
-                tx,
-                request,
-                stored_result,
-                request.status.command_status(),
-                now,
-            )
-            .await;
+            return finish_completion(tx, request, stored_result, CommandStatus::Failed, now).await;
         }
     }
-    let mut resolved: BTreeMap<String, crate::design::artifacts::ArtifactRecord> = BTreeMap::new();
-    for artifact in &manifest.artifacts {
-        let mime = artifact.mime.to_ascii_lowercase();
-        let found = find_project_artifact_for_manifest(
+    let Some(resolved) =
+        resolve_manifest(tx, inspection, job.project_id, request, manifest, now).await?
+    else {
+        record_rebuild_failure_in_tx(
             tx,
-            job.project_id,
-            artifact.sha256.as_str(),
-            artifact.size_bytes,
-            &mime,
+            inspection,
+            job,
+            rebuild,
+            "artifact_io_failed",
+            Some("infrastructure"),
+            true,
+            "The rebuild did not supply all declared artifacts.",
+            false,
+            Some(request.worker_id),
+            now,
         )
-        .await
-        .map_err(|_| QueueError::Internal("artifact lookup failed"))?;
-        if let Some(record) = found {
-            resolved.insert(artifact.path.clone(), record);
-        } else {
-            record_rebuild_failure_in_tx(
-                tx,
-                job,
-                rebuild,
-                "artifact_io_failed",
-                Some("infrastructure"),
-                true,
-                "Render artifacts are missing from the project artifact store.",
-                false,
-                Some(request.worker_id),
-                now,
-            )
-            .await?;
-            return finish_completion(
-                tx,
-                request,
-                stored_result,
-                request.status.command_status(),
-                now,
-            )
-            .await;
-        }
-    }
-    let Some(ctx) = load_variant_context_for_job_in_tx(tx, rebuild.variant_id)
-        .await
-        .map_err(|_| QueueError::Internal("rebuild variant load failed"))?
+        .await?;
+        return finish_completion(tx, request, stored_result, CommandStatus::Failed, now).await;
+    };
+    let Some((ctx, originals)) = load_variant_context_for_job_in_tx(tx, rebuild.variant_id).await?
     else {
         return Err(QueueError::Conflict("Preview rebuild variant is missing."));
     };
     if !matches!(ctx.state.as_str(), "ready" | "approved") {
         record_rebuild_failure_in_tx(
             tx,
+            inspection,
             job,
             rebuild,
             "variant_state_changed",
@@ -2010,14 +2018,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
             now,
         )
         .await?;
-        return finish_completion(
-            tx,
-            request,
-            stored_result,
-            request.status.command_status(),
-            now,
-        )
-        .await;
+        return finish_completion(tx, request, stored_result, CommandStatus::Failed, now).await;
     }
     let Some(manifest_variant) = manifest
         .variants
@@ -2026,6 +2027,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
     else {
         record_rebuild_failure_in_tx(
             tx,
+            inspection,
             job,
             rebuild,
             "manifest_invalid",
@@ -2037,14 +2039,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
             now,
         )
         .await?;
-        return finish_completion(
-            tx,
-            request,
-            stored_result,
-            request.status.command_status(),
-            now,
-        )
-        .await;
+        return finish_completion(tx, request, stored_result, CommandStatus::Failed, now).await;
     };
     let preview_record = resolved
         .get(&manifest_variant.preview_path)
@@ -2060,6 +2055,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
     };
     let mut variant_artifacts: Vec<Value> = Vec::new();
     let mut rebuilt_artifacts: Vec<PreviewArtifactRef> = Vec::new();
+    let mut references = Vec::new();
     let mut seen_refs = BTreeSet::new();
     for path in &manifest_variant.artifact_paths {
         let Some(artifact_entry) = manifest
@@ -2091,67 +2087,35 @@ pub(crate) async fn complete_rebuild_command_in_tx(
         }));
         if seen_refs.insert((role, record.id)) {
             rebuilt_artifacts.push(preview_ref_from_design_artifact(role, record));
+            references.push(HandoffReferenceInput {
+                role: role_label.to_owned(),
+                artifact_id: record.id.to_string(),
+                sha256: Some(record.sha256.clone()),
+                kind: record.kind.clone(),
+                missing: false,
+            });
         }
     }
-    if !seen_refs.contains(&(PreviewArtifactRole::Preview, preview_record.id)) {
-        variant_artifacts.push(json!({
-            "role": "preview",
-            "path": manifest_variant.preview_path,
-            "artifact_id": ArtifactId::from_uuid(preview_record.id).to_string(),
-            "sha256": preview_record.sha256,
-            "mime": preview_record.mime,
-            "size_bytes": preview_record.size_bytes,
-            "kind": preview_record.kind,
-            "manifest_kind": "preview_html",
-        }));
-        rebuilt_artifacts.push(preview_ref_from_design_artifact(
-            PreviewArtifactRole::Preview,
-            preview_record,
-        ));
-    }
-    let content_hash_equivalent = {
-        let mut all_comparable = !rebuilt_artifacts.is_empty();
-        let mut all_equal = true;
-        for rebuilt in &rebuilt_artifacts {
-            match rebuild
-                .original_artifacts
-                .iter()
-                .find(|original| original.role == rebuilt.role)
-            {
-                Some(original) => match (&original.sha256, &rebuilt.sha256) {
-                    (Some(original_sha), Some(rebuilt_sha)) => {
-                        if original_sha != rebuilt_sha {
-                            all_equal = false;
-                        }
-                    }
-                    _ => all_comparable = false,
-                },
-                None => all_comparable = false,
-            }
-        }
-        all_comparable && all_equal
+    let Some((content_hash_equivalent, hash_matches)) = originals
+        .as_deref()
+        .and_then(|files| comparison::compare(&ctx, files, &variant_artifacts))
+    else {
+        record_rebuild_failure_in_tx(
+            tx,
+            inspection,
+            job,
+            rebuild,
+            "artifact_io_failed",
+            Some("infrastructure"),
+            true,
+            "The rebuild omitted a required design reference.",
+            false,
+            Some(request.worker_id),
+            now,
+        )
+        .await?;
+        return finish_completion(tx, request, stored_result, CommandStatus::Failed, now).await;
     };
-    let hash_matches: Vec<Value> = rebuilt_artifacts
-        .iter()
-        .map(|rebuilt| {
-            let original = rebuild
-                .original_artifacts
-                .iter()
-                .find(|original| original.role == rebuilt.role);
-            let equal = original
-                .and_then(|value| value.sha256.as_ref())
-                .zip(rebuilt.sha256.as_ref())
-                .is_some_and(|(left, right)| left == right);
-            json!({
-                "role": rebuilt.role.as_str(),
-                "original_artifact_id": original.map(|value| value.artifact_id.to_string()),
-                "original_sha256": original.and_then(|value| value.sha256.as_ref()).map(Sha256Hash::to_string),
-                "rebuilt_artifact_id": rebuilt.artifact_id.to_string(),
-                "rebuilt_sha256": rebuilt.sha256.as_ref().map(Sha256Hash::to_string),
-                "equal": equal,
-            })
-        })
-        .collect();
     let old_preview_id = ctx.preview_artifact_id;
     let old_screenshot_id = ctx.screenshot_artifact_id;
     let provenance_value = json!({
@@ -2193,9 +2157,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
     let manifest_value =
         serde_json::to_value(manifest).map_err(|_| QueueError::Internal("manifest encoding"))?;
     let new_preview_id = preview_record.id;
-    let new_screenshot_id = screenshot_record
-        .map(|record| record.id)
-        .or(old_screenshot_id);
+    let new_screenshot_id = screenshot_record.map(|record| record.id);
     let variant_row = sqlx::query(
         "UPDATE design_variants SET manifest = $1, preview_artifact_id = $2, \
          screenshot_artifact_id = $3, renderer_version = $4, metadata = $5, \
@@ -2217,73 +2179,6 @@ pub(crate) async fn complete_rebuild_command_in_tx(
     };
     let variant_revision_raw: i64 = variant_row.try_get("revision")?;
     let variant_revision = u64::try_from(variant_revision_raw).ok();
-
-    // Update implementation handoff references that were marked pending_rebuild.
-    let handoff_rows = sqlx::query(
-        "SELECT id FROM design_handoffs \
-         WHERE project_id = $1 AND variant_id = $2 FOR UPDATE",
-    )
-    .bind(ctx.project_id)
-    .bind(ctx.variant_id)
-    .fetch_all(tx.as_mut())
-    .await?;
-    let mut handoff_ids = Vec::new();
-    let mut handoff_pending_any = false;
-    let rebuilt_roles: Vec<String> = rebuilt_artifacts
-        .iter()
-        .map(|artifact| artifact.role.as_str().to_owned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    for row in &handoff_rows {
-        let handoff_id: Uuid = row.try_get("id")?;
-        handoff_ids.push(handoff_id);
-        if !rebuilt_roles.is_empty() {
-            sqlx::query(
-                "DELETE FROM design_handoff_references \
-                 WHERE handoff_id = $1 AND role = ANY($2)",
-            )
-            .bind(handoff_id)
-            .bind(&rebuilt_roles)
-            .execute(tx.as_mut())
-            .await?;
-        }
-        let mut ordinal = 0_i32;
-        for artifact in &rebuilt_artifacts {
-            let role = artifact.role.as_str();
-            if !matches!(role, "preview" | "screenshot" | "manifest" | "asset") {
-                continue;
-            }
-            sqlx::query(
-                "INSERT INTO design_handoff_references \
-                 (handoff_id, artifact_id, role, ordinal) VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(handoff_id)
-            .bind(artifact.artifact_id.as_uuid())
-            .bind(role)
-            .bind(ordinal)
-            .execute(tx.as_mut())
-            .await?;
-            ordinal = ordinal.saturating_add(1);
-        }
-        let pending: bool = sqlx::query_scalar(
-            "SELECT NOT EXISTS(SELECT 1 FROM design_handoff_references WHERE handoff_id = $1) \
-             OR EXISTS(SELECT 1 FROM design_handoff_references r \
-                       JOIN artifacts a ON a.id = r.artifact_id \
-                       WHERE r.handoff_id = $1 \
-                         AND (a.deleted_at IS NOT NULL OR a.purged_at IS NOT NULL))",
-        )
-        .bind(handoff_id)
-        .fetch_one(tx.as_mut())
-        .await?;
-        handoff_pending_any |= pending;
-        sqlx::query("UPDATE design_handoffs SET pending_rebuild = $1 WHERE id = $2")
-            .bind(pending)
-            .bind(handoff_id)
-            .execute(tx.as_mut())
-            .await?;
-    }
 
     let mut history = rebuild.attempt_history.clone();
     history.push(json!({
@@ -2347,6 +2242,27 @@ pub(crate) async fn complete_rebuild_command_in_tx(
     .bind(job.id)
     .execute(tx.as_mut())
     .await?;
+    // The handoff verifier follows the manifest back to this command.
+    // Store its receipt in the same savepoint before considering any retry.
+    let outcome = finish_completion(
+        tx,
+        request,
+        stored_result,
+        request.status.command_status(),
+        now,
+    )
+    .await?;
+    let handoff_ids: Vec<_> = crate::design::handoff::repair(
+        tx,
+        inspection,
+        ctx.project_id,
+        ctx.variant_id,
+        &references,
+        now,
+    )
+    .await?
+    .into_iter()
+    .collect();
     let success_payload = json!({
         "rebuild_job_id": rebuild.id,
         "variant_id": ctx.variant_id,
@@ -2360,7 +2276,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
         "rebuilt_artifacts": rebuilt_artifacts,
         "original_artifacts": rebuild.original_artifacts,
         "handoff_ids": handoff_ids,
-        "handoff_pending_rebuild": handoff_pending_any,
+        "handoff_pending_rebuild": false,
         "variant_revision": variant_revision,
     });
     append_rebuild_event_in_tx(
@@ -2385,53 +2301,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
     .with_project_id(ctx.project_id)
     .with_target_ref("preview_rebuild_job", rebuild.id)
     .with_metadata(success_payload);
-    AuditRepository::record_in_tx(tx, &audit)
-        .await
-        .map_err(|_| QueueError::Internal("preview rebuild success audit"))?;
+    AuditRepository::record_in_tx(tx, &audit).await?;
 
-    finish_completion(
-        tx,
-        request,
-        stored_result,
-        request.status.command_status(),
-        now,
-    )
-    .await
-}
-
-/// Recovers an expired rebuild `design.render` lease as an infrastructure failure without
-/// mutating design study/round/variant/decision state.
-pub(crate) async fn recover_expired_rebuild_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    command_id: Uuid,
-    job: &RenderJobRecord,
-    rebuild: &PreviewRebuildRecord,
-    stored_result: Value,
-    worker_id: Option<Uuid>,
-    now: OffsetDateTime,
-) -> Result<(), QueueError> {
-    sqlx::query(
-        "UPDATE worker_commands SET status = 'failed', result = $1, finished_at = $2, \
-         updated_at = $2, lease_token_hash = NULL \
-         WHERE id = $3 AND status IN ('claimed', 'running')",
-    )
-    .bind(Json(stored_result))
-    .bind(now)
-    .bind(command_id)
-    .execute(tx.as_mut())
-    .await?;
-    record_rebuild_failure_in_tx(
-        tx,
-        job,
-        rebuild,
-        "lease_expired",
-        Some("infrastructure"),
-        true,
-        "Render lease expired on the worker.",
-        false,
-        worker_id,
-        now,
-    )
-    .await?;
-    Ok(())
+    Ok(outcome)
 }

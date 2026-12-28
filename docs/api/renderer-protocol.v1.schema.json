@@ -797,10 +797,13 @@
       ]
     },
     "RendererRegistration": {
+      "additionalProperties": false,
       "description": "Adapter registration/capability descriptor advertised by a worker.",
       "properties": {
         "adapter_version": {
-          "description": "Adapter semver.",
+          "description": "Adapter semantic version, including any build metadata.",
+          "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "name": {
@@ -808,13 +811,16 @@
           "description": "Adapter name."
         },
         "protocol_versions": {
-          "description": "Supported protocol major versions.",
+          "description": "Distinct positive protocol major versions.",
           "items": {
             "format": "uint32",
-            "minimum": 0,
+            "minimum": 1,
             "type": "integer"
           },
-          "type": "array"
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
         }
       },
       "required": [

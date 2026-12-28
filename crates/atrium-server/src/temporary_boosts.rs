@@ -760,6 +760,7 @@ async fn load_agents_in_tx(
              LEFT JOIN LATERAL ( \
                  SELECT r.id, r.task_id FROM runs r \
                  WHERE r.temporary_agent_id = ta.id \
+                   AND r.design_agent_released_at IS NULL \
                    AND r.status IN ('starting', 'running', 'waiting_for_approval') \
                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1 \
              ) ar ON TRUE \

@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   StudioApiError,
   StudioModule,
   deriveStudioPermissions,
   type StudioProjectView,
+  type StudioRealtimeEvent,
   type StudioSessionView,
 } from "../src/modules/studio";
 import {
@@ -15,6 +16,7 @@ import {
   STUDIO_VARIANT_B_ID,
   createFakeStudioApi,
   makeHandoff,
+  makeJob,
   makeRound,
   makeSecondVariant,
   makeStudioProject,
@@ -54,7 +56,152 @@ async function openDecisionTab(user: ReturnType<typeof userEvent.setup>) {
   expect(document.querySelector('[data-decision-panel="true"]')).not.toBeNull();
 }
 
+function renderWithEvents(api: FakeStudioApi) {
+  const listeners = new Set<(event: StudioRealtimeEvent) => void>();
+  const subscribeEvents = (listener: (event: StudioRealtimeEvent) => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  renderStudy(api, { runtime: { subscribeEvents } });
+  return async (type: string, taskId?: string) => {
+    await act(async () => {
+      for (const listener of listeners) {
+        listener({ type, project_id: STUDIO_PROJECT_ID, ...(taskId
+          ? { resource: { kind: "task", id: taskId }, payload: { to_status: "ready" } }
+          : { payload: { study_id: STUDIO_STUDY_ID } }) });
+      }
+    });
+  };
+}
+
 describe("Studio decisions, handoff and human-only gating", () => {
+  it("keeps the active study and unsent feedback across permission and project refreshes", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeStudioApi();
+    const session = makeStudioSession();
+    const view = (readOnly: boolean) => <StudioModule api={api} locale="en" runtime={{
+      session: { ...session, principal: { ...session.principal, read_only: readOnly } },
+      projects: api.state.projects.map(project => ({ ...project })),
+    }} />;
+    const page = render(view(false));
+    await user.click(await screen.findByText("Checkout redesign"));
+    await openDecisionTab(user);
+    await user.click(screen.getByRole("button", { name: "Reject variant" }));
+    await user.type(await screen.findByLabelText("Feedback"), "Keep the totals visible");
+    page.rerender(view(true));
+    expect(screen.getByLabelText("Feedback")).toHaveValue("Keep the totals visible");
+    expect(screen.getByRole("button", { name: "Confirm decision" })).toBeDisabled();
+    expect(api.state.decisions[STUDIO_STUDY_ID] ?? []).toHaveLength(0);
+    page.rerender(view(false));
+    expect(screen.getByLabelText("Feedback")).toHaveValue("Keep the totals visible");
+    await user.click(screen.getByRole("button", { name: "Confirm decision" }));
+    await waitFor(() => expect(api.state.decisions[STUDIO_STUDY_ID]?.[0]?.feedback).toBe("Keep the totals visible"));
+    expect(document.querySelector('[data-study-detail="loaded"]')).toBeVisible();
+  });
+
+  it.each([
+    ["en", "Decision", "Implementation handoff", "Approve variant", "Confirm decision",
+      "It waits in Backlog if references or approvals are missing.", "Implementation task status: Queued"],
+    ["cs", "Rozhodnutí", "Předání implementace", "Schválit variantu", "Potvrdit rozhodnutí",
+      "Pokud chybí podklady nebo souhlas, úkol počká v Backlogu.", "Stav implementačního úkolu: Ve frontě"],
+  ] as const)("explains when a handoff stays in Backlog before confirming a ready task (%s)",
+    async (locale, tab, section, approve, confirm, condition, queued) => {
+      const user = userEvent.setup({ delay: null });
+      const api = createFakeStudioApi();
+      renderStudy(api, { locale });
+      await user.click(await screen.findByRole("tab", { name: tab }));
+      const handoff = screen.getByRole("region", { name: section });
+      expect(handoff).toHaveTextContent(condition);
+      await user.click(screen.getByRole("button", { name: approve }));
+      await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: confirm }));
+      expect(await screen.findByText(queued)).toBeVisible();
+      expect(handoff).not.toHaveTextContent(condition);
+      expect(api.state.handoffs[STUDIO_STUDY_ID]?.implementation_task.status).toBe("ready");
+    });
+
+  it.each([
+    ["Edit brief", "Save brief"],
+    ["Approve brief", "Approve brief"],
+    ["Request revision", "Confirm decision"],
+  ])("holds %s open without submitting against someone else's new brief", async (action, submit) => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "draft", status: "draft", revision: 2, brief: "Original text",
+        brief_approved_at: undefined, brief_approved_by: undefined }),
+      rounds: [makeRound({ state: "draft" })], variants: [],
+    });
+    const emit = renderWithEvents(api);
+    await user.click(await screen.findByRole("button", { name: action }));
+    const dialog = within(await screen.findByRole("dialog"));
+    if (action === "Edit brief") await user.type(dialog.getByLabelText("Brief"), " plus notes");
+    if (action === "Request revision") await user.type(dialog.getByLabelText("Feedback"), "Keep my feedback");
+    Object.assign(api.state.studies[STUDIO_STUDY_ID]!, { revision: 3, brief: "Edited elsewhere" });
+    await emit("design.study_updated");
+    const confirm = dialog.getByRole("button", { name: submit });
+    await user.click(confirm);
+    expect(api.state.studies[STUDIO_STUDY_ID]).toMatchObject({
+      state: "draft", revision: 3, brief: "Edited elsewhere",
+    });
+    expect(api.state.decisions[STUDIO_STUDY_ID]).toHaveLength(0);
+    expect(confirm).toBeDisabled();
+    expect(dialog.getByRole("alert")).toHaveTextContent(/changed/i);
+    if (action === "Edit brief") expect(dialog.getByLabelText("Brief")).toHaveValue("Original text plus notes");
+    if (action === "Request revision") expect(dialog.getByLabelText("Feedback")).toHaveValue("Keep my feedback");
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByText("Edited elsewhere")).toBeVisible();
+  });
+
+  it.each(["study", "variant", "rebuild"])("requires a fresh decision after a %s change", async (change) => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({ variants: [makeVariant({ revision: 1 })] });
+    const emit = renderWithEvents(api);
+    await openDecisionTab(user);
+    await user.click(screen.getByRole("button", { name: "Approve variant" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    if (change === "study") api.state.studies[STUDIO_STUDY_ID]!.revision++;
+    if (change === "variant") api.state.variants[STUDIO_STUDY_ID]![0]!.revision = 2;
+    if (change === "rebuild") api.state.jobs[STUDIO_STUDY_ID] = [makeJob({ state: "running" })];
+    await emit(change === "study" ? "design.study_updated" :
+      change === "variant" ? "preview.rebuild.succeeded" : "preview.rebuild.dispatched");
+    const confirm = dialog.getByRole("button", { name: "Confirm decision" });
+    await user.click(confirm);
+    expect(api.state.handoffs[STUDIO_STUDY_ID]).toBeNull();
+    expect(api.state.decisions[STUDIO_STUDY_ID]).toHaveLength(0);
+    expect(confirm).toBeDisabled();
+    expect(dialog.getByRole("alert")).toHaveTextContent(/changed|rebuild/i);
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    if (change === "rebuild") {
+      expect(screen.getByRole("button", { name: "Approve variant" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Reject variant" })).toBeDisabled();
+      await user.click(screen.getByRole("tab", { name: "Brief" }));
+      expect(screen.getByRole("button", { name: "Request revision" })).toBeDisabled();
+      return;
+    }
+    await user.click(screen.getByRole("button", { name: "Approve variant" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Confirm decision" }));
+    expect(await within(document.querySelector<HTMLElement>("[data-handoff-result]")!)
+      .findByText("Implementation task created")).toBeVisible();
+    const call = api.calls.find(item => item.method === "createVariantDecision")!;
+    expect(call.args[3]).toMatchObject({ expected_variant_revision: change === "variant" ? 2 : 1 });
+    expect(call.args[4]).toBe(change === "study" ? 6 : 5);
+    expect(api.state.decisions[STUDIO_STUDY_ID]).toHaveLength(1);
+  });
+
+  it("only offers decisions in the active round", async () => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({
+      study: makeStudy({ active_round_id: "next" }),
+      rounds: [makeRound(), makeRound({ id: "next", round_number: 2 })],
+      variants: [makeVariant(), makeSecondVariant({ round_id: "next" })],
+    });
+    renderStudy(api);
+    await user.selectOptions(await screen.findByLabelText("Round"), makeRound().id);
+    await openDecisionTab(user);
+    expect(within(document.querySelector<HTMLElement>("[data-decision-panel]")!).getByText("Desktop 1440")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Approve variant" })).toBeNull();
+    expect(api.state.handoffs[STUDIO_STUDY_ID]).toBeNull();
+  });
+
   it("approves a variant with typed confirmation, creates an implementation task and shows its link", async () => {
     const user = userEvent.setup();
     const api = createFakeStudioApi();
@@ -78,7 +225,7 @@ describe("Studio decisions, handoff and human-only gating", () => {
       ),
     ).toBeInTheDocument();
     expect(
-      within(dialog).getByText(/Approving a variant creates and queues one linked Implementation task/),
+      within(dialog).getByText(/Work starts only when the references are available and any required task approval is recorded/),
     ).toBeInTheDocument();
     expect(within(dialog).queryByRole("checkbox")).toBeNull();
     // Nothing is handed off before the explicit human confirmation.
@@ -278,6 +425,60 @@ describe("Studio decisions, handoff and human-only gating", () => {
       expect(document.querySelector('[data-handoff-result="true"]')).not.toBeNull(),
     );
     expect(api.state.handoffs[STUDIO_STUDY_ID]).not.toBeNull();
+  });
+
+  it("keeps task approval separate from design approval and refreshes the linked task status", async () => {
+    const user = userEvent.setup();
+    const handoff = makeHandoff();
+    handoff.implementation_task.status = "backlog";
+    handoff.implementation_task.pending_approver_id = "approver";
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "approved", status: "approved", selected_variant_id: STUDIO_VARIANT_A_ID }),
+      variants: [makeVariant({ state: "approved", status: "approved" })],
+      handoff,
+    });
+    const emit = renderWithEvents(api);
+    await openDecisionTab(user);
+    const result = within(document.querySelector<HTMLElement>("[data-handoff-result]")!);
+    expect(result.getByText("Implementation task status: Backlog")).toBeVisible();
+    expect(result.getByText(/waiting for the designated approver/i)).toBeVisible();
+    const task = api.state.handoffs[STUDIO_STUDY_ID]!.implementation_task;
+    delete task.pending_approver_id;
+    task.status = "ready";
+    task.revision++;
+    await emit("task.status_changed", "another-task");
+    expect(result.getByText("Implementation task status: Backlog")).toBeVisible();
+    await emit("task.status_changed", task.id);
+    expect(await result.findByText("Implementation task status: Queued")).toBeVisible();
+    expect(result.queryByText(/waiting for the designated approver/i)).toBeNull();
+    expect(api.state.handoffs[STUDIO_STUDY_ID]!.handoff.id).toBe(handoff.handoff.id);
+    expect(api.calls.some(call => call.method === "createHandoff")).toBe(false);
+  });
+
+  it("tracks lost and restored files without changing the decision, study revision or linked task", async () => {
+    const user = userEvent.setup();
+    const handoff = makeHandoff();
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "approved", status: "approved", selected_variant_id: STUDIO_VARIANT_A_ID }),
+      variants: [makeVariant({ state: "approved", status: "approved" })],
+      handoff,
+    });
+    const emit = renderWithEvents(api);
+    await openDecisionTab(user);
+    const entry = api.state.handoffs[STUDIO_STUDY_ID]!;
+    const revision = api.state.studies[STUDIO_STUDY_ID]!.revision;
+    for (const pending of [true, false]) {
+      entry.handoff.pending_rebuild = pending;
+      await emit(pending ? "design.handoff_pending_rebuild" : "design.handoff_restored");
+      await waitFor(() => expect(document.querySelector("[data-handoff-result]"))
+        .toHaveAttribute("data-handoff-pending-rebuild", String(pending)));
+      const warning = screen.queryByText(/need a rebuild\/recovery/);
+      if (pending) expect(warning).toBeVisible();
+      else expect(warning).toBeNull();
+    }
+    expect(api.state.studies[STUDIO_STUDY_ID]!.revision).toBe(revision);
+    expect(entry.implementation_task.id).toBe(handoff.implementation_task.id);
+    expect(api.calls.some(call => call.method === "createHandoff")).toBe(false);
   });
 
   it("shows an existing handoff with its task link and pending-rebuild warning", async () => {
@@ -528,6 +729,98 @@ describe("Studio decisions, handoff and human-only gating", () => {
         "Human PAT",
       ),
     ).toBeInTheDocument();
+    expect(api.state.handoffs[STUDIO_STUDY_ID]?.implementation_task.id).toBeTruthy();
+    expect(api.calls.filter((call) => call.method === "getHandoff" || call.method === "createHandoff")).toHaveLength(0);
+    expect(screen.getByText(/task:read/)).toBeVisible();
+    expect(document.querySelector("[data-handoff-result], [data-handoff-create], [data-handoff-error]")).toBeNull();
+    await user.click(screen.getByRole("tab", { name: "Proof" }));
+    expect(screen.getByText(/task:read/)).toBeVisible();
+    expect(document.querySelector("[data-proof-open-task]")).toBeNull();
+  });
+
+  it("discards a late task read when its token loses task access", async () => {
+    const user = userEvent.setup();
+    const session = makeStudioSession({
+      principal: { kind: "pat", project_ids: [STUDIO_PROJECT_ID], read_only: false,
+        scopes: ["design:read", "design:decide", "task:read"] },
+    });
+    const api = createFakeStudioApi({ session });
+    const created = vi.fn();
+    const renderSession = (current: StudioSessionView) => (
+      <StudioModule api={api} initialStudyId={STUDIO_STUDY_ID} locale="en"
+        runtime={{ session: current, projects: api.state.projects }} onHandoffCreated={created} />
+    );
+    const page = render(renderSession(session));
+    await openDecisionTab(user);
+    let finish!: () => void;
+    const waiting = new Promise<void>((resolve) => { finish = resolve; });
+    const original = api.getHandoff;
+    const read = vi.spyOn(api, "getHandoff").mockImplementationOnce(async (...args) => {
+      const task = await original(...args);
+      await waiting;
+      return task;
+    });
+    await user.click(screen.getByRole("button", { name: "Approve variant" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Confirm decision" }));
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    page.rerender(renderSession({ ...session, principal: { ...session.principal, scopes: ["design:read"] } }));
+    await act(async () => { finish(); });
+    expect(created).not.toHaveBeenCalled();
+    expect(api.state.studies[STUDIO_STUDY_ID]?.state).toBe("approved");
+    expect(api.state.handoffs[STUDIO_STUDY_ID]?.implementation_task.id).toBeTruthy();
+    await openDecisionTab(user);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("[data-handoff-result], [data-handoff-create]")).toBeNull();
+    expect(screen.getByText(/task:read/)).toBeVisible();
+  });
+
+  it("only loads the approved implementation for a PAT with task read access", async () => {
+    const user = userEvent.setup();
+    const session = makeStudioSession({
+      principal: { kind: "pat", project_ids: [STUDIO_PROJECT_ID], read_only: true, scopes: ["design:read", "task:read"] },
+    });
+    const api = createFakeStudioApi({
+      session,
+      study: makeStudy({ state: "approved", status: "approved", selected_variant_id: STUDIO_VARIANT_A_ID }),
+      variants: [makeVariant({ state: "approved" })],
+      handoff: makeHandoff(),
+    });
+    const page = renderStudy(api);
+    await openDecisionTab(user);
+    const task = api.state.handoffs[STUDIO_STUDY_ID]!.implementation_task;
+    expect(document.querySelector("[data-handoff-task-title]")).toHaveTextContent(task.title);
+    const reads = api.calls.filter((call) => call.method === "getHandoff").length;
+    expect(reads).toBeGreaterThan(0);
+    const limited = { ...session, principal: { ...session.principal, scopes: ["design:read"] } };
+    page.rerender(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID} locale="en"
+      runtime={{ session: limited, projects: api.state.projects }} />);
+    await openDecisionTab(user);
+    expect(screen.getByText(/task:read/)).toBeVisible();
+    expect(api.calls.filter((call) => call.method === "getHandoff")).toHaveLength(reads);
+    expect(document.querySelector("[data-handoff-result], [data-handoff-create]")).toBeNull();
+    expect(document.body.textContent).not.toContain(task.title);
+  });
+
+  it.each(["project grant", "active account"])("hides private studies immediately on loss of %s", async change => {
+    const session = makeStudioSession({
+      principal: { kind: "pat", project_ids: [STUDIO_PROJECT_ID], read_only: false,
+        scopes: ["design:read", "design:decide", "task:read"] },
+    });
+    const api = createFakeStudioApi({session});
+    const view = (current: StudioSessionView) => (
+      <StudioModule api={api} initialStudyId={STUDIO_STUDY_ID} locale="en"
+        runtime={{session: current, projects: api.state.projects}} />
+    );
+    const page = render(view(session));
+    await openDecisionTab(userEvent.setup({delay: null}));
+    expect(screen.getByRole("button", { name: "Approve variant" })).toBeEnabled();
+    const limited: StudioSessionView = change === "project grant" ?
+      {...session, principal: {...session.principal, project_ids: []}} :
+      {...session, account: {...session.account, status: "disabled"}};
+    page.rerender(view(limited));
+    expect(screen.queryByRole("button", { name: "Approve variant" })).toBeNull();
+    expect(document.body.textContent).not.toContain(api.state.studies[STUDIO_STUDY_ID]!.title);
+    expect(api.calls.some(call => call.method === "decide")).toBe(false);
   });
 
   it("blocks design views for PATs without design:read and archived projects", async () => {

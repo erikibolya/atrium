@@ -2,12 +2,13 @@
 //!
 //! A role-scoped task is backed by active permanent roster agents (`agent_instances`) and active
 //! temporary externalist agents (`temporary_agent_boost_agents` under an active, unexpired boost).
-//! Claims assign at most one active run per agent (`starting`/`running`/`waiting_for_approval`)
+//! Claims assign at most one active desk per agent (`starting`/`running`/`waiting_for_approval`)
 //! and respect both role capacity and project-wide agent capacity. Active runs without an
 //! assignment (legacy rows) and roleless runs still consume project-wide capacity so real agent
 //! capacity can never be overrun. Roleless tasks stay claimable without an agent (legacy
 //! behavior); projects with zero active agents keep the legacy unassigned behavior for every
-//! role.
+//! role. A finished Design builder whose review was suspended for missing
+//! evidence keeps its assignment history and releases the desk permanently.
 
 use sqlx::{Postgres, Row, Transaction};
 use time::OffsetDateTime;
@@ -45,7 +46,7 @@ pub(crate) const CANDIDATE_AGENT_CAPACITY_SQL: &str = concat!(
     "              AND (b.mode = 'taskset' OR (b.expires_at IS NOT NULL AND b.expires_at > $3))) ",
     "        > (SELECT count(*) FROM runs r JOIN tasks rt ON rt.id = r.task_id ",
     "             WHERE rt.project_id = t.project_id AND rt.deleted_at IS NULL ",
-    "               AND r.status IN ('starting', 'running', 'waiting_for_approval'))",
+    "               AND r.design_agent_released_at IS NULL AND r.status IN ('starting', 'running', 'waiting_for_approval'))",
     "      )",
     "      AND (",
     "        (SELECT count(*) FROM agent_instances a LEFT JOIN roles ar ON ar.id = a.role_id ",
@@ -61,7 +62,7 @@ pub(crate) const CANDIDATE_AGENT_CAPACITY_SQL: &str = concat!(
     "               AND (t.team_id IS NULL OR b.team_id IS NULL OR b.team_id = t.team_id)) ",
     "        > (SELECT count(*) FROM runs r JOIN tasks rt ON rt.id = r.task_id ",
     "             WHERE rt.project_id = t.project_id AND rt.deleted_at IS NULL ",
-    "               AND r.status IN ('starting', 'running', 'waiting_for_approval') ",
+    "               AND r.design_agent_released_at IS NULL AND r.status IN ('starting', 'running', 'waiting_for_approval') ",
     "               AND rt.role_key = t.role_key ",
     "               AND (t.team_id IS NULL OR COALESCE(r.agent_team_id, rt.team_id) IS NULL OR COALESCE(r.agent_team_id, rt.team_id) = t.team_id))",
     "      )",
@@ -147,7 +148,7 @@ pub(crate) async fn assign_agent_for_task_in_tx(
             (SELECT count(*)::bigint FROM runs r \
               JOIN tasks rt ON rt.id = r.task_id \
               WHERE rt.project_id = $1 AND rt.deleted_at IS NULL \
-                AND r.status IN ('starting', 'running', 'waiting_for_approval')) AS total_used",
+                AND r.design_agent_released_at IS NULL AND r.status IN ('starting', 'running', 'waiting_for_approval')) AS total_used",
     )
     .bind(task.project_id)
     .bind(now)
@@ -185,7 +186,7 @@ pub(crate) async fn assign_agent_for_task_in_tx(
             (SELECT count(*)::bigint FROM runs r \
               JOIN tasks rt ON rt.id = r.task_id \
               WHERE rt.project_id = $1 AND rt.deleted_at IS NULL \
-                AND r.status IN ('starting', 'running', 'waiting_for_approval') \
+                AND r.design_agent_released_at IS NULL AND r.status IN ('starting', 'running', 'waiting_for_approval') \
                 AND rt.role_key = $3 \
                 AND ($4::uuid IS NULL OR COALESCE(r.agent_team_id, rt.team_id) IS NULL OR COALESCE(r.agent_team_id, rt.team_id) = $4)) \
               AS role_used",
@@ -213,7 +214,7 @@ pub(crate) async fn assign_agent_for_task_in_tx(
            AND NOT EXISTS ( \
                SELECT 1 FROM runs r \
                WHERE r.agent_id = a.id \
-                 AND r.status IN ('starting', 'running', 'waiting_for_approval') \
+                 AND r.design_agent_released_at IS NULL AND r.status IN ('starting', 'running', 'waiting_for_approval') \
            ) \
          ORDER BY (a.team_id IS NOT DISTINCT FROM $3) DESC, \
                   (a.model IS NOT NULL AND btrim(a.model) <> '') DESC, \
@@ -240,7 +241,7 @@ pub(crate) async fn assign_agent_for_task_in_tx(
            AND NOT EXISTS ( \
                SELECT 1 FROM runs r \
                WHERE r.temporary_agent_id = ta.id \
-                 AND r.status IN ('starting', 'running', 'waiting_for_approval') \
+                 AND r.design_agent_released_at IS NULL AND r.status IN ('starting', 'running', 'waiting_for_approval') \
            ) \
          ORDER BY (b.team_id IS NOT DISTINCT FROM $4) DESC, ta.created_at ASC, ta.id ASC \
          LIMIT 1",

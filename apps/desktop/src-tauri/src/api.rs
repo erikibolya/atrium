@@ -1164,36 +1164,23 @@ pub async fn logout_session(
         return false;
     };
     response.status == 200
+        && serde_json::from_str::<serde_json::Value>(&response.body)
+            .is_ok_and(|value| value["logged_out"] == true)
 }
 
-/// Best-effort server-side PAT revocation using the PAT's own token id.
-pub async fn revoke_pat(client: &Client, base_url: &str, token: &str) -> bool {
-    let credential = StoredCredential::Pat {
-        token: token.to_owned(),
-    };
-    let Ok(me) = fetch_me(client, base_url, &credential).await else {
-        return false;
-    };
-    if me.status != 200 {
-        return false;
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&me.body) else {
-        return false;
-    };
-    let Some(token_id) = value
-        .pointer("/principal/token_id")
-        .and_then(serde_json::Value::as_str)
-    else {
-        return false;
-    };
-    let Ok(parsed) = uuid::Uuid::parse_str(token_id) else {
-        return false;
-    };
-    let path = format!("/api/v1/me/tokens/{}", parsed.hyphenated());
+/// Revoke only the token identified by the original native sign-in.
+pub(crate) async fn revoke_pat(
+    client: &Client,
+    base_url: &str,
+    credential: &StoredCredential,
+    account_id: &str,
+    token_id: uuid::Uuid,
+) -> bool {
+    let path = format!("/api/v1/me/tokens/{token_id}");
     let Ok(response) = execute_http(
         client,
         base_url,
-        Some(&credential),
+        Some(credential),
         &ProxyRequest {
             idempotency_key: None,
             if_match_revision: None,
@@ -1208,7 +1195,15 @@ pub async fn revoke_pat(client: &Client, base_url: &str, token: &str) -> bool {
     else {
         return false;
     };
-    matches!(response.status, 200 | 202 | 204 | 404)
+    response.status == 200
+        && serde_json::from_str::<serde_json::Value>(&response.body).is_ok_and(|value| {
+            let pat = &value["pat"];
+            pat["id"] == token_id.to_string()
+                && pat["account_id"] == account_id
+                && pat["revoked_at"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
 }
 
 #[cfg(test)]

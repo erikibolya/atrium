@@ -21,13 +21,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::queue::model::{
-    EnqueueRunTaskRequest, InsertReviewDecisionInput, QueueActor, ReviewDecisionRecord,
-    ReviewDecisionSource, ReviewDecisionVerdict, RunRecord, RunTransitionInput, TaskRecord,
-    TaskReviewStateInput, TaskTransitionInput,
+    InsertReviewDecisionInput, QueueActor, ReviewDecisionRecord, ReviewDecisionSource,
+    ReviewDecisionVerdict, RunRecord, RunTransitionInput, TaskRecord, TaskReviewStateInput,
+    TaskTransitionInput,
 };
 use crate::queue::rows::{TASK_COLUMNS, map_task_row};
 use crate::queue::tx::{
-    append_event_in_tx, enqueue_run_task_in_tx, insert_review_decision_in_tx, lock_run_in_tx,
+    append_event_in_tx, enqueue_retry_in_tx, insert_review_decision_in_tx, lock_run_in_tx,
     lock_task_in_tx, record_audit_in_tx, transition_run_in_tx, transition_task_in_tx,
     update_task_review_state_in_tx,
 };
@@ -159,10 +159,10 @@ pub(crate) async fn load_feedback_history_in_tx(
     Ok(history)
 }
 
-/// Count committed recoveries under the task lock. Legacy audit entries already
-/// carry these fields. A grant and a streak reset in one request count only once.
-pub(crate) async fn prior_recovery_unblocks(
-    tx: &mut Transaction<'_, Postgres>,
+/// Count committed recoveries. Mutating callers hold the task lock; the feedback
+/// view uses a read-only projection. A grant and reset in one request count once.
+pub(crate) async fn prior_recovery_unblocks<'e>(
+    executor: impl sqlx::Executor<'e, Database = Postgres>,
     task_id: Uuid,
 ) -> Result<u32, QueueError> {
     let rows = sqlx::query(
@@ -171,7 +171,7 @@ pub(crate) async fn prior_recovery_unblocks(
          FROM audit_events WHERE target_type='task' AND target_id=$1 AND action='task.unblocked'",
     )
     .bind(task_id)
-    .fetch_all(tx.as_mut())
+    .fetch_all(executor)
     .await?;
     let mut count = 0_u32;
     for row in rows {
@@ -249,7 +249,7 @@ pub(crate) async fn apply_rejection_gate_in_tx(
     let distinct_signatures = history.distinct_signature_count(signature.as_deref());
     let independent_blockers = count_independent_blockers(&context.findings);
 
-    let prior_recovery_unblocks = prior_recovery_unblocks(tx, task.id).await?;
+    let prior_recovery_unblocks = prior_recovery_unblocks(tx.as_mut(), task.id).await?;
     let external = context.source == ReviewDecisionSource::ReviewerAgent
         && context
             .policy_snapshot
@@ -474,29 +474,8 @@ pub(crate) async fn apply_rejection_gate_in_tx(
 
     let mut next_command_id = None;
     if updated_task.status == TaskStatus::Ready {
-        match enqueue_run_task_in_tx(
-            tx,
-            &EnqueueRunTaskRequest {
-                task_id: updated_task.id,
-                idempotency_key: None,
-                payload: json!({}),
-                priority: None,
-                actor: context.actor,
-                now: context.now,
-            },
-        )
-        .await
-        {
-            Ok(enqueue) => next_command_id = Some(enqueue.command.id),
-            Err(QueueError::BudgetUnavailable(_)) => {
-                // The shared budget gate already recorded the wait/block state in this
-                // transaction; leave the task Ready/Blocked without an unreserved command.
-                if let Some(refreshed) = lock_task_in_tx(tx, updated_task.id).await? {
-                    updated_task = refreshed;
-                }
-            }
-            Err(error) => return Err(error),
-        }
+        next_command_id =
+            enqueue_retry_in_tx(tx, &mut updated_task, context.actor, context.now).await?;
     }
 
     let event = NewEvent::new(

@@ -13,16 +13,10 @@ use atrium_contracts::audit_tasks::{
     AuditReportPage, AuditReportView, AuditRequestPage, DismissFindingRequest,
     RestoreFindingRequest,
 };
-use atrium_contracts::common::{Metadata, TokenUsage};
-use atrium_contracts::domain::{
-    FailureClass as WireFailureClass, FailureReason as WireFailureReason, MergePolicy,
-    RunStatus as WireRunStatus, TaskKind as WireTaskKind, TaskStatus as WireTaskStatus,
-};
+use atrium_contracts::common::Metadata;
+use atrium_contracts::domain::{TaskKind as WireTaskKind, TaskStatus as WireTaskStatus};
 use atrium_contracts::events::CaptureEventPayload;
-use atrium_contracts::ids::{
-    AccountId, AgentInstanceId, CaptureId, ProjectId, ReviewDecisionId, RunId, TaskId,
-    TemporaryAgentId, WorkerId,
-};
+use atrium_contracts::ids::{AccountId, CaptureId, ProjectId, ReviewDecisionId, RunId, TaskId};
 use atrium_contracts::knowledge::{KnowledgeDocumentView, KnowledgePage};
 use atrium_contracts::mcp::{
     AgentGetInput, AgentListInput, AuditFindingDismissInput, AuditFindingRestoreInput,
@@ -47,9 +41,7 @@ use atrium_contracts::reviews::{
     ReviewDecisionSource as WireReviewDecisionSource,
     ReviewDecisionVerdict as WireReviewDecisionVerdict, ReviewDecisionView, ReviewSummaryView,
 };
-use atrium_contracts::runs::{
-    FailureSummaryView, RunEvidenceView, RunPage, RunView, VerifyResultView,
-};
+use atrium_contracts::runs::{RunEvidenceView, RunPage, VerifyResultView};
 use atrium_contracts::tasks::{GoalSummaryView, TaskPage, TaskView};
 use atrium_contracts::validation::{Validate, ValidationIssue};
 use atrium_contracts::{ErrorCode as ContractErrorCode, ErrorDetails, HEADER_IDEMPOTENCY_KEY};
@@ -73,6 +65,7 @@ use crate::api::http::{
     CursorPosition, database_error, datetime_from_micros, datetime_micros, decode_cursor,
     encode_cursor, escape_like_pattern, internal_error, timestamp_from_datetime,
 };
+use crate::api::{run_view, usage_view};
 use crate::artifacts::list_artifacts_for_run;
 use crate::audit::AuditRecord;
 use crate::audit_tasks::{
@@ -486,81 +479,13 @@ fn redact_bound(text: &str, max_chars: usize) -> String {
 // Project tools
 // ---------------------------------------------------------------------------
 
-pub(super) const PROJECT_COLUMNS: &str = concat!(
-    "p.id, p.name, p.slug, p.description, p.status, p.archived_at, p.default_branch, ",
-    "p.repository_url, p.verify_command, p.review_policy, p.settings, p.created_by, ",
-    "p.created_at, p.updated_at"
-);
+pub(super) use crate::projects::PROJECT_COLUMNS;
 
 pub(super) fn project_view_from_row(row: &PgRow) -> Result<ProjectView, McpError> {
-    let status_raw: String = row
-        .try_get("status")
-        .map_err(|error| row_error(&error, "project status decode failed"))?;
-    let status = match status_raw.as_str() {
-        "active" => ProjectStatus::Active,
-        "archived" => ProjectStatus::Archived,
-        _ => return Err(McpError::Http(ApiError::internal_error())),
-    };
-    let review_raw: String = row
-        .try_get("review_policy")
-        .map_err(|error| row_error(&error, "project review policy decode failed"))?;
-    let review_policy = match review_raw.as_str() {
-        "human_approval" => MergePolicy::HumanApproval,
-        "full_autonomy" => MergePolicy::FullAutonomy,
-        _ => return Err(McpError::Http(ApiError::internal_error())),
-    };
-    let settings: Json<Value> = row
-        .try_get("settings")
-        .map_err(|error| row_error(&error, "project settings decode failed"))?;
-    let settings: Metadata = match settings.0 {
-        Value::Object(map) => map,
-        _ => return Err(McpError::Http(ApiError::internal_error())),
-    };
-    let description: String = row
-        .try_get("description")
-        .map_err(|error| row_error(&error, "project description decode failed"))?;
-    let archived_at: Option<OffsetDateTime> = row
-        .try_get("archived_at")
-        .map_err(|error| row_error(&error, "project archived_at decode failed"))?;
-    let created_by: Uuid = row
-        .try_get("created_by")
-        .map_err(|error| row_error(&error, "project created_by decode failed"))?;
-    let created_at: OffsetDateTime = row
-        .try_get("created_at")
-        .map_err(|error| row_error(&error, "project created_at decode failed"))?;
-    let updated_at: OffsetDateTime = row
-        .try_get("updated_at")
-        .map_err(|error| row_error(&error, "project updated_at decode failed"))?;
-    Ok(ProjectView {
-        id: ProjectId::from_uuid(
-            row.try_get("id")
-                .map_err(|error| row_error(&error, "project id decode failed"))?,
-        ),
-        name: row
-            .try_get("name")
-            .map_err(|error| row_error(&error, "project name decode failed"))?,
-        slug: row
-            .try_get("slug")
-            .map_err(|error| row_error(&error, "project slug decode failed"))?,
-        description: (!description.is_empty()).then_some(description),
-        status,
-        archived_at: archived_at.map(timestamp_from_datetime).transpose()?,
-        default_branch: row
-            .try_get("default_branch")
-            .map_err(|error| row_error(&error, "project branch decode failed"))?,
-        repository_url: row
-            .try_get("repository_url")
-            .map_err(|error| row_error(&error, "project repo decode failed"))?,
-        verify_command: row
-            .try_get("verify_command")
-            .map_err(|error| row_error(&error, "project verify decode failed"))?,
-        review_policy,
-        settings,
-        created_by: AccountId::from_uuid(created_by),
-        revision: 1,
-        created_at: timestamp_from_datetime(created_at)?,
-        updated_at: timestamp_from_datetime(updated_at)?,
-    })
+    crate::projects::project_from_row(row)
+        .map_err(ApiError::from)?
+        .to_view()
+        .map_err(McpError::Http)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1247,68 +1172,6 @@ async fn task_get(
 // Run tools
 // ---------------------------------------------------------------------------
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
-fn usage_view(
-    tokens_in: Option<i64>,
-    tokens_out: Option<i64>,
-    cost_usd: Option<f64>,
-) -> Option<TokenUsage> {
-    if tokens_in.is_none() && tokens_out.is_none() && cost_usd.is_none() {
-        return None;
-    }
-    let input_tokens = u64::try_from(tokens_in.unwrap_or(0).max(0)).unwrap_or(0);
-    let output_tokens = u64::try_from(tokens_out.unwrap_or(0).max(0)).unwrap_or(0);
-    let cost_micros = cost_usd
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .map_or(0, |value| (value * 1_000_000.0).round() as u64);
-    Some(TokenUsage {
-        input_tokens,
-        output_tokens,
-        cost_micros,
-    })
-}
-
-fn run_view(run: &crate::queue::RunRecord, project_id: Uuid) -> Result<RunView, McpError> {
-    Ok(RunView {
-        id: RunId::from_uuid(run.id),
-        task_id: TaskId::from_uuid(run.task_id),
-        project_id: ProjectId::from_uuid(project_id),
-        attempt_number: run.attempt_number,
-        worker_id: run.worker_id.map(WorkerId::from_uuid),
-        agent_id: run.agent_id.map(AgentInstanceId::from_uuid),
-        temporary_agent_id: run.temporary_agent_id.map(TemporaryAgentId::from_uuid),
-        status: WireRunStatus::from(run.status),
-        failure_class: run.failure_class.map(WireFailureClass::from),
-        failure_reason: run.failure_reason.map(WireFailureReason::from),
-        branch_name: run.branch_name.clone(),
-        base_branch: run.base_branch.clone(),
-        base_commit: run.base_commit.clone(),
-        head_commit: run.head_commit.clone(),
-        merge_commit: run.merge_commit.clone(),
-        verify_command: run.verify_command.clone(),
-        verify_exit_code: run.verify_exit_code,
-        verify_output: run.verify_output.clone(),
-        usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),
-        escalation: crate::runs::run_escalation_view(run),
-        agent_model: run.agent_model.clone(),
-        agent_model_source: run.agent_model_source.clone(),
-        agent_team_id: run.agent_team_id.map(|value| value.to_string()),
-        reviewer_model: run.reviewer_model.clone(),
-        reviewer_model_source: run.reviewer_model_source.clone(),
-        reviewer_agent_id: run.reviewer_agent_id.map(|value| value.to_string()),
-        reviewer_team_id: run.reviewer_team_id.map(|value| value.to_string()),
-        started_at: run.started_at.map(timestamp_from_datetime).transpose()?,
-        finished_at: run.finished_at.map(timestamp_from_datetime).transpose()?,
-        created_at: timestamp_from_datetime(run.created_at)?,
-        updated_at: timestamp_from_datetime(run.updated_at)?,
-        revision: run.revision,
-    })
-}
-
 #[allow(clippy::too_many_lines)]
 async fn run_list(
     state: &AppState,
@@ -1571,16 +1434,10 @@ async fn run_evidence_get(
     } = latest_result_row
         .as_ref()
         .map_or_else(LatestResultFields::default, extract_latest_result_fields);
-    let failure_message = latest_result_row
-        .as_ref()
-        .and_then(crate::runs::failure::stored_result_failure_message);
-    let provider_auth_required = crate::runs::failure::run_provider_auth_required_for_evidence(
-        state.pool(),
-        run.id,
-        latest_result_row.as_ref(),
-    )
-    .await
-    .map_err(map_queue_error)?;
+    let failure =
+        crate::runs::failure::failure_summary(state.pool(), &run, latest_result_row.as_ref())
+            .await
+            .map_err(map_queue_error)?;
     let agent_model = agent_model.map(|text| redact_bound(&text, 256));
     let reviewer_model = reviewer_model.map(|text| redact_bound(&text, 256));
     for file in &mut changed_files {
@@ -1650,15 +1507,6 @@ async fn run_evidence_get(
         None
     };
 
-    let failure = match (run.failure_class, run.failure_reason) {
-        (Some(class), Some(reason)) => Some(FailureSummaryView {
-            class: WireFailureClass::from(class),
-            reason: WireFailureReason::from(reason),
-            message: failure_message,
-            provider_auth_required,
-        }),
-        _ => None,
-    };
     let result_inner = latest_result_row
         .as_ref()
         .and_then(|value| value.get("result").or(Some(value)));

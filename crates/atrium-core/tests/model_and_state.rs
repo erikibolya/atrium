@@ -232,6 +232,37 @@ fn audit_task_completes_directly_from_running_and_never_enters_review() {
 }
 
 #[test]
+fn an_unconfirmed_merge_can_only_quarantine_a_review_and_cannot_open_an_audit_review() {
+    for kind in ALL_TASK_KINDS {
+        for from in ALL_TASK_STATUSES {
+            let result = TaskStateMachine::block_unconfirmed_merge(from, kind);
+            if from == TaskStatus::Review {
+                assert_eq!(result, Ok(TaskStatus::Blocked));
+            } else {
+                assert_eq!(
+                    result,
+                    Err(TaskTransitionError::InvalidTransition {
+                        from,
+                        to: TaskStatus::Blocked,
+                        kind,
+                    })
+                );
+            }
+            assert!(!TaskStateMachine::can_transition(
+                from,
+                TaskStatus::Review,
+                TaskKind::Audit
+            ));
+            assert!(!TaskStateMachine::can_transition(
+                TaskStatus::Review,
+                from,
+                TaskKind::Audit
+            ));
+        }
+    }
+}
+
+#[test]
 fn task_transition_errors_are_typed_and_clear() {
     let error = TaskStateMachine::transition(
         TaskStatus::Done,

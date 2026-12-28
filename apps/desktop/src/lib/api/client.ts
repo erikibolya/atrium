@@ -7,6 +7,7 @@
  */
 
 import type {
+  AccountScope,
   NativeBridge,
   ProxyMultipart,
   ProxyRequest,
@@ -28,6 +29,7 @@ import type {
   NotificationView,
 } from "../notifications/types";
 import {
+  isProjectAttention,
   normalizeNeedsAttentionView,
   normalizeNotification,
   normalizeNotificationPage,
@@ -62,11 +64,12 @@ export interface ApiTransport {
 /** Wraps the native bridge as an API transport with typed errors. */
 export function createBridgeTransport(
   native: Pick<NativeBridge, "apiRequest">,
+  owner?: AccountScope,
 ): ApiTransport {
   return {
     async request(profileId, request) {
       try {
-        return await native.apiRequest(profileId, request);
+        return await native.apiRequest(profileId, request, owner);
       } catch (error) {
         throw toAtriumApiError(error);
       }
@@ -347,6 +350,15 @@ export class AtriumApiClient {
       "GET",
       `/api/v1/projects/${encodeURIComponent(projectId)}/needs-attention`,
     );
+    if (!isProjectAttention(result.data, projectId)) {
+      throw new AtriumApiError({
+        code: "invalid_server_response",
+        message: "Invalid needs-attention snapshot for the selected project.",
+        status: 502,
+        retryable: false,
+        request_id: result.requestId,
+      });
+    }
     return normalizeNeedsAttentionView(result.data);
   }
 
@@ -418,8 +430,9 @@ export class AtriumApiClient {
 export function createApiClient(
   native: Pick<NativeBridge, "apiRequest">,
   profileId: () => string | undefined = () => undefined,
+  owner?: AccountScope,
 ): AtriumApiClient {
-  return new AtriumApiClient(createBridgeTransport(native), profileId);
+  return new AtriumApiClient(createBridgeTransport(native, owner), profileId);
 }
 
 export { AtriumApiError, toApiErrorPayload };

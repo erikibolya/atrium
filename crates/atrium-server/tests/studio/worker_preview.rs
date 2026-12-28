@@ -1,8 +1,12 @@
 //! A live worker, git worktree, multipart artifact store and authenticated preview server.
-//! Only the model response is scripted. No provider, external repository or desktop profile.
+//! The model response is scripted. The delivery scenario uses an isolated deployment provider.
+//! No external repository or desktop profile.
 use super::*;
 use atrium_worker::renderer::upload::HttpRenderArtifactUploader;
 use axum::http::StatusCode;
+
+#[path = "delivery.rs"]
+mod delivery;
 
 fn concepts(revision: u32) -> FakeScript {
     let mut script =
@@ -173,7 +177,8 @@ async fn studio_worker_uploads_sanitized_relative_assets_and_preserves_three_pre
     let (owner, project, job) =
         seed_design_generation_for_worker(pool, &app, "studio-worker").await;
     let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
-    let server = LiveServer::spawn(app.router.clone()).await;
+    let (router, contended) = busy_fifth_upload(&app, job);
+    let server = LiveServer::spawn(router).await;
     let fixture = WorkerFixture::new(project, &token);
     let fake = Arc::new(FakeRuntime::with_scripts(vec![concepts(1)]));
     let runtime = studio_runtime(&fixture, &server, &fake);
@@ -186,6 +191,10 @@ async fn studio_worker_uploads_sanitized_relative_assets_and_preserves_three_pre
         .await
         .unwrap();
     completed_job(pool, job).await;
+    assert!(
+        contended.load(std::sync::atomic::Ordering::SeqCst),
+        "missed the fifth file"
+    );
     stop.cancel(CommandCancelReason::Shutdown);
     tokio::time::timeout(Duration::from_secs(10), worker)
         .await
@@ -304,14 +313,143 @@ async fn studio_worker_uploads_sanitized_relative_assets_and_preserves_three_pre
     );
     drop(server);
     db.cleanup().await.unwrap();
-    if std::env::var("ATRIUM_STUDIO_BROWSER").as_deref() == Ok("1") {
-        browser_scenario().await;
+    let scenario = match std::env::var("ATRIUM_STUDIO_BROWSER").as_deref() {
+        Ok("1") => Scenario::Preview,
+        Ok("capture") => Scenario::Capture,
+        Ok("handoff") => Scenario::Handoff,
+        Ok("backlog") => Scenario::Backlog,
+        Ok("review") => Scenario::Review,
+        Ok("delivery") => Scenario::Delivery,
+        _ => return,
+    };
+    browser_scenario(scenario).await;
+}
+
+// Reproduce a live Studio run which stopped at four of six files. Lock only
+// the existing project grant for the fifth upload; the server must roll back
+// the write, and the same worker must finish without regenerating the study.
+fn busy_fifth_upload(
+    app: &TestApp,
+    job: Uuid,
+) -> (axum::Router, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let pool = app.pool.clone();
+    let seen = Arc::new(AtomicBool::new(false));
+    let gate = seen.clone();
+    let router = app.router.clone().layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let pool = pool.clone();
+            let gate = gate.clone();
+            async move {
+                if req.uri().path() != "/api/v1/worker/artifacts" || gate.load(Ordering::SeqCst) {
+                    return next.run(req).await;
+                }
+                let count = async || {
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT count(*) FROM artifacts a JOIN design_generation_jobs j
+                      ON j.command_id=a.worker_command_id WHERE j.id=$1",
+                    )
+                    .bind(job)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                };
+                if count().await != 4 {
+                    return next.run(req).await;
+                }
+                let mut lock = pool.begin().await.unwrap();
+                sqlx::query(
+                    "SELECT p.token_id FROM agent_token_projects p
+                             JOIN design_generation_jobs j ON j.project_id=p.project_id
+                             WHERE j.id=$1 FOR UPDATE OF p",
+                )
+                .bind(job)
+                .fetch_one(lock.as_mut())
+                .await
+                .unwrap();
+                let response = next.run(req).await;
+                lock.commit().await.unwrap();
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                assert_eq!(count().await, 4);
+                gate.store(true, Ordering::SeqCst);
+                response
+            }
+        },
+    ));
+    (router, seen)
+}
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Preview,
+    Capture,
+    Handoff,
+    Backlog,
+    Review,
+    Delivery,
+}
+
+// Exercise the real membership approval gate before giving the browser a session.
+async fn capture_member(
+    app: &TestApp,
+    project: Uuid,
+    manager_email: &str,
+    owner: Uuid,
+) -> p3_04_support::Session {
+    let email = "capture-browser@atrium.test";
+    let member = seed_account(&app.pool, email, "member").await;
+    add_membership(&app.pool, project, member, "tester", owner).await;
+    let manager = login(app, manager_email).await;
+    let response = send_json(
+        app,
+        Method::PATCH,
+        &format!("/api/v1/projects/{project}/memberships/{member}"),
+        manager.mutation_headers(),
+        Some(&json!({"role":"member","require_task_approval":true})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body["task_approver_id"], owner.to_string());
+    login(app, email).await
+}
+
+async fn check_capture_result(pool: &PgPool, project: Uuid, owner: Uuid, fake: &FakeRuntime) {
+    let counts: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM visual_captures), (SELECT count(*) FROM tasks),
+                (SELECT count(*) FROM design_studies), (SELECT count(*) FROM design_generation_jobs),
+                (SELECT count(*) FROM design_variants WHERE state='ready'),
+                (SELECT count(*) FROM worker_commands WHERE kind IN ('run_task','merge_run'))",
+    ).fetch_one(pool).await.unwrap();
+    assert_eq!(counts, (1, 1, 1, 1, 3, 0));
+    let (capture, round, media): (Uuid, Uuid, Uuid) = sqlx::query_as(
+        "SELECT c.id, c.round_id, c.media_artifact_id FROM visual_captures c
+         JOIN visual_task_links l ON l.capture_id=c.id AND l.kind='created_task' AND l.round_id<>c.round_id
+         JOIN tasks t ON t.id=l.task_id AND t.project_id=c.project_id
+         JOIN design_studies s ON s.source_capture_id=c.id AND s.source_round_id=c.round_id
+         WHERE c.project_id=$1 AND t.status='backlog' AND t.pending_approver_id=$2
+           AND s.project_id=c.project_id AND s.state='variants_ready' AND s.task_id IS NULL
+           AND s.selected_variant_id IS NULL",
+    ).bind(project).bind(owner).fetch_one(pool).await.unwrap();
+    let recorded = fake.recorded();
+    assert_eq!(recorded.sessions.len(), 1);
+    assert_eq!(recorded.prompts.len(), 1);
+    let prompt = &recorded.prompts[0];
+    assert_eq!(
+        prompt
+            .matches("Align the heading with the order list")
+            .count(),
+        1
+    );
+    assert!(prompt.contains("Checkout layout"));
+    for id in [capture, round, media] {
+        assert!(!prompt.contains(&id.to_string()));
     }
+    assert!(!prompt.contains("iVBORw0KGgo"));
 }
 
 // Only this test binary has the fixture routes, on a dedicated loopback address so local
 // development sessions on localhost or 127.0.0.1 are never replaced.
-async fn browser_scenario() {
+async fn browser_scenario(scenario: Scenario) {
     use axum::http::{HeaderMap, header};
     use axum::response::Html;
     use axum::routing::{get, post};
@@ -319,13 +457,20 @@ async fn browser_scenario() {
         .await
         .expect("PostgreSQL required");
     let pool = db.pool();
-    let app = TestApp::new(&db);
+    let mut app = TestApp::new(&db);
+    if matches!(scenario, Scenario::Delivery) {
+        delivery::isolate(&mut app);
+    }
     let email = "studio-browser@atrium.test";
     let owner = seed_account(pool, email, "member").await;
     let project = seed_project(pool, "studio-preview", owner).await;
     add_membership(pool, project, owner, "manager", owner).await;
     let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
-    let session = login(&app, email).await;
+    let session = if matches!(scenario, Scenario::Capture | Scenario::Handoff) {
+        capture_member(&app, project, email, owner).await
+    } else {
+        login(&app, email).await
+    };
     let mut headers = HeaderMap::new();
     for pair in session.cookie.split("; ") {
         headers.append(
@@ -363,19 +508,64 @@ async fn browser_scenario() {
         handle: tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
     };
     let fixture = WorkerFixture::new(project, &token);
-    let fake = Arc::new(FakeRuntime::with_scripts(vec![
-        FakeScript::success("Incomplete first draft").with_usage(10, 4, 7),
-        concepts(1),
-        concepts(2),
-    ]));
-    let runtime = studio_runtime(&fixture, &server, &fake);
+    let scripts = match scenario {
+        Scenario::Capture | Scenario::Handoff => vec![concepts(1)],
+        Scenario::Backlog => vec![],
+        Scenario::Delivery => delivery::prepare(&app, project, &session).await,
+        Scenario::Review => {
+            // Waiting for human review occupies the assigned programmer.
+            support::provision_programmers(pool, project, 3).await;
+            sqlx::query(
+                "UPDATE projects SET review_policy='human_approval',
+                 verify_command='git grep --untracked -q answer -- src/lib.rs' WHERE id=$1",
+            )
+            .bind(project)
+            .execute(pool)
+            .await
+            .unwrap();
+            (0..3)
+                .flat_map(|_| {
+                    [
+                        s02_agent_script("Implemented the calculation.")
+                            .with_usage(23, 7, 45)
+                            .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n"),
+                        s02_reviewer_script(approve_json()).with_usage(11, 3, 5),
+                    ]
+                })
+                .collect()
+        }
+        Scenario::Preview => vec![
+            FakeScript::success("Incomplete first draft").with_usage(10, 4, 7),
+            concepts(1),
+            concepts(2),
+        ],
+    };
+    let fake = Arc::new(FakeRuntime::with_scripts(scripts));
+    let runtime = if matches!(scenario, Scenario::Review | Scenario::Delivery) {
+        WorkerRuntime::new(
+            fixture.config_with_lease_ttl(&server.url, "60000"),
+            Arc::new(AtriumExecutor::with_runtime(fake.clone())),
+        )
+        .unwrap()
+        .with_command_kinds(if matches!(scenario, Scenario::Delivery) {
+            vec![CommandKind::RunTask, CommandKind::MergeRun]
+        } else {
+            vec![CommandKind::RunTask]
+        })
+    } else {
+        studio_runtime(&fixture, &server, &fake)
+    };
     let stop = Cancellation::new();
     let shutdown = stop.clone();
     let worker = tokio::spawn(async move { runtime.run_with_shutdown(shutdown).await });
     wait_for_worker_registration(pool, Duration::from_secs(10)).await;
+    let supervisor =
+        SupervisorService::new(pool.clone()).with_artifact_store(app.state.artifact_store());
+    if matches!(scenario, Scenario::Delivery) {
+        Box::pin(delivery::verify_merge(&app, &fixture, project, &supervisor)).await;
+    }
     // In single-threaded libtest the test name is already on stdout without a newline.
     println!("\nSTUDIO_TEST_URL={}", server.url);
-    let supervisor = SupervisorService::new(pool.clone());
     let mut ticks = tokio::time::interval(Duration::from_millis(500));
     tokio::time::timeout(Duration::from_secs(600), async {
         loop {
@@ -393,6 +583,156 @@ async fn browser_scenario() {
         .unwrap()
         .unwrap()
         .unwrap();
+    match scenario {
+        Scenario::Capture => check_capture_result(pool, project, owner, &fake).await,
+        Scenario::Preview => check_studio_result(pool, project, &fake).await,
+        Scenario::Handoff => check_approval(pool, project, owner, &fake).await,
+        Scenario::Backlog => check_backlog(pool, project, &fake).await,
+        Scenario::Review => check_review(pool, project, &fake).await,
+        Scenario::Delivery => delivery::check(pool, project, owner, &fake).await,
+    }
+    drop(server);
+    db.cleanup().await.unwrap();
+}
+
+async fn check_review(pool: &PgPool, project: Uuid, fake: &FakeRuntime) {
+    assert_eq!(fake.recorded().sessions.len(), 6);
+    let history: Vec<(String, String, i32, String, i64, i64)> = sqlx::query_as(
+        "SELECT t.title,t.status,t.attempts_used,r.status,
+            (SELECT count(*) FROM worker_commands c WHERE c.task_id=t.id AND c.status='queued'
+                 AND c.kind='run_task' AND c.attempt=0 AND c.run_id IS NULL),
+            (SELECT count(*) FROM budget_reservations b WHERE b.task_id=t.id AND b.status='active')
+         FROM tasks t JOIN runs r ON r.task_id=t.id
+         WHERE t.project_id=$1 AND t.infra_attempts=0 AND t.needs_attention_reason IS NULL
+            AND r.attempt_number=1 AND (SELECT count(*) FROM spend_ledger WHERE run_id=r.id)=2
+            AND (SELECT sum(cost_micros) FROM spend_ledger WHERE run_id=r.id)=50
+            AND EXISTS (SELECT FROM review_decisions WHERE run_id=r.id
+                        AND source='reviewer_agent' AND verdict='approve')
+         ORDER BY t.title",
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        history,
+        [
+            (
+                "Await decision".into(),
+                "review".into(),
+                1,
+                "waiting_for_approval".into(),
+                0,
+                0
+            ),
+            (
+                "Revise calculation".into(),
+                "ready".into(),
+                1,
+                "failed".into(),
+                1,
+                1
+            ),
+            (
+                "Stop calculation".into(),
+                "ready".into(),
+                0,
+                "cancelled".into(),
+                1,
+                1
+            ),
+        ]
+    );
+    let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM worker_commands),
+            (SELECT count(*) FROM worker_commands WHERE kind='merge_run'),
+            (SELECT count(*) FROM audit_events a JOIN runs r ON a.target_id=r.id
+             WHERE a.action='run.stopped' AND r.status='cancelled'
+                AND a.metadata->>'reason'='Recheck the inputs' AND a.metadata->>'task_blocked'='true'),
+            (SELECT count(*) FROM review_decisions d JOIN runs r ON d.run_id=r.id
+             WHERE r.status='failed' AND d.source='human' AND d.verdict='request_changes'
+               AND d.feedback='Handle negative values' AND d.feedback_signature IS NOT NULL)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (3, 5, 0, 1, 1));
+}
+
+async fn check_approval(pool: &PgPool, project: Uuid, owner: Uuid, fake: &FakeRuntime) {
+    assert_eq!(fake.recorded().sessions.len(), 1);
+    let held: bool = sqlx::query_scalar(
+        "SELECT s.state='approved' AND v.state='approved' AND v.variant_key='concept_b'
+             AND d.decision='approve_variant' AND d.feedback='Keep the guided layout'
+             AND d.actor_account_id=h.created_by AND h.created_by<>$2
+             AND t.status='backlog' AND t.pending_approver_id=$2 AND t.attempts_used=0
+             AND t.design_review_refs->'artifact_refs'=h.selected_snapshot->'references'
+             AND h.selected_snapshot->>'variant_id'=v.id::text AND NOT h.pending_rebuild
+             AND EXISTS (SELECT FROM design_handoff_references r
+                 WHERE r.handoff_id=h.id AND r.artifact_id=v.preview_artifact_id AND r.role='preview')
+             AND (SELECT count(*) FROM tasks)=1 AND (SELECT count(*) FROM design_handoffs)=1
+             AND NOT EXISTS (SELECT FROM worker_commands WHERE kind IN ('run_task','merge_run'))
+             AND NOT EXISTS (SELECT FROM budget_reservations WHERE task_id=t.id)
+         FROM design_studies s JOIN design_variants v ON v.id=s.selected_variant_id
+         JOIN design_decisions d ON d.variant_id=v.id AND d.study_id=s.id
+         JOIN design_handoffs h ON h.decision_id=d.id AND h.variant_id=v.id
+         JOIN tasks t ON t.id=h.implementation_task_id AND t.design_handoff_id=h.id
+         WHERE s.project_id=$1 AND t.project_id=$1",
+    )
+    .bind(project)
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        held,
+        "the selected variant must stay linked to one unqueued member task"
+    );
+}
+
+async fn check_backlog(pool: &PgPool, project: Uuid, fake: &FakeRuntime) {
+    assert!(fake.recorded().sessions.is_empty());
+    let tasks: Vec<(String, String, String, i32, i64, i64)> = sqlx::query_as(
+        "SELECT t.title,t.description,t.status,t.attempts_used,
+            (SELECT count(*) FROM worker_commands c WHERE c.task_id=t.id),
+            (SELECT count(*) FROM budget_reservations b WHERE b.task_id=t.id AND b.status='active')
+         FROM tasks t WHERE t.project_id=$1 ORDER BY t.title",
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        tasks,
+        [
+            (
+                "Invoice export".into(),
+                "Include VAT".into(),
+                "ready".into(),
+                0,
+                1,
+                1
+            ),
+            (
+                "Upravit rozcestník".into(),
+                "Až po konzultaci".into(),
+                "backlog".into(),
+                0,
+                0,
+                0
+            ),
+        ]
+    );
+    let commands: Vec<(String, String, i32)> =
+        sqlx::query_as("SELECT kind,status,attempt FROM worker_commands WHERE project_id=$1")
+            .bind(project)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(commands, [("run_task".into(), "queued".into(), 0)]);
+}
+
+async fn check_studio_result(pool: &PgPool, project: Uuid, fake: &FakeRuntime) {
     assert_eq!(fake.recorded().sessions.len(), 3);
     let counts: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM design_studies WHERE state='variants_ready'), \
@@ -403,6 +743,23 @@ async fn browser_scenario() {
     .await
     .unwrap();
     assert_eq!(counts, (1, 2, 6, 0));
-    drop(server);
-    db.cleanup().await.unwrap();
+    let isolated: bool = sqlx::query_scalar(
+        "SELECT pl.state='active' AND pl.only_generation_job_id IS NULL AND pl.only_task_id IS NULL \
+            AND pl.generation_attempts_used IS NULL AND j.attempt=1 AND pl.deadline_at IS NOT NULL \
+            AND EXISTS (SELECT FROM audit_events a WHERE a.project_id=pl.project_id AND a.action='loop.updated' \
+                AND a.metadata->>'state'='paused' AND a.metadata->>'only_generation_job_id'=j.id::text \
+                AND a.metadata->>'generation_attempts_used'='0' AND (a.metadata->>'revision')::bigint=pl.revision-1) \
+            AND (SELECT count(*) FROM audit_events a WHERE a.project_id=pl.project_id AND a.action='loop.updated' \
+                AND a.metadata->>'state'='active' AND a.metadata->>'previous_only_generation_job_id'=j.id::text)=1 \
+            AND j.state='succeeded' AND s.generation_job_id=j.id AND s.selected_variant_id IS NULL \
+            AND NOT EXISTS (SELECT FROM worker_commands WHERE kind='run_task') \
+         FROM project_loops pl JOIN design_generation_jobs j ON j.project_id=pl.project_id \
+            JOIN design_studies s ON j.study_id=s.id AND s.generation_job_id=j.id \
+         WHERE pl.project_id=$1",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(isolated);
 }

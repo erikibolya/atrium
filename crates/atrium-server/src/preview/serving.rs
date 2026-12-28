@@ -62,7 +62,6 @@ pub(crate) struct VariantPreviewContext {
     pub manifest_artifact_id: Option<Uuid>,
     pub render_job_id: Option<Uuid>,
     pub metadata: Metadata,
-    pub study_state: String,
     pub study_revision: u64,
     pub task_id: Option<Uuid>,
 }
@@ -75,7 +74,7 @@ pub(crate) struct VariantPreviewContext {
 pub(crate) const VARIANT_CONTEXT_SELECT: &str = concat!(
     "v.id, v.study_id, v.round_id, v.variant_key, v.name, v.state, v.viewport, v.route, ",
     "v.theme, v.preview_artifact_id, v.screenshot_artifact_id, v.manifest_artifact_id, ",
-    "v.render_job_id, v.metadata, s.project_id, s.state AS study_state, ",
+    "v.render_job_id, v.metadata, s.project_id, ",
     "s.revision AS study_revision, s.task_id"
 );
 
@@ -149,9 +148,6 @@ pub(crate) fn map_variant_context(row: &sqlx::postgres::PgRow) -> ApiResult<Vari
             .try_get("render_job_id")
             .map_err(|_| ApiError::internal_error())?,
         metadata,
-        study_state: row
-            .try_get("study_state")
-            .map_err(|_| ApiError::internal_error())?,
         study_revision,
         task_id: row
             .try_get("task_id")
@@ -230,6 +226,20 @@ pub(crate) fn inspect_artifact_record(
 pub(crate) fn variant_artifact_ids(
     context: &VariantPreviewContext,
 ) -> Vec<(PreviewArtifactRole, Uuid)> {
+    reference_ids(
+        context.preview_artifact_id,
+        context.screenshot_artifact_id,
+        context.manifest_artifact_id,
+        &context.metadata,
+    )
+}
+
+pub(crate) fn reference_ids(
+    preview: Option<Uuid>,
+    screenshot: Option<Uuid>,
+    manifest: Option<Uuid>,
+    metadata: &Metadata,
+) -> Vec<(PreviewArtifactRole, Uuid)> {
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
     let mut push = |role: PreviewArtifactRole, id: Uuid| {
@@ -237,16 +247,16 @@ pub(crate) fn variant_artifact_ids(
             result.push((role, id));
         }
     };
-    if let Some(id) = context.preview_artifact_id {
+    if let Some(id) = preview {
         push(PreviewArtifactRole::Preview, id);
     }
-    if let Some(id) = context.screenshot_artifact_id {
+    if let Some(id) = screenshot {
         push(PreviewArtifactRole::Screenshot, id);
     }
-    if let Some(id) = context.manifest_artifact_id {
+    if let Some(id) = manifest {
         push(PreviewArtifactRole::Manifest, id);
     }
-    if let Some(Value::Array(items)) = context.metadata.get("artifacts") {
+    if let Some(Value::Array(items)) = metadata.get("artifacts") {
         for item in items {
             let Some(id_str) = item.get("artifact_id").and_then(Value::as_str) else {
                 continue;
@@ -413,15 +423,10 @@ pub(crate) async fn describe_variant(
         ),
         None => (None, None, None),
     };
-    let handoff_pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM design_handoffs \
-         WHERE project_id = $1 AND variant_id = $2 AND pending_rebuild)",
-    )
-    .bind(context.project_id)
-    .bind(context.variant_id)
-    .fetch_one(state.pool())
-    .await
-    .map_err(|error| crate::api::http::database_error(&error))?;
+    let handoff_pending =
+        crate::design::handoff::variant_waiting(state, context.project_id, context.variant_id, now)
+            .await
+            .map_err(crate::api::access::map_queue_error)?;
     let latest_rebuild = super::rebuild::latest_job_view(state.pool(), context.variant_id).await?;
     Ok(PreviewDescriptor {
         project_id: ProjectId::from_uuid(context.project_id),

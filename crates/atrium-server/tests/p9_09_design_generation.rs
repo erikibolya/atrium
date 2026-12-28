@@ -14,13 +14,27 @@
 #[path = "p2_07_support/mod.rs"]
 mod p207;
 use p207 as p2_07_support;
+#[path = "p9_09_support/admission.rs"]
+mod admission;
 #[path = "p9_09_support/cancel_capture.rs"]
 mod cancel_capture;
 #[path = "p5_02_support/mod.rs"]
 mod capture;
+#[path = "p9_09_support/capture_source.rs"]
+mod capture_source;
+#[path = "p9_09_support/isolated_generation.rs"]
+mod isolated_generation;
+#[path = "p9_09_support/limits.rs"]
+mod limits;
 #[path = "p4_06_support/mod.rs"]
 mod p406;
+#[path = "p9_09_support/plan_isolation.rs"]
+mod plan_isolation;
+#[path = "p9_09_support/request_retention.rs"]
+mod request_retention;
 mod support;
+#[path = "support/worker_claim.rs"]
+mod worker_claim;
 
 use std::sync::Arc;
 
@@ -60,6 +74,16 @@ async fn register_worker_with_kinds(
     name: &str,
     kinds: &[&str],
 ) -> Uuid {
+    register_labelled_worker(app, token, name, kinds, &[]).await
+}
+
+async fn register_labelled_worker(
+    app: &TestApp,
+    token: &str,
+    name: &str,
+    kinds: &[&str],
+    labels: &[&str],
+) -> Uuid {
     let body = json!({
         "protocol_version": 1,
         "name": name,
@@ -68,6 +92,7 @@ async fn register_worker_with_kinds(
         "os": "linux",
         "arch": "x86_64",
         "capabilities": {
+            "labels": labels,
             "command_kinds": kinds,
             "sandboxes": ["process"],
             "toolchains": [],
@@ -181,7 +206,8 @@ async fn tick(app: &TestApp) {
 }
 
 async fn tick_at(app: &TestApp, now: OffsetDateTime) {
-    let service = SupervisorService::new(app.pool.clone());
+    let service =
+        SupervisorService::new(app.pool.clone()).with_artifact_store(app.state.artifact_store());
     service.tick(now).await.expect("supervisor tick");
 }
 
@@ -378,6 +404,64 @@ async fn assert_no_secret_anywhere(app: &TestApp, project: Uuid) {
 }
 
 #[tokio::test]
+async fn legacy_signed_repository_url_is_redacted_on_generation_dispatch_and_claim() {
+    use sha2::{Digest, Sha256};
+
+    let Some(db) = migrated_test_db_or_skip("p909_legacy_url").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member, ..) =
+        p406::seed_design_project(&app).await;
+    let token = create_agent_token(
+        &app.pool,
+        manager,
+        project,
+        &["worker:register", "worker:claim"],
+    )
+    .await;
+    let worker = register_generation_worker(&app, &token).await;
+    let study = create_study(&app, &member, project, "Legacy", Some("Simplify checkout")).await;
+    assert_eq!(study.status, StatusCode::OK);
+    let old = "https://git.example.test/org/repo.git?ticket=PRIVATE_SENTINEL";
+    // Historical hashes cover the original URL. Dispatch projects it to a safe value.
+    let mut legacy: Value =
+        sqlx::query_scalar("SELECT payload FROM design_generation_jobs WHERE project_id=$1")
+            .bind(project)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    legacy["repository_url"] = json!(old);
+    let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&legacy).unwrap()));
+    sqlx::query("UPDATE design_generation_jobs SET payload=$2, plan_hash=$3 WHERE project_id=$1")
+        .bind(project)
+        .bind(&legacy)
+        .bind(hash)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    tick(&app).await;
+    let command: Value = sqlx::query_scalar(
+        "SELECT payload FROM worker_commands WHERE project_id=$1 AND kind='design.generate'",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(!command.to_string().contains("PRIVATE_SENTINEL"));
+    assert_eq!(command["repository_url"], "[REDACTED]");
+    // A server upgraded between dispatch and claim can already have an old
+    // command matching the original plan. It must not reach the worker as-is.
+    sqlx::query("UPDATE worker_commands SET payload=jsonb_set(payload,'{repository_url}',to_jsonb($2::text)) WHERE project_id=$1 AND kind='design.generate'")
+        .bind(project).bind(old).execute(&app.pool).await.unwrap();
+    let (status, body, text) = claim_generation(&app, &token, worker).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!text.contains("PRIVATE_SENTINEL"));
+    assert_eq!(body["command"]["payload"]["repository_url"], "[REDACTED]");
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn new_study_generates_uploads_previews_and_variants_are_selectable() {
     let Some(db) = migrated_test_db_or_skip(
         "new_study_generates_uploads_previews_and_variants_are_selectable",
@@ -406,7 +490,7 @@ async fn new_study_generates_uploads_previews_and_variants_are_selectable() {
     // Project repository URL may contain embedded credentials; generation payloads must redact it.
     sqlx::query("UPDATE projects SET repository_url = $1 WHERE id = $2")
         .bind(format!(
-            "https://deploy:{SECRET_SENTINEL}@git.example.test/atrium/checkout.git"
+            "https://deploy:{SECRET_SENTINEL}@git.example.test/atrium/checkout.git?ticket=PRIVATE_SENTINEL"
         ))
         .bind(project)
         .execute(&app.pool)
@@ -498,6 +582,8 @@ async fn new_study_generates_uploads_previews_and_variants_are_selectable() {
     let stored_repository_url = initial_payload["repository_url"]
         .as_str()
         .expect("repository_url");
+    assert!(!initial_payload.to_string().contains("PRIVATE_SENTINEL"));
+    assert_eq!(stored_repository_url, "[REDACTED]");
     assert!(
         stored_repository_url.contains("[REDACTED]")
             && !stored_repository_url.contains(SECRET_SENTINEL),
@@ -913,6 +999,7 @@ async fn new_study_generates_uploads_previews_and_variants_are_selectable() {
         project,
         study,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::ApproveVariant,
             variant_id: Some(
                 atrium_contracts::ids::DesignVariantId::parse(&first_variant_id).expect("id"),
@@ -1568,6 +1655,12 @@ async fn generation_lease_expiry_is_infrastructure_and_brief_edit_cancels_pendin
     .execute(&app.pool)
     .await
     .expect("expire lease");
+    support::db::assert_busy_expiry_deferred(
+        &app.pool, Uuid::parse_str(&command_id).unwrap(), OffsetDateTime::now_utc(), &[
+            "SELECT id FROM design_generation_jobs WHERE command_id=$1 FOR UPDATE",
+            "SELECT id FROM design_studies WHERE id=(SELECT study_id FROM design_generation_jobs WHERE command_id=$1) FOR UPDATE",
+            "SELECT id FROM budget_reservations WHERE design_generation_job_id=(SELECT id FROM design_generation_jobs WHERE command_id=$1) FOR UPDATE",
+        ]).await;
     let queue = atrium_server::queue::QueueService::new(app.pool.clone());
     queue
         .recover_expired(OffsetDateTime::now_utc())
@@ -2405,6 +2498,15 @@ async fn restricted_loop_holds_linked_generation_render_and_new_dispatch_until_e
     assert_eq!(pending.status, StatusCode::OK, "{}", pending.text);
     let pending_id = Uuid::parse_str(pending.body["id"].as_str().unwrap()).unwrap();
     tick(&app).await;
+    let detail = send_json(
+        &app,
+        Method::GET,
+        &p406::study_url(project, render_id),
+        session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(detail.body["render_availability"]["gate"], "task_only");
     for supported in [&kinds[..], &kinds[1..], &kinds[..1]] {
         let (status, _, text) = claim_worker_with_kinds(&app, &token, worker, supported).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
@@ -2424,7 +2526,7 @@ async fn restricted_loop_holds_linked_generation_render_and_new_dispatch_until_e
         ("pause", json!({"expected_revision":3})),
         (
             "resume",
-            json!({"expected_revision":4,"resume_all_tasks":true}),
+            json!({"expected_revision":4,"resume_all_tasks":true,"deadline_at":deadline}),
         ),
     ] {
         let response = send_json(
@@ -2836,11 +2938,14 @@ async fn fail_generation_infrastructure(
     )
     .await;
     assert_eq!(failed.status, StatusCode::OK, "{}", failed.text);
-    sqlx::query_scalar("SELECT id FROM design_generation_jobs WHERE study_id = $1")
-        .bind(study)
-        .fetch_one(&app.pool)
-        .await
-        .expect("job id")
+    sqlx::query_scalar(
+        "SELECT id FROM design_generation_jobs WHERE study_id = $1 AND command_id = $2",
+    )
+    .bind(study)
+    .bind(Uuid::parse_str(command_id).unwrap())
+    .fetch_one(&app.pool)
+    .await
+    .expect("job id")
 }
 
 #[tokio::test]
@@ -3564,6 +3669,211 @@ async fn register_generation_worker_token(
     (token, worker_id)
 }
 
+async fn managed_designer(app: &TestApp, manager: Uuid, project: Uuid) -> (String, Uuid) {
+    let token = create_agent_token(
+        &app.pool,
+        manager,
+        project,
+        &[
+            "worker:register",
+            "worker:claim",
+            "worker:lease",
+            "worker:events",
+            "worker:result",
+        ],
+    )
+    .await;
+    let worker = register_labelled_worker(
+        app,
+        &token,
+        "managed-designer",
+        &["design.generate"],
+        &["design-model-v1", "explicit-model-required-v1"],
+    )
+    .await;
+    (token, worker)
+}
+
+#[tokio::test]
+async fn managed_designer_preflight_preserves_the_brief_and_needs_no_attempt_or_reservation() {
+    let Some(db) = migrated_test_db_or_skip("managed_designer").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, other, _, admin, member, _, _) =
+        p406::seed_design_project(&app).await;
+    let (token, worker) = managed_designer(&app, manager, project).await;
+    let response = create_study(
+        &app,
+        &member,
+        project,
+        "Board",
+        Some("Keep the roster on the left."),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    let study = Uuid::parse_str(response.body["id"].as_str().unwrap()).unwrap();
+    tick(&app).await;
+    tick(&app).await;
+    let view = send_json(
+        &app,
+        Method::GET,
+        &study_child_url(project, study, "/generations"),
+        member.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(view.status, StatusCode::OK);
+    let failed = &view.body["items"][0];
+    assert_eq!(failed["failure_code"], "designer_model_required");
+    assert_eq!(failed["failure_class"], "configuration");
+    assert_eq!(failed["retryable"], false);
+    let safe: bool = sqlx::query_scalar(
+        "SELECT s.state='generation_failed' AND s.brief='Keep the roster on the left.' \
+            AND j.command_id IS NULL AND j.attempt=0 AND j.task_attempts=0 AND j.infrastructure_attempts=0 \
+            AND NOT EXISTS (SELECT 1 FROM budget_reservations WHERE design_generation_job_id=j.id) \
+            AND NOT EXISTS (SELECT 1 FROM worker_commands WHERE project_id=s.project_id AND kind='design.generate') \
+         FROM design_studies s JOIN design_generation_jobs j ON j.id=s.generation_job_id WHERE s.id=$1")
+        .bind(study).fetch_one(&app.pool).await.unwrap();
+    assert!(safe);
+    assert_eq!(
+        claim_generation(&app, &token, worker).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let list = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{project}/roles?role_key=designer"),
+        admin.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text);
+    let role = list.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["key"] == "designer" && role["team_id"].is_null())
+        .unwrap();
+    let role_id = role["id"].as_str().unwrap();
+    let change = json!({"expected_revision":role["revision"],"model":"example/designer#high"});
+    let path = format!("/api/v1/projects/{project}/roles/{role_id}");
+    for (url, session) in [
+        (path.clone(), &member),
+        (format!("/api/v1/projects/{other}/roles/{role_id}"), &admin),
+    ] {
+        let denied = send_json(
+            &app,
+            Method::PATCH,
+            &url,
+            session.mutation_headers(),
+            Some(&change),
+        )
+        .await;
+        assert!(matches!(
+            denied.status,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ));
+    }
+    let updated = send_json(
+        &app,
+        Method::PATCH,
+        &path,
+        admin.mutation_headers(),
+        Some(&change),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.text);
+    for field in ["id", "agent_name", "prompt", "permissions", "name"] {
+        assert_eq!(updated.body[field], role[field]);
+    }
+    assert_eq!(updated.body["model"], "example/designer#high");
+    let regenerated = send_json(
+        &app,
+        Method::POST,
+        &study_child_url(project, study, "/generations"),
+        member.mutation_headers(),
+        Some(&json!({"variant_count":2})),
+    )
+    .await;
+    assert_eq!(regenerated.status, StatusCode::OK, "{}", regenerated.text);
+    assert_ne!(regenerated.body["job"]["id"], failed["id"]);
+    tick(&app).await;
+    let (status, body, _) = claim_generation(&app, &token, worker).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["command"]["payload"]["model"], "example/designer#high");
+    assert_eq!(
+        body["command"]["payload"]["brief"],
+        "Keep the roster on the left."
+    );
+    assert_eq!(
+        body["command"]["payload"]["variants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_designer_joining_after_dispatch_cannot_claim_an_unpinned_command() {
+    let Some(db) = migrated_test_db_or_skip("late_designer").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member, _, _) =
+        p406::seed_design_project(&app).await;
+    let created = create_study(
+        &app,
+        &member,
+        project,
+        "Before register",
+        Some("Use the header"),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK);
+    tick(&app).await;
+    let (token, worker) = managed_designer(&app, manager, project).await;
+    assert_eq!(
+        claim_generation(&app, &token, worker).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let safe: bool = sqlx::query_scalar(
+        "SELECT c.status='cancelled' AND c.worker_id IS NULL AND j.attempt=0 AND j.state='failed' \
+           AND j.failure_code='designer_model_required' AND j.task_attempts=0 AND j.infrastructure_attempts=0 \
+           AND NOT EXISTS (SELECT 1 FROM budget_reservations WHERE design_generation_job_id=j.id AND status='active') \
+         FROM design_generation_jobs j JOIN worker_commands c ON c.id=j.command_id WHERE j.project_id=$1")
+        .bind(project).fetch_one(&app.pool).await.unwrap();
+    assert!(safe);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_designer_defers_to_an_eligible_worker_with_a_default() {
+    let Some(db) = migrated_test_db_or_skip("mixed_designers").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member, _, _) =
+        p406::seed_design_project(&app).await;
+    let (managed, worker) = managed_designer(&app, manager, project).await;
+    let (regular, other) = register_generation_worker_token(&app, manager, project).await;
+    assert_ne!(worker, other);
+    let response = create_study(&app, &member, project, "Mixed", Some("Use the header")).await;
+    assert_eq!(response.status, StatusCode::OK);
+    tick(&app).await;
+    assert_eq!(
+        claim_generation(&app, &managed, worker).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, body, _) = claim_generation(&app, &regular, other).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["command"]["payload"]["study_id"], response.body["id"]);
+    assert!(body["command"]["payload"]["model"].is_null());
+    db.cleanup().await.unwrap();
+}
+
 #[tokio::test]
 async fn designer_model_gate_skips_legacy_and_incompatible_workers_and_never_uses_stale_selection()
 {
@@ -4284,7 +4594,11 @@ async fn design_generation_settlement_serializes_with_competing_admission_and_se
         None,
         Some(usage.clone()),
     );
-    let (response, competing_outcome, ()) = tokio::join!(submission, competing, control);
+    let (response, competing_outcome, ()) = tokio::join!(
+        admission::during_price_edit(&app.pool, job, submission),
+        competing,
+        control
+    );
     drop(pause_conn);
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
     assert_eq!(
@@ -4765,7 +5079,7 @@ async fn expired_design_lease_retry_keeps_original_usage_once_and_retry_reservat
     )
     .await;
     for delivery in 0..2 {
-        let late = submit_design_result(
+        let submission = submit_design_result(
             &app,
             &token,
             worker_id,
@@ -4774,8 +5088,8 @@ async fn expired_design_lease_retry_keeps_original_usage_once_and_retry_reservat
             None,
             Some(late_usage.clone()),
             None,
-        )
-        .await;
+        );
+        let late = admission::during_price_edit(&app.pool, job, submission).await;
         assert_ne!(late.status, StatusCode::OK);
         let original_rows: Vec<(String, i64, i64, i64, bool, bool)> = sqlx::query_as(
             "SELECT idempotency_key, cost_micros, tokens_in, tokens_out, cost_known, tokens_known \
@@ -5245,6 +5559,32 @@ async fn concurrent_design_generations_for_last_capacity_reserve_only_one() {
     .expect("waiting job reservations");
     assert_eq!(waiting_reservations, 0);
 
+    let waiting_study: Uuid =
+        sqlx::query_scalar("SELECT study_id FROM design_generation_jobs WHERE id=$1")
+            .bind(waiting_job.0)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    let diagnostic = || async {
+        let response = send_json(
+            &app,
+            Method::GET,
+            &study_child_url(
+                project,
+                waiting_study,
+                &format!("/generations/{}", waiting_job.0),
+            ),
+            member_session.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        response.body["metadata"]["availability"]["generation"].clone()
+    };
+    assert_eq!(diagnostic().await, "budget_wait");
+    assert_eq!(diagnostic().await, "budget_wait");
+    assert_single_active_capacity(&app.pool, project, 60).await;
+
     // Claim the single admitted command, then cancel it so the waiting job can reserve on the
     // next supervisor tick and compete for the same freed capacity.
     let (claim_status, body, text) = claim_generation(&app, &token, worker_id).await;
@@ -5274,6 +5614,7 @@ async fn concurrent_design_generations_for_last_capacity_reserve_only_one() {
     )
     .await;
     assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text);
+    assert_eq!(diagnostic().await, "awaiting_claim");
     tick(&app).await;
     let waiting_after: (Uuid, Option<Uuid>) =
         sqlx::query_as("SELECT id, command_id FROM design_generation_jobs WHERE id = $1")
@@ -5294,8 +5635,8 @@ async fn concurrent_design_generations_for_last_capacity_reserve_only_one() {
     .await
     .expect("re-reserved waiting job");
     assert_eq!(waiting_reservation, ("active".to_owned(), 60));
-    let _ = study_a;
-    let _ = study_b;
+    assert_eq!(diagnostic().await, "awaiting_claim");
+    db.cleanup().await.unwrap();
 }
 
 struct DesignBudgetRaceFixture {
@@ -5467,6 +5808,105 @@ async fn claim_design_command_for_race(
 }
 
 #[tokio::test]
+async fn design_dispatch_defers_a_price_edit_without_stalling_the_supervisor() {
+    let Some(db) = migrated_test_db_or_skip("design_dispatch_price_edit").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member_session, _, _) =
+        p406::seed_design_project(&app).await;
+    configure_priced_design_budget(&app.pool, project).await;
+    register_generation_worker_token(&app, manager, project).await;
+    let created = create_study(
+        &app,
+        &member_session,
+        project,
+        "Updated price",
+        Some("Check today's price before reserving a design model call."),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text);
+    let study = Uuid::parse_str(created.body["id"].as_str().unwrap()).unwrap();
+    let mut writer = app.pool.begin().await.unwrap();
+    sqlx::query("UPDATE projects SET settings=jsonb_set(settings,'{ai_budget,agent_input_tokens}','30') WHERE id=$1")
+        .bind(project).execute(writer.as_mut()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), tick(&app))
+        .await
+        .expect("dispatch held up unrelated planning for a price edit");
+    let deferred: bool = sqlx::query_scalar(
+        "SELECT command_id IS NULL AND attempt=0 AND state='queued'
+         AND NOT EXISTS(SELECT FROM budget_reservations WHERE design_generation_job_id=j.id)
+         FROM design_generation_jobs j WHERE j.study_id=$1",
+    )
+    .bind(study)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(deferred);
+    writer.commit().await.unwrap();
+    tick(&app).await;
+    let hold = assert_single_active_capacity(&app.pool, project, 50).await;
+    assert_eq!(hold.0, "design");
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn design_claim_rechecks_the_current_price_and_limits_before_spending_an_attempt() {
+    for pricing in [true, false] {
+        let Some(db) = migrated_test_db_or_skip("design_current_budget").await else {
+            return;
+        };
+        let fixture = seed_design_budget_race_fixture(&db, "Updated generation budget").await;
+        let pool = &fixture.app.pool;
+        let at = fixture.base + Duration::seconds(1);
+        fixture.clock.set(at);
+        if pricing {
+            sqlx::query("UPDATE projects SET settings=jsonb_set(settings,'{ai_budget,agent_input_tokens}','41') WHERE id=$1")
+                .bind(fixture.project).execute(pool).await.unwrap();
+        } else {
+            BudgetLimitService::new(pool.clone())
+                .replace_limits(
+                    fixture.project,
+                    &ReplaceBudgetLimitsInput {
+                        project_limit: BudgetLimit::UNLIMITED,
+                        daily_limit: BudgetLimit::new(None, Some(59)),
+                        task_limits: vec![],
+                        expected_revision: None,
+                        if_match: None,
+                    },
+                    at,
+                    None,
+                    &BudgetActor::system(),
+                )
+                .await
+                .unwrap();
+        }
+        let (status, _, _) =
+            claim_generation(&fixture.app, &fixture.token, fixture.worker_id).await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "stale generation reservation, pricing={pricing}"
+        );
+        tick_at(&fixture.app, at).await;
+        let deferred:bool=sqlx::query_scalar(
+            "SELECT j.attempt=0 AND j.state='queued' AND j.command_id IS NULL
+             AND c.status='cancelled' AND c.finished_at IS NOT NULL AND c.claimed_at IS NULL
+             AND NOT EXISTS(SELECT FROM budget_reservations WHERE design_generation_job_id=j.id AND status='active')
+             FROM design_generation_jobs j JOIN worker_commands c ON c.id=$2 WHERE j.id=$1")
+            .bind(fixture.job).bind(fixture.command_id).fetch_one(pool).await.unwrap();
+        assert!(deferred);
+        configure_priced_design_budget(pool, fixture.project).await;
+        tick_at(&fixture.app, at + Duration::seconds(1)).await;
+        let (_, fresh) = claim_design_command_for_race(&fixture, at + Duration::seconds(2)).await;
+        assert_ne!(fresh, fixture.command_id);
+        let hold = assert_single_active_capacity(pool, fixture.project, 60).await;
+        assert_eq!(hold.1, Some(fixture.job));
+        db.cleanup().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn concurrent_design_claim_and_expiry_competing_admission_serialize_capacity() {
     let Some(db) = migrated_test_db_or_skip(
         "concurrent_design_claim_and_expiry_competing_admission_serialize_capacity",
@@ -5510,7 +5950,7 @@ async fn concurrent_design_claim_and_expiry_competing_admission_serialize_capaci
         async move {
             wait_for_lock_wait(
                 &pool,
-                "budget_reservations",
+                "JOIN projects p",
                 Some(false),
                 "design claim racing expiry",
             )
@@ -5614,9 +6054,9 @@ async fn design_claim_winning_expiry_race_keeps_active_reservation_covering_leas
             start.notify_one();
             wait_for_lock_wait(
                 &wait_pool,
-                "budget_reservations",
+                "FROM projects",
                 Some(false),
-                "competing admission waiting on design reservation",
+                "competing admission waiting on design claim's pricing lock",
             )
             .await;
             release_advisory_lock(&mut pause_conn, pause_key)
@@ -5726,7 +6166,7 @@ async fn legacy_generation_deadline_rejects_renewal_and_accounts_before_recovery
     )
     .await;
     for _ in 0..2 {
-        let late = submit_design_result(
+        let submission = submit_design_result(
             app,
             &fixture.token,
             fixture.worker_id,
@@ -5735,8 +6175,8 @@ async fn legacy_generation_deadline_rejects_renewal_and_accounts_before_recovery
             None,
             Some(timeout_error.clone()),
             None,
-        )
-        .await;
+        );
+        let late = admission::during_price_edit(&app.pool, fixture.job, submission).await;
         assert_eq!(late.status, StatusCode::CONFLICT);
     }
     let timeout_ledger: (i64, i64, i64, i64) = sqlx::query_as(

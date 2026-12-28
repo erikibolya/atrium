@@ -53,9 +53,11 @@ The ordinary 8 KiB selection and default project/role guidance remain separate.
    can see task text. The verifier receives blocked plans with text fields removed.
 3. Implement and review a trusted probe for each check. For external checks link
    the environment slug to an active, unprotected **alpha** or **custom** environment
-   with a current successful deployment confirming the exact build commit. The provider
-   destination and run must still match the immutable dispatch event. Each report
-   revalidates the deployments for all checks in the same plan.
+   with a current successful deployment. For dispatched builds, the exact commit,
+   destination and run must still match the immutable dispatch event. For an
+   [observed push](environments.md#observe-a-push-to-alpha), the verified Git
+   history and `push_confirmed` event must cover the local build and all required
+   ancestors. Each report revalidates all deployments in the same plan.
    [Environment setup](environments.md) covers provider configuration.
 4. Put the approved mappings in a private operator-controlled JSON file. The
    following example uses illustrative IDs and loopback endpoints. Supply real
@@ -102,7 +104,11 @@ and import checks through the planner to record those explicit conditions.
 
 - Each `target` GET must read the actual build and return HTTP 200 JSON with
   `result: "passed"`, `build_commit` (full SHA), `included_commits` containing
-  every required ancestor and, for an external check, `deployment_id`. Derive
+  every required ancestor and, for an external check, `deployment_id`. When the
+  check's `deployment_commit` differs from the plan's `build_commit`, measure the
+  deployed SHA as `build_commit` and also include the original local build in
+  `included_commits`. The CLI sends the plan's ordered requirements followed by
+  that local build. Leave the stored plan unchanged. Derive
   identities from the running deployment and verified build provenance. The
   verifier trusts these endpoints; keep them separate from agent-controlled code.
 - For a comparison, return `value` matching the configured JSON `expected` exactly.

@@ -140,6 +140,7 @@ pub async fn approve_brief(
         project,
         study,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::ApproveBrief,
             variant_id: None,
             feedback: None,
@@ -211,6 +212,15 @@ pub async fn create_agent_token(
     project: Uuid,
     scopes: &[&str],
 ) -> String {
+    create_agent_token_for_projects(pool, created_by, &[project], scopes).await
+}
+
+pub async fn create_agent_token_for_projects(
+    pool: &PgPool,
+    created_by: Uuid,
+    projects: &[Uuid],
+    scopes: &[&str],
+) -> String {
     let generated = generate_token(atrium_server::tokens::TokenKind::Agent).expect("agent token");
     let token = NewAgentToken {
         id: Uuid::now_v7(),
@@ -222,7 +232,7 @@ pub async fn create_agent_token(
             .map(|scope| Scope::parse(scope).expect("scope"))
             .collect(),
         expires_at: None,
-        project_ids: vec![project],
+        project_ids: projects.to_vec(),
         team_ids: Vec::new(),
         created_by,
         created_at: OffsetDateTime::now_utc(),
@@ -313,6 +323,24 @@ pub async fn worker_upload_artifact(
     kind: &str,
     data: &[u8],
 ) -> TestResponse {
+    let response = post_artifact(app, token, command, filename, kind, data).await;
+    assert_eq!(
+        response.status,
+        axum::http::StatusCode::CREATED,
+        "worker artifact upload failed: {}",
+        response.text
+    );
+    response
+}
+
+async fn post_artifact(
+    app: &TestApp,
+    token: &str,
+    command: &Value,
+    filename: &str,
+    kind: &str,
+    data: &[u8],
+) -> TestResponse {
     let command_id = command["command_id"].as_str().expect("command id");
     let lease_id = command["lease_id"].as_str().expect("lease id");
     let lease_token = command["lease_token"].as_str().expect("lease token");
@@ -334,21 +362,100 @@ pub async fn worker_upload_artifact(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&content_type).expect("content type"),
     );
-    let response = send(
+    send(
         app,
         Method::POST,
         "/api/v1/worker/artifacts",
         headers,
         Some(body),
     )
-    .await;
+    .await
+}
+
+async fn extend_lease(app: &TestApp, token: &str, worker: Uuid, command: &Value) -> TestResponse {
+    let lease = command["lease_id"].as_str().unwrap();
+    send_json(
+        app,
+        Method::POST,
+        &format!("/api/v1/worker/leases/{lease}/extend"),
+        worker_headers(token),
+        Some(&json!({"worker_id":worker,"lease_token":command["lease_token"],"extend_ms":180_000})),
+    )
+    .await
+}
+
+pub async fn assert_lease_inactive(app: &TestApp, token: &str, worker: Uuid, command: &Value) {
+    let id = command["command_id"].as_str().unwrap();
+    let lease = command["lease_id"].as_str().unwrap();
+    let secret = command["lease_token"].as_str().unwrap();
+    for reply in [
+        extend_lease(app, token, worker, command).await,
+        send_command_events(app, token, worker, id, lease, secret).await,
+        post_artifact(
+            app,
+            token,
+            command,
+            "stale.html",
+            "preview_html",
+            b"<html>stale</html>",
+        )
+        .await,
+    ] {
+        reply.assert_error(axum::http::StatusCode::CONFLICT, "lease_lost");
+    }
+}
+
+/// A lease token alone cannot authorize further work on a different attempt.
+/// Check the real endpoints and then restore the original binding so that the
+/// caller can continue through normal result delivery.
+pub async fn check_attempt_binding(app: &TestApp, token: &str, worker: Uuid, command: &Value) {
+    use axum::http::StatusCode;
+    let id = command["command_id"].as_str().unwrap();
+    let lease = command["lease_id"].as_str().unwrap();
+    let secret = command["lease_token"].as_str().unwrap();
+    let command_id = Uuid::parse_str(id).unwrap();
+    let attempt = i32::try_from(command["attempt"].as_u64().unwrap()).unwrap();
+    let key = command["idempotency_key"].as_str().unwrap();
+    let snapshot = async || {
+        sqlx::query_scalar::<_,Value>(
+        "SELECT jsonb_build_array(c.status,c.result IS NULL,c.lease_expires_at,c.lease_renewed_at,
+           (SELECT count(*) FROM artifacts WHERE worker_command_id=c.id),
+           (SELECT count(*) FROM events WHERE command_id=c.id AND worker_seq IS NOT NULL),
+           (SELECT jsonb_agg(jsonb_build_array(id,status,expires_at) ORDER BY id)
+            FROM budget_reservations WHERE project_id=c.project_id))
+         FROM worker_commands c WHERE c.id=$1"
+    ).bind(command_id).fetch_one(&app.pool).await.unwrap()
+    };
+    let before = snapshot().await;
+    let edit = async |n: i32, k: &str| {
+        sqlx::query("UPDATE worker_commands SET attempt=$2,idempotency_key=$3 WHERE id=$1")
+            .bind(command_id)
+            .bind(n)
+            .bind(k)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    };
+    for (n, k) in [
+        (attempt + 1, key.to_string()),
+        (attempt, format!("{key}:stale")),
+    ] {
+        edit(n, &k).await;
+        assert_lease_inactive(app, token, worker, command).await;
+        assert_eq!(snapshot().await, before);
+    }
+    edit(attempt, key).await;
     assert_eq!(
-        response.status,
-        axum::http::StatusCode::CREATED,
-        "worker artifact upload failed: {}",
-        response.text
+        extend_lease(app, token, worker, command).await.status,
+        StatusCode::OK
     );
-    response
+    assert_eq!(
+        send_command_events(app, token, worker, id, lease, secret)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(snapshot().await[5], 1);
 }
 
 pub async fn send_command_events(

@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { App } from "../src/app/App";
 import { createFakeRuntime } from "./helpers/fake-runtime";
+import { makeRuntimeServer } from "./p6_05_runtime_fakes";
 
 const PAT = "atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -135,6 +136,12 @@ describe("Atrium Desktop auth flow (login / PAT / password / profiles)", () => {
   it("shows the offline screen with retry and sign-out instead of forcing a login", async () => {
     const user = userEvent.setup();
     const fake = createFakeRuntime({ initialAuth: "offline" });
+    const logout = vi.spyOn(fake.bridge, "authLogout");
+    const status = fake.bridge.authStatus.bind(fake.bridge);
+    vi.spyOn(fake.bridge, "authStatus").mockImplementation(async id => {
+      const current = await status(id);
+      return current.status === "offline" ? { ...current, logout_ticket: "offline-at-start" } : current;
+    });
     render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Cannot reach the server");
@@ -149,6 +156,93 @@ describe("Atrium Desktop auth flow (login / PAT / password / profiles)", () => {
     expect(await screen.findByRole("heading", { name: "Sign in to Atrium" })).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("You are signed out.");
     expect(fake.calls.logouts).toHaveLength(1);
+    expect(logout.mock.calls[0]?.[3]).toBe("offline-at-start");
+  });
+
+  it("reports a failed keyring removal without claiming sign-out", async () => {
+    const user = userEvent.setup();
+    const fake = createFakeRuntime({ initialAuth: "offline" });
+    vi.spyOn(fake.bridge, "authLogout").mockRejectedValueOnce({ code: "keyring_unavailable" });
+    render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+    await user.click(await screen.findByRole("button", { name: "Sign out" }));
+    expect(screen.queryByText("You are signed out.")).toBeNull();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Sign-out failed");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("heading", { name: "Sign in to Atrium" })).toBeVisible();
+  });
+
+  it("does not offer to forget a credential before the keyring can identify it", async () => {
+    const fake = createFakeRuntime({ initialAuth: "keyring_unavailable" });
+    render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("keyring is unavailable");
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    expect(fake.calls.logouts).toHaveLength(0);
+  });
+
+  it.each([false, true])("warns when local sign-out succeeds without a confirmed revocation (event: %s)", async event => {
+    const user = userEvent.setup();
+    const fake = createFakeRuntime({ initialAuth: "authenticated" });
+    vi.spyOn(fake.bridge, "authLogout").mockImplementationOnce(async () => {
+      fake.state.credentials.clear();
+      if (event) fake.emit("atrium://auth-changed", {
+        profile_id: "profile-test", status: "signed_out", reason: "revocation_unconfirmed",
+      });
+      return {
+        profile: fake.state.profiles[0]!, keyring: "os_keyring", status: "signed_out",
+        error: { code: "revocation_unconfirmed", message: "Unconfirmed", retryable: false, status: null },
+      };
+    });
+    render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+    await waitForShell();
+    await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Sign out and revoke token" }));
+    expect(await screen.findByRole("heading", { name: "Sign in to Atrium" })).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Signed out on this device");
+    expect(screen.getByRole("status")).toHaveTextContent("could not confirm revocation");
+    expect(screen.queryByRole("navigation", { name: "Workspace modules" })).toBeNull();
+    expect(fake.state.credentials.size).toBe(0);
+  });
+
+  it.each(["profile", "credential"] as const)("rechecks a changed %s between startup reads", async change => {
+    const fake = createFakeRuntime({ initialAuth: "authenticated", apiHandler: makeRuntimeServer().handler, profiles: [
+      { id: "profile-a", name: "Alpha", server_url: "https://a.example.test" },
+      { id: "profile-b", name: "Beta", server_url: "https://b.example.test" },
+    ] });
+    const status = fake.bridge.authStatus.bind(fake.bridge);
+    const requests = vi.spyOn(fake.bridge, "apiRequest");
+    const checks = vi.spyOn(fake.bridge, "authStatus").mockImplementationOnce(async () => {
+      fake.state.activeProfileId = "profile-b";
+      if (change === "profile") return status();
+      return {
+        profile: fake.state.profiles[0]!, keyring: "os_keyring", status: "offline",
+        error: { code: "account_changed", message: "Switched", retryable: false, status: null },
+      };
+    });
+    render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+    await waitForShell();
+    expect(checks).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(fake.calls.eventsOpen.length).toBeGreaterThan(0));
+    expect(fake.calls.eventsOpen.every(entry => entry.profile_id === "profile-b")).toBe(true);
+    expect(requests.mock.calls.every(([id, , owner]) => id === "profile-b" && owner?.profileId === id)).toBe(true);
+  });
+
+  it("uses a bounded retry for conflicting origins and never mounts a mixed workspace", async () => {
+    const fake = createFakeRuntime({ initialAuth: "authenticated" });
+    const current = await fake.bridge.authStatus();
+    const checks = vi.spyOn(fake.bridge, "authStatus").mockResolvedValue({
+      ...current, profile: { ...current.profile!, server_url: "https://other.example.test" },
+    });
+    render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("The account or server changed.");
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
+    expect(checks).toHaveBeenCalledTimes(2);
+    expect(fake.calls.eventsOpen).toHaveLength(0);
+    expect(fake.calls.api).toHaveLength(0);
+    checks.mockRestore();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+    await waitForShell();
   });
 
   it("clears caches, streams, notifications and tray badge on sign-out and revocation events", async () => {
@@ -233,11 +327,30 @@ describe("Atrium Desktop auth flow (login / PAT / password / profiles)", () => {
     const select = screen.getByLabelText("Server profile");
     expect(select).toHaveValue("profile-a");
     expect(screen.getByText("http://127.0.0.1:8080")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Personal access token"), PAT);
     await user.selectOptions(select, "profile-b");
+    expect(screen.getByLabelText("Personal access token")).toHaveValue("");
     expect(screen.getByText("https://beta.example.test")).toBeInTheDocument();
+    const login = vi.spyOn(fake.bridge, "authLoginPat");
     await user.type(screen.getByLabelText("Personal access token"), PAT);
     await user.click(screen.getByRole("button", { name: "Sign in with token" }));
     await waitForShell();
     expect(fake.calls.logins[0]!.profileId).toBe("profile-b");
+    expect(login.mock.calls[0]?.[2]).toBe("https://beta.example.test");
+  });
+
+  it("clears credentials when another window changes the selected server URL", async () => {
+    const user = userEvent.setup();
+    const fake = createFakeRuntime({ initialAuth: "signed_out" });
+    render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+    await user.click(await screen.findByRole("tab", { name: "Email and password" }));
+    await user.type(screen.getByLabelText("Email"), "account@example.test");
+    await user.type(screen.getByLabelText("Password"), "fixture");
+    fake.state.profiles[0] = { ...fake.state.profiles[0]!, server_url: "https://new.example.test" };
+    await act(async () => fake.emit("atrium://profiles-changed", await fake.bridge.profilesList()));
+    expect(await screen.findByText("https://new.example.test")).toBeVisible();
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(fake.calls.logins).toHaveLength(0);
   });
 });

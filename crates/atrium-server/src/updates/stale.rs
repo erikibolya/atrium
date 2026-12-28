@@ -13,15 +13,17 @@
 use std::str::FromStr;
 
 use atrium_contracts::ids::WorkerId;
-use atrium_contracts::renderer::RendererRegistration;
+use atrium_contracts::renderer::{RendererRegistration, renderer_registration_issues};
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::updates::{
-    Freshness, PlatformExpectation, StaleBuildEvaluation, StaleBuildSnapshot, StaleReason,
-    WorkerBuildReport, WorkerStaleBuildView, evaluate_stale_build,
+    FIRST_PARTY_RENDERERS, Freshness, PlatformExpectation, StaleBuildEvaluation,
+    StaleBuildSnapshot, StaleReason, WorkerBuildReport, WorkerStaleBuildView, evaluate_stale_build,
 };
+use atrium_core::redaction::RedactionConfig;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::types::Json;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -35,8 +37,7 @@ use crate::updates::error::UpdateError;
 pub const EXPECTED_VERSION_ENV: &str = "ATRIUM_EXPECTED_VERSION";
 /// Environment variable holding the expected renderer manifest JSON array.
 pub const EXPECTED_RENDERERS_ENV: &str = "ATRIUM_EXPECTED_RENDERERS";
-/// Environment variable holding the expected commit (mirrors server config).
-pub const EXPECTED_COMMIT_ENV: &str = "ATRIUM_EXPECTED_COMMIT";
+pub use crate::config::EXPECTED_COMMIT_ENV;
 
 /// Expected platform configuration validation error (fixed messages; values never echoed).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -106,21 +107,9 @@ where
         Some(raw) => {
             let parsed: Vec<RendererRegistration> =
                 serde_json::from_str(&raw).map_err(|_| ExpectedConfigError::InvalidRenderers)?;
-            if parsed.is_empty() || parsed.len() > 32 {
+            if parsed.is_empty() || !renderer_registration_issues(&parsed, "/renderers").is_empty()
+            {
                 return Err(ExpectedConfigError::InvalidRenderers);
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            for renderer in &parsed {
-                if !seen.insert(renderer.name) {
-                    return Err(ExpectedConfigError::InvalidRenderers);
-                }
-                if renderer.adapter_version.trim().is_empty()
-                    || renderer.adapter_version.len() > 64
-                    || renderer.protocol_versions.is_empty()
-                    || renderer.protocol_versions.contains(&0)
-                {
-                    return Err(ExpectedConfigError::InvalidRenderers);
-                }
             }
             parsed
         }
@@ -133,15 +122,16 @@ where
     })
 }
 
-/// Loads the expected platform policy from process environment and validated server config.
+/// Returns the platform policy captured when the server configuration was loaded.
+/// Retains the fallible API for callers outside the server.
 ///
 /// # Errors
 ///
-/// Returns [`ExpectedConfigError`] when a configured value is malformed.
+/// Invalid values are already rejected by [`ServerConfig::from_lookup`].
 pub fn platform_expectation_from_env(
     config: &ServerConfig,
 ) -> Result<PlatformExpectation, ExpectedConfigError> {
-    platform_expectation_from_lookup(config.expected_commit(), |name| std::env::var(name).ok())
+    Ok(config.expected_platform().clone())
 }
 
 /// Loads the expected platform policy from process environment without a `ServerConfig`.
@@ -168,10 +158,26 @@ pub fn validate_expected_platform(
 /// Parses persisted worker capabilities JSON into renderer registrations (missing/invalid -> empty).
 #[must_use]
 pub fn renderers_from_capabilities(capabilities: &Value) -> Vec<RendererRegistration> {
-    capabilities
-        .get("renderers")
-        .cloned()
-        .and_then(|value| serde_json::from_value::<Vec<RendererRegistration>>(value).ok())
+    // Older reports could contain contradictory adapters or unbounded protocol
+    // arrays. Never persist a partial list or let a first match authorize work.
+    let Some(value) = capabilities.get("renderers") else {
+        return Vec::new();
+    };
+    if !value.as_array().is_some_and(|items| {
+        items.len() <= FIRST_PARTY_RENDERERS.len()
+            && items.iter().all(|item| {
+                item.get("protocol_versions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|versions| {
+                        versions.len() <= atrium_contracts::renderer::MAX_RENDERER_PROTOCOLS
+                    })
+            })
+    }) {
+        return Vec::new();
+    }
+    Vec::<RendererRegistration>::deserialize(value)
+        .ok()
+        .filter(|items| renderer_registration_issues(items, "/renderers").is_empty())
         .unwrap_or_default()
 }
 
@@ -179,28 +185,29 @@ pub fn renderers_from_capabilities(capabilities: &Value) -> Vec<RendererRegistra
 struct WorkerBuildRow {
     id: Uuid,
     name: String,
-    version: String,
-    build_commit: String,
-    capabilities: Value,
+    report: WorkerBuildReport,
+}
+
+// Apply this at ingestion and when reading rows written by older servers.
+// An invalid version or commit stays invalid after redaction and cannot
+// satisfy the configured SemVer or hex comparison.
+pub(crate) fn worker_field(value: &str) -> String {
+    RedactionConfig::default()
+        .with_max_chars(128)
+        .redact_text(value.trim())
 }
 
 fn map_worker_row(row: &sqlx::postgres::PgRow) -> Result<WorkerBuildRow, UpdateError> {
     let capabilities: Json<Value> = row.try_get("capabilities")?;
     Ok(WorkerBuildRow {
         id: row.try_get("id")?,
-        name: row.try_get("name")?,
-        version: row.try_get("version")?,
-        build_commit: row.try_get("build_commit")?,
-        capabilities: capabilities.0,
+        name: worker_field(row.try_get("name")?),
+        report: WorkerBuildReport {
+            version: worker_field(row.try_get("version")?),
+            build_commit: worker_field(row.try_get("build_commit")?),
+            renderers: renderers_from_capabilities(&capabilities.0),
+        },
     })
-}
-
-fn build_report(worker: &WorkerBuildRow) -> WorkerBuildReport {
-    WorkerBuildReport {
-        version: worker.version.clone(),
-        build_commit: worker.build_commit.clone(),
-        renderers: renderers_from_capabilities(&worker.capabilities),
-    }
 }
 
 fn view_from_evaluation(
@@ -211,8 +218,8 @@ fn view_from_evaluation(
     Ok(WorkerStaleBuildView {
         worker_id: WorkerId::from_uuid(worker.id),
         name: worker.name.clone(),
-        reported_version: worker.version.clone(),
-        reported_build_commit: worker.build_commit.clone(),
+        reported_version: worker.report.version.clone(),
+        reported_build_commit: worker.report.build_commit.clone(),
         build_status: evaluation.build_status,
         renderer_status: evaluation.renderer_status,
         stale_build: evaluation.stale_build,
@@ -291,7 +298,6 @@ impl StaleBuildService {
     /// # Errors
     ///
     /// Returns [`UpdateError`] when the worker does not exist or persistence fails.
-    #[allow(clippy::too_many_lines)]
     pub async fn evaluate_worker(
         &self,
         worker_id: Uuid,
@@ -301,6 +307,40 @@ impl StaleBuildService {
         let worker = Self::load_worker_for_update(&mut tx, worker_id)
             .await?
             .ok_or(UpdateError::NotFound)?;
+        let view = self.evaluate_locked(&mut tx, &worker, now).await?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    async fn evaluate_locked(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        worker: &WorkerBuildRow,
+        now: OffsetDateTime,
+    ) -> Result<WorkerStaleBuildView, UpdateError> {
+        let evaluation = Self::persist_locked(
+            tx,
+            worker.id,
+            &worker.name,
+            &worker.report,
+            &self.expectation,
+            now,
+        )
+        .await?;
+        view_from_evaluation(worker, &evaluation, now)
+    }
+
+    /// Registration and heartbeat already hold the worker lock. Use exactly
+    /// the fields returned by the write, including unchanged capabilities.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn persist_locked(
+        tx: &mut Transaction<'_, Postgres>,
+        worker_id: Uuid,
+        name: &str,
+        report: &WorkerBuildReport,
+        expectation: &PlatformExpectation,
+        now: OffsetDateTime,
+    ) -> Result<StaleBuildEvaluation, UpdateError> {
         let previous = sqlx::query(
             "SELECT build_status, renderer_status, stale_build, stale_renderer, reasons \
              FROM worker_build_status WHERE worker_id = $1",
@@ -320,41 +360,24 @@ impl StaleBuildService {
         })
         .transpose()?;
 
-        let report = build_report(&worker);
-        let evaluation = evaluate_stale_build(&report, &self.expectation);
+        let evaluation = evaluate_stale_build(report, expectation);
         let reasons_json = serde_json::to_value(&evaluation.reasons)
             .map_err(|_| UpdateError::Internal("stale_reasons_encode"))?;
-        let renderers_json =
-            serde_json::to_value(renderers_from_capabilities(&worker.capabilities))
-                .map_err(|_| UpdateError::Internal("stale_renderers_encode"))?;
-        let reasons_changed = previous
-            .as_ref()
-            .is_none_or(|prev| prev.reasons != reasons_json);
-        let stale_changed = previous.as_ref().is_none_or(|prev| {
-            prev.stale_build != evaluation.stale_build
-                || prev.stale_renderer != evaluation.stale_renderer
-                || prev.build_status != evaluation.build_status.as_str()
-                || prev.renderer_status != evaluation.renderer_status.as_str()
-        });
-        let now_is_stale = evaluation.stale_build || evaluation.stale_renderer;
-        let should_emit = now_is_stale
-            && match &previous {
-                None => true,
-                Some(prev) => {
-                    prev.stale_build != evaluation.stale_build
-                        || prev.stale_renderer != evaluation.stale_renderer
-                        || prev.build_status != evaluation.build_status.as_str()
-                        || prev.renderer_status != evaluation.renderer_status.as_str()
-                        || reasons_changed
-                }
-            };
+        let should_emit = evaluation.degraded
+            && previous.as_ref().is_none_or(|prev| {
+                prev.stale_build != evaluation.stale_build
+                    || prev.stale_renderer != evaluation.stale_renderer
+                    || prev.build_status != evaluation.build_status.as_str()
+                    || prev.renderer_status != evaluation.renderer_status.as_str()
+                    || prev.reasons != reasons_json
+            });
 
         sqlx::query(
             "INSERT INTO worker_build_status ( \
                  worker_id, reported_version, reported_build_commit, expected_version, \
                  expected_commit, build_status, renderer_status, stale_build, stale_renderer, \
-                 degraded, design_render_allowed, reasons, renderers, evaluated_at, updated_at \
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14) \
+                 degraded, design_render_allowed, reasons, renderers, expected_renderers, evaluated_at, updated_at \
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15) \
              ON CONFLICT (worker_id) DO UPDATE SET \
                  reported_version = EXCLUDED.reported_version, \
                  reported_build_commit = EXCLUDED.reported_build_commit, \
@@ -368,62 +391,67 @@ impl StaleBuildService {
                  design_render_allowed = EXCLUDED.design_render_allowed, \
                  reasons = EXCLUDED.reasons, \
                  renderers = EXCLUDED.renderers, \
+                 expected_renderers = EXCLUDED.expected_renderers, \
                  evaluated_at = EXCLUDED.evaluated_at, \
                  updated_at = EXCLUDED.updated_at",
         )
         .bind(worker_id)
-        .bind(&worker.version)
-        .bind(&worker.build_commit)
-        .bind(self.expectation.expected_version.as_deref())
-        .bind(self.expectation.expected_commit.as_deref())
+        .bind(&report.version)
+        .bind(&report.build_commit)
+        .bind(expectation.expected_version.as_deref())
+        .bind(expectation.expected_commit.as_deref())
         .bind(evaluation.build_status.as_str())
         .bind(evaluation.renderer_status.as_str())
         .bind(evaluation.stale_build)
         .bind(evaluation.stale_renderer)
         .bind(evaluation.degraded)
         .bind(evaluation.design_render_allowed)
-        .bind(Json(reasons_json.clone()))
-        .bind(Json(renderers_json))
+        .bind(Json(reasons_json))
+        .bind(Json(&report.renderers))
+        .bind(Json(&expectation.expected_renderers))
         .bind(now)
         .execute(tx.as_mut())
         .await?;
 
-        sqlx::query("UPDATE workers SET stale_build = $2, updated_at = $3 WHERE id = $1")
-            .bind(worker_id)
-            .bind(evaluation.stale_build)
-            .bind(now)
-            .execute(tx.as_mut())
-            .await?;
+        sqlx::query(
+            "UPDATE workers SET stale_build = $2, updated_at = GREATEST(updated_at, $3)
+                     WHERE id = $1 AND stale_build IS DISTINCT FROM $2",
+        )
+        .bind(worker_id)
+        .bind(evaluation.stale_build)
+        .bind(now)
+        .execute(tx.as_mut())
+        .await?;
 
-        if should_emit || (now_is_stale && stale_changed) {
+        if should_emit {
             let payload = json!({
                 "worker_id": worker_id,
-                "name": worker.name,
-                "version": worker.version,
-                "build_commit": worker.build_commit,
-                "status": if evaluation.degraded { "degraded" } else { "idle" },
+                "name": name,
+                "version": report.version,
+                "build_commit": report.build_commit,
+                "status": "degraded",
                 "stale_build": evaluation.stale_build,
                 "stale_renderer": evaluation.stale_renderer,
                 "degraded": evaluation.degraded,
                 "design_render_allowed": evaluation.design_render_allowed,
                 "build_status": evaluation.build_status.as_str(),
                 "renderer_status": evaluation.renderer_status.as_str(),
-                "expected_version": self.expectation.expected_version.as_deref(),
-                "expected_commit": self.expectation.expected_commit.as_deref(),
+                "expected_version": expectation.expected_version.as_deref(),
+                "expected_commit": expectation.expected_commit.as_deref(),
                 "reasons": evaluation.reasons,
             });
             let event = NewEvent::new(
                 "worker.stale_build",
                 None,
                 QueueActor::Worker(worker_id),
-                payload.clone(),
+                payload,
                 now,
             )
             .with_links(None, None, Some(worker_id))
             .with_resource("worker", worker_id.to_string(), None);
-            append_event_in_tx(&mut tx, &event).await?;
+            append_event_in_tx(tx, &event).await?;
             record_audit_in_tx(
-                &mut tx,
+                tx,
                 QueueActor::Worker(worker_id),
                 "worker.stale_build",
                 None,
@@ -440,9 +468,7 @@ impl StaleBuildService {
             )
             .await?;
         }
-        tx.commit().await?;
-        let view = view_from_evaluation(&worker, &evaluation, now)?;
-        Ok(view)
+        Ok(evaluation)
     }
 
     /// Evaluates every registered worker at `now` (persisting transitions) and returns views.
@@ -454,13 +480,33 @@ impl StaleBuildService {
         &self,
         now: OffsetDateTime,
     ) -> Result<Vec<WorkerStaleBuildView>, UpdateError> {
-        let ids: Vec<Uuid> =
-            sqlx::query_scalar("SELECT id FROM workers ORDER BY registered_at ASC, id ASC")
-                .fetch_all(&self.pool)
-                .await?;
-        let mut views = Vec::with_capacity(ids.len());
-        for id in ids {
-            views.push(self.evaluate_worker(id, now).await?);
+        let mut tx = self.pool.begin().await?;
+        let views = self.evaluate_all_in_tx(&mut tx, now).await?;
+        tx.commit().await?;
+        Ok(views)
+    }
+
+    pub(super) async fn evaluate_all_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        now: OffsetDateTime,
+    ) -> Result<Vec<WorkerStaleBuildView>, UpdateError> {
+        // Take locks in the same order as scheduling, then retain the
+        // original registration order for the response.
+        let rows = sqlx::query(
+            "SELECT * FROM (
+                SELECT id, name, version, build_commit, capabilities, registered_at
+                FROM workers ORDER BY id FOR UPDATE
+             ) locked ORDER BY registered_at, id",
+        )
+        .fetch_all(tx.as_mut())
+        .await?;
+        let mut views = Vec::with_capacity(rows.len());
+        for row in rows {
+            views.push(
+                self.evaluate_locked(tx, &map_worker_row(&row)?, now)
+                    .await?,
+            );
         }
         Ok(views)
     }
@@ -480,7 +526,7 @@ impl StaleBuildService {
         let mut workers = Vec::with_capacity(rows.len());
         for row in &rows {
             let worker = map_worker_row(row)?;
-            let evaluation = evaluate_stale_build(&build_report(&worker), &self.expectation);
+            let evaluation = evaluate_stale_build(&worker.report, &self.expectation);
             workers.push(view_from_evaluation(&worker, &evaluation, now)?);
         }
         Ok(StaleBuildSnapshot {
@@ -501,29 +547,39 @@ impl StaleBuildService {
         &self,
         worker_id: Uuid,
     ) -> Result<Option<WorkerStaleBuildView>, UpdateError> {
+        Self::persisted_status_on(&self.pool, worker_id).await
+    }
+
+    pub(crate) async fn persisted_status_on<'a>(
+        executor: impl sqlx::Executor<'a, Database = Postgres>,
+        worker_id: Uuid,
+    ) -> Result<Option<WorkerStaleBuildView>, UpdateError> {
         let row = sqlx::query(
-            "SELECT w.id, w.name, w.version, w.build_commit, s.build_status, s.renderer_status, \
+            "SELECT w.id, w.name, s.reported_version, s.reported_build_commit, s.build_status, s.renderer_status, \
                     s.stale_build, s.stale_renderer, s.degraded, s.design_render_allowed, \
                     s.reasons, s.evaluated_at \
              FROM worker_build_status s JOIN workers w ON w.id = s.worker_id \
              WHERE s.worker_id = $1",
         )
         .bind(worker_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(executor)
         .await?;
         let Some(row) = row else {
             return Ok(None);
         };
         let reasons: Json<Value> = row.try_get("reasons")?;
-        let reasons: Vec<StaleReason> = serde_json::from_value(reasons.0).unwrap_or_default();
+        let safe_reasons = RedactionConfig::default()
+            .with_max_chars(128)
+            .redact_json_value(&reasons.0);
+        let reasons: Vec<StaleReason> = serde_json::from_value(safe_reasons).unwrap_or_default();
         let build_status_raw: String = row.try_get("build_status")?;
         let renderer_status_raw: String = row.try_get("renderer_status")?;
         let evaluated_at: OffsetDateTime = row.try_get("evaluated_at")?;
         Ok(Some(WorkerStaleBuildView {
             worker_id: WorkerId::from_uuid(row.try_get("id")?),
-            name: row.try_get("name")?,
-            reported_version: row.try_get("version")?,
-            reported_build_commit: row.try_get("build_commit")?,
+            name: worker_field(row.try_get("name")?),
+            reported_version: worker_field(row.try_get("reported_version")?),
+            reported_build_commit: worker_field(row.try_get("reported_build_commit")?),
             build_status: Freshness::parse(&build_status_raw).unwrap_or(Freshness::Unknown),
             renderer_status: Freshness::parse(&renderer_status_raw).unwrap_or(Freshness::Unknown),
             stale_build: row.try_get("stale_build")?,
@@ -548,7 +604,7 @@ impl StaleBuildService {
         let worker = Self::load_worker(&self.pool, worker_id)
             .await?
             .ok_or(UpdateError::NotFound)?;
-        let evaluation = evaluate_stale_build(&build_report(&worker), &self.expectation);
+        let evaluation = evaluate_stale_build(&worker.report, &self.expectation);
         view_from_evaluation(&worker, &evaluation, now)
     }
 

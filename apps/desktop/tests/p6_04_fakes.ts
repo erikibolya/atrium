@@ -1102,6 +1102,19 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
       requireStudy(projectId, studyId);
       return clone(state.jobs[studyId] ?? []);
     },
+    async runOnlyGeneration(projectId, jobId, studyRevision, loopRevision) {
+      record("runOnlyGeneration", [projectId, jobId, studyRevision, loopRevision]);
+      guard("runOnlyGeneration");
+      const job = Object.values(state.generationJobs).flat().find(item => item.id === jobId);
+      if (!job || job.project_id !== projectId) throw notFound();
+      const study = requireStudy(projectId, job.study_id);
+      const snapshot = job.metadata.availability as { loop_revision?: number } | undefined;
+      if (study.revision !== studyRevision || study.generation_job_id !== jobId ||
+        job.state !== "queued" || snapshot?.loop_revision !== loopRevision) {
+        throw conflictError("Reload the job.", study.revision);
+      }
+      job.metadata.availability = { generation: "awaiting_claim", selected: true };
+    },
     async listGenerationJobs(projectId: string, studyId: string) {
       record("listGenerationJobs", [projectId, studyId]);
       guard("listGenerationJobs");

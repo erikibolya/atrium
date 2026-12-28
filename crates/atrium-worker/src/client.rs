@@ -130,7 +130,7 @@ pub enum ClientError {
 }
 
 impl ClientError {
-    /// True for transient transport/rate-limit/5xx failures safe to retry.
+    /// True for transient transport, rate-limit and server failures or an explicit retry hint.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
@@ -601,7 +601,10 @@ impl WorkerClient {
         &self,
         worker_id: WorkerId,
     ) -> Result<Option<WorkerCheckoutSyncJobDispatch>, ClientError> {
-        let request = WorkerCheckoutSyncClaimRequest { worker_id };
+        let request = WorkerCheckoutSyncClaimRequest {
+            worker_id,
+            protected_integration_v1: true,
+        };
         let body = serde_json::to_vec(&request).map_err(|_| ClientError::Encode)?;
         let response = self
             .send_raw("POST", PATH_CHECKOUT_SYNC_CLAIM, Some(&body))
@@ -1080,6 +1083,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_confirmed_busy_delivery_can_retry_a_conflict() {
+        let response = |code: &str, retryable: bool, delay: Option<u64>| RawResponse {
+            status: 409,
+            headers: HashMap::from([("retry-after".to_owned(), "1".to_owned())]),
+            body: serde_json::to_vec(&serde_json::json!({"error":{
+                "code":code,"retryable":retryable,"details":{"retry_after_ms":delay}
+            }}))
+            .unwrap(),
+        };
+        let busy = response("conflict", true, Some(250));
+        for operation in [
+            "claim",
+            "heartbeat",
+            "update_job_claim",
+            "checkout_sync_claim",
+        ] {
+            assert!(
+                !map_api_error(&busy, operation).is_retryable(),
+                "{operation}"
+            );
+        }
+        for operation in [
+            "command_events",
+            "command_result",
+            "lease_heartbeat",
+            "checkout_sync_result",
+            "quota",
+        ] {
+            for other in [
+                response("conflict", false, Some(250)),
+                response("conflict", true, None),
+                response("conflict", true, Some(0)),
+                response("lease_lost", true, Some(250)),
+                response("idempotency_conflict", true, Some(250)),
+                response("budget_exhausted", true, Some(250)),
+            ] {
+                assert!(
+                    !map_api_error(&other, operation).is_retryable(),
+                    "{operation}"
+                );
+            }
+            let error = map_api_error(&busy, operation);
+            assert!(error.is_retryable(), "{operation}");
+            assert_eq!(error.retry_after_ms(), Some(250));
+        }
+    }
+
+    #[test]
     fn server_endpoint_validates_http_https_and_base_paths() {
         let plain = ServerEndpoint::parse("http://127.0.0.1:8080").expect("plain");
         assert!(!plain.uses_tls());
@@ -1156,6 +1207,18 @@ mod tests {
     }
 }
 
+/// A proxy's Retry-After header alone cannot prove that a write rolled back.
+/// The application must explicitly identify a transient conflict and delay.
+pub(crate) fn delivery_retry_ms(response: &serde_json::Value) -> Option<u64> {
+    let error = response.get("error")?;
+    if error["code"] != "conflict" || error["retryable"] != true {
+        return None;
+    }
+    error["details"]["retry_after_ms"]
+        .as_u64()
+        .filter(|ms| *ms > 0)
+}
+
 fn map_api_error(response: &RawResponse, operation: &'static str) -> ClientError {
     let redactor = RedactionConfig::default().with_max_chars(512);
     let parsed = serde_json::from_slice::<serde_json::Value>(&response.body).ok();
@@ -1208,10 +1271,20 @@ fn map_api_error(response: &RawResponse, operation: &'static str) -> ClientError
             message,
         };
     }
-    if response.status == 409 {
+    // Delivery repeats the same request under the original lease. A claim
+    // can start new work and must never inherit this policy.
+    if response.status == 409
+        && (!matches!(
+            operation,
+            "command_events"
+                | "command_result"
+                | "lease_heartbeat"
+                | "checkout_sync_result"
+                | "quota"
+        ) || parsed.as_ref().and_then(delivery_retry_ms).is_none())
+    {
         return ClientError::Conflict { code, message };
     }
-    let _ = operation;
     ClientError::Api {
         status: response.status,
         code,

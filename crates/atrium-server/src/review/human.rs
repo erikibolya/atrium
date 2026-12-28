@@ -38,12 +38,12 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::audit::{AuditActor, AuditRecord, AuditRepository};
+use crate::queue::tx::enqueue_approved_merge_in_tx;
 use crate::queue::{
     EnqueueMergeRunRequest, InsertReviewDecisionInput, NewEvent, QueueActor, QueueError,
     ReviewDecisionRecord, ReviewDecisionSource, ReviewDecisionVerdict, RunRecord,
     RunTransitionInput, TaskRecord, TaskTransitionInput, append_event_in_tx,
-    enqueue_merge_run_in_tx, insert_review_decision_in_tx, lock_run_in_tx, lock_task_in_tx,
-    transition_run_in_tx, transition_task_in_tx,
+    insert_review_decision_in_tx, lock_run_in_tx, transition_run_in_tx, transition_task_in_tx,
 };
 use crate::review::gate::{RejectionGateContext, SignatureEvidence, apply_rejection_gate_in_tx};
 use crate::review::policy::{
@@ -100,11 +100,27 @@ pub struct HumanReviewOutcome {
     pub next_run_command_id: Option<Uuid>,
 }
 
+type ReviewWrite = crate::queue::service::TaskWrite<HumanReviewOutcome>;
+
 /// PostgreSQL-backed human review decision service.
 #[derive(Debug, Clone)]
 pub struct ReviewService {
     pool: PgPool,
     config: ReviewPolicyConfig,
+    artifacts: Option<crate::artifacts::ArtifactStore>,
+}
+
+async fn lock_review_task(
+    tx: &mut Transaction<'_, Postgres>,
+    request: &HumanReviewRequest,
+) -> Result<TaskRecord, QueueError> {
+    let task_id = sqlx::query_scalar("SELECT task_id FROM runs WHERE id = $1")
+        .bind(request.run_id)
+        .fetch_optional(tx.as_mut())
+        .await?
+        .ok_or(QueueError::NotFound("run"))?;
+    crate::queue::tx::lock_admission_task(tx, task_id, request.context.allowed_team_ids.as_deref())
+        .await
 }
 
 impl ReviewService {
@@ -114,13 +130,25 @@ impl ReviewService {
         Self {
             pool,
             config: ReviewPolicyConfig::default(),
+            artifacts: None,
         }
     }
 
     /// Creates a review service with explicit feedback-policy configuration.
     #[must_use]
     pub const fn with_config(pool: PgPool, config: ReviewPolicyConfig) -> Self {
-        Self { pool, config }
+        Self {
+            pool,
+            config,
+            artifacts: None,
+        }
+    }
+
+    /// Validate Design implementations against the same store as dispatch.
+    #[must_use]
+    pub fn with_artifact_store(mut self, store: &crate::artifacts::ArtifactStore) -> Self {
+        self.artifacts = Some(store.clone());
+        self
     }
 
     /// Returns the underlying PostgreSQL pool.
@@ -146,7 +174,14 @@ impl ReviewService {
             .request
             .validate()
             .map_err(|_| QueueError::Validation("Review request failed validation."))?;
-        self.submit_with_surface(request, false).await
+        let mut tx = self.pool.begin().await?;
+        let task = lock_review_task(&mut tx, &request).await?;
+        let now = request.now;
+        let outcome = self
+            .submit_locked_human_review(&mut tx, task, request)
+            .await?;
+        outcome.verify_files().await?;
+        outcome.commit(tx, now).await
     }
 
     /// Applies one human decision from the autonomy session review surface inside the caller's
@@ -156,51 +191,41 @@ impl ReviewService {
     /// # Errors
     ///
     /// Same as [`Self::submit_human_review`].
-    pub async fn submit_autonomy_review_in_tx(
+    pub(crate) async fn submit_autonomy_review_in_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         request: HumanReviewRequest,
-    ) -> Result<HumanReviewOutcome, QueueError> {
+    ) -> Result<ReviewWrite, QueueError> {
         request
             .request
             .validate()
             .map_err(|_| QueueError::Validation("Review request failed validation."))?;
-        Box::pin(self.submit_human_review_with_surface_in_tx(tx, request, true)).await
+        let task = lock_review_task(tx, &request).await?;
+        Box::pin(self.submit_human_review_with_surface_in_tx(tx, task, request, true)).await
     }
 
-    async fn submit_with_surface(
+    /// Keep the locks used to authorize the validated request through either
+    /// the decision or a committed reconciliation of missing Design evidence.
+    pub(crate) async fn submit_locked_human_review(
         &self,
+        tx: &mut Transaction<'_, Postgres>,
+        task: TaskRecord,
         request: HumanReviewRequest,
-        allow_autonomy_linked: bool,
-    ) -> Result<HumanReviewOutcome, QueueError> {
-        let mut tx = self.pool.begin().await?;
-        let outcome = Box::pin(self.submit_human_review_with_surface_in_tx(
-            &mut tx,
-            request,
-            allow_autonomy_linked,
-        ))
-        .await?;
-        tx.commit().await?;
-        Ok(outcome)
+    ) -> Result<ReviewWrite, QueueError> {
+        Box::pin(self.submit_human_review_with_surface_in_tx(tx, task, request, false)).await
     }
 
     #[allow(clippy::too_many_lines)]
     async fn submit_human_review_with_surface_in_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
+        task: TaskRecord,
         request: HumanReviewRequest,
         allow_autonomy_linked: bool,
-    ) -> Result<HumanReviewOutcome, QueueError> {
-        let task_id: Option<Uuid> = sqlx::query_scalar("SELECT task_id FROM runs WHERE id = $1")
-            .bind(request.run_id)
-            .fetch_optional(tx.as_mut())
-            .await?;
-        let task_id = task_id.ok_or(QueueError::NotFound("run"))?;
-        let task = lock_task_in_tx(tx, task_id)
-            .await?
-            .ok_or(QueueError::NotFound("task"))?;
+    ) -> Result<ReviewWrite, QueueError> {
         let run = lock_run_in_tx(tx, request.run_id)
             .await?
+            .filter(|run| run.task_id == task.id)
             .ok_or(QueueError::NotFound("run"))?;
         if !run.in_team_scope(&task, request.context.allowed_team_ids.as_deref()) {
             return Err(QueueError::NotFound("run"));
@@ -246,6 +271,23 @@ impl ReviewService {
         .await?;
         if merge_commands > 0 {
             return Err(QueueError::Conflict("Run already has a merge command."));
+        }
+        let evidence = crate::queue::evidence::check(
+            tx,
+            self.artifacts.as_ref(),
+            &task,
+            Some(run.id),
+            request.now,
+        )
+        .await?;
+        if let Some(reason) = evidence.reason() {
+            evidence
+                .reconcile_review(tx, &task, run.id, request.now)
+                .await?;
+            return Ok(ReviewWrite::Reconciled(
+                QueueError::Conflict(reason),
+                evidence.guard(),
+            ));
         }
 
         let actor = QueueActor::User(request.actor_account_id);
@@ -435,7 +477,7 @@ impl ReviewService {
                     if let Some((_, settings)) = adopted {
                         payload["verification_settings"] = json!(settings);
                     }
-                    let enqueue = enqueue_merge_run_in_tx(
+                    let enqueue = enqueue_approved_merge_in_tx(
                         tx,
                         &EnqueueMergeRunRequest {
                             run_id: run.id,
@@ -506,14 +548,17 @@ impl ReviewService {
                     run_status: WireRunStatus::from(updated_run.status),
                     task_status: WireTaskStatus::from(updated_task.status),
                 };
-                Ok(HumanReviewOutcome {
-                    response,
-                    decision,
-                    run: updated_run,
-                    task: updated_task,
-                    merge_command_id,
-                    next_run_command_id: None,
-                })
+                Ok(ReviewWrite::Recorded(
+                    Box::new(HumanReviewOutcome {
+                        response,
+                        decision,
+                        run: updated_run,
+                        task: updated_task,
+                        merge_command_id,
+                        next_run_command_id: None,
+                    }),
+                    evidence.guard(),
+                ))
             }
             WireReviewDecisionVerdict::Reject | WireReviewDecisionVerdict::RequestChanges => {
                 let decision_verdict = if decision_verdict == WireReviewDecisionVerdict::Reject {
@@ -585,14 +630,17 @@ impl ReviewService {
                     run_status: WireRunStatus::from(gate.run.status),
                     task_status: WireTaskStatus::from(gate.task.status),
                 };
-                Ok(HumanReviewOutcome {
-                    response,
-                    decision: gate.decision,
-                    run: gate.run,
-                    task: gate.task,
-                    merge_command_id: None,
-                    next_run_command_id: gate.next_command_id,
-                })
+                Ok(ReviewWrite::Recorded(
+                    Box::new(HumanReviewOutcome {
+                        response,
+                        decision: gate.decision,
+                        run: gate.run,
+                        task: gate.task,
+                        merge_command_id: None,
+                        next_run_command_id: gate.next_command_id,
+                    }),
+                    evidence.guard(),
+                ))
             }
         }
     }
@@ -691,5 +739,5 @@ async fn record_human_audit_in_tx(
     AuditRepository::record_in_tx(tx, &record)
         .await
         .map(|_| ())
-        .map_err(|_| QueueError::Internal("audit write failed"))
+        .map_err(QueueError::from)
 }

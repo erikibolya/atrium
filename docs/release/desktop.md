@@ -1,10 +1,9 @@
 # Atrium Desktop packaging, signing and update runbook (P6-07)
 
-Status: implementation complete for configuration, offline verification, release tooling, tests
-and this runbook. **Owner-gated work remains:** real minisign key ceremony, real CI secrets and
-repository variables, release endpoint hosting, publishing a release, and the manual clean-profile
-Windows smoke. No private key, signing password or real release secret is committed anywhere in
-this repository.
+Windows x64 uses a per-user NSIS installer. Linux x86_64 uses a per-user ELF and
+a separate signing key and update directory. Publishing, key provisioning and
+installing on an actual workstation require owner approval. Keep the clean-profile
+Windows checklist separate from Linux verification. Never commit signing secrets.
 
 Related contracts: `docs/SECURITY.md` §4.4/§4.9, `docs/TOOLCHAIN.md` §6, `docs/tasks/P6.md`
 (P6-07), `docs/spikes/P0-07-feasibility.md` §7/§11. Final brand assets/identifier verification are
@@ -26,7 +25,7 @@ owned by P8-05 (see §9).
   `manifest.mjs`, `package.mjs`, `lib.mjs`, `channels.json`,
   `channel-manifest.schema.json`, `build.sh`/`build.ps1` wrappers, tests and a clearly test-only
   signing fixture).
-- `.github/workflows/desktop-release.yml` — manual, owner-approved release workflow; actions
+- `.github/workflows/desktop-release.yml` — manual, owner-approved Windows release workflow; actions
   pinned to commit SHAs; signing secrets only in the packaging job; no branch push/tag creation.
 - Tests: `apps/desktop/src-tauri/tests/p6_07_version_policy.rs`,
   `apps/desktop/src-tauri/tests/p6_07_updater.rs`,
@@ -204,6 +203,65 @@ node scripts/desktop-release/manifest.mjs verify --manifest latest.json --channe
   --version 0.2.0 --commit <sha> --artifact <file>
 ```
 
+### Linux x86_64: build, sign and bootstrap
+
+Use a Linux x86_64 builder with the target distribution's GTK 3, WebKitGTK 4.1,
+Ayatana AppIndicator, development libraries, Rust stable, Node 24 and the locked
+desktop dependencies. The artifact is dynamically linked. Check `ldd` on the
+target system and verify that the desktop session provides D-Bus and an unlocked
+Secret Service for account credentials.
+
+1. Use a clean, approved checkout. Set `ATRIUM_BUILD_COMMIT` to the full Git SHA,
+   `ATRIUM_UPDATER_PUBKEY` to the approved Linux public key and
+   `ATRIUM_UPDATER_DEV_ARTIFACT_BASE_URL` to the HTTPS directory ending in
+   `/linux-x86_64/dev/`. Set `ATRIUM_UPDATER_DEV_ENDPOINT` to `latest.json`
+   under that path. Use the `STABLE` variables and `/linux-x86_64/stable/`
+   for a separately approved stable build.
+2. With no signing credentials in the build environment, run:
+
+   ```bash
+   node scripts/desktop-release/build.mjs --mode release --channel dev --target linux-x86_64-elf
+   ```
+
+   The wrapper strips symbols, uses `--no-bundle` and removes signing variables
+   from its child environment. Check `target/release/atrium-desktop --version`
+   under `apps/desktop/src-tauri` (or use `$CARGO_TARGET_DIR/release`).
+   Require service `atrium-desktop`, the exact version, `dev` and the full SHA
+   in both commit fields. Stage these bytes under the exact versioned filename.
+3. Use a protected release process with the Linux key from the operator's
+   credential store. Expose signing credentials only to the pinned signer.
+   Never pass private keys or passwords on the command line. In this example
+   `VERSION` and `SHA` have been independently verified and `bundle` contains
+   the verified `Atrium_${VERSION}_linux-x86_64.bin`:
+
+   ```bash
+   node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign \
+     --app-version "$VERSION" "bundle/Atrium_${VERSION}_linux-x86_64.bin"
+   node scripts/desktop-release/package.mjs --channel dev --target linux-x86_64-elf \
+     --bundle-dir bundle --out-dir release-out/linux-dev --version "$VERSION" --commit "$SHA"
+   ```
+
+   The five output files are the binary, its `.sig`, `latest.json`,
+   `latest.json.sig` and `SHA256SUMS.txt`. Keep the channel files separate
+   from Windows. In a clean environment with only the trusted public key and
+   validated URLs, run the Linux verifier and check the file hashes:
+
+   ```bash
+   ATRIUM_UPDATER_ARTIFACT_BASE_URL="$ATRIUM_UPDATER_DEV_ARTIFACT_BASE_URL" \
+     cargo run --locked --manifest-path apps/desktop/src-tauri/Cargo.toml \
+     --example verify_desktop_release -- release-out/linux-dev dev "$SHA"
+   (cd release-out/linux-dev && sha256sum --strict -c SHA256SUMS.txt)
+   ```
+
+4. Publish versioned files first, then switch the signed metadata together.
+   Recheck all five files over HTTPS. For the **first install** use an empty,
+   real directory at `~/.local/opt/atrium`, owned by the user with mode `0700`.
+   Copy the verified binary there as `atrium-desktop`, also mode `0700`. Point
+   the desktop launcher directly at its absolute path. Avoid links and root.
+   Start Hub, confirm the running executable and `--version`, sign in, reopen
+   the profile and check for updates. Confirm a second launch focuses Hub.
+   A different install location disables the native Linux updater.
+
 ## 4. Updater channels, manifest schema and signing policy
 
 ### Channels
@@ -212,6 +270,9 @@ node scripts/desktop-release/manifest.mjs verify --manifest latest.json --channe
   `channel: "dev"` (debug default or release with `--channel dev`).
 - **Stable:** `<release-host>/atrium/stable/latest.json`, artifact base `.../atrium/stable/`,
   compiled `channel: "stable"` (release default with `--channel stable`).
+- **Linux:** insert `linux-x86_64/` immediately before the channel in both URLs.
+  The built-in Ops host uses `/ops/updates/linux-x86_64/dev/` and limits
+  each file to 32 MiB. Keep `/ops/updates/dev/` for Windows.
 - Endpoints, artifact URLs, schema `channel` and compiled channel must match; a dev manifest never
   updates a stable build and vice versa (`update_channel_not_allowed`).
 
@@ -240,7 +301,8 @@ JSON Schema 2020-12, `additionalProperties: false`:
 
 The shape is compatible with Tauri's static updater manifest (`version`, `notes`, `pub_date`,
 `platforms.<target>.url/signature`) and adds strict `schema_version`, `channel`, `commit`,
-`sha256` and `size_bytes` fields. Only `windows-x86_64-nsis` is accepted for P6. The signature is
+`sha256` and `size_bytes` fields. Each manifest contains exactly one target:
+`windows-x86_64-nsis` or `linux-x86_64-elf`. The signature is
 the base64 `.sig` file produced by the Tauri CLI `tauri build`/`signer sign` (minisign signature
 over the artifact, with `version:<version>` in the signed trusted comment).
 
@@ -263,12 +325,13 @@ Committed `tauri.conf.json` → `plugins.updater`:
 
 1. strict manifest JSON/schema (`schema_version == 1`, no unknown fields);
 2. matching update channel;
-3. expected platform target present (`windows-x86_64-nsis`);
+3. only the expected platform target present, with a matching ELF header on Linux;
 4. HTTPS non-placeholder artifact URL without credentials/fragment;
 5. offered version strictly newer than running version, and equal to `expected_version` when
    pinned;
-6. an explicit expected commit matching the full manifest `commit`; only the offline inspection
-   helper permits a short expected prefix. The release job compares the entire ID;
+6. an explicit expected commit matching the full manifest `commit`; the offline
+   Windows inspection helper alone permits a short expected prefix. Both staged
+   release verifiers compare the entire ID;
 7. configured valid minisign public key;
 8. non-empty base64 minisign signature;
 9. well-formed SHA-256, artifact `size_bytes` and SHA-256 equal to the actual artifact bytes;
@@ -278,15 +341,17 @@ Committed `tauri.conf.json` → `plugins.updater`:
 Rejection codes are stable and value-free: `update_unsigned`, `update_signature_invalid`,
 `update_invalid_hash`, `update_hash_mismatch`, `update_commit_mismatch`, `update_not_newer`,
 `update_version_mismatch`, `update_channel_not_allowed`, `update_manifest_invalid`,
-`update_unknown_platform`, `update_unconfigured`, `update_insecure_endpoint`. Tests use only the
-clearly non-production fixture under `scripts/desktop-release/tests/fixtures/p6_07_test_only/`
-(throwaway keypair; private key discarded and never committed).
+`update_unknown_platform`, `update_unconfigured`, `update_insecure_endpoint`. Tests use
+public fixtures under `scripts/desktop-release/tests/fixtures/` or generate a disposable
+keypair in the loopback HTTPS fixture. Never commit the private key.
 
 ### Check, install and restart
 
 Use **Settings → General → Check for updates** or the tray menu. The tray also works before
-sign-in. Base builds explain that no signed channel is configured. A configured build checks
-only when asked. Save work in every window, close other dialogs and finish recordings and
+sign-in. Base builds explain that no signed channel is configured. Windows checks on
+request. An installed Linux Hub also checks once on startup, silently ignoring an
+unavailable or invalid channel and leaving focused editors alone. A manual check
+shows errors. Save work in every window, close other dialogs and finish recordings and
 uploads. Review the channel, version, size and release notes before confirming **Install and
 restart**. The app does not schedule another attempt.
 
@@ -310,7 +375,17 @@ cannot navigate a window that has already confirmed it is ready.
 check. The plugin requests relaunch after successful NSIS setup. If Windows refuses to start
 the installer, the current app keeps its windows and tray. Confirm the new version after launch.
 
-### Upgrade an existing workstation after publication
+After consent on Linux, Rust writes a private temporary file in the install
+directory, checks its bytes again and runs the open executable with `--version`
+and an empty environment. It checks the full embedded identity and rechecks window
+readiness. Under an exclusive directory lock it verifies the running inode,
+exchanges names atomically with `renameat2(RENAME_EXCHANGE)` and keeps the last
+version as `atrium-desktop.previous`. `execv` starts the verified file with the
+same PID. If `execv` fails the old executable is restored. A crash after a
+successful `execv` requires manual recovery. Check the live inode and build after
+restart; a PID alone cannot prove the update succeeded.
+
+### Upgrade an existing Windows workstation after publication
 
 Older unsigned previews need a manual bootstrap. After the owner authorizes a particular
 release, obtain the approved installer SHA-256 independently from its release evidence. From
@@ -336,17 +411,16 @@ PID and running version. Record the resulting version and SHA-256, open the prev
 and verify draft recovery. Never terminate the editor to make the check pass. No scheduled
 task or persistent execution policy is installed.
 
-### Owner signing-key ceremony (requires explicit owner approval; not executed here)
+### Owner signing-key ceremony (requires explicit owner approval)
 
 1. Choose an offline/owner-controlled location **outside the repository and `.tools/`** for the key
    material (e.g. a password-protected secret store or offline machine). Generate the minisign
-   keypair with the project-local CLI, using a strong passphrase:
-   `npm run tauri --prefix apps/desktop -- signer generate --ci -p '<passphrase>' -w '<secure path>/desktop-stable.key'`.
-   Do not pass the passphrase on shared shell history; never place key files in the repo, build
+   keypair with the project-local CLI and a strong passphrase via a secure prompt.
+   Use separate Linux and Windows keys. Never place key files in the repo, build
    artifacts, logs, docs or `.tools/`.
 2. Record only the public key (the base64 content of `<...>.key.pub`) in the owner-approved GitHub
    repository variable `ATRIUM_UPDATER_PUBKEY` (or a future approved public config change).
-   Store the private key content and password only as GitHub Actions secrets
+   For CI signing, store the private key content and password only as GitHub Actions secrets
    `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` in the owner-protected
    `desktop-release` environment. If using `TAURI_SIGNING_PRIVATE_KEY_PATH`, keep the file outside
    the repository and restrict permissions.
@@ -474,6 +548,11 @@ without this owner-run evidence.
 
 ## 7. Rollback and failed-update recovery
 
+- **Linux:** if a new build fails after launch, quit all Atrium processes and
+  compare `atrium-desktop.previous` with the independently verified prior release.
+  Check both signatures, size, hash and `--version`. Restore only the approved
+  bytes under the documented name and permissions. If the recovery copy is
+  missing, use the prior signed release. Keep profile and keyring data intact.
 - Verification failure happens before any installer runs; the running app and files stay intact.
   Check the typed rejection code and logs (no secrets) and retry after fixing the manifest,
   signature, hash, commit or channel.
@@ -492,16 +571,16 @@ without this owner-run evidence.
 
 ## 8. Known limitations and deviations
 
-- Real minisign key generation, CI secrets, public key/endpoint variables, release hosting and
-  publishing are **not provisioned** (owner approval required). Placeholder pubkey is empty and
+- Key provisioning, CI secrets, endpoint hosting and publishing require owner approval.
+  The default public key is empty and
   endpoints are blank in the app config; base builds fail closed. The test-only fixture key under
   `scripts/desktop-release/tests/fixtures/p6_07_test_only/` is not production material.
 - The clean-profile Windows smoke and real update install/relaunch have **not** been executed in
   this headless agent pass; §6 is the exact manual runbook.
-- Automated handoff tests use an intentionally non-executable payload. A real Windows installation
+- Windows handoff tests use an intentionally non-executable payload. A real Windows installation
   and restart remain part of the clean-profile checklist.
 - Windows Authenticode code signing is optional later; not configured (SmartScreen may warn).
-  MSI/WiX and Linux/macOS desktop packaging are out of scope for P6.
+  MSI/WiX, distribution packages and macOS packaging remain out of scope.
 - First NSIS bundle requires network access to populate `%LOCALAPPDATA%\tauri`; release workflow
   uses the Windows runner.
 - `tauri-plugin-store` is not used (non-secret settings use the typed JSON store from P6-01).

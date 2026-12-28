@@ -90,6 +90,11 @@ export interface NeedsAttentionResponse {
   truncated?: unknown;
 }
 
+/** Check the wire envelope before normalization discards the project id. */
+export function isProjectAttention(data: NeedsAttentionResponse | null | undefined, projectId: string): boolean {
+  return data?.project_id === projectId && Array.isArray(data.items);
+}
+
 /** Injectable notifications adapter (server HTTP adapter or test fake). */
 export interface NotificationsAdapter {
   listNotifications(projectId?: string): Promise<NotificationsSnapshot>;

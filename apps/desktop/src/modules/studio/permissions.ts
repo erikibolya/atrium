@@ -5,16 +5,19 @@ import type { ProjectRole, StudioProjectView, StudioSessionView } from "./types"
  * project role. The server remains authoritative; these flags only hide or disable controls the
  * current principal cannot use. Design decisions/handoff are strictly human-only: agent/worker
  * tokens are denied all design reads, and a human PAT needs `design:decide` (non-read-only).
+ * Reading the implementation task also requires `task:read`.
  */
 export interface StudioPermissions {
   authenticated: boolean;
   humanPrincipal: boolean;
   readOnlyProject: boolean;
   designRead: boolean;
+  canReadHandoff: boolean;
   canWriteDesign: boolean;
   canDecideDesign: boolean;
   canComment: boolean;
   canRebuild: boolean;
+  canRunOnlyGeneration: boolean;
   decideDeniedReason:
     | "unauthenticated"
     | "agent_token"
@@ -38,10 +41,12 @@ const EMPTY_PERMISSIONS: StudioPermissions = {
   humanPrincipal: false,
   readOnlyProject: true,
   designRead: false,
+  canReadHandoff: false,
   canWriteDesign: false,
   canDecideDesign: false,
   canComment: false,
   canRebuild: false,
+  canRunOnlyGeneration: false,
   decideDeniedReason: "unauthenticated",
   writeDeniedReason: "unauthenticated",
 };
@@ -73,7 +78,7 @@ export function deriveStudioPermissions(
   session: StudioSessionView | null | undefined,
   project: Pick<StudioProjectView, "id" | "status"> | null | undefined,
 ): StudioPermissions {
-  if (!session || !session.account) {
+  if (!session || session.account?.status !== "active") {
     return EMPTY_PERMISSIONS;
   }
   const principal = session.principal;
@@ -95,7 +100,8 @@ export function deriveStudioPermissions(
   const globalAdmin =
     session.account.global_role === "owner" || session.account.global_role === "admin";
   const role = projectRoleFor(session, project?.id);
-  const visible = globalAdmin || role !== undefined;
+  const hasGrant = humanSession || (!!project && principal.project_ids.includes(project.id));
+  const visible = hasGrant && (globalAdmin || role !== undefined);
   const isMemberPlus = globalAdmin || role === "manager" || role === "member";
   const isManagerPlus = globalAdmin || role === "manager";
   const isAnyRole = globalAdmin || role !== undefined;
@@ -138,10 +144,12 @@ export function deriveStudioPermissions(
     humanPrincipal: true,
     readOnlyProject: archived,
     designRead,
+    canReadHandoff: designRead && principalHasScope(session, "task:read"),
     canWriteDesign,
     canDecideDesign,
     canComment,
     canRebuild,
+    canRunOnlyGeneration: humanSession && isManagerPlus && canWriteDesign && project?.status === "active",
     decideDeniedReason: canDecideDesign ? null : decideDeniedReason,
     writeDeniedReason: canWriteDesign ? null : writeDeniedReason,
   };

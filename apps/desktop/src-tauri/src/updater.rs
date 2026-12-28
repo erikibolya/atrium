@@ -8,9 +8,9 @@
 //! `tauri.conf.json` ships with **no** usable pubkey and **no** endpoints (fail closed). The
 //! owner-approved release build overlays `plugins.updater.pubkey` (base64 minisign public key)
 //! and the single channel endpoint from `ATRIUM_UPDATER_*` env via
-//! `scripts/desktop-release/build.mjs`. Private signing keys live only in CI secrets
-//! (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) and are never committed,
-//! logged or read by the app.
+//! `scripts/desktop-release/build.mjs`. Linux uses a separate `linux-x86_64/<channel>/` path.
+//! Private keys stay in the release operator's credential store or CI signing environment.
+//! They are never committed, logged or read by the app.
 //!
 //! Verification requires a real minisign signature over the artifact (with the signed version in
 //! the trusted comment), matching SHA-256, explicit expected commit, matching channel, known
@@ -37,6 +37,53 @@ pub use source::verify_staged_release;
 pub const CHANNEL_MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Tauri static-manifest platform target for the Windows NSIS updater artifact.
 pub const PLATFORM_WINDOWS_NSIS: &str = "windows-x86_64-nsis";
+/// A per-user native Linux executable, independent of OS package managers.
+pub const PLATFORM_LINUX_ELF: &str = "linux-x86_64-elf";
+
+/// Selected by the running binary or the independent release verifier, never by IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopTarget {
+    WindowsNsis,
+    LinuxElf,
+}
+
+impl DesktopTarget {
+    pub fn current() -> Result<Self, UpdateRejection> {
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            Ok(Self::WindowsNsis)
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Ok(Self::LinuxElf)
+        } else {
+            Err(UpdateRejection::UnknownPlatform)
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::WindowsNsis => PLATFORM_WINDOWS_NSIS,
+            Self::LinuxElf => PLATFORM_LINUX_ELF,
+        }
+    }
+
+    fn filename(self, version: &str) -> String {
+        match self {
+            Self::WindowsNsis => format!("Atrium_{version}_x64-setup.exe"),
+            Self::LinuxElf => format!("Atrium_{version}_linux-x86_64.bin"),
+        }
+    }
+
+    fn check_format(self, bytes: &[u8]) -> Result<(), UpdateRejection> {
+        // ELF64, little-endian, current version, ET_EXEC or ET_DYN (PIE), EM_X86_64.
+        if self == Self::LinuxElf
+            && (bytes.len() < 64
+                || !bytes.starts_with(b"\x7fELF\x02\x01\x01")
+                || !matches!(bytes[16..20], [2 | 3, 0, 62, 0]))
+        {
+            return Err(UpdateRejection::UnknownPlatform);
+        }
+        Ok(())
+    }
+}
 /// Maximum accepted artifact URL length.
 pub const MAX_ARTIFACT_URL_LEN: usize = 2048;
 /// Maximum accepted release notes length (characters).
@@ -192,7 +239,7 @@ pub struct ChannelManifest {
     /// Release notes (bounded plain text).
     #[serde(default)]
     pub notes: String,
-    /// Platform artifacts keyed by Tauri target (`windows-x86_64-nsis`).
+    /// One artifact per signed manifest, keyed by the native desktop target.
     pub platforms: BTreeMap<String, ChannelManifestPlatform>,
 }
 
@@ -222,7 +269,7 @@ pub struct ChannelUpdateExpectation<'a> {
     pub expected_version: Option<&'a str>,
     /// Explicit expected release commit (required; missing/empty fails closed).
     pub expected_commit: Option<&'a str>,
-    /// Expected Tauri platform target (`windows-x86_64-nsis`).
+    /// Expected desktop platform target.
     pub target: &'a str,
 }
 
@@ -473,6 +520,14 @@ pub fn verify_channel_manifest(
     {
         return Err(UpdateRejection::ManifestInvalid);
     }
+    if manifest.platforms.len() != 1
+        || !matches!(
+            expectation.target,
+            PLATFORM_WINDOWS_NSIS | PLATFORM_LINUX_ELF
+        )
+    {
+        return Err(UpdateRejection::UnknownPlatform);
+    }
     let platform = manifest
         .platforms
         .get(expectation.target)
@@ -501,11 +556,20 @@ pub fn verify_channel_manifest(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or(UpdateRejection::CommitMismatch)?;
-    if !commits_match(expected_commit, &manifest.commit) {
+    let linux = expectation.target == PLATFORM_LINUX_ELF;
+    if linux && expected_commit != manifest.commit
+        || !linux && !commits_match(expected_commit, &manifest.commit)
+    {
         return Err(UpdateRejection::CommitMismatch);
+    }
+    if linux {
+        source::check_linux_url(&manifest)?;
     }
     let expected_hash =
         verify_payload(platform, public_key_b64, &manifest.version, artifact_bytes)?;
+    if linux {
+        DesktopTarget::LinuxElf.check_format(artifact_bytes)?;
+    }
     Ok(VerifiedChannelUpdate {
         channel: manifest.channel,
         version: manifest.version,
@@ -546,6 +610,8 @@ pub struct UpdaterStatus {
     /// True only when a valid minisign public key and a non-placeholder HTTPS endpoint are
     /// configured (release overlay); base config fails closed with `false`.
     pub configured: bool,
+    /// Linux release builds can discover a signed offer when the Hub starts.
+    pub check_on_startup: bool,
     /// Active channel label (`dev` for dev builds, `stable` for releases).
     pub channel: &'static str,
     /// Running app version.
@@ -589,6 +655,7 @@ pub fn updater_status_from_raw(raw: &serde_json::Value) -> UpdaterStatus {
             .all(|endpoint| parse_https_url(endpoint).is_some());
     UpdaterStatus {
         configured,
+        check_on_startup: false,
         channel: build_channel().as_str(),
         current_version: DESKTOP_VERSION,
         build_commit: build_commit(),

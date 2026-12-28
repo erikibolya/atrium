@@ -74,6 +74,14 @@ service was used. Paths below are relative to `packages/atrium-modulator` unless
 
 ### Safety and delivery
 
+Windows regression (2026-12-26): a real `reviewed` probe against the isolated
+2.5.1 CLI exited with `STATUS_STACK_OVERFLOW` before it could return a verdict.
+`at_s03_role_model_runtime::v2_review_completes_on_a_one_mib_stack` reproduced
+the abort on a 1 MiB thread with the V2 HTTP fixture. Pinning the inner HTTP
+session future on the heap keeps the cancellation and review deadline checks
+in the caller. The test and both the default and custom reviewer probes passed
+after this change. The probes used a loopback provider with scripted answers.
+
 The worker selects explicit programmer implementation/visual task builds before spawn.
 The integrated worker checks primary agent IDs in the current worktree. A seeded
 role such as `programmer` can be absent from a stock OpenCode 2.5.1 installation.

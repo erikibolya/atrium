@@ -28,6 +28,7 @@ export interface PreviewFrameProps {
   canRebuild?: boolean;
   onRequestRebuild?: () => void | Promise<void>;
   rebuildBusy?: boolean;
+  rebuildBlocked?: string;
   rebuildError?: unknown;
   loading?: "eager" | "lazy";
   className?: string;
@@ -55,6 +56,7 @@ export function PreviewFrame({
   canRebuild = false,
   onRequestRebuild,
   rebuildBusy = false,
+  rebuildBlocked,
   rebuildError,
   loading = "eager",
   className,
@@ -123,7 +125,7 @@ export function PreviewFrame({
         data-preview-reason={reason}
         role="status"
         className={cn(
-          "flex h-full min-h-40 w-full flex-col items-center justify-center gap-2 bg-panel p-4 text-center",
+          "flex h-full min-h-40 w-full flex-col items-center justify-center-safe gap-2 overflow-auto bg-panel p-4 text-center",
           className,
         )}
       >
@@ -148,6 +150,7 @@ export function PreviewFrame({
           canRebuild={canRebuild}
           onRequestRebuild={onRequestRebuild}
           rebuildBusy={rebuildBusy}
+          rebuildBlocked={rebuildBlocked}
           rebuildError={rebuildError}
           i18n={i18n}
         />
@@ -182,23 +185,16 @@ export function PreviewFrame({
             {t("studio.preview.retry")}
           </Button>
           {canRebuild && onRequestRebuild ? (
-            <Button
-              variant="secondary"
-              size="xs"
-              disabled={rebuildBusy}
-              onClick={() => void onRequestRebuild()}
-              className="motion-reduce:transition-none"
-            >
-              <Wrench className="size-3" aria-hidden="true" />
-              {rebuildBusy ? t("studio.preview.rebuilding") : t("studio.preview.rebuild")}
-            </Button>
+            <RebuildAction
+              canRebuild={canRebuild}
+              onRequestRebuild={onRequestRebuild}
+              rebuildBusy={rebuildBusy}
+              rebuildBlocked={rebuildBlocked}
+              rebuildError={rebuildError}
+              i18n={i18n}
+            />
           ) : null}
         </div>
-        {rebuildError ? (
-          <p role="alert" className="text-sm text-danger">
-            {t("studio.preview.rebuildError")} {localizedError(i18n, rebuildError)}
-          </p>
-        ) : null}
         <p className="text-xs text-muted">{t("studio.preview.unavailable")}</p>
       </div>
     );
@@ -267,12 +263,14 @@ function RebuildAction({
   canRebuild,
   onRequestRebuild,
   rebuildBusy,
+  rebuildBlocked,
   rebuildError,
   i18n,
 }: {
   canRebuild: boolean;
   onRequestRebuild?: () => void | Promise<void>;
   rebuildBusy: boolean;
+  rebuildBlocked?: string;
   rebuildError?: unknown;
   i18n: ReturnType<typeof useStudioI18n>;
 }) {
@@ -284,6 +282,7 @@ function RebuildAction({
       </p>
     );
   }
+  if (rebuildBlocked) return <p className="max-w-xs text-xs text-warning">{rebuildBlocked}</p>;
   return (
     <div className="grid justify-items-center gap-1">
       <Button

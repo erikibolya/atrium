@@ -187,7 +187,10 @@ pub(super) async fn run_prompt_session(
         session_id: None,
         usage: StreamUsage::default(),
     };
-    let run = run_prompt_session_inner(
+    // Keep the HTTP/SSE state machine out of the parent task and the
+    // reviewer's cancellation/deadline select. Moving the full future through
+    // both can exhaust the Windows executable's 1 MiB stack on V2 review.
+    let run = Box::pin(run_prompt_session_inner(
         runtime,
         request,
         cancel,
@@ -195,15 +198,15 @@ pub(super) async fn run_prompt_session(
         redactor,
         &mut progress,
         review.as_mut().map(|trace| &mut trace.meter),
-    );
-    // A reviewer correction only receives the balance of the original review deadline.
-    // Bound preflight, prompt, transcript and stats as well as the stream. Cleanup may
-    // still collect usage briefly after expiration; it never submits another prompt.
-    let result = if request.source == "reviewer" {
+    ));
+    // Both the Designer's frozen budget and the reviewer's remaining budget apply
+    // to the whole session, including preflight, transcript and stats. Cleanup
+    // may collect usage briefly after expiry; it never submits another prompt.
+    let result = if matches!(request.source, "reviewer" | "design.generate") {
         let completed = tokio::select! {
             biased;
-            () = context.cancellation.cancelled() => Err(OpenCodeError::cancelled("reviewer")),
-            () = tokio::time::sleep(request.timeout) => Err(OpenCodeError::timeout("reviewer", request.timeout)),
+            () = context.cancellation.cancelled() => Err(OpenCodeError::cancelled(request.source)),
+            () = tokio::time::sleep(request.timeout) => Err(OpenCodeError::timeout(request.source, request.timeout)),
             result = run => Ok(result),
         };
         match completed {

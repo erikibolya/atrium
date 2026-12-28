@@ -16,7 +16,8 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
 | `production` | Protected, approval-only lane. Never automatic. Requires an explicit human owner/manager confirmation with a reason, targeting the latest succeeded stable beta snapshot; rollback targets a previous succeeded production-provenance deployment. Production kind is immutable: no environment can be reclassified into or out of production (create a dedicated production environment instead). |
 | `environment_candidates` | Frozen immutable manifests with canonical SHA-256 digest, exact composed commit SHA, tree SHA, immutable artifact digest (`request_digest`, `composed_commit_sha`, `composition_tree_sha`, `artifact_digest`, `composition_provider`) and task/merge/base/head commit links. |
 | `environment_deployments` | Durable deployment records with exact commit/tag, idempotency key, immutable snapshot, redacted error, provider handle (non-secret, bound to the exact dispatch) and confirmed commit/tag. |
-| `environment_pending_alpha_deployments` | Distinct reviewed default-branch commits confirmed by checkout sync while an alpha deployment was active; monotonic `queue_seq` preserves exact arrival order; dispatched FIFO at most once after the active deployment becomes terminal. |
+| `environment_pending_alpha_deployments` | All eligible direct checkouts, including the first one on an idle alpha. Each environment processes its commits in `queue_seq` order after the sync transaction commits. |
+| `environment_push_observations` | [Read-only alternative for an existing push pipeline](#observe-a-push-to-alpha). Records delivery progress starting with a protected Git verification. Only a complete signed proof with a successful independent readiness check creates a deployment. |
 | `environment_dispatch_claims` | Durable provider dispatch intents keyed by `(environment_id, idempotency_key)` and committed autonomously before the provider request, so a later transaction/commit failure can never replay the external trigger. Contains non-secret identifiers only. |
 | `environment_production_approvals` | Append-only rows recording each distinct human production approver (unique per deployment/approver) so `required_approvals > 1` cannot be satisfied by repeating one account. |
 | `environment_secret_bindings` | Owner/admin-authorized `(project, provider, secret_ref, destination)` bindings. Stores non-secret references and normalized destinations only; a provider secret is never resolved for another project or unbound destination. |
@@ -25,7 +26,7 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
 ## Permissions
 
 - `viewer` / `tester`: read environments, deployments, candidates, production target and task
-  deployment summary (`environment:read` PAT scope for tokens).
+  deployment summary (`environment:read` or `project:read` for project-scoped PATs).
 - `member`: additionally trigger/cancel/refresh non-production deployments and create/promote beta
   candidates (`environment:deploy`).
 - `manager` / global `owner`/`admin`: manage environment configuration/provider references
@@ -35,8 +36,20 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
   production approval, production refresh/cancel and production rollback). Non-production
   refresh/cancel still requires the member deploy rights above (`environment:deploy`).
 - Worker/agent tokens are rejected for all environment routes. Read-only PATs cannot mutate.
+- Only a signed-in global owner can configure, disable or remove an observing
+  environment or grant/revoke its `push_evidence` binding. A scoped PAT cannot
+  stand in for the owner. Team-limited tokens cannot inspect project-wide environments.
 
 ## Configuring an environment
+
+Use a whole number for sort order (−2147483648 to 2147483647) and a whole number
+from 1 to 10 for production approvals. During editing, the Hub keeps the revision
+you opened. If another editor saves first, reload and review the new settings before
+submitting. Check the returned provider configuration, including options hidden by
+the form. **Delete** requires an empty deployment history, no queued alpha delivery
+and no unresolved provider request. If one appears during confirmation, close the
+dialog and refresh. Check `pending_alpha` and `unresolved_dispatch` even when the
+timeline is empty. The API confirms deletion with HTTP 204.
 
 1. Open the project Hub → **Environments / Prostředí** → **Add environment / Přidat prostředí**.
 2. Choose kind (`alpha`, `beta`, `production`, `custom`), URL, target branch/tag and policy.
@@ -44,7 +57,7 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
    `approval` policy is implemented only for production; alpha/beta/custom accept `manual` (alpha
    also accepts `auto`) and reject `approval` (`422 validation_failed` on create, `409 conflict` on
    update). Existing environment kinds cannot cross the production boundary: creation as
-   `production` is required, production cannot be downgraded, and migration 0043 additionally
+   `production` is required, production cannot be downgraded, and migration 0063 additionally
    enforces this with a database trigger so even a direct persistence write cannot reclassify
    into or out of production.
 3. Choose an operational provider: `gitea_actions` (base URL, repository, workflow, ref, optional
@@ -79,11 +92,12 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
 5. An active global `owner`/`admin` must authorize the exact secret reference for the project and
    destination before an environment using `secret_ref` can be created or updated. Register the
    binding through `POST /api/v1/projects/{project_id}/environment-secret-bindings` with
-   `provider` (`gitea_actions` or `generic_webhook`), `secret_ref` and `destination`:
+   `provider` (`gitea_actions`, `generic_webhook` or owner-only `push_evidence`), `secret_ref` and `destination`:
    - Gitea destination is `<base_url>/<repository>` (for example
      `https://gitea.example.invalid/atrium/orchid`);
    - generic webhook requires one binding for each configured URL (`webhook_url` and the
      required `status_url`, plus `cancel_url` when present).
+   - `push_evidence` binds the signing key reference to the exact evidence endpoint.
    - URL alias fields (`base_url`/`gitea_url`, `webhook_url`/`url`) must resolve to the same
      normalized URL; conflicting aliases are rejected with `422 validation_failed`
      (`conflicting_url_aliases`) before persistence or dispatch so an owner-authorized binding
@@ -126,14 +140,297 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
    explicit `approval` policy with `protected = true` (relaxing to `manual`/`auto` or
    `protected = false` is rejected), and `approval` policy is rejected on alpha/beta/custom lanes.
 
+## Protected Gitea checkout
+
+Use this only after the owner has approved the project and automation scope.
+Keep `dev` protected on the forge with the actual required CI checks, no force
+push, no direct writes and no admin exemption for the integration account.
+Set the repository to keep the integration branch through verification. Use
+a merge commit or fast-forward that preserves the reviewed SHA. Squash and
+rebase cannot provide the required ancestry.
+
+1. Upgrade the server first (including migrations 0090, 0091 and 0100), then the designated
+   worker. Drain previous leases first. Check the same project, `dev` default
+   and exact fetch and push `origin` on the worker. Use Git 2.38+ for changes
+   with a moving base. The worker needs Git read and write to the integration
+   prefix only. Limit its agent token to the project, without a team filter.
+   Legacy workers remain eligible for direct jobs only.
+2. Use a separate server credential with repository PR read/create permission
+   and merge permission only when approved. A signed-in owner/admin registers
+   an environment secret binding as above for `gitea_actions` and the exact
+   destination `https://git.example.invalid/org/repo`. Keep credential values
+   out of Git URLs, project settings, the worker and audit records.
+3. With the same role and session CSRF, read the current project. Preserve
+   unrelated settings when patching `/api/v1/projects/{project_id}`. Example
+   `settings.checkout_sync` value for **manual merge**:
+
+   ```json
+   {
+     "mode": "protected_integration",
+     "integration_branch_prefix": "atrium/integration",
+     "gitea": {
+       "base_url": "https://git.example.invalid",
+       "repository": "org/repo",
+       "secret_ref": "secret://atrium/example-pr",
+       "auto_merge": false
+     }
+   }
+   ```
+
+   The project repository can use HTTPS or a matching SSH URL such as
+   `ssh://git@git.example.invalid:2222/org/repo.git`. Both Git targets must
+   equal that project URL exactly. Changing `auto_merge` to `true` authorizes
+   Gitea's `merge_when_checks_succeed` for the pinned head. Confirm the
+   installed forge supports this option and requires the intended CI checks.
+4. Inspect `GET /api/v1/ops/updates/checkout-sync`. `awaiting_merge` means
+   the server is waiting for the recorded PR. `queued` with `verify_merge`
+   requires a capable worker. `succeeded` has the observed base head and
+   the verified local/remote SHA pair; deployment requires separate evidence.
+   A queued push based on another outstanding local merge waits until its
+   predecessor finishes. This wait consumes no delivery attempts.
+   The background sweep runs every 15 seconds by default. An owner/admin
+   session can also `POST {}` to `/api/v1/ops/updates/checkout-sync/reconcile`
+   with CSRF. This acts across eligible projects and may arm pending merges.
+5. For `needs_attention`, check the exact repository and PR number, binding,
+   latest review, branch tips and ancestry before taking action. Keep failed
+   CI visible. Never force a ref, regenerate a PR blindly or change DB status
+   to recover. A preview-only selection holds new checkout work and PR polling.
+   Archiving also pauses those operations. Neither can cancel an already
+   submitted operation at the forge.
+
+Migration 0100 preserves the original rows. New audit events include fingerprints of
+the repository, request, progress and result. A pre-0090 completed direct checkout can still be
+read using its original evidence. An old queued job with no recorded repository
+requires operator review. Atrium cannot infer the original destination from today's
+project settings.
+
+An edit in progress can briefly defer a claim, a PR check or a push observation.
+Wait for the edit to finish and let the next sweep check the same job. A worker
+can retry an explicitly retryable `409 conflict` on a checkout result using the
+original lease. This resends the report without repeating the push. For a `409`
+on a service report, refresh the plan and repeat the measurement if its build or
+revision changed. An altered PR, merge or worker result needs investigation. Preserve
+the original job, its audit events and the forge history.
+
+When an alpha destination, active deployment, credential binding or first queue
+entry is locked, reconciliation leaves that work for the next sweep. Other
+destinations remain eligible. The waiting item retains its place. A lock alone
+does not count as a provider request, retry or failure.
+
+An agent token needs `worker:execute` and access to the whole project. Token
+rotation, a new team restriction or loss of the project grant during delivery
+can leave a job out of the worker's view. Inspect it using an authorized Ops
+session. The server limits a new lease to the token lifetime. If the reporting
+token or lease expires while the forge is responding, inspect the remote state:
+the last request can have reached Gitea even when the local audit rolled back.
+
+For a worker with no new checkouts, inspect its last heartbeat, desired state
+and pending update in Ops. `Active leases` includes Git operations even with
+zero command slots in use. Scheduling an update stops new work on that worker.
+The signed job stays pending until existing commands and Git operations finish
+or their leases expire. Check the update grant and the failure report if the
+worker remains unavailable. Verify the running build separately after restart.
+
+If a worker goes offline after a push, first check both the integration ref
+and the matching PR. A lost result leaves the remote state unknown. At the
+lease deadline (default 120 seconds), the server sweep can reschedule the
+job with a 30-second backoff. The next worker verifies the existing ref
+before any further write. An infrastructure failure on the third checkout
+attempt ends automatic retries by default. A merged PR still needs a verification
+lease. Task attempts are separate. A pending delivery also prevents deleting the task
+or its project. Wait for leases to end before changing the destination,
+policy or archive status.
+
+If recovery reports `sync_target_changed`, compare the original request,
+worker claim, retry time and reported result with the audit. An invalidated
+lease cannot be reused. Preserve the local and remote refs for an operator
+decision even when the previous worker eventually reports success.
+
+**Maintenance:** use the [deploy drain](backup-restore.md#4-deploy-drain-restart-and-backup-window-sequence)
+for a server-wide change. Use a project drain to hold only that project's new
+Git work, PR checks, automatic alpha deliveries, status checks and push observations.
+An authorized worker or observer may finish an existing lease. Completed checkouts
+retain their place in the pending queue. After resuming, verify the next commit
+against the recorded order. A drain does not cancel requests already sent to a
+forge, stop an external rollout or disable manual administrative actions.
+
+**Stopping publication:** stop admitting work, wait for current leases, revoke
+the integration credential and worker write access, and explicitly disarm any
+native merge already scheduled in Gitea. Inspect outstanding PRs and retain
+their audit history. Revoking the server binding prevents further authorized
+PR operations. Removing `checkout_sync` would restore direct mode for future
+work. Keep forge protections enabled. Setting
+`ATRIUM_CHECKOUT_SYNC_RECONCILE_INTERVAL_MS=0` disables the periodic sweep
+globally; claim/result processing and explicit reconciliation are separate.
+
+## Observe a push to alpha
+
+Use this when an existing push to `dev` already builds, publishes and rolls
+out the image. Atrium reads the existing workflow and evidence. It never
+dispatches, reruns, cancels or rolls back that pipeline. Manual beta and
+approval-only production keep their existing controls.
+
+### Owner setup
+
+1. Obtain approval for the specific project. Complete the [protected checkout](#protected-gitea-checkout)
+   checks and install migration 0092. Keep the environment disabled until the
+   owner has verified the sources. Finish any active and deferred deployments
+   before switching an existing lane. Historical checkout jobs are left alone.
+2. Verify the forge supports a branch GET, filtered workflow runs, attempt
+   numbers, run jobs and job logs. Use the same `base_url` and `owner/repo`
+   as the protected checkout. Give the observer a separate read-only credential
+   for that repository's branch, Actions runs, jobs and logs. It needs no Git
+   write, PR merge, dispatch, registry write or container access. Keep the PR
+   credential and the worker's Git permissions separate.
+3. Configure an owner-controlled evidence source with read access to verified
+   publication metadata and the active workload's manifest digest. Bind it
+   to this project, environment and serving target. Use independent deployment
+   telemetry. Do not mount a Docker socket, trust a mutable tag, infer a
+   manifest digest from a container ID or accept a caller's claim about the
+   running image. An absent issuer or missing digest blocks confirmation.
+4. Provision the Gitea token on the server and a separate high-entropy signing
+   secret (at least 32 bytes) on the issuer and server only. Use different
+   references and values. With a global owner session and CSRF, send each
+   of these example objects as a separate `POST` to
+   `/api/v1/projects/{project_id}/environment-secret-bindings`:
+
+   ```json
+   {"provider":"gitea_actions","secret_ref":"secret://atrium/example-read","destination":"https://git.example.invalid/org/repo"}
+   ```
+   ```json
+   {"provider":"push_evidence","secret_ref":"secret://atrium/example-evidence","destination":"https://evidence.example.invalid/alpha"}
+   ```
+
+5. In **Hub → Environments**, add or edit an **Alpha** environment, select
+   **Gitea Actions → Watch existing push workflow** and enter the values
+   below. The equivalent `POST /api/v1/projects/{project_id}/environments`
+   request uses only non-secret references:
+
+   ```json
+   {
+     "name": "Alpha", "slug": "alpha", "kind": "alpha", "status": "disabled",
+     "deploy_policy": "auto", "protected": false, "target_branch": "dev",
+     "url": "https://alpha.example.invalid",
+     "provider_config": {
+       "provider": "gitea_actions", "base_url": "https://git.example.invalid",
+       "repository": "org/repo", "workflow": "ci.yml", "ref": "dev",
+       "image_repository": "registry.example.invalid/org/app",
+       "secret_ref": "secret://atrium/example-read",
+       "observe_push": {
+         "publish_job": "Publish image",
+         "evidence_url": "https://evidence.example.invalid/alpha",
+         "readiness_url": "https://alpha.example.invalid/health/ready",
+         "secret_ref": "secret://atrium/example-evidence"
+       }
+     }
+   }
+   ```
+
+   Use the workflow **file name**, the exact unique publish job display name
+   and a registry/repository without a tag or digest. For a PATCH supply
+   `expected_revision` from a fresh GET and clear any `target_tag` with
+   `null`. Use canonical HTTPS URLs with no credentials, query, fragment or
+   redirects. HTTP is for numeric loopback fixtures only. Readiness must be
+   below the environment URL on the same origin. The environment's
+   `protected: false` is independent of branch protection on `dev`.
+6. Map the returned environment UUID in the issuer. Verify the workflow,
+   access, serving target and health response with the owner. Only after
+   approval, enable via the editor or PATCH the environment with
+   `{"status":"active","expected_revision":1}` using its **actual** revision.
+   The next verified checkout creates an observation. Verify its full SHA,
+   run and attempt, publish job, two matching readings and `push_confirmed`
+   timeline entry. Check the task and any separate service acceptance.
+
+### Evidence protocol
+
+On each reading the server sends a GET with `X-Atrium-Challenge` (32 fresh
+random bytes as unpadded base64url), `X-Atrium-Environment` (UUID),
+`X-Atrium-Commit` (full remote SHA) and `Cache-Control: no-store`. Validate
+the requested identity against the issuer's own mapping and measurements.
+Never echo an unverified claim into signed data. The issuer receives no Gitea
+credential or signing key over HTTP. Respond with HTTP 200 and a JSON object:
+
+```json
+{"payload":"<exact serialized JSON string>","signature":"sha256=<lowercase hex>"}
+```
+
+Sign the UTF-8 bytes of `atrium.push.v1`, one LF byte and the exact `payload`
+string with HMAC-SHA256. No trailing newline or reserialization. The payload
+is at most 16 KiB, with exactly these fields (illustrative values):
+
+```json
+{
+  "version": 1, "challenge": "<request challenge>",
+  "project_id": "00000000-0000-4000-8000-000000000001",
+  "environment_id": "00000000-0000-4000-8000-000000000002",
+  "base_url": "https://git.example.invalid", "repository": "org/repo",
+  "workflow": "ci.yml", "branch": "dev",
+  "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "run_id": 101, "run_attempt": 2, "publish_job_id": 501,
+  "image_repository": "registry.example.invalid/org/app",
+  "readiness_url": "https://alpha.example.invalid/health/ready",
+  "published_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "running_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "observed_at_ms": 1800000000000
+}
+```
+
+Use the Actions API `id` for `run_id`, the exact attempt and the actual
+publish job ID. Report comparable OCI manifest digests, including the same
+platform when using a multi-platform index. Use Unix milliseconds for the
+actual measurement, at most 120 seconds old and at most 5 seconds ahead.
+Keep clocks synchronized. If the running digest is different, report it.
+If a fact is missing, decline the reading. Never reuse a signed response.
+
+Atrium queries readiness independently, without a token, between two fresh
+readings. Return HTTP 200 and JSON such as `{"status":"Healthy","ready":true}`.
+`status` must be `ok` or `healthy` (case-insensitive). If supplied, `ready`
+must be true, `database` and `storage` must be healthy, and `checks`,
+`entries` or `components` must be nonempty maps of healthy statuses or
+nested status objects. A redirect, blank response or failing component blocks
+confirmation. Both readings must name the same published and running digest.
+
+### Diagnose or stop
+
+- **Push checks:** inspect `dev`, the merged SHA and the exact workflow.
+  PR checks and shortened SHAs are insufficient. An older response cannot
+  replace a newer attempt. Enumeration is bounded at 10 pages of 50 results.
+- **Image publication:** open the attempt link in Hub. Check the job name
+  and conclusion. For `NETSDK1152`, resolve duplicate publish paths in the
+  project. Atrium stores a reason code and discards provider log text.
+- **Running image / Service readiness:** compare the published and active
+  digests and check the issuer's mapping, signature, clock and health target.
+  Keep the last confirmed deployment visible while the next build is pending.
+- **Access denied:** verify the original checkout grant, the separate read
+  grant, owner role and evidence grant. Restore access explicitly. A replaced
+  binding invalidates an in-flight poll. Missing independent review requires
+  review of the affected revisions.
+- **Service unavailable:** the default sweep interval is 15 s. Each poll
+  has 12 s for HTTP and a 20 s reclaimable lease. After three consecutive
+  outages, retry delays grow from 30 s to 5 min. Each sweep selects up to
+  32 environments and reads at most four concurrently. Keep
+  `ATRIUM_ENVIRONMENT_RECONCILE_INTERVAL_MS` nonzero to enable the sweep.
+  A preview-only project selection suspends observation.
+- **Stop:** disable the environment as owner, even if a key was revoked.
+  Revoking an evidence binding blocks subsequent reads. Existing CI and
+  rollout systems continue independently. To leave watch mode, explicitly
+  choose a deployment policy. The editor defaults to manual. Check for
+  duplicate automation before deliberately selecting automatic dispatch.
+
 ## Alpha automatic deployment (ORCHID-like Gitea Actions + Watchtower)
+
+The following dispatch path applies to direct synchronization and environments
+without `observe_push`.
 
 1. A reviewed merge completes on the default branch (for example `dev`) and creates a durable
    checkout-sync job.
 2. Once the worker reports the exact reviewed merge commit pushed (`remote_head == merge_commit`)
    to the job's target branch ref, checkout sync marks the job succeeded and, in the same
-   transaction, evaluates every active, unprotected `alpha` environment with policy `auto`.
-   Protection also suspends dispatch of previously queued deployments:
+   transaction, queues eligible work for each active, unprotected `alpha` environment
+   with policy `auto`. The server starts delivery after that transaction commits.
+   The same rule applies when an operator reactivates an environment or when the
+   previous deployment finishes. A server restart between commit and delivery
+   leaves the work available to the reconciliation sweep.
    - only exact commit source, reviewed merge, confirmed sync of the branch equal to both the
      project's current non-protected default branch and the environment's configured
      `target_branch` (or no explicit target branch), and exact `remote_ref ==
@@ -143,23 +440,23 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
      `refs/heads/<branch>`); a provider config pinned to another ref never dispatches an alpha
      deployment for the synced branch (pending rows are discarded with audit reason
      `provider_ref_mismatch`), so the CI workflow always builds the commit actually synchronized;
-   - the sync job's exact `task_id`/`run_id` must still carry persisted merge evidence: task
-     `done`, run `succeeded`, `verify_exit_code = 0`, `merge_commit` equal to the synced head and
-     latest review decision `approve`. Missing review evidence or a rejected review triggers no
-     immediate deployment and no pending row (fail closed);
-   - if the environment already has that commit as its live deployment it is a duplicate no-op;
-   - while another deployment is active on the environment, the distinct reviewed commit is
-     retained in `environment_pending_alpha_deployments` (unique per environment/commit,
-     ordered by monotonic `queue_seq`) instead of being dropped; the row and snapshot record the
-     synchronized branch and exact `run_id`, and draining re-validates both that branch against
-     the current project default branch and the environment's target branch and the review
-     evidence for that exact task/run (a pending row for another branch or without valid review
-     evidence, for example after a later rejection or deleted review, is discarded with audit
-     action `environment.alpha_auto_deploy_discarded` and reason `branch_mismatch` or
-     `review_evidence_missing`, with no provider dispatch); when the active deployment reaches a
-     terminal status (`succeeded`, `failed`, `cancelled`) matching pending commits are dispatched
-     FIFO at most once; re-enabling or reconfiguring an alpha auto environment also drains
-     retained commits immediately instead of waiting for another checkout sync;
+   - the task must be Done or awaiting goal acceptance on this exact build. Its run
+     must have succeeded with `verify_exit_code = 0`, the matching `merge_commit` and
+     a latest review decision of `approve`. The server records the checkout job and
+     review decision IDs plus the original snapshot and destination fingerprints.
+     The audit action is `environment.alpha_auto_deploy_queued` for an idle destination
+     or `environment.alpha_auto_deploy_deferred` when earlier work is waiting;
+    - archiving the project, selecting an isolated preview, disabling the environment or enabling protection suspends
+     pending delivery. A busy proof holds its position: a later checkout cannot pass it.
+     Before dispatch the server rechecks the current repository, direct mode, destination,
+     checkout result and completion audit, exact task, verified run and review. A stale
+     item is discarded with `environment.alpha_auto_deploy_discarded`. Inspect `reason`:
+     `branch_mismatch`, `provider_ref_mismatch`, `checkout_evidence_mismatch` or
+     `review_evidence_missing`. Later eligible items can then proceed;
+   - provider success requires the original checkout and review evidence. If it has
+     changed, the deployment fails with `deployment_evidence_mismatch` and the current
+     pointer stays unchanged. Losing the evidence later removes the live indication
+     and blocks acceptance and rollback to that build. The timeline retains the history;
    - each unique `(environment, commit)` has a deterministic idempotency key, so retries/replays
      never dispatch twice; overlapping concurrent checkout-sync completions serialize on the
      environment row and still create/dispatch exactly one alpha deployment. Before any provider
@@ -167,11 +464,12 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
      connection; if the surrounding transaction later rolls back or fails to commit, a replay
      observes the claim and records `provider_dispatch_outcome_unknown` (`failed`) without
      triggering the provider again (a fresh explicit idempotency key is required to retry).
-     Each environment's automatic deployment work runs in its own savepoint: if one alpha
+     Each environment's queue entry is isolated by a savepoint. Each destination
+     processes its queue in a separate transaction: if one alpha
      environment fails (for example a durable `environment_dispatch_claims` idempotency conflict
      on its deterministic `(environment, commit)` key after earlier environments already
      dispatched), earlier environments' persisted deployments, provider handles and audit rows
-     stay committed with the succeeded checkout sync. The failing environment remains visible as
+     stay committed. The failing environment remains visible as
      a durable failed deployment (`provider_dispatch_idempotency_conflict`, provider status
      `idempotency_conflict`) with timeline/status event and an
      `environment.alpha_auto_deploy_failed` audit row, and replaying the same checkout sync or
@@ -317,9 +615,13 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
 ## Beta candidate promotion
 
 1. In the **Beta candidate picker** select one or more `done` tasks that have exact merge commits.
+   The picker loads all Done pages and checks the project, count, task IDs and revisions. If a
+   page is missing, duplicated or stale, refresh the list before choosing a build.
 2. Confirm tests passed and enter a test evidence summary; resolve any conflicts. These client
    hints are kept for compatibility only — the server still requires the provider/CI composition
-   report over the actual selected tree before freezing.
+   report over the actual selected tree before freezing. A change to a selected task, the target
+   beta or your permissions clears the confirmation. Review the selection and confirm again.
+   The name and test notes stay in the form while you work in the same project.
 3. **Freeze candidate** validates selected task evidence/prerequisites and then invokes the beta
    environment's provider/CI composition step for the exact selected task base/head source commits
    on the earliest selected task base commit. The provider/CI must merge/build/test that actual
@@ -348,12 +650,23 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
    base of a selected task (transitively) must also be selected, while independent later tasks
    whose base builds on no unselected predecessor may be selected alone. Unknown/legacy bases or
    missing base/head composition evidence fail closed.
+   - The desktop sends `expected_task_revisions` in the same order as `task_ids` and
+     `expected_revision` for the chosen beta. For clients without revisions the server records
+     the initial state. The provider runs between two short transactions. Changes to the
+     selection, source, destination, credentials or grants during the build prevent the freeze.
+   - Each new freeze records the original revisions and fingerprints of the manifest and
+     destination. Historical manifests keep their original receipts. A changed workflow,
+     missing task link or superseded approval can leave a candidate visible only in history.
+     To build against a changed workflow, review the new target and use a new candidate name.
+   - If a response is incomplete or its outcome is uncertain, use **Refresh status**.
+     Wait for the environment, candidate and Done lists to reload. Check the resulting
+     deployment and avoid submitting a second build while the first outcome is unknown.
 4. **Promote to beta** re-validates the frozen candidate against current persisted evidence,
    selection prerequisites and persisted composition columns/manifest identity before creating a
    beta deployment from the **composed commit SHA** (a review rejection or tampered composition
    identity recorded after freezing blocks promotion); rejected selections persist no deployment
    and make zero provider requests. Candidate provider requests also fail closed unless the
-   server-verified/contiguous candidate facts match the exact composed commit, tree SHA, artifact
+   verified candidate and its prerequisites match the exact composed commit, tree SHA, artifact
    digest and source commits. The beta environment must be active and have no other active
    deployment. Repeating a promotion request (same candidate and version tag) while its deployment
    is active or after success/current-revision changes returns that durable deployment with
@@ -386,7 +699,16 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
    dispatching the provider; repeating the same account is rejected (`409 conflict`), and another
    distinct human manager/owner approval is required. The provider is dispatched only when the
    threshold is reached. Each approval is audited as `environment.production_approval_recorded`;
-   dispatch authorization is also audited as `environment.production_approved`.
+   dispatch authorization is also audited as `environment.production_approved`. If a previous
+   approver loses access before dispatch, cancel the pending request and collect new approvals.
+   Under the same transaction the server checks the voters, the sequence of approval events
+   and their audits. The original request receipt protects the target throughout the vote.
+   The Hub shows progress for the open request and disables another vote from an account
+   that already voted. If the vote, threshold or source changes while a confirmation is
+   open, check the latest target and vote count before continuing. An active deployment
+   prevents competing deployments and rollback. A rejected request leaves the reason in
+   the dialog. After a lost or uncertain response, use **Refresh** and inspect the saved
+   timeline before retrying. Changing tabs does not resolve an uncertain response.
 4. The server rejects direct production triggers (`POST .../deployments`), stale/non-latest beta
    snapshots (`409 conflict`), missing confirmation/reason (`422`), non-managers (`403`), and any
    concurrent production deployment for another target. Production eligibility requires the beta
@@ -396,6 +718,9 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
    snapshots preserve the target deployment's original `environment_kind` provenance, so rolling
    back on a reclassified environment cannot launder a custom/alpha deployment into a stable beta
    snapshot (legacy rows without recorded provenance stay ineligible, fail-closed).
+   A missing confirmation, inactive source or changed proof on the newest beta removes the
+   production target. Check the latest beta evidence before continuing. Production never
+   selects an older build automatically to compensate for a damaged snapshot.
    - The first approval freezes the exact beta target (`beta_deployment_id`, beta environment,
      commit sha, version/tag) in the deployment snapshot; the confirmation dialog displays and
      submits that frozen snapshot and freezes the destination environment revision
@@ -485,18 +810,24 @@ in `needs_attention`. Superseded or rolled-back deployments never count as curre
 
 ## Schema migrations
 
-AT-S16 environment migrations are additive and numbered after the existing dev migrations:
-`0032`–`0036` (including the dev-synced `0056_project_loop_configuration_pause.sql`) are
-migrations already released on `dev` and must keep their versions/checksums; environment
+AT-S16 environment migrations are additive. Published migrations through
+`0056_project_loop_configuration_pause.sql` keep their versions and checksums; environment
 management adds `0057_environments.sql` through
 `0066_environment_production_approval_replay.sql` (adds nullable
 `environment_production_approvals.idempotency_key` with a per-environment/approver unique replay
 index). Running the embedded SQLx
-migrator upgrades a `dev` database at `0036` in place without rewriting applied dev checksums;
+migrator upgrades a `dev` database at `0056` in place without rewriting applied dev checksums;
 `crates/atrium-server/tests/at_s16_environments_migration.rs` covers both fresh installation and
 upgrade from `dev` against real PostgreSQL, and re-running on an up-to-date database is a no-op.
 
 ## Provider result verification
+
+`deployment_evidence_mismatch` means that the provider reported success but the server could
+no longer verify the recorded selection, approval, source deployment or rollback target.
+The environment keeps its previous pointer. Compare the deployment timeline, review and
+provider history before intervening: the external side effect may already have occurred.
+Preserve the audit and dispatch claim. Resolve a discrepancy with a newly approved deployment
+or rollback. A temporarily busy evidence row can instead be retried after the writer finishes.
 
 Terminal provider/CI conclusions are never left `building`: `cancelled`/`canceled` becomes
 `cancelled`; `failure`, `timed_out`, `startup_failure`, `skipped`, `neutral`, `action_required`

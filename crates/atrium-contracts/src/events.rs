@@ -238,6 +238,15 @@ pub enum KnownEventType {
     /// Project archived.
     #[serde(rename = "project.archived")]
     ProjectArchived,
+    /// Archived project activated, including a replacement selected on deletion.
+    #[serde(rename = "project.restored")]
+    ProjectRestored,
+    /// Project removed from the visible lists.
+    #[serde(rename = "project.deleted")]
+    ProjectDeleted,
+    /// Project permanently deleted.
+    #[serde(rename = "project.permanently_deleted")]
+    ProjectPermanentlyDeleted,
     /// Membership added.
     #[serde(rename = "membership.added")]
     MembershipAdded,
@@ -262,6 +271,12 @@ pub enum KnownEventType {
     /// Task fields updated.
     #[serde(rename = "task.updated")]
     TaskUpdated,
+    /// Task removed from the board.
+    #[serde(rename = "task.deleted")]
+    TaskDeleted,
+    /// Task permanently deleted.
+    #[serde(rename = "task.permanently_deleted")]
+    TaskPermanentlyDeleted,
     /// Task status changed.
     #[serde(rename = "task.status_changed")]
     TaskStatusChanged,
@@ -307,6 +322,12 @@ pub enum KnownEventType {
     /// Visual capture updated.
     #[serde(rename = "capture.updated")]
     CaptureUpdated,
+    /// Required Capture inputs can no longer be verified.
+    #[serde(rename = "capture.evidence_missing")]
+    CaptureEvidenceMissing,
+    /// All Capture inputs for the task have been verified again.
+    #[serde(rename = "capture.evidence_restored")]
+    CaptureEvidenceRestored,
     /// Visual round created.
     #[serde(rename = "round.created")]
     RoundCreated,
@@ -334,6 +355,15 @@ pub enum KnownEventType {
     /// Human design decision recorded.
     #[serde(rename = "design.decision_recorded")]
     DesignDecisionRecorded,
+    /// A human selection created a linked implementation task.
+    #[serde(rename = "design.handoff_created")]
+    DesignHandoffCreated,
+    /// Required references for a linked implementation became unavailable.
+    #[serde(rename = "design.handoff_pending_rebuild")]
+    DesignHandoffPendingRebuild,
+    /// The approved references are available again.
+    #[serde(rename = "design.handoff_restored")]
+    DesignHandoffRestored,
     /// Knowledge document proposed.
     #[serde(rename = "knowledge.proposed")]
     KnowledgeProposed,
@@ -472,6 +502,9 @@ pub enum KnownEventType {
     /// Environment deployment status changed or provider-confirmed.
     #[serde(rename = "environment.deployment_status_changed")]
     EnvironmentDeploymentStatusChanged,
+    /// An existing push workflow, image or readiness check changed.
+    #[serde(rename = "environment.push_observed")]
+    EnvironmentPushObserved,
     /// Environment beta candidate manifest frozen.
     #[serde(rename = "environment.candidate_created")]
     EnvironmentCandidateCreated,
@@ -484,6 +517,9 @@ impl KnownEventType {
         Self::ProjectCreated,
         Self::ProjectUpdated,
         Self::ProjectArchived,
+        Self::ProjectRestored,
+        Self::ProjectDeleted,
+        Self::ProjectPermanentlyDeleted,
         Self::MembershipAdded,
         Self::MembershipUpdated,
         Self::MembershipRemoved,
@@ -492,6 +528,8 @@ impl KnownEventType {
         Self::TokenRevoked,
         Self::TaskCreated,
         Self::TaskUpdated,
+        Self::TaskDeleted,
+        Self::TaskPermanentlyDeleted,
         Self::TaskStatusChanged,
         Self::TaskFeedbackUpdated,
         Self::TaskUnblocked,
@@ -507,6 +545,8 @@ impl KnownEventType {
         Self::LoopUpdated,
         Self::CaptureCreated,
         Self::CaptureUpdated,
+        Self::CaptureEvidenceMissing,
+        Self::CaptureEvidenceRestored,
         Self::RoundCreated,
         Self::DesignStudyCreated,
         Self::DesignGenerationRequested,
@@ -516,6 +556,9 @@ impl KnownEventType {
         Self::DesignGenerationCancelled,
         Self::DesignVariantReady,
         Self::DesignDecisionRecorded,
+        Self::DesignHandoffCreated,
+        Self::DesignHandoffPendingRebuild,
+        Self::DesignHandoffRestored,
         Self::KnowledgeProposed,
         Self::KnowledgeActivated,
         Self::KnowledgeSuperseded,
@@ -562,6 +605,7 @@ impl KnownEventType {
         Self::EnvironmentUpdated,
         Self::EnvironmentDeleted,
         Self::EnvironmentDeploymentStatusChanged,
+        Self::EnvironmentPushObserved,
         Self::EnvironmentCandidateCreated,
     ];
 
@@ -573,6 +617,9 @@ impl KnownEventType {
             Self::ProjectCreated => "project.created",
             Self::ProjectUpdated => "project.updated",
             Self::ProjectArchived => "project.archived",
+            Self::ProjectRestored => "project.restored",
+            Self::ProjectDeleted => "project.deleted",
+            Self::ProjectPermanentlyDeleted => "project.permanently_deleted",
             Self::MembershipAdded => "membership.added",
             Self::MembershipUpdated => "membership.updated",
             Self::MembershipRemoved => "membership.removed",
@@ -581,6 +628,8 @@ impl KnownEventType {
             Self::TokenRevoked => "token.revoked",
             Self::TaskCreated => "task.created",
             Self::TaskUpdated => "task.updated",
+            Self::TaskDeleted => "task.deleted",
+            Self::TaskPermanentlyDeleted => "task.permanently_deleted",
             Self::TaskStatusChanged => "task.status_changed",
             Self::TaskFeedbackUpdated => "task.feedback_updated",
             Self::TaskUnblocked => "task.unblocked",
@@ -596,6 +645,8 @@ impl KnownEventType {
             Self::LoopUpdated => "loop.updated",
             Self::CaptureCreated => "capture.created",
             Self::CaptureUpdated => "capture.updated",
+            Self::CaptureEvidenceMissing => "capture.evidence_missing",
+            Self::CaptureEvidenceRestored => "capture.evidence_restored",
             Self::RoundCreated => "round.created",
             Self::DesignStudyCreated => "design.study_created",
             Self::DesignGenerationRequested => "design.generation_requested",
@@ -605,6 +656,9 @@ impl KnownEventType {
             Self::DesignGenerationCancelled => "design.generation_cancelled",
             Self::DesignVariantReady => "design.variant_ready",
             Self::DesignDecisionRecorded => "design.decision_recorded",
+            Self::DesignHandoffCreated => "design.handoff_created",
+            Self::DesignHandoffPendingRebuild => "design.handoff_pending_rebuild",
+            Self::DesignHandoffRestored => "design.handoff_restored",
             Self::KnowledgeProposed => "knowledge.proposed",
             Self::KnowledgeActivated => "knowledge.activated",
             Self::KnowledgeSuperseded => "knowledge.superseded",
@@ -651,6 +705,7 @@ impl KnownEventType {
             Self::EnvironmentUpdated => "environment.updated",
             Self::EnvironmentDeleted => "environment.deleted",
             Self::EnvironmentDeploymentStatusChanged => "environment.deployment_status_changed",
+            Self::EnvironmentPushObserved => "environment.push_observed",
             Self::EnvironmentCandidateCreated => "environment.candidate_created",
         }
     }
@@ -1000,6 +1055,22 @@ pub struct TaskCreatedPayload {
     pub parent_id: Option<TaskId>,
 }
 
+/// Task identifier shared by soft and permanent deletion events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskDeletedPayload {
+    /// Task to remove from local snapshots.
+    pub task_id: TaskId,
+}
+
+/// Availability of all required Capture inputs for a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CaptureEvidencePayload {
+    /// Task whose claim or review was affected.
+    pub task_id: TaskId,
+    /// True until the required inputs have been restored and verified.
+    pub missing: bool,
+}
+
 /// Task updated payload (changed fields only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskUpdatedPayload {
@@ -1058,6 +1129,9 @@ pub struct RunCreatedPayload {
 /// Run status changed payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunStatusChangedPayload {
+    /// Task containing the run, absent from older events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
     /// Previous status.
     pub from_status: RunStatus,
     /// New status.
@@ -1075,6 +1149,9 @@ pub struct RunStatusChangedPayload {
 pub struct RunEventPayload {
     /// Run id.
     pub run_id: RunId,
+    /// Associated task on server-generated evidence events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
     /// Bounded event summary type (`run.log`, `run.progress`, ...).
     pub event_type: EventType,
     /// Bounded summary text or reference.
@@ -1406,6 +1483,21 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         payload_schema: "ProjectEventPayload",
     },
     EventCatalogEntry {
+        event_type: KnownEventType::ProjectRestored,
+        version: 1,
+        payload_schema: "ProjectEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::ProjectDeleted,
+        version: 1,
+        payload_schema: "ProjectEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::ProjectPermanentlyDeleted,
+        version: 1,
+        payload_schema: "ProjectEventPayload",
+    },
+    EventCatalogEntry {
         event_type: KnownEventType::MembershipAdded,
         version: 1,
         payload_schema: "MembershipEventPayload",
@@ -1444,6 +1536,16 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         event_type: KnownEventType::TaskUpdated,
         version: 1,
         payload_schema: "TaskUpdatedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::TaskDeleted,
+        version: 1,
+        payload_schema: "TaskDeletedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::TaskPermanentlyDeleted,
+        version: 1,
+        payload_schema: "TaskDeletedPayload",
     },
     EventCatalogEntry {
         event_type: KnownEventType::TaskStatusChanged,
@@ -1521,6 +1623,16 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         payload_schema: "CaptureEventPayload",
     },
     EventCatalogEntry {
+        event_type: KnownEventType::CaptureEvidenceMissing,
+        version: 1,
+        payload_schema: "CaptureEvidencePayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::CaptureEvidenceRestored,
+        version: 1,
+        payload_schema: "CaptureEvidencePayload",
+    },
+    EventCatalogEntry {
         event_type: KnownEventType::RoundCreated,
         version: 1,
         payload_schema: "RoundCreatedPayload",
@@ -1564,6 +1676,21 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         event_type: KnownEventType::DesignDecisionRecorded,
         version: 1,
         payload_schema: "DesignDecisionEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::DesignHandoffCreated,
+        version: 1,
+        payload_schema: "DesignHandoffEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::DesignHandoffPendingRebuild,
+        version: 1,
+        payload_schema: "DesignHandoffEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::DesignHandoffRestored,
+        version: 1,
+        payload_schema: "DesignHandoffEventPayload",
     },
     EventCatalogEntry {
         event_type: KnownEventType::KnowledgeProposed,
@@ -1794,6 +1921,11 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         event_type: KnownEventType::EnvironmentDeploymentStatusChanged,
         version: 1,
         payload_schema: "EnvironmentDeploymentEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::EnvironmentPushObserved,
+        version: 1,
+        payload_schema: "PushObservationEventPayload",
     },
     EventCatalogEntry {
         event_type: KnownEventType::EnvironmentCandidateCreated,

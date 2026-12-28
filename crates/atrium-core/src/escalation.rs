@@ -756,6 +756,110 @@ fn normalize_hypothesis_line(line: &str) -> Option<String> {
     Some(normalized)
 }
 
+/// A non-zero exit can leave only headings, passing test names or counts in
+/// the captured prefix. Spend the single transition only on a diagnostic.
+/// Check the line shape before its words: a passing test may be named after
+/// an exception or an assertion failure.
+fn is_failure_diagnostic(line: &str) -> bool {
+    let Some((first, _)) = line.split_once(' ') else {
+        return false;
+    };
+    if let Some(detail) = line.strip_prefix("failed to ") {
+        return detail.contains(' ') && !detail.starts_with("run tests");
+    }
+    if matches!(
+        first.trim_end_matches('\u{fe0f}'),
+        "✓" | "✔"
+            | "√"
+            | "ok"
+            | "pass"
+            | "passed"
+            | "passed!"
+            | "success"
+            | "skip"
+            | "tests:"
+            | "suites:"
+            | "fail"
+            | "failed"
+            | "failed!"
+            | "❯"
+            | "×"
+            | "✗"
+            | "ℹ"
+            | "#"
+            | "✘"
+            | "✖"
+            | "↓"
+            | "↷"
+            | "skip:"
+            | "skipped"
+            | "warn"
+            | "warning:"
+    ) || first
+        .trim_matches(['(', ')', '[', ']', '.'])
+        .parse::<usize>()
+        .is_ok()
+        || line.starts_with("not ok ")
+        || line.starts_with("all checks ")
+        || line.starts_with("test files ")
+        || line.starts_with("test suites:")
+        || line.starts_with("tests ")
+        || line.starts_with("build ")
+        || line.starts_with("===")
+        || line.contains(" ... ok")
+        || line.contains(" ... ignored")
+        || line.contains(" ... failed")
+        || line.contains(" passed [")
+        || line.contains(" failed [")
+    {
+        return false;
+    }
+
+    // Domain-specific verification tools can report e.g. "parser failure"
+    // or "failure while parsing ...". Mere mentions of a failure in a test
+    // title, a counter or a successful check are not positive diagnostics.
+    let failure = line.split_once("failure").is_some_and(|(prefix, detail)| {
+        if !prefix.is_empty()
+            && (!prefix.ends_with(' ')
+                || prefix.split_whitespace().count() > 3
+                || prefix.split_whitespace().any(|token| {
+                    matches!(
+                        token,
+                        "no" | "without" | "expected" | "ignore" | "handles" | "reports"
+                    )
+                }))
+        {
+            return false;
+        }
+        if let Some(message) = detail.strip_prefix(": ") {
+            return !message.starts_with("build failed")
+                && !message.starts_with(|c: char| c.is_ascii_digit())
+                && !is_generic_hypothesis_text(message);
+        }
+        (!prefix.is_empty() && (detail.is_empty() || detail.starts_with(' ')))
+            || matches!(
+                detail.split_whitespace().next(),
+                Some("while" | "at" | "in" | "with" | "before" | "after")
+            )
+    });
+
+    // Rust, TypeScript, .NET and common test runner diagnostics. Retain the
+    // original location/description in the normalized signature.
+    first.starts_with("error[")
+        || first.ends_with("error:")
+        || first.ends_with("exception:")
+        || matches!(first, "panic:" | "assert" | "assertionerror" | "exception")
+        || line.contains(" panicked at ")
+        || line.contains(" panicked:")
+        || line.contains(": error ")
+        || line.contains(": error:")
+        || line.contains("assertion failed")
+        || line.contains("assertion `") && line.contains(" failed")
+        || line.starts_with("e assert ")
+        || line.starts_with("verify: failing ")
+        || failure
+}
+
 /// Normalizes failure evidence into a candidate escalation hypothesis.
 ///
 /// Returns `None` for blank, oversized or generic boilerplate evidence (for example an empty
@@ -796,7 +900,14 @@ pub fn normalize_escalation_hypothesis(value: &str) -> Option<String> {
             }
             in_failure_name_list = false;
         }
-        if let Some(line) = normalize_hypothesis_line(raw_line) {
+        if let Some(line) = normalize_hypothesis_line(raw_line)
+            && (is_failure_diagnostic(&line)
+                || (!normalized_lines.is_empty()
+                    && matches!(
+                        line.split_whitespace().next(),
+                        Some("note:" | "left:" | "right:" | "help:")
+                    )))
+        {
             normalized_lines.push(line);
         }
     }

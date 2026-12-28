@@ -1267,6 +1267,12 @@ async fn mcp_write_tools_persist_proposals_with_audit_events_and_idempotency() {
 
     // ---- atrium_task_create: Backlog only, validation/ACL equal to REST, audit/event/idempotency.
     let events_before = event_count(pool, fx.project, "task.created").await;
+    let mut hidden = task_create_args(fx.project, "hidden-design");
+    hidden["kind"] = json!("design_study");
+    let rejected = call_tool(app, &member_token, 100, "atrium_task_create", hidden).await;
+    let error = assert_tool_error(&rejected, "validation_failed");
+    assert_eq!(error["details"]["issues"][0]["path"], "/kind");
+    assert_eq!(project_task_count(pool, fx.project).await, 0);
     let create_args = task_create_args(fx.project, "task-key-1");
     let created_response = call_tool(
         app,

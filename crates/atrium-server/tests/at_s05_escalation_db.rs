@@ -29,7 +29,7 @@ use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use p2_07_support::{seed_account, seed_project, seed_worker};
+use p2_07_support::{seed_account, seed_project, seed_worker_at};
 use support::db::migrated_test_db_or_skip;
 
 const BASE_UNIX: i64 = 1_800_000_000;
@@ -174,7 +174,7 @@ async fn seed_model_worker(
     owner: Uuid,
     models: &[&str],
 ) -> Uuid {
-    let worker = seed_worker(pool, key).await;
+    let worker = seed_worker_at(pool, key, at(0)).await;
     // Every test worker can execute the normal phases. The fixture parameter
     // varies the additional models available for an approved escalation.
     let mut models = models.to_vec();
@@ -183,21 +183,18 @@ async fn seed_model_worker(
             models.push(default);
         }
     }
-    sqlx::query(
-        "UPDATE workers SET capabilities = $2, last_heartbeat_at = '2100-01-01T00:00:00Z'::timestamptz \
-         WHERE id = $1",
-    )
-    .bind(worker)
-    .bind(Json(json!({
-        "command_kinds": ["run_task"],
-        "opencode": {
-            "version": "0.15.2",
-            "models": models,
-        }
-    })))
-    .execute(pool)
-    .await
-    .expect("update worker model capabilities");
+    sqlx::query("UPDATE workers SET capabilities = $2 WHERE id = $1")
+        .bind(worker)
+        .bind(Json(json!({
+            "command_kinds": ["run_task"],
+            "opencode": {
+                "version": "0.15.2",
+                "models": models,
+            }
+        })))
+        .execute(pool)
+        .await
+        .expect("update worker model capabilities");
     bind_worker_to_project(pool, worker, project, owner).await;
     worker
 }
@@ -518,7 +515,7 @@ async fn disabled_policy_keeps_normal_retry_without_escalation() {
     let owner = seed_account(&pool, "ats05-disabled@example.test", "owner").await;
     let project = seed_project(&pool, "ats05-disabled", owner).await;
     configure_project(&pool, project, Some("cargo test"), json!({})).await;
-    let worker = seed_worker(&pool, "ats05-disabled-worker").await;
+    let worker = seed_worker_at(&pool, "ats05-disabled-worker", at(0)).await;
     let service = QueueService::new(pool.clone());
     let hook = BudgetSpendCompletionHook::new();
     let task_id = create_queued_task(&service, project, owner, "Disabled policy task", at(0)).await;
@@ -2184,6 +2181,15 @@ async fn progress_only_verify_output_never_consumes_escalation() {
 
 #[tokio::test]
 async fn quiet_test_progress_never_persists_escalation_until_a_substantive_diagnostic() {
+    check_progress_before_diagnostic("running 2 tests\n..F.\n\nfailures:\n\n---- parser::tests::dotted_keys stdout ----\n\nfailures:\n\n    parser::tests::dotted_keys\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n[truncated]").await;
+}
+
+#[tokio::test]
+async fn successful_vitest_summary_never_consumes_the_only_escalation() {
+    check_progress_before_diagnostic("✓ tests/parser.test.ts (12 tests) 43ms\n[truncated]").await;
+}
+
+async fn check_progress_before_diagnostic(quiet_progress: &str) {
     let Some(db) = migrated_test_db_or_skip("ats05_quiet_progress_output").await else {
         return;
     };
@@ -2212,7 +2218,6 @@ async fn quiet_test_progress_never_persists_escalation_until_a_substantive_diagn
 
     let first = claim_next(&service, worker, project, at(1)).await;
     let first_run_id = first.run.as_ref().expect("run").id;
-    let quiet_progress = "running 2 tests\n..F.\n\nfailures:\n\n---- parser::tests::dotted_keys stdout ----\n\nfailures:\n\n    parser::tests::dotted_keys\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n[truncated]";
     let mut result = verify_failure_result(quiet_progress);
     result
         .verify
@@ -4177,14 +4182,18 @@ async fn intervening_token_exhaustion_invalidates_pending_escalation_before_disp
             "recording the escalation must not reserve budget ({label})"
         );
 
-        // Intervening token spend exhausts the token limit after escalation recording but before
-        // the retry is dispatched. Monetary headroom in one variant must not bypass it.
+        // Spend exactly the headroom *above* the normal retry's reservation.
+        // This leaves no room for escalation, but the normal retry still fits.
+        let held: i64 = sqlx::query_scalar(
+            "SELECT tokens FROM budget_reservations WHERE task_id=$1 AND status='active' AND phase='run'"
+        ).bind(task_id).fetch_one(&pool).await.unwrap();
+        assert!(held > 0 && held < 20_000);
         insert_token_spend(
             &pool,
             project,
             task_id,
-            12_000,
-            8_000,
+            20_000 - held,
+            0,
             at(2),
             &format!("intervening-tokens-{label}"),
         )
@@ -4250,6 +4259,7 @@ async fn intervening_token_exhaustion_invalidates_pending_escalation_before_disp
         assert_eq!(escalation_count(&pool, task_id).await, 1);
 
         // The durable invalidated row still blocks a second escalation across a restart.
+        insert_token_spend(&pool, project, task_id, held, 0, at(4), "remaining").await;
         complete_result(
             &restarted_service,
             &restarted_hook,
@@ -4294,6 +4304,167 @@ async fn intervening_token_exhaustion_invalidates_pending_escalation_before_disp
         assert_eq!(third_run.attempt_number, 3);
         assert!(third_run.escalation_model.is_none());
         assert!(third_run.escalation_reason.is_none());
+    }
+}
+
+#[tokio::test]
+async fn unfunded_retry_invalidates_its_escalation_before_fresh_admission() {
+    for route in ["claim", "supervisor", "task_cap", "expiry"] {
+        let Some(db) = migrated_test_db_or_skip(&format!("ats05_reconcile_{route}")).await else {
+            return;
+        };
+        let pool = db.pool();
+        let owner = seed_account(pool, "reconcile@example.test", "owner").await;
+        let project = seed_project(pool, "escalation-reconcile", owner).await;
+        configure_project(pool, project, Some("cargo test"), enabled_settings()).await;
+        let worker = seed_model_worker(
+            pool,
+            "reconcile-worker",
+            project,
+            owner,
+            &[ESCALATION_MODEL],
+        )
+        .await;
+        let service = QueueService::new(pool.clone());
+        let task = create_queued_task(
+            &service,
+            project,
+            owner,
+            "Budget changes before retry",
+            at(0),
+        )
+        .await;
+        let first = claim_next(&service, worker, project, at(1)).await;
+        complete_result(
+            &service,
+            &BudgetSpendCompletionHook::new(),
+            &first,
+            CommandCompletionStatus::Succeeded,
+            Some(verify_failure_result(
+                "assertion failed: output differs from expected report",
+            )),
+            None,
+            at(2),
+        )
+        .await;
+        let retry: Uuid = sqlx::query_scalar(
+            "SELECT retry_command_id FROM task_escalations WHERE task_id=$1 AND invalidated_at IS NULL"
+        ).bind(task).fetch_one(pool).await.unwrap();
+        let blocked = route == "task_cap";
+        if route == "expiry" {
+            sqlx::query(
+                "UPDATE budget_reservations SET expires_at=$2 WHERE task_id=$1 AND status='active'",
+            )
+            .bind(task)
+            .bind(at(3))
+            .execute(pool)
+            .await
+            .unwrap();
+        } else {
+            insert_budget_limit(
+                pool,
+                project,
+                blocked.then_some(task),
+                if blocked { "task" } else { "project" },
+                None,
+                Some(20_000),
+            )
+            .await;
+            insert_token_spend(pool, project, task, 12_000, 8_000, at(2), "intervening").await;
+        }
+        let restarted = QueueService::new(pool.clone());
+        if route == "supervisor" {
+            atrium_server::supervisor::SupervisorService::new(pool.clone())
+                .tick(at(3))
+                .await
+                .unwrap();
+        } else {
+            assert!(
+                try_claim_next(&restarted, worker, project, at(3))
+                    .await
+                    .is_none(),
+                "a normal retry also needs funding: {route}"
+            );
+        }
+        let reconciled: (String, i32, bool, bool, bool, i64) = sqlx::query_as(
+            "SELECT t.status,t.attempts_used,c.status='cancelled' AND c.attempt=0,
+               NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=t.id AND status='active'),
+               EXISTS(SELECT FROM budget_waits WHERE task_id=t.id AND cleared_at IS NULL),
+               (SELECT count(*) FROM runs WHERE task_id=t.id)
+             FROM tasks t JOIN worker_commands c ON c.task_id=t.id WHERE t.id=$1 AND c.id=$2",
+        )
+        .bind(task)
+        .bind(retry)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            reconciled,
+            (
+                (if blocked { "blocked" } else { "ready" }).into(),
+                1,
+                true,
+                true,
+                !blocked && route != "expiry",
+                1
+            ),
+            "{route}"
+        );
+        let reason: Option<String> = sqlx::query_scalar(
+            "SELECT invalidation_reason FROM task_escalations WHERE task_id=$1
+               AND escalated_run_id IS NULL AND invalidated_at IS NOT NULL",
+        )
+        .bind(task)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            reason.as_deref(),
+            Some("budget_insufficient"),
+            "{route}: stale model override"
+        );
+        assert_eq!(
+            skip_event_reason(pool, first.command.run_id.unwrap())
+                .await
+                .as_deref(),
+            Some("budget_insufficient")
+        );
+        sqlx::query("UPDATE budget_limits SET limit_tokens=50000 WHERE project_id=$1")
+            .bind(project)
+            .execute(pool)
+            .await
+            .unwrap();
+        let readmitted = restarted
+            .queue_task(&QueueTaskRequest {
+                task_id: task,
+                expected_revision: None,
+                payload: Some(json!({})),
+                priority: None,
+                actor: QueueActor::User(owner),
+                now: at(4),
+            })
+            .await
+            .unwrap();
+        assert_ne!(readmitted.command.id, retry);
+        let second = claim_next(&restarted, worker, project, at(5))
+            .await
+            .run
+            .unwrap();
+        assert_eq!(second.attempt_number, 2);
+        assert!(second.escalation_model.is_none());
+        assert_eq!(escalation_count(pool, task).await, 1);
+        let events: (i64, Option<bool>) = sqlx::query_as(
+            "SELECT count(*),bool_and(e.payload->>'phase'='dispatch_revalidation'
+                AND e.resource_revision=r.revision)
+             FROM events e JOIN runs r ON r.id=e.run_id
+             WHERE e.run_id=$1 AND e.payload->>'event_type'='run.escalation_skipped'",
+        )
+        .bind(first.command.run_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(events, (1, Some(true)), "{route}");
+        db.cleanup().await.unwrap();
     }
 }
 

@@ -32,6 +32,7 @@ import {
 } from "@atrium/ui";
 
 import { normalizeBriefSelectionState } from "../../lib/deep-links";
+import { WorkspaceEmpty, WorkspaceHeader } from "../WorkspaceHeader";
 import { BriefStudyAction } from "./BriefStudyAction";
 import { translateBrief, type BriefMessageKey } from "./catalog";
 import { BriefApiError } from "./api";
@@ -340,6 +341,7 @@ export function BriefModule({
   return (
     <div
       data-brief-module="brief"
+      data-brief-project-id={project?.id}
       data-brief-locale={locale}
       data-brief-auth={authStatus}
       data-brief-workspace={api && authenticated ? "live" : "shell"}
@@ -348,18 +350,12 @@ export function BriefModule({
         className,
       )}
     >
-      <header className="flex h-9 shrink-0 items-center gap-2 border-b border-subtle bg-toolbar px-2.5">
-        <span
-          data-slot="brief-brand-mark"
-          className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm bg-brand text-on-brand"
-        >
-          <FileText className="size-3" aria-hidden="true" />
-        </span>
-        <h1 className="shrink-0 text-sm font-semibold text-primary">{t("brief.title")}</h1>
-        <span className="hidden min-w-0 truncate text-[11px] text-muted lg:inline">
-          {t("brief.subtitle")}
-        </span>
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+      <WorkspaceHeader
+        workspace="brief"
+        icon={FileText}
+        heading={t("brief.title")}
+        description={t("brief.subtitle")}
+        actions={<>
           {connectionSlot}
           {connectionSlot === undefined && <span
             role="status"
@@ -378,8 +374,8 @@ export function BriefModule({
               <BookOpen className="size-4" aria-hidden="true" />{t("brief.guide")}
             </Button>
           ) : <Badge variant="outline">{t("brief.phaseBadge")}</Badge>}
-        </div>
-      </header>
+        </>}
+      />
       <Dialog open={guide} onOpenChange={setGuide}>
         <DialogContent className="max-h-[85vh] overflow-auto">
           <DialogHeader>
@@ -828,13 +824,11 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
     <div
       data-brief-workspace-view="list"
       data-update-pending={creationPending}
-      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     >
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-subtle bg-toolbar px-2.5">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-panel px-3 py-2">
         <h2 className="text-sm font-semibold text-primary">{t("brief.contents")}</h2>
-        <span className="min-w-0 truncate text-[11px] text-muted">
-          {t("brief.project.label")}: {project.name}
-        </span>
+        {!loading && !loadError && <Badge variant="outline">{t("brief.count", { count: `${briefs.length}${nextBrief ? "+" : ""}` })}</Badge>}
         <div className="ml-auto flex items-center gap-1.5">
           {onBackToHub ? (
             <Button variant="ghost" size="xs" onClick={onBackToHub}>
@@ -848,10 +842,10 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-4 md:p-8">
-       <div className="mx-auto flex max-w-5xl flex-col gap-5">
-        <details className="order-last rounded-lg border border-subtle bg-panel p-4" open={!briefs.length && !loading && !loadError}>
-         <summary className="cursor-pointer text-sm font-medium text-secondary">{t("brief.add")}</summary>
+      <div className="min-h-0 flex-1 overflow-auto p-3">
+       <div className="mx-auto flex max-w-5xl flex-col gap-3">
+        <details className="rounded-lg border border-subtle bg-panel p-3" open={!briefs.length && !loading && !loadError}>
+         <summary className="cursor-pointer text-sm font-medium text-brand focus-visible:outline-focus-ring">{t("brief.add")}</summary>
          <Panel className="mt-2 max-w-lg" data-brief-list-create="true">
           <PanelBody className="space-y-2 p-3">
             <label className="block space-y-1 text-[11px] text-secondary">
@@ -914,10 +908,6 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
               {manage && <p className="text-sm text-secondary">{t("brief.manageHint")}</p>}
             </div>
           )}
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-            <p className="max-w-prose text-sm leading-6 text-secondary">{t("brief.guide.intro")}</p>
-            {!loading && !loadError && <Badge variant="outline">{t("brief.count", { count: `${briefs.length}${nextBrief ? "+" : ""}` })}</Badge>}
-          </div>
             {loadError ? (
               <p
                 role="alert"
@@ -932,7 +922,7 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
                 {t("brief.workspace.loading")}
               </p>
             ) : briefs.length === 0 ? (
-              <p className="p-2 text-xs text-secondary">{t("brief.workspace.empty")}</p>
+              !loadError && <WorkspaceEmpty icon={FileText} title={t("brief.workspace.empty")} />
             ) : (
               <ul role="list" className="grid gap-3 md:grid-cols-2">
                 {ordered.map((brief) => (
@@ -1319,6 +1309,9 @@ function BriefEditorSession({
     setError(null);
     try {
       const latest = await api.getBrief(project.id, initialBrief.id);
+      // Reload may discard only the draft visible when the user requested it.
+      // Keep the conflict and original revision if the draft has since changed.
+      if (snapshotRef.current !== content) return;
       applyServerBrief(latest);
     } catch (failure) {
       setError(errorMessage(failure, t));
@@ -1825,8 +1818,10 @@ function BriefEditorSession({
         targetRevision,
         revision,
       );
-      applyServerBrief(restored);
-      setNotice(t("brief.editor.restoreDone"));
+      // Our restore committed a revision. Keep edits made while waiting for it.
+      const keepEdits = snapshotRef.current !== content;
+      applyServerBrief(restored, keepEdits);
+      if (!keepEdits) setNotice(t("brief.editor.restoreDone"));
     } catch (failure) {
       if (failure instanceof BriefApiError && failure.isRevisionConflict) {
         setConflict(true);

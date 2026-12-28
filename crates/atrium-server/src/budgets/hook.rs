@@ -1,11 +1,7 @@
-//! P2-06 completion hook integration: persists run usage to the spend ledger inside the worker
-//! result transaction without editing P2-06-owned files.
+//! Persist run usage inside the worker result transaction.
 //!
-//! `BudgetSpendCompletionHook` wraps [`crate::runs::RunsCompletionHook`], runs the full P2-06
-//! run/review/merge lifecycle first, then appends idempotent spend ledger rows for `run_task`
-//! completions. The orchestrator can install this as the `AppState` default hook (replacing the
-//! plain `RunsCompletionHook`) or copy the single [`record_spend_after_run_completion`] call into
-//! `runs/evidence.rs` during serialised wiring.
+//! Settle the original receipt before any hook can replace a malformed payload,
+//! finish an orchestrator plan, or reserve capacity for a retry or child task.
 
 use atrium_core::ReviewFeedbackLimits;
 use atrium_core::budget::ReportedUsage;
@@ -25,8 +21,14 @@ use crate::runs::RunsCompletionHook;
 
 /// Transactional completion hook that wraps P2-06's run/review lifecycle and records spend.
 #[derive(Debug, Clone, Default)]
-pub struct BudgetSpendCompletionHook {
-    inner: RunsCompletionHook,
+pub struct BudgetSpendCompletionHook<H = RunsCompletionHook> {
+    inner: H,
+}
+
+impl<H> BudgetSpendCompletionHook<H> {
+    pub(crate) const fn wrapping(inner: H) -> Self {
+        Self { inner }
+    }
 }
 
 impl BudgetSpendCompletionHook {
@@ -340,7 +342,7 @@ pub(crate) async fn settle_late_run_usage_in_tx(
     Ok(true)
 }
 
-impl CommandCompletionHook for BudgetSpendCompletionHook {
+impl<H: CommandCompletionHook> CommandCompletionHook for BudgetSpendCompletionHook<H> {
     fn on_completed<'a>(
         &'a self,
         context: &'a CompletionContext,

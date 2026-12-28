@@ -685,6 +685,15 @@ async fn audit_invalid_missing_and_failure_classification_paths() {
     .expect("complete missing report");
     assert_eq!(task_status(&pool, missing.task_id).await, "blocked");
     assert_eq!(task_attempts(&pool, missing.task_id).await, (0, 0));
+    let usage: (i64, i64, i64, bool, bool) = sqlx::query_as(
+        "SELECT tokens_in,tokens_out,cost_micros,tokens_known,cost_known
+         FROM spend_ledger WHERE run_id=$1 AND source='run_usage'",
+    )
+    .bind(missing.run_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(usage, (100, 50, 250_000, true, true));
     let run = sqlx::query("SELECT status, failure_class, failure_reason FROM runs WHERE id = $1")
         .bind(missing.run_id)
         .fetch_one(&pool)
@@ -724,6 +733,10 @@ async fn audit_invalid_missing_and_failure_classification_paths() {
     ))
     .expect("json");
     malformed_result["audit_report"] = json!({"broken": true});
+    malformed_result["agent"]["stats"] = json!({"ai_usage":{
+        "agent":{"input_tokens":20,"output_tokens":10,"cost_micros":30},
+        "reviewer":{"input_tokens":4,"output_tokens":1,"cost_micros":5}
+    }});
     complete(
         &service,
         &hook,
@@ -737,6 +750,17 @@ async fn audit_invalid_missing_and_failure_classification_paths() {
     .expect("complete malformed report");
     assert_eq!(task_status(&pool, malformed.task_id).await, "blocked");
     assert_eq!(task_attempts(&pool, malformed.task_id).await, (0, 0));
+    let usage: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT source,cost_micros FROM spend_ledger WHERE run_id=$1 ORDER BY source",
+    )
+    .bind(malformed.run_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        usage,
+        vec![("reviewer_usage".into(), 5), ("run_usage".into(), 30)]
+    );
     assert_eq!(
         count(
             &pool,

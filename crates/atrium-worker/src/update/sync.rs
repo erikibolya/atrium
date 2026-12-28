@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use atrium_contracts::updates::{
     RefSyncDecision, RemoteUrlPolicy, SyncFailureClass, evaluate_ref_sync, is_full_commit_oid,
-    validate_remote_url, validate_sync_branch,
+    validate_protected_integration_branches, validate_remote_url, validate_sync_branch,
 };
 use serde_json::Value;
 
@@ -128,6 +128,9 @@ pub struct CheckoutSyncRequest {
     pub target_branch: String,
     /// Exact reviewed commit to push.
     pub target_commit: String,
+    /// Authorized project repository URL bound by the server dispatch; effective origin fetch and
+    /// push destinations must both match it exactly before any Git network operation.
+    pub authorized_repository_url: String,
 }
 
 /// Successful checkout sync outcome/evidence.
@@ -149,6 +152,79 @@ pub struct CheckoutSyncOutcome {
     pub remote_unchanged: bool,
 }
 
+/// Protected integration branch push request for one exact approved commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedIntegrationSyncRequest {
+    /// Project identifier (matches the worker repo root layout).
+    pub project_id: String,
+    /// Protected base branch (`dev`/default branch). Never pushed to by this operation.
+    pub base_branch: String,
+    /// Exact approved/local merge commit to push.
+    pub target_commit: String,
+    /// Deterministic integration branch that carries only `target_commit`.
+    pub integration_branch: String,
+    /// Authorized project repository URL bound by the server dispatch.
+    pub authorized_repository_url: String,
+    /// Immutable reviewed run base commit snapshot carried in the lease.
+    pub reviewed_base_commit: String,
+    /// Immutable reviewed run head commit snapshot carried in the lease.
+    pub reviewed_head_commit: String,
+}
+
+/// Successful protected integration branch push outcome/evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedIntegrationSyncOutcome {
+    /// Protected base branch (PR target, never pushed directly).
+    pub base_branch: String,
+    /// Deterministic integration branch pushed.
+    pub integration_branch: String,
+    /// Remote ref of the integration branch.
+    pub integration_ref: String,
+    /// Exact approved commit pushed/verified.
+    pub target_commit: String,
+    /// Observed remote integration branch head.
+    pub integration_head: Option<String>,
+    /// True when a non-force git push was executed.
+    pub pushed: bool,
+    /// True when the remote was not modified (branch already pointed at the exact commit).
+    pub remote_unchanged: bool,
+}
+
+/// Worker request to verify that the updated protected base branch contains the approved commit
+/// and the actual remote merge commit (fetched via git ancestry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedIntegrationVerifyRequest {
+    /// Project identifier (matches the worker repo root layout).
+    pub project_id: String,
+    /// Protected base branch that was merged into.
+    pub base_branch: String,
+    /// Exact approved/local merge commit.
+    pub target_commit: String,
+    /// Deterministic integration branch pushed for the approved commit.
+    pub integration_branch: String,
+    /// Actual remote merge commit SHA reported by the server/Gitea pull request.
+    pub remote_merge_commit: String,
+    /// Authorized project repository URL bound by the server dispatch.
+    pub authorized_repository_url: String,
+}
+
+/// Successful fetch/ancestry verification outcome for a protected integration merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedIntegrationVerifyOutcome {
+    /// Protected base branch verified.
+    pub base_branch: String,
+    /// Remote base branch ref (`refs/heads/<base_branch>`).
+    pub base_ref: String,
+    /// Fetched origin base branch head at verification time.
+    pub fetched_base_head: String,
+    /// Exact approved/local merge commit proven to be an ancestor of the base branch.
+    pub target_commit: String,
+    /// Actual remote merge commit proven to be an ancestor of the base branch.
+    pub remote_merge_commit: String,
+    /// Integration branch head observed to still equal `target_commit`.
+    pub integration_head: String,
+}
+
 /// Worker checkout sync service bound to validated runner/worktree services.
 #[derive(Clone)]
 pub struct CheckoutSyncService {
@@ -162,6 +238,7 @@ pub struct CheckoutSyncService {
     lock_timeout: Duration,
     lock_stale_after: Duration,
     cancel: Option<CancelToken>,
+    lease_deadline: Option<Instant>,
 }
 
 impl std::fmt::Debug for CheckoutSyncService {
@@ -228,6 +305,7 @@ impl CheckoutSyncService {
             lock_timeout: worktree_config.lock_timeout,
             lock_stale_after: worktree_config.lock_stale_after,
             cancel: None,
+            lease_deadline: None,
         })
     }
 
@@ -240,6 +318,26 @@ impl CheckoutSyncService {
     pub fn with_cancel_token(mut self, cancel: CancelToken) -> Self {
         self.cancel = Some(cancel);
         self
+    }
+
+    pub(super) fn with_lease_deadline(mut self, deadline: Instant) -> Self {
+        self.lease_deadline = Some(deadline);
+        self
+    }
+
+    fn git_time_left(&self) -> Result<Duration, SyncError> {
+        let Some(deadline) = self.lease_deadline else {
+            return Ok(self.git_timeout);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(SyncError::infrastructure(
+                "lease_expired",
+                "The checkout lease expired before the next Git operation.",
+                true,
+            ));
+        }
+        Ok(remaining.min(self.git_timeout))
     }
 
     /// True when cooperative cancellation has been requested.
@@ -256,7 +354,9 @@ impl CheckoutSyncService {
 
     fn git_spec(&self, cwd: &Path, args: &[&str]) -> CommandSpec {
         let hooks_value = format!("core.hooksPath={}", git_path_arg(&self.hooks_dir));
-        let mut full_args: Vec<String> = Vec::with_capacity(args.len() + 32);
+        // Validate and transfer the same objects even if a local replace ref
+        // exists. The authorization is for one parent ref, never a submodule.
+        let mut full_args = vec!["--no-replace-objects".to_owned()];
         for (key, value) in [
             ("core.autocrlf", "false"),
             ("core.safecrlf", "false"),
@@ -264,6 +364,11 @@ impl CheckoutSyncService {
             ("core.pager", "cat"),
             ("commit.gpgsign", "false"),
             ("tag.gpgsign", "false"),
+            ("push.followTags", "false"),
+            ("push.recurseSubmodules", "no"),
+            ("fetch.recurseSubmodules", "false"),
+            ("submodule.recurse", "false"),
+            ("http.followRedirects", "false"),
             ("gc.auto", "0"),
             ("maintenance.auto", "false"),
             ("color.ui", "false"),
@@ -275,6 +380,11 @@ impl CheckoutSyncService {
         }
         full_args.push("-c".to_owned());
         full_args.push(hooks_value);
+        // Setting remote.origin.* during discovery creates a phantom origin
+        // in repositories with no remote, so override mirror only on push.
+        if args.first() == Some(&"push") {
+            full_args.extend(["-c".to_owned(), "remote.origin.mirror=false".to_owned()]);
+        }
         if let Some(helper) = self.policy.credential_helper.as_deref() {
             full_args.push("-c".to_owned());
             full_args.push(format!("credential.helper={}", git_path_arg(helper)));
@@ -291,6 +401,15 @@ impl CheckoutSyncService {
     }
 
     fn run_git(&self, cwd: &Path, args: &[&str]) -> Result<CommandResult, SyncError> {
+        self.run_git_with_options(cwd, args, RunOptions::new())
+    }
+
+    fn run_git_with_options(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        mut options: RunOptions,
+    ) -> Result<CommandResult, SyncError> {
         if self.is_cancelled() {
             return Err(SyncError::infrastructure(
                 "cancelled",
@@ -298,8 +417,7 @@ impl CheckoutSyncService {
                 true,
             ));
         }
-        let spec = self.git_spec(cwd, args);
-        let mut options = RunOptions::new();
+        let spec = self.git_spec(cwd, args).timeout(self.git_time_left()?);
         if let Some(cancel) = &self.cancel {
             options = options.with_cancel(cancel.clone());
         }
@@ -433,6 +551,164 @@ impl CheckoutSyncService {
         }
     }
 
+    fn commit_parents(&self, repo: &Path, commit: &str) -> Result<Vec<String>, SyncError> {
+        let output = self.run_git_required(
+            repo,
+            &["rev-list", "--parents", "-n", "1", commit],
+            "git_failed",
+            "Failed to read commit parents.",
+        )?;
+        let mut parts = output.split_whitespace();
+        let Some(first) = parts.next() else {
+            return Err(SyncError::needs_attention(
+                "approved_merge_invalid",
+                "Approved merge commit has no parent information.",
+            ));
+        };
+        if !is_full_commit_oid(first) {
+            return Err(SyncError::needs_attention(
+                "approved_merge_invalid",
+                "Approved merge commit id is invalid.",
+            ));
+        }
+        Ok(parts.map(str::to_ascii_lowercase).collect())
+    }
+
+    fn commit_tree(&self, repo: &Path, commit: &str) -> Result<String, SyncError> {
+        let output = self.run_git_required(
+            repo,
+            &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+            "git_failed",
+            "Failed to resolve commit tree.",
+        )?;
+        let tree = output.trim().to_ascii_lowercase();
+        if !is_full_commit_oid(&tree) {
+            return Err(SyncError::infrastructure(
+                "git_failed",
+                "Commit tree is not a valid object id.",
+                false,
+            ));
+        }
+        Ok(tree)
+    }
+
+    fn merge_tree(&self, repo: &Path, base: &str, head: &str) -> Result<String, SyncError> {
+        // A --no-ff merge with an unchanged base must have exactly the reviewed
+        // tree. This also covers Git versions predating merge-tree --write-tree.
+        if self.is_ancestor(repo, base, head)? {
+            return self.commit_tree(repo, head);
+        }
+        let result = self.run_git(
+            repo,
+            &["merge-tree", "--write-tree", "--no-messages", base, head],
+        )?;
+        if result.timed_out {
+            return Err(SyncError::infrastructure(
+                "timeout",
+                "Git merge-tree timed out.",
+                true,
+            ));
+        }
+        if result.cancelled {
+            return Err(SyncError::infrastructure(
+                "git_failed",
+                "Git merge-tree was cancelled.",
+                true,
+            ));
+        }
+        if !result.success() {
+            if result.exit.code == Some(129) {
+                return Err(SyncError::needs_attention(
+                    "merge_tree_unavailable",
+                    "Verifying a merge with a changed base requires Git 2.38 or newer.",
+                ));
+            }
+            return Err(SyncError::needs_attention(
+                "approved_merge_invalid",
+                "Approved merge commit does not correspond to a clean merge of the reviewed base and head.",
+            ));
+        }
+        let tree = result
+            .stdout
+            .text
+            .lines()
+            .next()
+            .map(str::trim)
+            .map_or_default(str::to_ascii_lowercase);
+        if !is_full_commit_oid(&tree) {
+            return Err(SyncError::needs_attention(
+                "approved_merge_invalid",
+                "Git could not compute the expected merge tree.",
+            ));
+        }
+        Ok(tree)
+    }
+
+    /// Fetches `origin/<branch>` into a temporary ref and returns the verified remote head.
+    fn fetch_remote_branch_head(
+        &self,
+        repo: &Path,
+        branch: &str,
+        temp_label: &str,
+    ) -> Result<String, SyncError> {
+        let temp_ref = Self::temp_ref_name(temp_label);
+        self.delete_ref(repo, &temp_ref);
+        let refspec = format!("refs/heads/{branch}:{temp_ref}");
+        let fetch_result = self.run_git(
+            repo,
+            &[
+                "fetch",
+                "--no-recurse-submodules",
+                "--no-prune",
+                "--refmap=",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "origin",
+                &refspec,
+            ],
+        );
+        let outcome = match fetch_result {
+            Err(error) => Err(error),
+            Ok(result) if result.timed_out => Err(SyncError::infrastructure(
+                "timeout",
+                "Fetching remote branch timed out.",
+                true,
+            )),
+            Ok(result) if !result.success() => Err(SyncError::infrastructure(
+                "fetch_failed",
+                "Fetching the remote branch failed.",
+                true,
+            )),
+            Ok(_) => (|| {
+                let head = self.run_git_required(
+                    repo,
+                    &["rev-parse", "--verify", &format!("{temp_ref}^{{commit}}")],
+                    "git_failed",
+                    "Failed to resolve fetched remote branch.",
+                )?;
+                let head = head.trim().to_ascii_lowercase();
+                if !is_full_commit_oid(&head) {
+                    return Err(SyncError::infrastructure(
+                        "git_failed",
+                        "Fetched remote head is not a valid commit id.",
+                        false,
+                    ));
+                }
+                Ok(head)
+            })(),
+        };
+        self.delete_ref(repo, &temp_ref);
+        let head = outcome?;
+        let observed = self.remote_head(repo, branch)?;
+        if observed.as_deref() != Some(head.as_str()) {
+            return Err(SyncError::needs_attention(
+                "remote_changed",
+                "Remote base branch changed while verifying the approved merge.",
+            ));
+        }
+        Ok(head)
+    }
+
     fn remote_head(&self, repo: &Path, branch: &str) -> Result<Option<String>, SyncError> {
         let refname = format!("refs/heads/{branch}");
         let result = self.run_git(repo, &["ls-remote", "--refs", "origin", &refname])?;
@@ -499,6 +775,14 @@ impl CheckoutSyncService {
         }
         let started = Instant::now();
         loop {
+            self.git_time_left()?;
+            if self.is_cancelled() {
+                return Err(SyncError::infrastructure(
+                    "cancelled",
+                    "Checkout sync was cancelled.",
+                    true,
+                ));
+            }
             match OpenOptions::new().write(true).create_new(true).open(path) {
                 Ok(mut file) => {
                     let _ = writeln!(
@@ -590,47 +874,11 @@ impl CheckoutSyncService {
                 "Reviewed target commit must be a full commit id.",
             ));
         }
-        let repo = self
-            .worktree
-            .base_repo_path(&request.project_id)
-            .map_err(|error| map_worktree_error(&error))?;
         let _locks = self.acquire_locks(&request.project_id, &request.target_branch)?;
-
-        // Read origin only from owner-provisioned local repo config; never modify it.
-        let remotes = self.run_git_required(
-            &repo,
-            &["remote"],
-            "remote_config_error",
-            "Failed to list configured remotes.",
+        let repo = self.validated_authorized_origin_repo(
+            &request.project_id,
+            &request.authorized_repository_url,
         )?;
-        if !remotes.lines().any(|line| line.trim() == "origin") {
-            return Err(SyncError::skipped(
-                "no_remote_configured",
-                "No origin remote is configured; checkout sync is not applicable.",
-            ));
-        }
-        let origin_output = self.run_git(&repo, &["remote", "get-url", "origin"])?;
-        if origin_output.timed_out {
-            return Err(SyncError::infrastructure(
-                "timeout",
-                "Reading origin remote timed out.",
-                true,
-            ));
-        }
-        if !origin_output.success() {
-            return Err(SyncError::needs_attention(
-                "remote_config_error",
-                "Origin remote URL is unavailable.",
-            ));
-        }
-        let origin_url = origin_output.stdout.text.trim();
-        validate_remote_url(
-            origin_url,
-            RemoteUrlPolicy {
-                allow_local: self.policy.allow_local_remote,
-            },
-        )
-        .map_err(|error| SyncError::needs_attention(error.code(), error.message()))?;
 
         // Verify the exact reviewed commit exists locally and is on the local target branch.
         if !self.commit_exists(&repo, &target_commit)? {
@@ -678,6 +926,9 @@ impl CheckoutSyncService {
                     &repo,
                     &[
                         "fetch",
+                        "--no-recurse-submodules",
+                        "--no-prune",
+                        "--refmap=",
                         "--no-tags",
                         "--no-write-fetch-head",
                         "origin",
@@ -757,7 +1008,15 @@ impl CheckoutSyncService {
             )),
             RefSyncDecision::CreateBranch | RefSyncDecision::FastForward => {
                 let refspec = format!("{target_commit}:{expected_ref}");
-                let push_args = ["push", "--porcelain", "--no-verify", "origin", &refspec];
+                let push_args = [
+                    "push",
+                    "--no-recurse-submodules",
+                    "--porcelain",
+                    "--no-verify",
+                    "--no-follow-tags",
+                    "origin",
+                    &refspec,
+                ];
                 let result = self.run_git(&repo, &push_args)?;
                 if result.timed_out {
                     return Err(SyncError::infrastructure(
@@ -814,6 +1073,439 @@ impl CheckoutSyncService {
                 })
             }
         }
+    }
+
+    fn check_remote_url(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        authorized: &str,
+        policy: RemoteUrlPolicy,
+    ) -> Result<(), SyncError> {
+        let output = self.run_git_with_options(
+            repo,
+            args,
+            RunOptions::new().expect_stdout_line(authorized),
+        )?;
+        if output.timed_out {
+            return Err(SyncError::infrastructure(
+                "timeout",
+                "Reading origin remote timed out.",
+                true,
+            ));
+        }
+        if !output.success() {
+            return Err(SyncError::needs_attention(
+                "remote_config_error",
+                "Origin remote URL is unavailable.",
+            ));
+        }
+        // Credentials and SSH logins are masked in CommandResult. Only the
+        // runner's exact, complete byte comparison can authorize the target.
+        if output.stdout_matches {
+            return Ok(());
+        }
+        // Preserve safe diagnostics for credentials and disabled schemes.
+        if let Some(value) = output.stdout.text.lines().next()
+            && !value.starts_with("ssh://")
+        {
+            validate_remote_url(value, policy)
+                .map_err(|error| SyncError::needs_attention(error.code(), error.message()))?;
+        }
+        Err(SyncError::needs_attention(
+            "remote_repository_mismatch",
+            "Expected one origin destination matching the authorized project repository.",
+        ))
+    }
+
+    /// Validates that `origin` exists and that every effective fetch and push destination resolves
+    /// exactly to the authorized project repository (including `pushurl` and `insteadOf` /
+    /// `pushInsteadOf` rewrites). Fails closed before any fetch, ls-remote or push can run.
+    fn validated_authorized_origin_repo(
+        &self,
+        project_id: &str,
+        authorized_repository_url: &str,
+    ) -> Result<PathBuf, SyncError> {
+        let policy = RemoteUrlPolicy {
+            allow_local: self.policy.allow_local_remote,
+        };
+        let authorized = authorized_repository_url.trim();
+        validate_remote_url(authorized, policy)
+            .map_err(|error| SyncError::needs_attention(error.code(), error.message()))?;
+        let repo = self
+            .worktree
+            .base_repo_path(project_id)
+            .map_err(|error| map_worktree_error(&error))?;
+        let remotes = self.run_git_required(
+            &repo,
+            &["remote"],
+            "remote_config_error",
+            "Failed to list configured remotes.",
+        )?;
+        if !remotes.lines().any(|line| line.trim() == "origin") {
+            return Err(SyncError::skipped(
+                "no_remote_configured",
+                "No origin remote is configured; checkout sync is not applicable.",
+            ));
+        }
+        self.check_remote_url(
+            &repo,
+            &["remote", "get-url", "--all", "origin"],
+            authorized,
+            policy,
+        )?;
+        self.check_remote_url(
+            &repo,
+            &["remote", "get-url", "--push", "--all", "origin"],
+            authorized,
+            policy,
+        )?;
+        Ok(repo)
+    }
+
+    /// Pushes the exact approved revision to a deterministic integration branch without ever
+    /// touching the protected base branch (`dev`/default), `main`/`master`, or forcing.
+    ///
+    /// The standard [`Self::sync_reviewed_commit`] direct path remains unchanged; this method is
+    /// used only when the project explicitly configures protected integration sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`SyncError`]: `Skipped` when no remote is configured, `NeedsAttention`
+    /// for protected/branch/commit/conflict/remote-config failures (base branch untouched), or
+    /// `Infrastructure` for transient git/remote failures.
+    #[allow(clippy::too_many_lines)]
+    pub fn sync_protected_integration_branch(
+        &self,
+        request: &ProtectedIntegrationSyncRequest,
+    ) -> Result<ProtectedIntegrationSyncOutcome, SyncError> {
+        validate_protected_integration_branches(&request.base_branch, &request.integration_branch)
+            .map_err(|(code, message)| SyncError::needs_attention(code, message))?;
+        let target_commit = request.target_commit.trim().to_ascii_lowercase();
+        let reviewed_base = request.reviewed_base_commit.trim().to_ascii_lowercase();
+        let reviewed_head = request.reviewed_head_commit.trim().to_ascii_lowercase();
+        if !is_full_commit_oid(&target_commit) {
+            return Err(SyncError::needs_attention(
+                "local_commit_mismatch",
+                "Reviewed target commit must be a full commit id.",
+            ));
+        }
+        if !is_full_commit_oid(&reviewed_base) || !is_full_commit_oid(&reviewed_head) {
+            return Err(SyncError::needs_attention(
+                "review_evidence_missing",
+                "Protected integration dispatch is missing immutable reviewed base/head evidence.",
+            ));
+        }
+        let _locks = self.acquire_locks(&request.project_id, &request.integration_branch)?;
+        let repo = self.validated_authorized_origin_repo(
+            &request.project_id,
+            &request.authorized_repository_url,
+        )?;
+        if !self.commit_exists(&repo, &target_commit)? {
+            return Err(SyncError::needs_attention(
+                "local_commit_mismatch",
+                "Reviewed commit is not present in the worker repository.",
+            ));
+        }
+        if !self.commit_exists(&repo, &reviewed_base)?
+            || !self.commit_exists(&repo, &reviewed_head)?
+        {
+            return Err(SyncError::needs_attention(
+                "review_evidence_missing",
+                "Reviewed base/head commit is not present in the worker repository.",
+            ));
+        }
+        let Some(local_head) = self.local_branch_head(&repo, &request.base_branch)? else {
+            return Err(SyncError::needs_attention(
+                "local_commit_mismatch",
+                "Local base branch is missing in the worker repository.",
+            ));
+        };
+        if !self.is_ancestor(&repo, &target_commit, &local_head)? {
+            return Err(SyncError::needs_attention(
+                "local_commit_mismatch",
+                "Reviewed commit is not on the local base branch.",
+            ));
+        }
+        // Fetch the current remote base before validating or writing anything: the proposed
+        // local merge must not publish unapproved/extra history that is not already on the remote
+        // base or part of the reviewed task head.
+        let fetched_remote_head = self.fetch_remote_branch_head(
+            &repo,
+            &request.base_branch,
+            &format!("protected-push-{}", request.base_branch),
+        )?;
+        let parents = self.commit_parents(&repo, &target_commit)?;
+        if parents.len() != 2 || parents[1] != reviewed_head || parents[0] == reviewed_head {
+            return Err(SyncError::needs_attention(
+                "approved_merge_invalid",
+                "Approved commit must be a two-parent merge of the reviewed head into the base history.",
+            ));
+        }
+        let base_parent = &parents[0];
+        if !self.is_ancestor(&repo, &reviewed_base, &reviewed_head)?
+            || !self.is_ancestor(&repo, &reviewed_base, base_parent)?
+            || !self.is_ancestor(&repo, base_parent, &fetched_remote_head)?
+        {
+            return Err(SyncError::needs_attention(
+                "merge_history_mismatch",
+                "Approved merge commit includes history outside the reviewed base/head and fetched remote base branch.",
+            ));
+        }
+        let expected_tree = self.merge_tree(&repo, base_parent, &reviewed_head)?;
+        let actual_tree = self.commit_tree(&repo, &target_commit)?;
+        if expected_tree != actual_tree {
+            return Err(SyncError::needs_attention(
+                "approved_merge_invalid",
+                "Approved merge commit tree differs from the clean merge of its reviewed parents.",
+            ));
+        }
+        let extra = self.run_git_required(
+            &repo,
+            &[
+                "rev-list",
+                &target_commit,
+                &format!("^{fetched_remote_head}"),
+                &format!("^{reviewed_head}"),
+            ],
+            "git_failed",
+            "Failed to inspect newly published merge history.",
+        )?;
+        for commit in extra.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if commit != target_commit {
+                return Err(SyncError::needs_attention(
+                    "merge_history_mismatch",
+                    "Approved merge commit publishes commits outside the reviewed head and remote base.",
+                ));
+            }
+        }
+        let integration_ref = format!("refs/heads/{}", request.integration_branch);
+        let observed = self.remote_head(&repo, &request.integration_branch)?;
+        if let Some(existing) = observed.as_deref() {
+            if existing == target_commit {
+                return Ok(ProtectedIntegrationSyncOutcome {
+                    base_branch: request.base_branch.clone(),
+                    integration_branch: request.integration_branch.clone(),
+                    integration_ref,
+                    target_commit,
+                    integration_head: observed,
+                    pushed: false,
+                    remote_unchanged: true,
+                });
+            }
+            return Err(SyncError::needs_attention(
+                "integration_branch_conflict",
+                "Integration branch already points to a different commit; force is refused.",
+            ));
+        }
+        let refspec = format!("{target_commit}:{integration_ref}");
+        let result = self.run_git(
+            &repo,
+            &[
+                "push",
+                "--no-recurse-submodules",
+                "--porcelain",
+                "--no-verify",
+                "--no-follow-tags",
+                "origin",
+                &refspec,
+            ],
+        )?;
+        if result.timed_out {
+            return Err(SyncError::infrastructure(
+                "timeout",
+                "Git push timed out.",
+                true,
+            ));
+        }
+        if result.cancelled {
+            return Err(SyncError::infrastructure(
+                "push_failed",
+                "Git push was cancelled.",
+                true,
+            ));
+        }
+        if !result.success() {
+            let combined = format!(
+                "{}\n{}",
+                result.stdout.text.to_ascii_lowercase(),
+                result.stderr.text.to_ascii_lowercase()
+            );
+            let rejected = combined.contains("non-fast-forward")
+                || combined.contains("fetch first")
+                || combined.contains("already exists")
+                || combined.contains("failed to push some refs") && combined.contains("rejected");
+            if rejected {
+                return Err(SyncError::needs_attention(
+                    "integration_branch_conflict",
+                    "Integration branch push was rejected; remote is unchanged.",
+                ));
+            }
+            return Err(SyncError::infrastructure(
+                "push_failed",
+                "Push to origin failed; protected base branch is unchanged.",
+                true,
+            ));
+        }
+        let after = self.remote_head(&repo, &request.integration_branch)?;
+        if after.as_deref() != Some(target_commit.as_str()) {
+            return Err(SyncError::needs_attention(
+                "remote_changed",
+                "Integration branch head did not match the pushed approved commit.",
+            ));
+        }
+        Ok(ProtectedIntegrationSyncOutcome {
+            base_branch: request.base_branch.clone(),
+            integration_branch: request.integration_branch.clone(),
+            integration_ref,
+            target_commit,
+            integration_head: after,
+            pushed: true,
+            remote_unchanged: false,
+        })
+    }
+
+    /// Fetches the updated protected base branch from `origin` and proves via git ancestry that
+    /// it contains both the exact approved commit and the actual remote merge commit.
+    ///
+    /// This never pushes, never rewrites history and only reads/fetches into a temporary ref.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`SyncError`] when the remote cannot be fetched, the integration branch
+    /// moved, the base branch changed concurrently, or either commit is not an ancestor.
+    #[allow(clippy::too_many_lines)]
+    pub fn verify_protected_integration_merge(
+        &self,
+        request: &ProtectedIntegrationVerifyRequest,
+    ) -> Result<ProtectedIntegrationVerifyOutcome, SyncError> {
+        validate_protected_integration_branches(&request.base_branch, &request.integration_branch)
+            .map_err(|(code, message)| SyncError::needs_attention(code, message))?;
+        let target_commit = request.target_commit.trim().to_ascii_lowercase();
+        let remote_merge_commit = request.remote_merge_commit.trim().to_ascii_lowercase();
+        if !is_full_commit_oid(&target_commit) {
+            return Err(SyncError::needs_attention(
+                "local_commit_mismatch",
+                "Reviewed target commit must be a full commit id.",
+            ));
+        }
+        if !is_full_commit_oid(&remote_merge_commit) {
+            return Err(SyncError::needs_attention(
+                "remote_merge_commit_mismatch",
+                "Remote merge commit must be a full commit id.",
+            ));
+        }
+        let _locks = self.acquire_locks(&request.project_id, &request.base_branch)?;
+        let repo = self.validated_authorized_origin_repo(
+            &request.project_id,
+            &request.authorized_repository_url,
+        )?;
+        if !self.commit_exists(&repo, &target_commit)? {
+            return Err(SyncError::needs_attention(
+                "local_commit_mismatch",
+                "Approved commit is not present in the worker repository.",
+            ));
+        }
+        let integration_head = self.remote_head(&repo, &request.integration_branch)?;
+        if integration_head.as_deref() != Some(target_commit.as_str()) {
+            return Err(SyncError::needs_attention(
+                "integration_branch_moved",
+                "Integration branch no longer points at the exact approved commit.",
+            ));
+        }
+        let base_ref = format!("refs/heads/{}", request.base_branch);
+        let temp_ref = Self::temp_ref_name(&format!("protected-verify-{}", request.base_branch));
+        self.delete_ref(&repo, &temp_ref);
+        let refspec = format!(
+            "refs/heads/{branch}:{temp_ref}",
+            branch = request.base_branch
+        );
+        let fetch_result = self.run_git(
+            &repo,
+            &[
+                "fetch",
+                "--no-recurse-submodules",
+                "--no-prune",
+                "--refmap=",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "origin",
+                &refspec,
+            ],
+        );
+        let outcome = match fetch_result {
+            Err(error) => Err(error),
+            Ok(result) if result.timed_out => Err(SyncError::infrastructure(
+                "timeout",
+                "Fetching protected base branch timed out.",
+                true,
+            )),
+            Ok(result) if !result.success() => Err(SyncError::infrastructure(
+                "fetch_failed",
+                "Fetching the protected base branch failed.",
+                true,
+            )),
+            Ok(_) => (|| {
+                let head = self.run_git_required(
+                    &repo,
+                    &["rev-parse", "--verify", &format!("{temp_ref}^{{commit}}")],
+                    "git_failed",
+                    "Failed to resolve fetched protected base branch.",
+                )?;
+                let head = head.trim().to_ascii_lowercase();
+                if !is_full_commit_oid(&head) {
+                    return Err(SyncError::infrastructure(
+                        "git_failed",
+                        "Fetched protected base head is not a valid commit id.",
+                        false,
+                    ));
+                }
+                let observed = self.remote_head(&repo, &request.base_branch)?;
+                if observed.as_deref() != Some(head.as_str()) {
+                    return Err(SyncError::needs_attention(
+                        "remote_changed",
+                        "Protected base branch changed while verifying the merge.",
+                    ));
+                }
+                if !self.commit_exists(&repo, &remote_merge_commit)? {
+                    return Err(SyncError::needs_attention(
+                        "remote_merge_commit_mismatch",
+                        "Remote merge commit is not present on the fetched base branch.",
+                    ));
+                }
+                if !self.is_ancestor(&repo, &remote_merge_commit, &head)? {
+                    return Err(SyncError::needs_attention(
+                        "remote_merge_commit_mismatch",
+                        "Remote merge commit is not an ancestor of the protected base branch.",
+                    ));
+                }
+                if remote_merge_commit != target_commit
+                    && !self.is_ancestor(&repo, &target_commit, &remote_merge_commit)?
+                {
+                    return Err(SyncError::needs_attention(
+                        "remote_merge_commit_mismatch",
+                        "Remote merge commit does not contain the approved commit.",
+                    ));
+                }
+                if !self.is_ancestor(&repo, &target_commit, &head)? {
+                    return Err(SyncError::needs_attention(
+                        "approved_commit_not_in_base",
+                        "Updated protected base branch does not contain the approved commit.",
+                    ));
+                }
+                Ok(head)
+            })(),
+        };
+        self.delete_ref(&repo, &temp_ref);
+        let fetched_base_head = outcome?;
+        Ok(ProtectedIntegrationVerifyOutcome {
+            base_branch: request.base_branch.clone(),
+            base_ref,
+            fetched_base_head,
+            target_commit: target_commit.clone(),
+            remote_merge_commit,
+            integration_head: target_commit,
+        })
     }
 
     /// Applies allowlisted environment/config descriptor shape (no secret values) for diagnostics.

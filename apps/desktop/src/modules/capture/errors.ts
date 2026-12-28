@@ -12,6 +12,7 @@ export class CaptureApiError extends Error {
   readonly retryable: boolean;
   readonly requestId: string | null;
   readonly retryAfterMs: number | null;
+  readonly recordingEnded: boolean;
   readonly details: unknown;
 
   constructor(payload: CaptureApiErrorPayload) {
@@ -26,6 +27,7 @@ export class CaptureApiError extends Error {
         ? Math.max(0, Math.round(payload.retry_after_ms))
         : extractRetryAfterMs(payload.details);
     this.details = payload.details;
+    this.recordingEnded = payload.recording_ended === true;
   }
 
   toPayload(): CaptureApiErrorPayload {
@@ -36,6 +38,7 @@ export class CaptureApiError extends Error {
       retryable: this.retryable,
       request_id: this.requestId,
       retry_after_ms: this.retryAfterMs,
+      ...(this.recordingEnded ? { recording_ended: true } : {}),
       details: this.details,
     };
   }
@@ -123,6 +126,7 @@ export function toCaptureApiError(error: unknown): CaptureApiError {
         retryable,
         request_id: typeof source.request_id === "string" ? source.request_id : null,
         retry_after_ms: retryAfter,
+        recording_ended: source.recording_ended === true,
         details: source.details,
       });
     }
@@ -191,6 +195,9 @@ export function parseCaptureErrorEnvelope(
 
 export function captureErrorKey(error: unknown): CaptureMessageKey {
   const typed = toCaptureApiError(error);
+  if (typed.recordingEnded && typed.code !== "video_duration_exceeded") {
+    return "capture.error.videoRejected";
+  }
   const status = typed.status;
   if (status === 401) return "capture.error.auth";
   if (status === 403) {
@@ -211,16 +218,21 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
     case "timeout":
       return "capture.error.network";
     case "auth_required":
+    case "account_changed":
     case "session_expired":
       return "capture.error.auth";
     case "project_required":
       return "capture.error.projectRequired";
     case "source_required":
       return "capture.capture.selectSource";
+    case "invalid_source":
+      return "capture.capture.sourceChanged";
     case "region_required":
       return "capture.region.invalid";
     case "task_title_required":
       return "capture.receipt.taskTitleRequired";
+    case "task_already_requested":
+      return "capture.error.taskAlreadyRequested";
     case "task_id_required":
       return "capture.receipt.taskIdRequired";
     case "design_study_title_required":
@@ -235,6 +247,10 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
       return "capture.error.hotkey";
     case "video_capture_unavailable":
       return "capture.error.videoUnavailable";
+    case "video_already_recording":
+      return "capture.error.videoBusy";
+    case "video_not_recording":
+      return "capture.error.videoEnded";
     case "consent_required":
       return "capture.error.videoConsent";
     case "video_limit_exceeded":
@@ -243,6 +259,23 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
       return "capture.error.videoDuration";
     case "offline_bundle_invalid":
       return "capture.error.offlineBundle";
+    case "draft_changed":
+      return "capture.error.draftChanged";
+    case "draft_study_changed":
+      return "capture.designStudy.restore";
+    case "draft_study_pending":
+      return "capture.designStudy.pending";
+    case "draft_busy":
+      return "capture.error.draftBusy";
+    case "draft_media_changed":
+      return "capture.error.draftMedia";
+    case "draft_quota_exceeded":
+      return "capture.error.draftQuota";
+    case "draft_import_partial":
+      return "capture.error.partialImport";
+    case "invalid_server_response":
+      return "capture.error.invalidResponse";
+    case "draft_too_large":
     case "storage_error":
     case "draft_store_failed":
       return "capture.error.storage";
@@ -272,6 +305,12 @@ export function captureErrorLabel(
 /** Context-specific error label for the Capture → design-study create action. */
 export function designStudyErrorKey(error: unknown): CaptureMessageKey {
   const typed = toCaptureApiError(error);
+  if (typed.code === "study_replay_expired") return "capture.designStudy.expired";
+  if (typed.code === "draft_changed") return "capture.designStudy.restore";
+  if (typed.code.startsWith("draft_") || typed.code === "storage_error" ||
+      typed.code === "invalid_server_response" || typed.code === "account_changed") {
+    return captureErrorKey(typed);
+  }
   if (typed.code === "design_study_title_required") return "capture.designStudy.titleRequired";
   if (typed.code === "design_study_unavailable") return "capture.designStudy.unavailable";
   if (typed.status === 404) return "capture.designStudy.sourceUnavailable";

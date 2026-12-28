@@ -17,14 +17,13 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use atrium_contracts::ids::Sha256Hash;
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::updates::{
-    UpdateJobStatus, UpdateManifest, UpdateVerificationFailure, VerifiedUpdate,
-    WorkerUpdateJobDispatch, canonical_manifest_bytes, verify_staged_bundle_hashes,
-    verify_update_payload_matches_manifest,
+    UpdateJobStatus, UpdateManifest, UpdateVerificationFailure, WorkerUpdateJobDispatch,
+    canonical_manifest_bytes, verify_staged_bundle_hashes, verify_update_payload_matches_manifest,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,6 +40,11 @@ fn unique_suffix() -> String {
 
 use super::drain::DrainGate;
 use super::policy::UpdateVerifierConfig;
+use crate::cleanup::cargo::{directory, is_link};
+
+mod release;
+pub(super) use release::VerifiedRelease;
+use release::{conflict, read_pointer};
 
 /// Update artifact fetch transport abstraction.
 pub trait UpdateArtifactFetcher: Send + Sync {
@@ -297,209 +301,176 @@ impl UpdateExecutor {
 
     /// Executes one signed update dispatch with an explicit verification instant.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn execute(
         &self,
         dispatch: &WorkerUpdateJobDispatch,
         now: Timestamp,
     ) -> UpdateExecutionReport {
         let mut events = Vec::new();
-        let signed = &dispatch.signed_manifest;
-        let payload = &dispatch.payload;
-
-        // 1. Validate payload/manifest consistency and signed manifest before any fetch/drain.
-        if let Err(failure) = verify_update_payload_matches_manifest(&signed.manifest, payload) {
-            return Self::fail(
-                events,
-                None,
-                None,
-                false,
-                false,
-                UpdateFailure::from_verification("verified", failure),
-            );
-        }
-        let verified: VerifiedUpdate = match self.verifier.verify(
-            signed,
-            &payload.target_version,
-            &payload.expected_commit,
-            &payload.artifact_url,
-            &payload.sha256,
-            &payload.sha256,
-            now,
-        ) {
-            Ok(verified) => verified,
-            Err(failure) => {
-                return Self::fail(
-                    events,
-                    None,
-                    None,
-                    false,
-                    false,
-                    UpdateFailure::from_verification("verified", failure),
-                );
-            }
+        let release = match self.verify(dispatch, now, Instant::now()) {
+            Ok(release) => release,
+            Err(error) => return Self::fail(events, None, None, false, error),
         };
         events.push(UpdateJobStatus::Verified);
-        let manifest = verified.manifest;
-        let manifest_hash = match manifest_hash_prefixed(&manifest) {
-            Ok(hash) => hash,
-            Err(failure) => {
-                return Self::fail(events, None, None, false, false, failure);
-            }
-        };
-        let previous_pointer = read_current_pointer(&self.update_root);
-
-        // Ensure the confined update root exists and is not a symlink.
-        let root = match prepare_update_root(&self.update_root) {
-            Ok(root) => root,
-            Err(failure) => {
-                return Self::fail(
-                    events,
-                    None,
-                    previous_pointer.map(|p| p.release_id),
-                    false,
-                    false,
-                    failure,
-                );
-            }
-        };
-
-        // 2. Drain active leases (bounded).
         events.push(UpdateJobStatus::Draining);
-        let drain_report = match self.drain_gate.drain(manifest.drain_timeout_ms) {
-            Ok(report) => report,
-            Err(error) => {
-                let failure = match error {
-                    super::drain::DrainGateError::Unavailable => UpdateFailure::new(
-                        "draining",
-                        "drain_gate_unavailable",
-                        "Worker drain gate is not wired to the runtime.",
-                        false,
-                    ),
-                    super::drain::DrainGateError::Failed => {
-                        UpdateFailure::new("draining", "drain_failed", "Worker drain failed.", true)
-                    }
-                };
-                return Self::fail(
-                    events,
-                    None,
-                    previous_pointer.map(|p| p.release_id),
-                    false,
-                    false,
-                    failure,
-                );
-            }
-        };
-        if !drain_report.drained || drain_report.timed_out {
-            let failure = UpdateFailure::new(
-                "draining",
-                "drain_timeout",
-                "Active leases did not drain within the update timeout.",
-                true,
-            );
-            return Self::fail(
-                events,
-                None,
-                previous_pointer.map(|p| p.release_id),
-                false,
-                false,
-                failure,
-            );
+        let previous = || self.current_pointer().map(|p| p.release_id);
+        if let Err(error) = self.drain(&release) {
+            return Self::fail(events, None, previous(), false, error);
         }
-        let drained = true;
-
-        // 3. Idempotent skip when the exact manifest release is already active.
-        let already_installed = previous_pointer.as_ref().is_some_and(|pointer| {
-            pointer.manifest_hash == manifest_hash
-                && release_dir(&root, &pointer.release_id).is_dir()
-        });
-        let (release_id, previous_release) = if already_installed {
-            if let Some(pointer) = previous_pointer.clone() {
-                let previous = Some(pointer.release_id.clone());
-                (pointer.release_id, previous)
-            } else {
-                return Self::fail(
-                    events,
-                    None,
-                    None,
-                    drained,
-                    false,
-                    UpdateFailure::new(
-                        "installed",
-                        "install_conflict",
-                        "Active release pointer disappeared during update.",
-                        false,
-                    ),
-                );
-            }
-        } else {
-            match self.stage_verify_and_swap(
-                &root,
-                &dispatch.job_id,
-                &manifest,
-                &manifest_hash,
-                previous_pointer.as_ref(),
-            ) {
-                Ok(installed) => installed,
-                Err(failure) => {
-                    return Self::fail(
-                        events,
-                        None,
-                        previous_pointer.map(|p| p.release_id),
-                        drained,
-                        false,
-                        failure,
-                    );
-                }
-            }
+        let plan = match self.install(&release) {
+            Ok(plan) => plan,
+            Err(error) => return Self::fail(events, None, previous(), true, error),
         };
         events.push(UpdateJobStatus::Installed);
-
-        // 4. Request restart handoff.
-        let plan = RestartPlan {
-            job_id: dispatch.job_id.clone(),
-            release_id: release_id.clone(),
-            previous_release: previous_release.clone(),
-            installed_version: manifest.target_version.clone(),
-            expected_commit: manifest.expected_commit.clone(),
-        };
-        match self.restart_requester.request_restart(&plan) {
+        match self.restart(&release, &plan) {
             Ok(outcome) => {
                 events.push(UpdateJobStatus::Restarted);
-                let exit_code = match outcome {
-                    RestartOutcome::ExitForRestart { exit_code } => Some(exit_code),
-                    RestartOutcome::HandedOff => None,
-                };
                 UpdateExecutionReport {
                     events,
-                    installed_version: Some(manifest.target_version.clone()),
-                    drained,
+                    installed_version: Some(plan.installed_version),
+                    drained: true,
                     restart_scheduled: true,
-                    release_id: Some(release_id),
-                    previous_release,
-                    restart_exit_code: exit_code,
-                    already_installed,
+                    already_installed: plan.previous_release.as_ref() == Some(&plan.release_id),
+                    release_id: Some(plan.release_id),
+                    previous_release: plan.previous_release,
+                    restart_exit_code: match outcome {
+                        RestartOutcome::ExitForRestart { exit_code } => Some(exit_code),
+                        RestartOutcome::HandedOff => None,
+                    },
                     failure: None,
                 }
             }
             Err(failure) => Self::fail(
                 events,
-                Some(manifest.target_version.clone()),
-                Some(release_id),
-                drained,
-                false,
+                Some(plan.installed_version),
+                Some(plan.release_id),
+                true,
                 failure,
             ),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // The polling bridge uses the same stages as the command handler, with
+    // a committed state acknowledgement between consecutive stages.
+    pub(super) fn verify(
+        &self,
+        dispatch: &WorkerUpdateJobDispatch,
+        now: Timestamp,
+        started: Instant,
+    ) -> Result<VerifiedRelease, UpdateFailure> {
+        if dispatch.status.is_terminal()
+            || dispatch.attempt == 0
+            || !atrium_contracts::ids::is_canonical_uuid_v7(&dispatch.job_id)
+        {
+            return Err(UpdateFailure::new(
+                "verified",
+                "invalid_dispatch",
+                "Expected an active worker update delivery.",
+                false,
+            ));
+        }
+        let signed = &dispatch.signed_manifest;
+        let payload = &dispatch.payload;
+        let rejected = |failure| UpdateFailure::from_verification("verified", failure);
+        verify_update_payload_matches_manifest(&signed.manifest, payload).map_err(rejected)?;
+        let verified = self
+            .verifier
+            .verify(
+                signed,
+                &payload.target_version,
+                &payload.expected_commit,
+                &payload.artifact_url,
+                &payload.sha256,
+                &payload.sha256,
+                now,
+            )
+            .map_err(rejected)?;
+        if payload.signature != signed.signature {
+            return Err(rejected(UpdateVerificationFailure::PayloadManifestMismatch));
+        }
+        VerifiedRelease::new(verified, dispatch, now, started)
+    }
+
+    pub(super) fn drain(&self, release: &VerifiedRelease) -> Result<(), UpdateFailure> {
+        release.check_time()?;
+        let timeout = release.manifest.drain_timeout_ms;
+        let started = Instant::now();
+        let report = self
+            .drain_gate
+            .drain(timeout)
+            .map_err(|error| match error {
+                super::drain::DrainGateError::Unavailable => UpdateFailure::new(
+                    "draining",
+                    "drain_gate_unavailable",
+                    "Worker drain gate is not wired to the runtime.",
+                    false,
+                ),
+                super::drain::DrainGateError::Failed => {
+                    UpdateFailure::new("draining", "drain_failed", "Worker drain failed.", true)
+                }
+            })?;
+        if !report.drained
+            || report.timed_out
+            || report.cancelled
+            || report.active_at_end != 0
+            || report.waited_ms > timeout
+            || started.elapsed() > Duration::from_millis(timeout)
+        {
+            return Err(UpdateFailure::new(
+                "draining",
+                "drain_timeout",
+                "Active leases did not drain within the update timeout.",
+                true,
+            ));
+        }
+        release.check_time()
+    }
+
+    pub(super) fn install(&self, release: &VerifiedRelease) -> Result<RestartPlan, UpdateFailure> {
+        release.check_time()?;
+        let root = prepare_update_root(&self.update_root)?;
+        let previous = read_pointer(&root.join("current"))?;
+        if previous.as_ref() == Some(&release.pointer) {
+            release.verify_files(&root, self.max_artifact_bytes)?;
+        } else if release.resume_installed
+            || previous.as_ref().is_some_and(|p| {
+                p.manifest_hash == release.pointer.manifest_hash
+                    || p.release_id == release.pointer.release_id
+            })
+        {
+            return Err(conflict());
+        } else {
+            self.stage_verify_and_swap(&root, release, previous.as_ref())?;
+        }
+        Ok(RestartPlan {
+            job_id: release.job_id.clone(),
+            release_id: release.pointer.release_id.clone(),
+            previous_release: previous.map(|p| p.release_id),
+            installed_version: release.pointer.version.clone(),
+            expected_commit: release.pointer.commit.clone(),
+        })
+    }
+
+    pub(super) fn restart(
+        &self,
+        release: &VerifiedRelease,
+        plan: &RestartPlan,
+    ) -> Result<RestartOutcome, UpdateFailure> {
+        // The server acknowledgement may have waited on authorization or
+        // network I/O. Verify the active files again before the handoff.
+        release.verify_files(&self.update_root, self.max_artifact_bytes)?;
+        if read_pointer(&self.update_root.join("current"))?.as_ref() != Some(&release.pointer) {
+            return Err(conflict());
+        }
+        release.check_time()?;
+        self.restart_requester.request_restart(plan)
+    }
+
     fn fail(
         mut events: Vec<UpdateJobStatus>,
         installed_version: Option<String>,
         previous_release: Option<String>,
         drained: bool,
-        restart_scheduled: bool,
         failure: UpdateFailure,
     ) -> UpdateExecutionReport {
         events.push(UpdateJobStatus::Failed);
@@ -507,7 +478,7 @@ impl UpdateExecutor {
             events,
             installed_version,
             drained,
-            restart_scheduled,
+            restart_scheduled: false,
             release_id: previous_release.clone(),
             previous_release,
             restart_exit_code: None,
@@ -516,24 +487,64 @@ impl UpdateExecutor {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn stage_verify_and_swap(
         &self,
         root: &Path,
-        job_id: &str,
-        manifest: &UpdateManifest,
-        manifest_hash: &str,
+        release: &VerifiedRelease,
         previous_pointer: Option<&CurrentReleasePointer>,
-    ) -> Result<(String, Option<String>), UpdateFailure> {
-        let job_component = sanitize_component(job_id)?;
+    ) -> Result<(), UpdateFailure> {
+        let pointer_json = serde_json::to_vec_pretty(&release.pointer).map_err(|_| conflict())?;
+        create_confined_dir(root, &root.join("releases"))?;
+        let final_dir = release_dir(root, &release.pointer.release_id);
+        if !final_dir.try_exists().map_err(|_| conflict())? {
+            self.stage(root, release, &pointer_json, &final_dir)?;
+        }
+        // A previous attempt might have moved the directory just before
+        // losing its response. Verify all bytes before choosing it.
+        release.verify_files(root, self.max_artifact_bytes)?;
+        let current_path = root.join("current");
+        let temp_path = root.join(format!("current.next-{}", unique_suffix()));
+        let mut file = fs::File::create_new(&temp_path).map_err(|_| install_io())?;
+        let result = (|| {
+            file.write_all(&pointer_json)
+                .and_then(|()| file.sync_all())
+                .map_err(|_| install_io())?;
+            drop(file);
+            if read_pointer(&current_path)?.as_ref() != previous_pointer
+                || read_pointer(&temp_path)?.as_ref() != Some(&release.pointer)
+            {
+                return Err(conflict());
+            }
+            release.check_time()?;
+            // Same-directory atomic replacement. Never move the old pointer
+            // away first, even if a sharing violation prevents the rename.
+            fs::rename(&temp_path, &current_path).map_err(|_| install_io())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp_path);
+        }
+        result
+    }
+
+    fn stage(
+        &self,
+        root: &Path,
+        release: &VerifiedRelease,
+        pointer_json: &[u8],
+        final_dir: &Path,
+    ) -> Result<(), UpdateFailure> {
+        let manifest = &release.manifest;
+        let job_component = sanitize_component(&release.job_id)?;
+        create_confined_dir(root, &root.join("staging"))?;
         let staging = root
             .join("staging")
             .join(format!("{job_component}-{}", unique_suffix()));
-        create_confined_dir(root, &staging)?;
-        let result = (|| -> Result<(String, Option<String>), UpdateFailure> {
+        fs::create_dir(&staging).map_err(|_| install_io())?;
+        let result = (|| -> Result<(), UpdateFailure> {
             let mut hashes = BTreeMap::new();
 
             // Fetch and stage worker artifact.
+            release.check_time()?;
             let worker_bytes =
                 self.fetch_component(&manifest.worker.artifact_url, manifest.worker.size_bytes)?;
             verify_component_hash(
@@ -544,9 +555,11 @@ impl UpdateExecutor {
             )?;
             write_component_file(&staging, "worker/atrium-worker", &worker_bytes)?;
             hashes.insert("worker".to_owned(), sha256_prefixed(&worker_bytes));
+            drop(worker_bytes);
 
             // Fetch and stage first-party renderer adapters.
             for renderer in &manifest.renderers {
+                release.check_time()?;
                 let name = renderer_component_name(renderer.name);
                 let bytes = self.fetch_component(&renderer.artifact_url, renderer.size_bytes)?;
                 verify_component_hash(
@@ -561,6 +574,7 @@ impl UpdateExecutor {
 
             // Fetch and stage dependency bundles.
             for dependency in &manifest.dependencies {
+                release.check_time()?;
                 let name = sanitize_component(&dependency.name)?;
                 let bytes =
                     self.fetch_component(&dependency.artifact_url, dependency.size_bytes)?;
@@ -577,93 +591,14 @@ impl UpdateExecutor {
             verify_staged_bundle_hashes(manifest, &hashes)
                 .map_err(|failure| UpdateFailure::from_verification("installed", failure))?;
 
-            // Write deterministic release metadata inside the staged tree before swap.
-            let pointer = CurrentReleasePointer {
-                release_id: release_id_for(manifest, manifest_hash),
-                version: manifest.target_version.clone(),
-                commit: manifest.expected_commit.clone(),
-                manifest_hash: manifest_hash.to_owned(),
-            };
-            let pointer_json = serde_json::to_vec_pretty(&pointer).map_err(|_| {
-                UpdateFailure::new(
-                    "installed",
-                    "install_io_failed",
-                    "Failed to encode release metadata.",
-                    false,
-                )
-            })?;
-            write_component_file(&staging, "manifest.json", &pointer_json)?;
-            fs::create_dir_all(root.join("releases")).map_err(|_| {
-                UpdateFailure::new(
-                    "installed",
-                    "install_io_failed",
-                    "Failed to prepare releases directory.",
-                    false,
-                )
-            })?;
-            let final_dir = release_dir(root, &pointer.release_id);
-            if final_dir.exists() {
-                let existing = read_release_pointer_file(&final_dir);
-                if existing.as_ref() != Some(&pointer) {
-                    return Err(UpdateFailure::new(
-                        "installed",
-                        "install_conflict",
-                        "Target release directory already exists with different metadata.",
-                        false,
-                    ));
-                }
-                let _ = fs::remove_dir_all(&staging);
-            } else if fs::rename(&staging, &final_dir).is_err() {
-                // Another process may have moved the same release; verify metadata.
-                if read_release_pointer_file(&final_dir).as_ref() != Some(&pointer) {
-                    return Err(UpdateFailure::new(
-                        "installed",
-                        "install_io_failed",
-                        "Failed to move staged release into place.",
-                        false,
-                    ));
-                }
-                let _ = fs::remove_dir_all(&staging);
+            write_component_file(&staging, "manifest.json", pointer_json)?;
+            release.check_time()?;
+            if !directory(&root.join("releases")) || !directory(&root.join("staging")) {
+                return Err(conflict());
             }
-
-            // Atomic pointer swap (temp file -> current).
-            let current_path = root.join("current");
-            let temp_path = root.join(format!("current.next-{}", unique_suffix()));
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            let mut file = options.open(&temp_path).map_err(|_| {
-                UpdateFailure::new(
-                    "installed",
-                    "install_io_failed",
-                    "Failed to prepare current release pointer.",
-                    false,
-                )
-            })?;
-            file.write_all(&pointer_json).map_err(|_| {
-                UpdateFailure::new(
-                    "installed",
-                    "install_io_failed",
-                    "Failed to write release pointer.",
-                    false,
-                )
-            })?;
-            let _ = file.sync_all();
-            drop(file);
-            if replace_file(&temp_path, &current_path).is_err() {
-                let _ = fs::remove_file(&temp_path);
-                return Err(UpdateFailure::new(
-                    "installed",
-                    "install_io_failed",
-                    "Failed to swap current release pointer.",
-                    false,
-                ));
-            }
-            Ok((
-                pointer.release_id,
-                previous_pointer.map(|pointer| pointer.release_id.clone()),
-            ))
+            fs::rename(&staging, final_dir).map_err(|_| install_io())
         })();
-        if result.is_err() && staging.exists() {
+        if result.is_err() && directory(&root.join("staging")) && directory(&staging) {
             let _ = fs::remove_dir_all(&staging);
         }
         result
@@ -744,7 +679,7 @@ fn prepare_update_root(root: &Path) -> Result<PathBuf, UpdateFailure> {
         ));
     }
     if let Ok(metadata) = fs::symlink_metadata(root) {
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        if is_link(&metadata) || !metadata.is_dir() {
             return Err(UpdateFailure::new(
                 "installed",
                 "path_escape",
@@ -782,31 +717,34 @@ fn prepare_update_root(root: &Path) -> Result<PathBuf, UpdateFailure> {
 }
 
 fn create_confined_dir(root: &Path, dir: &Path) -> Result<(), UpdateFailure> {
-    fs::create_dir_all(dir).map_err(|_| {
-        UpdateFailure::new(
-            "installed",
-            "install_io_failed",
-            "Failed to create confined staging directory.",
-            false,
-        )
-    })?;
-    let canonical = fs::canonicalize(dir).map_err(|_| {
-        UpdateFailure::new(
-            "installed",
-            "install_io_failed",
-            "Failed to resolve confined staging directory.",
-            false,
-        )
-    })?;
-    if !canonical.starts_with(root) || !canonical.is_dir() {
-        return Err(UpdateFailure::new(
-            "installed",
-            "path_escape",
-            "Staging directory escaped the update root.",
-            false,
-        ));
+    if !directory(root) {
+        return Err(conflict());
+    }
+    let mut path = root.to_path_buf();
+    for part in dir.strip_prefix(root).map_err(|_| conflict())?.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(conflict());
+        };
+        path.push(name);
+        if let Err(err) = fs::create_dir(&path)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(install_io());
+        }
+        if !directory(&path) {
+            return Err(conflict());
+        }
     }
     Ok(())
+}
+
+fn install_io() -> UpdateFailure {
+    UpdateFailure::new(
+        "installed",
+        "install_io_failed",
+        "Failed to store the verified worker release.",
+        false,
+    )
 }
 
 fn write_component_file(staging: &Path, relative: &str, bytes: &[u8]) -> Result<(), UpdateFailure> {
@@ -820,14 +758,7 @@ fn write_component_file(staging: &Path, relative: &str, bytes: &[u8]) -> Result<
     }
     let path = staging.join(relative);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|_| {
-            UpdateFailure::new(
-                "installed",
-                "install_io_failed",
-                "Failed to create release component directory.",
-                false,
-            )
-        })?;
+        create_confined_dir(staging, parent)?;
     }
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -847,8 +778,7 @@ fn write_component_file(staging: &Path, relative: &str, bytes: &[u8]) -> Result<
             false,
         )
     })?;
-    let _ = file.sync_all();
-    Ok(())
+    file.sync_all().map_err(|_| install_io())
 }
 
 fn sanitize_component(value: &str) -> Result<String, UpdateFailure> {
@@ -917,37 +847,8 @@ fn renderer_component_name(adapter: atrium_contracts::renderer::RendererAdapter)
 /// Reads `<update_root>/current` if present and valid.
 #[must_use]
 pub fn read_current_pointer(update_root: &Path) -> Option<CurrentReleasePointer> {
-    let content = fs::read(update_root.join("current")).ok()?;
-    serde_json::from_slice::<CurrentReleasePointer>(&content).ok()
-}
-
-fn read_release_pointer_file(release_dir: &Path) -> Option<CurrentReleasePointer> {
-    let content = fs::read(release_dir.join("manifest.json")).ok()?;
-    serde_json::from_slice::<CurrentReleasePointer>(&content).ok()
-}
-
-fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    match fs::rename(temp, target) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            // Windows may not replace an existing destination atomically; perform a bounded
-            // backup-swap fallback confined to the same update root (old pointer restored on
-            // failure). On Unix the rename above is atomic and this path is not taken.
-            if !target.exists() {
-                return Err(error);
-            }
-            let backup = target.with_extension(format!("prev-{}", unique_suffix()));
-            fs::rename(target, &backup)?;
-            match fs::rename(temp, target) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&backup);
-                    Ok(())
-                }
-                Err(swap_error) => {
-                    let _ = fs::rename(&backup, target);
-                    Err(swap_error)
-                }
-            }
-        }
+    if !directory(update_root) {
+        return None;
     }
+    read_pointer(&update_root.join("current")).ok().flatten()
 }

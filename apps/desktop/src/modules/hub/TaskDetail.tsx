@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Ban,
   CheckCircle2,
+  Ellipsis,
   ExternalLink,
   ListTree,
   Pencil,
@@ -25,16 +26,28 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
   Input,
   Textarea,
   cn,
 } from "@atrium/ui";
-import { queryKeys } from "../../lib/events/reconcile";
+import {
+  forgetTask, observedTaskRevision, queryKeys, reconcileTaskSnapshot, taskRemoved, taskSnapshotPending,
+} from "../../lib/events/reconcile";
 import type { HubMessageKey, TranslateParams } from "./catalog";
-import { isNetworkError, isRevokedError, localizedError } from "./errors";
+import { checkPermanentDeletion, checkTaskDeletion } from "./deletion";
+import { blocksResubmission, isNetworkError, isRevokedError, localizedError, requireResponseMatch } from "./errors";
 import { useHubI18n } from "./i18n";
+import { PushProgress } from "./PushProgress";
+import { safeExternalLink } from "./deployments";
 import type { HubPermissions } from "./permissions";
 import { AcceptancePanel, acceptanceReason } from "./AcceptancePanel";
+import { attentionLabel } from "./attention";
+import { localizedRoleName } from "./model-display";
+import { TaskRecoveryDialog, recoveryOptions, type RecoveryTarget } from "./TaskRecovery";
 import { Submission } from "./Submission";
 import { PermanentDeleteDialog } from "./PermanentDeleteDialog";
 import { RemediationChatPanel } from "./RemediationChatPanel";
@@ -45,6 +58,8 @@ import {
   RunEscalationSkipNotice,
 } from "./RunEscalationNotice";
 import { RunFailureNotice } from "./RunFailureNotice";
+import { checkRunList, useRunEvidence } from "./useRunEvidence";
+import { checkProjectTasks, useTaskDeployments } from "./taskData";
 import { TaskComments } from "./TaskComments";
 import {
   HubApiError,
@@ -55,9 +70,11 @@ import {
   type RunDetailView,
   type RunEventView,
   type RunView,
+  type SplitTaskRequest,
   type TaskFeedbackView,
   type TaskStatus,
   type TaskView,
+  type UnblockRequest,
   type UpdateTaskInput,
 } from "./types";
 
@@ -68,6 +85,7 @@ export interface TaskDetailProps {
   permissions: HubPermissions;
   currentAccountId?: string;
   onBack: () => void;
+  onSelectTask?: (taskId: string) => void;
   onDeleted?: () => void;
   onOpenModule?: (
     module: "design" | "capture" | "brief" | "ops" | "hub",
@@ -79,6 +97,13 @@ interface Notice {
   key: HubMessageKey;
   params?: TranslateParams;
 }
+
+type TaskDialog = {
+  kind: "edit" | "retry" | "delete" | "permanent-delete";
+  id: string;
+  title: string;
+  revision: number;
+};
 
 const taskStatusTone: Record<TaskStatus, "neutral" | "info" | "warning" | "success" | "danger"> = {
   backlog: "neutral",
@@ -108,10 +133,23 @@ function attentionNextStepKey(reason: string): HubMessageKey {
   switch (reason) {
     case "run_stopped":
       return "task.attentionNextStep.run_stopped";
+    case "scope_budget_escalation":
+    case "multiple_blockers":
+    case "distinct_signature_limit":
+      return "task.attentionNextStep.scope";
+    case "external_dependency":
+      return "task.attentionNextStep.external";
+    case "same_signature":
+    case "repeated_failure_signature":
+      return "task.attentionNextStep.repeated";
     case "infrastructure_exhausted":
       return "task.attentionNextStep.infrastructure_exhausted";
     case "merge_conflict":
       return "task.attentionNextStep.merge_conflict";
+    case "merge_not_allowed":
+      return "task.attentionNextStep.merge_not_allowed";
+    case "merge_reconciliation_required":
+      return "task.attentionNextStep.merge_reconciliation_required";
     case "provider_auth_required":
     case "provider_auth_expired":
     case "provider_auth_revoked":
@@ -121,6 +159,8 @@ function attentionNextStepKey(reason: string): HubMessageKey {
     case "review_configuration_failure":
     case "reviewer_config_failed":
       return "task.attentionNextStep.configuration_failure";
+    case "agent_budget":
+    case "attempts_exhausted":
     case "max_attempts":
       return "task.attentionNextStep.max_attempts";
     case "budget_exhausted":
@@ -137,6 +177,7 @@ export function TaskDetail({
   permissions,
   currentAccountId,
   onBack,
+  onSelectTask,
   onDeleted,
   onOpenModule,
 }: TaskDetailProps) {
@@ -145,34 +186,60 @@ export function TaskDetail({
   const queryClient = useQueryClient();
   const taskQuery = useQuery({
     queryKey: queryKeys.task(taskId),
-    queryFn: () => api.getTask(taskId),
+    meta: { projectId },
+    queryFn: async () => {
+      const row = await api.getTask(taskId);
+      requireResponseMatch(row?.id === taskId && row.project_id === projectId &&
+        Number.isSafeInteger(row.revision) && row.revision > 0 && !taskRemoved(queryClient, projectId, taskId));
+      // Reconciliation can preserve a previously verified row while a draft is
+      // open. On the first read or after denial, an older row is unusable.
+      if (queryClient.getQueryState(queryKeys.task(taskId))?.status !== "success") {
+        requireResponseMatch(row.revision >= observedTaskRevision(queryClient, projectId, taskId));
+      }
+      return row;
+    },
+    retry: false,
+    structuralSharing: reconcileTaskSnapshot,
   });
   const feedbackQuery = useQuery({
     queryKey: queryKeys.taskFeedback(taskId),
-    queryFn: () => api.getTaskFeedback(taskId),
+    meta: { projectId },
+    queryFn: async () => {
+      const row = await api.getTaskFeedback(taskId);
+      requireResponseMatch(row?.task_id === taskId && row.project_id === projectId &&
+        row.decisions.items.every(decision => decision.task_id === taskId));
+      return row;
+    },
+    retry: false,
   });
   const runsQuery = useQuery({
     queryKey: queryKeys.taskRuns(taskId),
-    queryFn: () => api.listTaskRuns(taskId),
+    meta: { projectId },
+    queryFn: async () => checkRunList(await api.listTaskRuns(taskId), projectId, taskId),
+    retry: false,
   });
   const artifactsQuery = useQuery({
-    queryKey: ["hub", "task-artifacts", projectId, taskId] as const,
-    queryFn: () => api.listProjectArtifacts(projectId, { task_id: taskId, limit: 100 }),
+    queryKey: queryKeys.taskArtifacts(projectId, taskId),
+    queryFn: async () => {
+      const page = await api.listProjectArtifacts(projectId, { task_id: taskId, limit: 100 });
+      requireResponseMatch(page.items.every(item => item.task_id === taskId && item.project_id === projectId));
+      return page;
+    },
+    retry: false,
   });
   const projectTasksQuery = useQuery({
-    queryKey: ["hub", "project-tasks", projectId] as const,
-    queryFn: () => api.listProjectTasks(projectId),
+    queryKey: queryKeys.projectTasks(projectId),
+    queryFn: async () => checkProjectTasks(await api.listProjectTasks(projectId), projectId, queryClient, taskId),
+    retry: false,
   });
-  const taskArtifacts = artifactsQuery.data?.items ?? [];
-  const projectTasks = projectTasksQuery.data ?? [];
-  const deploymentsQuery = useQuery({
-    queryKey: queryKeys.taskDeployments(taskId),
-    queryFn: () => api.getTaskDeployments(taskId),
-  });
-  const task: TaskView | null = taskQuery.data ?? null;
-  const feedback: TaskFeedbackView | null = feedbackQuery.data ?? null;
-  const runs: RunView[] = runsQuery.data ?? [];
-  const deploymentSummary = deploymentsQuery.data ?? null;
+  const taskArtifacts = artifactsQuery.isSuccess ? artifactsQuery.data.items : [];
+  const projectTasks = projectTasksQuery.isSuccess ? projectTasksQuery.data : [];
+  const deploymentsQuery = useTaskDeployments(api, projectId, taskId, permissions.canReadEnvironments);
+  const task = taskQuery.data?.id === taskId && taskQuery.data.project_id === projectId ? taskQuery.data : null;
+  const feedback: TaskFeedbackView | null = feedbackQuery.data?.task_id === taskId &&
+    feedbackQuery.data.project_id === projectId ? feedbackQuery.data : null;
+  const runs = (runsQuery.data ?? []).filter(run => run.task_id === taskId && run.project_id === projectId);
+  const deploymentSummary = deploymentsQuery.isSuccess ? deploymentsQuery.data : null;
   const loading = taskQuery.isPending || feedbackQuery.isPending || runsQuery.isPending;
   const error = taskQuery.error ?? feedbackQuery.error ?? runsQuery.error ?? null;
 
@@ -180,99 +247,79 @@ export function TaskDetail({
   const [actionError, setActionError] = React.useState<unknown>(null);
   const [notice, setNotice] = React.useState<Notice | null>(null);
   const [selectedRunId, setSelectedRunId] = React.useState<string | undefined>(undefined);
-  const [runEventsByRunId, setRunEventsByRunId] = React.useState<
-    Record<string, RunEventView[]>
-  >({});
-  const runDetailQuery = useQuery({
-    queryKey: queryKeys.runEvidence(selectedRunId ?? ""),
-    queryFn: () => api.getRunDetail(selectedRunId as string),
-    enabled: Boolean(selectedRunId),
-  });
-  const runEventsQuery = useQuery({
-    queryKey: queryKeys.runEvents(selectedRunId ?? ""),
-    queryFn: () => api.listRunEvents(selectedRunId as string),
-    enabled: Boolean(selectedRunId),
-  });
-  const runDetail: RunDetailView | null = runDetailQuery.data ?? null;
-  const runEvents: RunEventView[] = runEventsQuery.data ?? [];
-  const runLoading =
-    Boolean(selectedRunId) && (runDetailQuery.isPending || runDetailQuery.isFetching);
-  const runError = runDetailQuery.error ?? runEventsQuery.error ?? null;
+  const selectedRun = runs.find(run => run.id === selectedRunId);
+  const { runDetail, runEvents, runLoading, runError, eventsFor, refreshRun } = useRunEvidence(api, selectedRun);
 
   const [cancelTarget, setCancelTarget] = React.useState<{
     kind: "task" | "run"; id: string; revision: number;
   } | null>(null);
-  const [unblockOpen, setUnblockOpen] = React.useState(false);
-  const [unblockReason, setUnblockReason] = React.useState("");
-  const [unblockExtra, setUnblockExtra] = React.useState("0");
-  const [unblockResetStreak, setUnblockResetStreak] = React.useState(false);
-  const [splitOpen, setSplitOpen] = React.useState(false);
-  const [splitTitles, setSplitTitles] = React.useState("");
-  const [reviewDecision, setReviewDecision] = React.useState<ReviewVerdict | null>(null);
+  const [recovery, setRecovery] = React.useState<RecoveryTarget | null>(null);
+  const [reviewTarget, setReviewTarget] = React.useState<{
+    decision: ReviewVerdict; taskId: string; taskRevision: number; runId: string; runRevision: number;
+  } | null>(null);
+  const reviewDecision = reviewTarget?.decision;
   const [reviewFeedback, setReviewFeedback] = React.useState("");
   const [stopReason, setStopReason] = React.useState("");
-  const [editOpen, setEditOpen] = React.useState(false);
+  const [taskDialog, setTaskDialog] = React.useState<TaskDialog | null>(null);
   const [editTitle, setEditTitle] = React.useState("");
   const [editDescription, setEditDescription] = React.useState("");
   const [editAcceptance, setEditAcceptance] = React.useState("");
   const [editPriority, setEditPriority] = React.useState("0");
   const [editRoleKey, setEditRoleKey] = React.useState("");
   const [editDependencies, setEditDependencies] = React.useState<string[]>([]);
-  const [editError, setEditError] = React.useState<unknown>(null);
-  const [retryOpen, setRetryOpen] = React.useState(false);
   const [retryInput, setRetryInput] = React.useState("");
-  const [retryError, setRetryError] = React.useState<unknown>(null);
-  const [deleteOpen, setDeleteOpen] = React.useState(false);
-  const [deleteError, setDeleteError] = React.useState<unknown>(null);
-  const [permanentDeleteOpen, setPermanentDeleteOpen] = React.useState(false);
-  const [permanentDeleteError, setPermanentDeleteError] = React.useState<unknown>(null);
 
   React.useEffect(() => {
     setSelectedRunId(undefined);
-    setRunEventsByRunId({});
     setCancelTarget(null);
+    setReviewTarget(null);
+    setReviewFeedback("");
+    setTaskDialog(null);
+    setRecovery(null);
     setStopReason("");
     setNotice(null);
     setActionError(null);
-  }, [taskId]);
+  }, [taskId, projectId, currentAccountId]);
 
   React.useEffect(() => {
-    const list = runsQuery.data ?? [];
+    if (!task) setTaskDialog(null);
+  }, [task]);
+
+  React.useEffect(() => {
+    const list = runsQuery.data?.filter(run => run.project_id === projectId && run.task_id === taskId) ?? [];
     setSelectedRunId((previous) => {
       if (previous && list.some((run) => run.id === previous)) return previous;
       return list[0]?.id;
     });
-  }, [runsQuery.data]);
-
-  React.useEffect(() => {
-    const loaded = runEventsQuery.data;
-    if (!selectedRunId || !loaded) return;
-    setRunEventsByRunId((previous) =>
-      previous[selectedRunId] === loaded
-        ? previous
-        : { ...previous, [selectedRunId]: loaded },
-    );
-  }, [selectedRunId, runEventsQuery.data]);
+  }, [runsQuery.data, projectId, taskId]);
 
   const runAction = async (
     key: string,
     action: () => Promise<void>,
-  ): Promise<boolean> => {
+  ): Promise<void> => {
     setPendingAction(key);
     setActionError(null);
     try {
       await action();
-      return true;
     } catch (caught) {
       setActionError(caught);
-      return false;
     } finally {
       setPendingAction(null);
     }
   };
 
+  const observedTask = queryClient.getQueryCache().find({ queryKey: queryKeys.task(taskId), exact: true });
+  const isCurrentTask = () => observedTask?.state.status === "success" &&
+    queryClient.getQueryCache().find({ queryKey: queryKeys.task(taskId), exact: true }) === observedTask;
   const setTaskCache = (updated: TaskView) => {
-    queryClient.setQueryData(queryKeys.task(taskId), updated);
+    requireResponseMatch(updated?.id === taskId && updated.project_id === projectId &&
+      Number.isSafeInteger(updated.revision) && updated.revision >= (task?.revision ?? 1));
+    // A reply may arrive after removal or logout, even after another
+    // account has loaded the same task into a fresh observer.
+    if (!isCurrentTask()) return;
+    queryClient.setQueryData<TaskView>(queryKeys.task(taskId), current =>
+      current?.id === taskId && current.project_id === projectId &&
+      current.revision <= updated.revision ? updated : undefined);
   };
 
   const invalidateTaskData = () => {
@@ -337,57 +384,62 @@ export function TaskDetail({
   }
 
   const readOnlyNotice = permissions.readOnlyProject;
+  const pendingSnapshot = taskSnapshotPending(task) || Boolean(feedback && feedback.task_revision > task.revision);
   const stopped = task.status === "blocked" && task.needs_attention_reason === "run_stopped";
-  const canQueue = !readOnlyNotice && permissions.canQueueTask && (task.status === "backlog" || stopped) &&
+  const mergeHeld = Boolean(runDetail?.run.merge_evidence_held_at || runs.some(run => run.merge_evidence_held_at));
+  const runUnconfirmed = mergeHeld || Boolean(runError) || runsQuery.isPending ||
+    (runs.length > 0 && !runDetail);
+  const canQueue = !readOnlyNotice && !pendingSnapshot && permissions.canQueueTask && (task.status === "backlog" || stopped) &&
     (!task.pending_approver_id || task.pending_approver_id === currentAccountId);
   const canCancel =
+    !runUnconfirmed &&
     !readOnlyNotice &&
     permissions.canWriteTask &&
     task.status !== "done" &&
     task.status !== "cancelled";
   const goalReason = acceptanceReason(task.needs_attention_reason);
-  const canUnblock = !readOnlyNotice && permissions.canWriteTask && task.status === "blocked" && !stopped && !goalReason;
+  const related = projectTasks.filter(other => other.project_id === task.project_id && other.id !== task.id);
+  const children = related.filter(other => other.parent_id === task.id);
+  const parent = related.find(other => other.id === task.parent_id);
+  const options = recoveryOptions(task, feedback, children.length);
+  // A lost merge at the retry limit retains the infrastructure budget code.
+  // The server identifies that case from the last run in current feedback.
+  const attentionReason = task.needs_attention_reason === "infrastructure_exhausted" &&
+    options.guidance === "evidence" ? "merge_reconciliation_required" : task.needs_attention_reason;
+  const reasonLabel = attentionLabel(t, attentionReason) ?? attentionReason;
+  const canUnblock = !readOnlyNotice && task.status === "blocked" && !stopped && !goalReason &&
+    (permissions.canReviewHuman || (permissions.canUnblockTask && !options.guidance));
   const canSplit =
-    !readOnlyNotice && permissions.canWriteTask && task.status !== "cancelled" && task.status !== "done";
+    projectTasksQuery.isSuccess && !runUnconfirmed && !readOnlyNotice && permissions.canWriteTask && task.kind !== "design_study" &&
+    ["backlog", "ready", "review", "blocked"].includes(task.status);
   const canEdit = !readOnlyNotice && permissions.canWriteTask;
-  const canDelete = canEdit;
+  const canDelete = !runUnconfirmed && canEdit && permissions.canDeleteTask;
   const canEditRetry = canEdit;
+  const retryGuidance = feedback?.task_revision === task.revision
+    ? feedback.retry_guidance ?? task.retry_guidance : task.retry_guidance;
   const canComment = canEdit;
   const canModerateComments = canComment && permissions.canManageProject;
   const decisions = feedback?.decisions.items ?? [];
   const activeRun = runDetail?.run;
   const review = runDetail?.evidence.review;
-  const reviewAwaiting = review?.awaiting_human ?? false;
-  const normalizedAttentionReason = (task.needs_attention_reason ?? "").trim().toLowerCase();
-  const blockedAgentBudget =
-    task.status === "blocked" &&
-    ["agent_budget", "max_attempts", "attempts_exhausted"].includes(normalizedAttentionReason);
-  const suggestedContinueAttempts = blockedAgentBudget ? 2 : 0;
-  const latestDecision = decisions[0];
-  const latestFeedbackText =
-    latestDecision &&
-    latestDecision.verdict !== "approve" &&
-    (latestDecision.feedback?.trim() || latestDecision.findings[0]?.message?.trim());
-  const latestReviewerFeedback = latestFeedbackText
-    ? latestFeedbackText.length > 500
-      ? `${latestFeedbackText.slice(0, 500)}…`
-      : latestFeedbackText
-    : undefined;
-  const continueAttempts = Number.parseInt(unblockExtra, 10);
-  const continueAttemptsCount = Number.isFinite(continueAttempts)
-    ? Math.min(25, Math.max(0, continueAttempts))
-    : suggestedContinueAttempts;
+  const reviewAwaiting = Boolean(!runUnconfirmed && review?.awaiting_human && task.status === "review" &&
+    activeRun?.status === "waiting_for_approval" && activeRun.task_id === task.id &&
+    activeRun.project_id === projectId && activeRun.id === selectedRunId && !runError &&
+    runs.some(run => run.id === activeRun.id && run.revision <= activeRun.revision));
+  const canReview = permissions.canReviewHuman && !readOnlyNotice && !task.autonomy_session_id && reviewAwaiting;
   const canStopRun =
+    !runUnconfirmed &&
     !readOnlyNotice &&
     permissions.canStopRun &&
-    activeRun &&
+    activeRun && selectedRun && selectedRun.revision <= activeRun.revision &&
     ["starting", "running", "waiting_for_approval"].includes(activeRun.status);
   const working = pendingAction !== null;
+  const actionDenied = blocksResubmission(actionError);
   // A refresh while confirming must never redirect a destructive action to a newer run.
   const currentTarget = cancelTarget?.kind === "run" ? activeRun : task;
-  const targetChanged = cancelTarget !== null && (cancelTarget.id !== currentTarget?.id ||
+  const targetChanged = cancelTarget !== null && (mergeHeld || pendingSnapshot || cancelTarget.id !== currentTarget?.id ||
     cancelTarget.revision !== currentTarget.revision);
-  const cancelConflict = targetChanged || (actionError instanceof HubApiError && actionError.status === 409);
+  const cancelConflict = actionDenied || targetChanged || (actionError instanceof HubApiError && actionError.status === 409);
   const cancelAlert = actionError || targetChanged ? (
     <span role="alert" className="block text-xs text-danger">
       {actionError ? localizedError(i18n, actionError) : t("common.error.conflict")}
@@ -401,9 +453,14 @@ export function TaskDetail({
     if (cancelConflict) reloadAfterMutation();
   };
   const taskDependencies = task.depends_on_task_ids ?? [];
-  const dependencyCandidates = projectTasks.filter(
-    (candidate) => candidate.id !== task.id,
-  );
+  const dependencyCandidates = related;
+  const linkedTasksError = projectTasksQuery.isError ? (
+    <div role="alert" className="flex items-center justify-between gap-2 rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger">
+      <span>{t("task.relatedError")} {localizedError(i18n, projectTasksQuery.error)}</span>
+      <Button variant="secondary" size="xs" onClick={() => void projectTasksQuery.refetch()}
+        disabled={projectTasksQuery.isFetching}>{t("common.retry")}</Button>
+    </div>
+  ) : null;
 
   const toggleEditDependency = (id: string) => {
     setEditDependencies((previous) =>
@@ -435,57 +492,77 @@ export function TaskDetail({
     });
   };
 
-  const handleUnblock = () => {
+  const openRecovery = (mode: RecoveryTarget["mode"]) => {
+    setActionError(null);
+    setRecovery({ ...options, mode });
+  };
+  const recoveryChanged = recovery !== null && (actionDenied || pendingSnapshot || recovery.taskId !== task.id ||
+    recovery.revision !== task.revision || recovery.decisionId !== options.decisionId ||
+    recovery.guidance !== options.guidance ||
+    (recovery.mode === "split" ? !canSplit || recovery.remaining !== options.remaining : !canUnblock));
+  const handleUnblock = (input: UnblockRequest) => {
+    if (recoveryChanged || working || !canUnblock) return;
     void runAction("unblock", async () => {
-      const parsed = Number.parseInt(unblockExtra, 10);
-      const extra = Number.isFinite(parsed) ? Math.min(25, Math.max(0, parsed)) : 0;
-      const reason = unblockReason.trim();
-      const result = await api.unblockTask(task.id, {
-        reset_signature_streak: unblockResetStreak,
-        grant_extra_attempts: extra,
-        ...(reason ? { reason } : {}),
-        expected_revision: task.revision,
-      });
+      const result = await api.unblockTask(task.id, input);
       setTaskCache(result.task);
-      setUnblockOpen(false);
-      setUnblockReason("");
-      setUnblockExtra("0");
-      setUnblockResetStreak(false);
+      setRecovery(null);
       setNotice({ key: "task.action.unblockDone" });
       reloadAfterMutation();
     });
   };
 
-  const splitLines = splitTitles
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-
-  const handleSplit = () => {
-    if (splitLines.length === 0) return;
+  const handleSplit = (input: SplitTaskRequest) => {
+    if (recoveryChanged || working || !canSplit) return;
     void runAction("split", async () => {
-      const result = await api.splitTask(task.id, {
-        children: splitLines.map((title) => ({ title })),
-        expected_revision: task.revision,
-      });
+      const result = await api.splitTask(task.id, input);
+      requireResponseMatch(Array.isArray(result?.children) && result.children.length > 0 &&
+        result.children.every(child => Boolean(child?.task?.id) && child.task.project_id === projectId &&
+          child.task.id !== task.id && child.task.parent_id === task.id) &&
+        new Set(result.children.map(child => child.task.id)).size === result.children.length);
       setTaskCache(result.parent);
-      setSplitOpen(false);
-      setSplitTitles("");
-      setNotice({ key: "task.action.splitDone", params: { count: result.children.length } });
+      setRecovery(null);
+      const count = result.children.length;
+      setNotice({ key: count === 1 ? "task.action.splitDoneOne" :
+        count <= 4 ? "task.action.splitDoneFew" : "task.action.splitDone", params: { count } });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.projectTasks(projectId) });
       reloadAfterMutation();
     });
   };
 
+  const reviewChanged = reviewTarget !== null && (actionDenied || pendingSnapshot || !canReview ||
+    reviewTarget.taskId !== task.id || reviewTarget.taskRevision !== task.revision ||
+    reviewTarget.runId !== activeRun?.id || reviewTarget.runRevision !== activeRun.revision ||
+    (actionError instanceof HubApiError && actionError.status === 409));
+  const openReview = (decision: ReviewVerdict) => {
+    if (!canReview || !activeRun || working) return;
+    setActionError(null);
+    setReviewFeedback("");
+    setReviewTarget({
+      decision, taskId: task.id, taskRevision: task.revision,
+      runId: activeRun.id, runRevision: activeRun.revision,
+    });
+  };
+  const closeReview = () => {
+    if (working) return;
+    if (reviewChanged) reloadAfterMutation();
+    setReviewTarget(null);
+    setReviewFeedback("");
+    setActionError(null);
+  };
   const handleReviewSubmit = () => {
-    if (!reviewDecision || !activeRun) return;
+    if (!reviewTarget || reviewChanged || working) return;
     const feedbackText = reviewFeedback.trim();
-    if (reviewDecision !== "approve" && !feedbackText) return;
+    if (reviewTarget.decision !== "approve" && !feedbackText) return;
     void runAction("review", async () => {
-      const result = await api.submitReview(activeRun.id, {
-        decision: reviewDecision,
+      const result = await api.submitReview(reviewTarget.runId, {
+        decision: reviewTarget.decision,
         ...(feedbackText ? { feedback: feedbackText } : {}),
-      });
-      setReviewDecision(null);
+      }, reviewTarget.runRevision);
+      const decision = result?.decision;
+      requireResponseMatch(Boolean(decision?.id) && decision.run_id === reviewTarget.runId &&
+        decision.task_id === task.id && decision.source === "human" && decision.verdict === reviewTarget.decision &&
+        (!currentAccountId || decision.actor_account_id === currentAccountId));
+      setReviewTarget(null);
       setReviewFeedback("");
       setNotice({
         key: "review.done",
@@ -502,7 +579,11 @@ export function TaskDetail({
     if (!canStopRun || cancelTarget?.kind !== "run" || cancelConflict || working) return;
     const reason = stopReason.trim();
     void runAction("stop", async () => {
-      await api.cancelRun(cancelTarget.id, reason || undefined, cancelTarget.revision);
+      const result = await api.cancelRun(cancelTarget.id, reason || undefined, cancelTarget.revision);
+      const stoppedRun = result?.run;
+      requireResponseMatch(stoppedRun?.id === cancelTarget.id && stoppedRun.task_id === task.id &&
+        stoppedRun.project_id === projectId && stoppedRun.status === "cancelled" &&
+        stoppedRun.revision >= cancelTarget.revision);
       setCancelTarget(null);
       setStopReason("");
       setNotice({ key: "review.stopDone" });
@@ -510,21 +591,42 @@ export function TaskDetail({
     });
   };
 
+  const allowed = { edit: canEdit, retry: canEditRetry, delete: canDelete, "permanent-delete": canDelete };
+  const openTaskDialog = (kind: TaskDialog["kind"]) => {
+    if (!allowed[kind] || working) return;
+    setActionError(null);
+    setTaskDialog({ kind, id: task.id, title: task.title, revision: task.revision });
+  };
+  const denied = taskDialog && !allowed[taskDialog.kind];
+  const changed = taskDialog && (pendingSnapshot || taskDialog.id !== task.id || taskDialog.revision !== task.revision ||
+    taskDialog.title !== task.title ||
+    (actionError instanceof HubApiError && actionError.code === "revision_conflict"));
+  const dialogBlocked = Boolean(denied || changed || actionDenied ||
+    (taskDialog?.kind === "edit" && !projectTasksQuery.isSuccess));
+  const dialogMessage = denied ? t("common.error.forbidden") : changed ? t("task.changed") :
+    actionError ? localizedError(i18n, actionError) : null;
+  const closeTaskDialog = () => {
+    if (working) return;
+    if (dialogBlocked) reloadAfterMutation();
+    setTaskDialog(null);
+    setActionError(null);
+  };
+  const onDialogChange = (next: boolean) => { if (!next) closeTaskDialog(); };
+
   const openEdit = () => {
-    setEditError(null);
+    openTaskDialog("edit");
     setEditTitle(task.title);
     setEditDescription(task.description ?? "");
     setEditAcceptance(task.acceptance_criteria ?? "");
     setEditPriority(String(task.priority));
     setEditRoleKey(task.role_key ?? "");
     setEditDependencies(task.depends_on_task_ids ?? []);
-    setEditOpen(true);
   };
 
   const handleEditTask = () => {
-    if (pendingAction || editOpen === false) return;
+    if (working || dialogBlocked || taskDialog?.kind !== "edit") return;
     if (!editTitle.trim()) {
-      setEditError(
+      setActionError(
         new HubApiError(422, { code: "validation_failed", message: "Title is required." }),
       );
       return;
@@ -533,20 +635,19 @@ export function TaskDetail({
       ? Number.parseInt(editPriority.trim(), 10)
       : Number.NaN;
     if (!Number.isFinite(parsedPriority)) {
-      setEditError(
+      setActionError(
         new HubApiError(422, { code: "validation_failed", message: "Priority must be an integer." }),
       );
       return;
     }
     void runAction("edit", async () => {
-      setEditError(null);
       const payload: UpdateTaskInput = {
         title: editTitle.trim(),
         description: editDescription.trim() ? editDescription : null,
         acceptance_criteria: editAcceptance.trim() ? editAcceptance : null,
         priority: parsedPriority,
         role_key: editRoleKey.trim() ? editRoleKey.trim() : null,
-        expected_revision: task.revision,
+        expected_revision: taskDialog.revision,
       };
       const currentDependencies = [...(task.depends_on_task_ids ?? [])].sort();
       const nextDependencies = [...editDependencies].sort();
@@ -556,80 +657,53 @@ export function TaskDetail({
       if (dependenciesChanged) {
         payload.depends_on_task_ids = [...editDependencies];
       }
-      const updated = await api.updateTask(task.id, payload);
+      const updated = await api.updateTask(taskDialog.id, payload);
       setTaskCache(updated);
-      setEditOpen(false);
+      setTaskDialog(null);
       setNotice({ key: "task.editDone" });
-      void queryClient.invalidateQueries({ queryKey: ["hub", "project-tasks", projectId] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.projectTasks(projectId) });
       invalidateTaskData();
     });
   };
 
-  const openRetry = () => {
-    setRetryError(null);
-    setRetryInput(feedback?.retry_guidance ?? task.retry_guidance ?? "");
-    setRetryOpen(true);
+  const openRetry = (text = retryGuidance ?? "") => {
+    openTaskDialog("retry");
+    setRetryInput(text);
   };
 
   const handleSaveRetry = () => {
-    if (pendingAction) return;
+    if (working || dialogBlocked || taskDialog?.kind !== "retry") return;
     void runAction("retry", async () => {
-      setRetryError(null);
       const trimmed = retryInput.trim();
-      const updated = await api.updateRetryGuidance(task.id, {
+      const updated = await api.updateRetryGuidance(taskDialog.id, {
         retry_guidance: trimmed ? trimmed : null,
-        expected_revision: task.revision,
+        expected_revision: taskDialog.revision,
       });
       setTaskCache(updated);
-      setRetryOpen(false);
+      setTaskDialog(null);
       setNotice({ key: "task.editRetryDone" });
       invalidateTaskData();
     });
   };
 
-  const handleDeleteTask = () => {
-    if (pendingAction) return;
-    void runAction("delete", async () => {
-      await api.deleteTask(task.id);
-      setDeleteOpen(false);
-      queryClient.removeQueries({ queryKey: queryKeys.task(taskId) });
-      queryClient.removeQueries({ queryKey: queryKeys.taskFeedback(taskId) });
-      queryClient.removeQueries({ queryKey: queryKeys.taskComments(taskId) });
-      queryClient.removeQueries({ queryKey: queryKeys.taskRuns(taskId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
+  const handleDeleteTask = (confirmation?: string) => {
+    if (working || dialogBlocked || !taskDialog) return;
+    const { id, revision, kind } = taskDialog;
+    if (kind !== "delete" && kind !== "permanent-delete") return;
+    if (kind === "permanent-delete" && confirmation?.trim() !== taskDialog.title) return;
+    void runAction(kind, async () => {
+      if (kind === "permanent-delete") {
+        const receipt = await api.permanentlyDeleteTask(id, { confirmation: taskDialog.title, expected_revision: revision });
+        checkPermanentDeletion(receipt, { project: projectId, task: id });
+      } else {
+        checkTaskDeletion(await api.deleteTask(id, revision), id);
+      }
+      if (!isCurrentTask()) return;
+      setTaskDialog(null);
+      forgetTask(queryClient, projectId, id);
       if (onDeleted) onDeleted();
       else onBack();
-    }).then((ok) => {
-      if (!ok) setDeleteOpen(false);
     });
-  };
-
-  const handlePermanentDeleteTask = (confirmation: string) => {
-    if (pendingAction) return;
-    setPendingAction("permanent-delete");
-    setPermanentDeleteError(null);
-    setActionError(null);
-    api
-      .permanentlyDeleteTask(task.id, {
-        confirmation,
-        expected_revision: task.revision,
-      })
-      .then(() => {
-        setPermanentDeleteOpen(false);
-        queryClient.removeQueries({ queryKey: queryKeys.task(taskId) });
-        queryClient.removeQueries({ queryKey: queryKeys.taskFeedback(taskId) });
-        queryClient.removeQueries({ queryKey: queryKeys.taskComments(taskId) });
-        queryClient.removeQueries({ queryKey: queryKeys.taskRuns(taskId) });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
-        if (onDeleted) onDeleted();
-        else onBack();
-      })
-      .catch((caught: unknown) => {
-        setPermanentDeleteError(caught);
-      })
-      .finally(() => setPendingAction(null));
   };
 
   return (
@@ -644,10 +718,9 @@ export function TaskDetail({
           <ArrowLeft className="size-3.5" aria-hidden="true" />
           {t("task.back")}
         </Button>
-        <div className="min-w-0 flex-1">
-          <h2 className="truncate text-sm font-semibold text-primary">{task.title}</h2>
+        <div className="min-w-0 flex-1 basis-56">
+          <h2 className="text-sm font-semibold text-primary [overflow-wrap:anywhere]">{task.title}</h2>
           <Submission task={task} account={currentAccountId} />
-          <p className="truncate text-xs text-muted">{task.id}</p>
         </div>
         <div className="flex flex-wrap items-center gap-1">
           <Badge variant={taskStatusTone[task.status]} data-task-status={task.status}>
@@ -657,16 +730,31 @@ export function TaskDetail({
           <Badge variant={task.priority >= 5 ? "warning" : "neutral"}>
             {t("board.priorityValue", { priority: task.priority })}
           </Badge>
-          {task.needs_attention_reason ? (
-            <Badge variant="warning" title={goalReason ? t(goalReason) : stopped ? t("task.runStopped") : task.needs_attention_reason}>
-              {t("task.field.needsAttention")}
-            </Badge>
-          ) : null}
+          {canDelete && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="ghost" size="sm" disabled={working} aria-label={t("task.action.more")}>
+                  <Ellipsis aria-hidden="true" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem variant="destructive" onSelect={() => openTaskDialog("delete")}>
+                  <Trash2 aria-hidden="true" />
+                  {t("task.delete")}
+                </DropdownMenuItem>
+                <DropdownMenuItem variant="destructive" data-testid="task-permanent-delete"
+                  onSelect={() => openTaskDialog("permanent-delete")}>
+                  <Trash2 aria-hidden="true" />
+                  {t("task.permanentDelete")}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto p-3">
-        <div className="mx-auto grid max-w-5xl gap-3">
+        <div className="mx-auto grid max-w-5xl grid-cols-1 gap-3">
           {notice ? (
             <div
               role="status"
@@ -677,7 +765,7 @@ export function TaskDetail({
               {t(notice.key, notice.params)}
             </div>
           ) : null}
-          {actionError && !cancelTarget ? (
+          {actionError && !cancelTarget && !recovery && !reviewTarget && !taskDialog ? (
             <div
               role="alert"
               data-hub-state={isRevokedError(actionError) ? "revoked" : "error"}
@@ -691,15 +779,11 @@ export function TaskDetail({
               {t("task.action.disabledArchived")}
             </div>
           ) : null}
+          {taskDialog?.kind !== "edit" && linkedTasksError}
 
           <PanelSection title={t("task.section.overview")}>
-            <dl className="grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
-              <MetaItem label={t("task.field.status")} value={t(`status.${task.status}`)} />
-              <MetaItem label={t("task.field.priority")} value={String(task.priority)} />
-              <MetaItem label={t("task.field.kind")} value={t(`kind.${task.kind}`)} />
-              <MetaItem label={t("task.field.role")} value={task.role_key ?? "—"} />
-              <MetaItem label={t("task.field.branch")} value={task.branch_name ?? "—"} />
-              <MetaItem label={t("task.field.parent")} value={task.parent_id ?? "—"} />
+            <dl className="flex flex-wrap gap-x-6 gap-y-2 text-xs">
+              {task.role_key && <MetaItem label={t("task.field.role")} value={localizedRoleName(t, task.role_key)} />}
               <MetaItem
                 label={t("task.field.attempts")}
                 value={t("task.field.attemptsValue", {
@@ -707,28 +791,30 @@ export function TaskDetail({
                   max: task.max_attempts,
                 })}
               />
-              <MetaItem
-                label={t("task.field.infraAttempts")}
-                value={`${task.infrastructure_attempts} / ${feedback?.max_infrastructure_attempts ?? "—"}`}
-              />
-              <MetaItem
-                label={t("task.field.streak")}
-                value={String(feedback?.same_signature_streak ?? task.same_signature_streak)}
-              />
-              <MetaItem label={t("task.field.revision")} value={String(task.revision)} />
+              {parent && (
+                <div className="min-w-0">
+                  <dt className="text-muted">{t("task.field.parent")}</dt>
+                  <dd>
+                    {onSelectTask ? (
+                      <button type="button" className="text-left text-primary underline [overflow-wrap:anywhere]"
+                        onClick={() => onSelectTask(parent.id)} disabled={working}>{parent.title}</button>
+                    ) : parent.title}
+                  </dd>
+                </div>
+              )}
             </dl>
             {(goalReason || task.role_key === "orchestrator" || task.status === "done") && (
               <AcceptancePanel api={api} projectId={projectId} taskId={taskId} canReview={permissions.canReviewHuman} />
             )}
-            {task.needs_attention_reason ? (
-              <div className="mt-2 rounded-sm border border-warning-border bg-warning-bg px-2 py-1 text-xs text-warning">
-                <p data-task-attention-reason="true">
+            {attentionReason ? (
+              <div className="mt-2 rounded-sm border border-warning-border bg-warning-bg px-3 py-2 text-xs text-warning [overflow-wrap:anywhere]">
+                <p data-task-attention-reason="true" data-reason-code={task.needs_attention_reason}>
                   <span className="font-semibold">{t("task.field.reason")}:</span>{" "}
-                  {goalReason ? t(goalReason) : stopped ? t("task.runStopped") : task.needs_attention_reason}
+                  {reasonLabel}
                 </p>
                 <p data-task-attention-next-step="true">
                   <span className="font-semibold">{t("task.attentionNextStep")}:</span>{" "}
-                  {t(attentionNextStepKey(task.needs_attention_reason))}
+                  {t(options.needsScope ? "task.attentionNextStep.scope" : attentionNextStepKey(attentionReason))}
                 </p>
               </div>
             ) : null}
@@ -748,30 +834,25 @@ export function TaskDetail({
               ) : null}
               {canUnblock ? (
                 <Button
-                  variant="secondary"
+                  variant="primary"
                   size="sm"
-                  onClick={() => {
-                    setUnblockExtra(String(suggestedContinueAttempts));
-                    setUnblockReason("");
-                    setUnblockResetStreak(false);
-                    setUnblockOpen(true);
-                  }}
+                  onClick={() => openRecovery("unblock")}
                   disabled={working}
                   className="motion-reduce:transition-none"
                 >
                   <Unlock className="size-3.5" aria-hidden="true" />
-                  {blockedAgentBudget
-                    ? t("task.action.continueWithAttempts", {
-                        count: suggestedContinueAttempts,
-                      })
-                    : t("task.action.unblock")}
+                  {options.guidance === "evidence" ? t("task.action.provideEvidence") :
+                    options.needsScope ? t("task.action.reviseScope") :
+                     options.suggested ? t(options.suggested === 1 ? "task.action.continueWithOneAttempt"
+                       : "task.action.continueWithAttempts", { count: options.suggested }) :
+                    t("task.action.unblock")}
                 </Button>
               ) : null}
               {canSplit ? (
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => setSplitOpen(true)}
+                  onClick={() => openRecovery("split")}
                   disabled={working}
                   className="motion-reduce:transition-none"
                 >
@@ -806,37 +887,6 @@ export function TaskDetail({
                   {t("task.edit")}
                 </Button>
               ) : null}
-              {canDelete ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setDeleteError(null);
-                    setDeleteOpen(true);
-                  }}
-                  disabled={working}
-                  className="text-danger motion-reduce:transition-none"
-                >
-                  <Trash2 className="size-3.5" aria-hidden="true" />
-                  {t("task.delete")}
-                </Button>
-              ) : null}
-              {canDelete ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setPermanentDeleteError(null);
-                    setPermanentDeleteOpen(true);
-                  }}
-                  disabled={working}
-                  className="text-danger motion-reduce:transition-none"
-                  data-testid="task-permanent-delete"
-                >
-                  <Trash2 className="size-3.5" aria-hidden="true" />
-                  {t("task.permanentDelete")}
-                </Button>
-              ) : null}
               {onOpenModule ? (
                 <Button
                   variant="ghost"
@@ -849,15 +899,53 @@ export function TaskDetail({
                 </Button>
               ) : null}
             </div>
+            <details className="mt-3 border-t border-subtle pt-2 text-xs">
+              <summary className="cursor-pointer text-secondary">{t("task.section.technical")}</summary>
+              <dl className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                <MetaItem label={t("task.field.id")} value={task.id} />
+                <MetaItem label={t("task.field.revision")} value={String(task.revision)} />
+                <MetaItem label={t("task.field.branch")} value={task.branch_name ?? "—"} />
+                {task.parent_id && <MetaItem label={t("task.field.parent")} value={task.parent_id} />}
+                <MetaItem label={t("task.field.infraAttempts")}
+                  value={`${task.infrastructure_attempts} / ${feedback?.max_infrastructure_attempts ?? "—"}`} />
+                <MetaItem label={t("task.field.streak")}
+                  value={String(feedback?.same_signature_streak ?? task.same_signature_streak)} />
+              </dl>
+            </details>
           </PanelSection>
 
-          <PanelSection title={t("task.section.dependencies")}>
-            {taskDependencies.length === 0 ? (
-              <p className="text-xs text-muted">{t("task.noDependencies")}</p>
-            ) : (
-              <ul className="grid gap-1.5" data-task-dependencies="true">
+          <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-2">
+            <PanelSection title={t("task.section.description")}>
+              <p className="whitespace-pre-wrap text-sm text-primary [overflow-wrap:anywhere]">
+                {task.description ?? t("task.noDescription")}
+              </p>
+            </PanelSection>
+            <PanelSection title={t("task.section.acceptance")}>
+              <p className="whitespace-pre-wrap text-sm text-primary [overflow-wrap:anywhere]">
+                {task.acceptance_criteria ?? t("task.noAcceptance")}
+              </p>
+            </PanelSection>
+          </div>
+          {children.length > 0 && (
+            <PanelSection title={t("task.section.children")}>
+              <ul aria-label={t("task.section.children")} className="grid gap-1">
+                {children.map(child => (
+                  <li key={child.id} className="flex min-w-0 items-center gap-2 rounded-sm bg-panel-raised px-2 py-1.5 text-xs">
+                    <Badge className="shrink-0" variant={taskStatusTone[child.status]}>{t(`status.${child.status}`)}</Badge>
+                    {onSelectTask ? (
+                      <button type="button" onClick={() => onSelectTask(child.id)} disabled={working}
+                        className="min-w-0 text-left text-primary underline [overflow-wrap:anywhere]">{child.title}</button>
+                    ) : child.title}
+                  </li>
+                ))}
+              </ul>
+            </PanelSection>
+          )}
+          {taskDependencies.length > 0 && (
+            <PanelSection title={t("task.section.dependencies")}>
+              <ul aria-label={t("task.section.dependencies")} className="grid gap-1.5" data-task-dependencies="true">
                 {taskDependencies.map((dependencyId) => {
-                  const dependency = projectTasks.find(
+                  const dependency = related.find(
                     (candidate) => candidate.id === dependencyId,
                   );
                   const done = dependency?.status === "done";
@@ -868,46 +956,45 @@ export function TaskDetail({
                       data-dependency-state={done ? "done" : "pending"}
                       className="flex flex-wrap items-center gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-xs"
                     >
-                      <span className="min-w-0 break-all text-primary">
-                        {dependency?.title ?? t("task.dependency.unknown", { id: dependencyId })}
-                      </span>
-                      <span className="font-mono text-xs text-muted">{dependencyId}</span>
                       {dependency ? (
                         <Badge variant={taskStatusTone[dependency.status]}>
                           {t(`status.${dependency.status}`)}
                         </Badge>
                       ) : null}
-                      <span
-                        className={cn(
-                          "ml-auto text-xs",
-                          done ? "text-success" : "text-warning",
-                        )}
-                      >
-                        {done ? t("task.dependency.done") : t("task.dependency.pending")}
-                      </span>
+                      {dependency && onSelectTask ? (
+                        <button type="button" onClick={() => onSelectTask(dependency.id)} disabled={working}
+                          className="min-w-0 text-left text-primary underline [overflow-wrap:anywhere]">
+                          {dependency.title}
+                        </button>
+                      ) : (
+                        <span className="min-w-0 text-primary [overflow-wrap:anywhere]">
+                          {dependency?.title ?? t("task.dependency.unknown")}
+                        </span>
+                      )}
+                      {!done && (
+                        <span className="ml-auto text-xs text-secondary">
+                          {dependency?.status === "cancelled"
+                            ? t(canEdit ? "task.dependency.replace" : "task.dependency.ask")
+                            : t("task.dependency.pending")}
+                        </span>
+                      )}
                     </li>
                   );
                 })}
               </ul>
-            )}
-          </PanelSection>
-
-          <div className="grid gap-3 lg:grid-cols-2">
-            <PanelSection title={t("task.section.description")}>
-              <p className="whitespace-pre-wrap break-words text-xs text-primary">
-                {task.description ?? t("task.noDescription")}
-              </p>
             </PanelSection>
-            <PanelSection title={t("task.section.acceptance")}>
-              <p className="whitespace-pre-wrap break-words text-xs text-primary">
-                {task.acceptance_criteria ?? t("task.noAcceptance")}
-              </p>
-            </PanelSection>
-          </div>
+          )}
 
           <PanelSection title={t("task.section.attachments")}>
             {artifactsQuery.isPending ? (
               <p className="text-xs text-muted">{t("common.loading")}</p>
+            ) : artifactsQuery.isError ? (
+              <div role="alert" className="flex items-center justify-between gap-2 text-xs text-danger">
+                {localizedError(i18n, artifactsQuery.error)}
+                <Button variant="secondary" size="xs" onClick={() => void artifactsQuery.refetch()}>
+                  {t("common.retry")}
+                </Button>
+              </div>
             ) : taskArtifacts.length === 0 ? (
               <p className="text-xs text-muted">{t("task.noAttachments")}</p>
             ) : (
@@ -931,14 +1018,14 @@ export function TaskDetail({
 
           <PanelSection title={t("task.section.retry")}>
             <p className="whitespace-pre-wrap break-words text-xs text-primary">
-              {feedback?.retry_guidance ?? task.retry_guidance ?? t("task.noRetry")}
+              {retryGuidance ?? t("task.noRetry")}
             </p>
             {canEditRetry ? (
               <div className="mt-2">
                 <Button
                   variant="secondary"
                   size="xs"
-                  onClick={openRetry}
+                  onClick={() => openRetry()}
                   disabled={working}
                   className="motion-reduce:transition-none"
                 >
@@ -1010,24 +1097,19 @@ export function TaskDetail({
             projectId={projectId}
             taskId={taskId}
             canWrite={canEditRetry}
-            onUseGuidance={
-              canEditRetry
-                ? (text) => {
-                    setRetryError(null);
-                    setRetryInput(text.slice(0, 1000));
-                    setRetryOpen(true);
-                  }
-                : undefined
-            }
+            onUseGuidance={canEditRetry ? (text) => openRetry(text.slice(0, 1000)) : undefined}
           />
-          <PanelSection title={t("environments.task.title")}>
+          {permissions.canReadEnvironments && <PanelSection title={t("environments.task.title")}>
             <div data-task-deployments="true" data-task-deployed={deploymentSummary?.deployed ?? false}>
               {deploymentsQuery.isPending ? (
                 <p className="text-xs text-secondary">{t("common.loading")}</p>
               ) : deploymentsQuery.error ? (
-                <p role="alert" className="text-xs text-danger">
+                <div role="alert" className="flex items-center justify-between gap-2 text-xs text-danger">
                   {localizedError(i18n, deploymentsQuery.error)}
-                </p>
+                  <Button variant="secondary" size="xs" onClick={() => void deploymentsQuery.refetch()}>
+                    {t("common.retry")}
+                  </Button>
+                </div>
               ) : deploymentSummary ? (
                 <div className="grid gap-1.5 text-xs">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1036,7 +1118,7 @@ export function TaskDetail({
                         ? t("environments.task.deployed")
                         : t("environments.task.notDeployed")}
                     </Badge>
-                    {deploymentSummary.checkout_sync_status ? (
+                    {deploymentSummary.checkout_sync_status && !deploymentSummary.push_observations?.length ? (
                       <span className="text-muted">
                         {deploymentSummary.checkout_sync_status}
                       </span>
@@ -1054,8 +1136,11 @@ export function TaskDetail({
                         : ""}
                     </p>
                   ) : null}
+                  {deploymentSummary.push_observations?.map((item) => (
+                    <PushProgress key={item.environment_id} observation={item} showName />
+                  ))}
                   {deploymentSummary.deployments.length === 0 ? (
-                    <p className="text-muted">{t("environments.task.empty")}</p>
+                    !deploymentSummary.push_observations?.length && <p className="text-muted">{t("environments.task.empty")}</p>
                   ) : (
                     <ul role="list" className="grid gap-1">
                       {deploymentSummary.deployments.map((deployment) => (
@@ -1079,9 +1164,9 @@ export function TaskDetail({
                           {deployment.version_tag ? (
                             <span className="text-secondary">{deployment.version_tag}</span>
                           ) : null}
-                          {deployment.environment_url ? (
+                          {safeExternalLink(deployment.environment_url) ? (
                             <a
-                              href={deployment.environment_url}
+                              href={safeExternalLink(deployment.environment_url) ?? undefined}
                               target="_blank"
                               rel="noreferrer"
                               className="ml-auto text-brand underline underline-offset-2"
@@ -1098,10 +1183,11 @@ export function TaskDetail({
                 <p className="text-xs text-muted">{t("environments.task.empty")}</p>
               )}
             </div>
-          </PanelSection>
+          </PanelSection>}
 
           <TaskComments
             api={api}
+            projectId={projectId}
             taskId={taskId}
             canComment={canComment}
             canModerate={canModerateComments}
@@ -1145,7 +1231,7 @@ export function TaskDetail({
                       <RunEscalationBadge
                         escalation={run.escalation}
                         runId={run.id}
-                        events={runEventsByRunId[run.id]}
+                        events={eventsFor(run)}
                       />
                       <span className="text-muted">{i18n.formatDate(run.created_at)}</span>
                       <span className="ml-auto font-mono text-xs text-muted">
@@ -1178,6 +1264,9 @@ export function TaskDetail({
               className="rounded-md border border-danger-border bg-danger-bg px-3 py-2 text-xs text-danger"
             >
               {t("runs.error")} {localizedError(i18n, runError)}
+              <Button variant="secondary" size="xs" className="ml-2" onClick={refreshRun} disabled={runLoading}>
+                {t("common.retry")}
+              </Button>
             </div>
           ) : null}
           {selectedRunId && runLoading && !runDetail ? (
@@ -1185,7 +1274,7 @@ export function TaskDetail({
               {t("runs.loading")}
             </div>
           ) : null}
-          {!selectedRunId && runs.length === 0 ? null : !runDetail ? (
+          {runError || (runLoading && !runDetail) || (!selectedRunId && runs.length === 0) ? null : !runDetail ? (
             <p className="text-xs text-muted">{t("runs.noRunSelected")}</p>
           ) : (
             <RunEvidencePanel
@@ -1197,21 +1286,9 @@ export function TaskDetail({
               autonomyLinked={Boolean(task.autonomy_session_id)}
               reviewAwaiting={reviewAwaiting}
               currentAccountId={currentAccountId}
-              onApprove={() => {
-                setActionError(null);
-                setReviewDecision("approve");
-                setReviewFeedback("");
-              }}
-              onReject={() => {
-                setActionError(null);
-                setReviewDecision("reject");
-                setReviewFeedback("");
-              }}
-              onRequestChanges={() => {
-                setActionError(null);
-                setReviewDecision("request_changes");
-                setReviewFeedback("");
-              }}
+              onApprove={() => openReview("approve")}
+              onReject={() => openReview("reject")}
+              onRequestChanges={() => openReview("request_changes")}
               canStopRun={Boolean(canStopRun)}
               onStopRun={() => {
                 if (!activeRun) return;
@@ -1241,118 +1318,20 @@ export function TaskDetail({
         onConfirm={handleCancel}
       />
 
-      <Dialog open={unblockOpen} onOpenChange={setUnblockOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("task.action.unblockTitle")}</DialogTitle>
-            <DialogDescription>{t("task.action.unblockDesc")}</DialogDescription>
-          </DialogHeader>
-          {blockedAgentBudget ? (
-            <div
-              data-unblock-agent-budget="true"
-              className="rounded-sm border border-warning-border bg-warning-bg px-2 py-1.5 text-xs text-warning"
-            >
-              <p>{t("task.action.continueWithAttemptsHint")}</p>
-              {latestReviewerFeedback ? (
-                <p className="mt-1 whitespace-pre-wrap break-words" data-unblock-reviewer-feedback="true">
-                  {t("task.action.lastReviewerFeedback", {
-                    feedback: latestReviewerFeedback,
-                  })}
-                </p>
-              ) : null}
-            </div>
-          ) : null}
-          <div className="grid gap-2">
-            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-unblock-reason">
-              {t("task.action.unblockReason")}
-              <Textarea
-                id="hub-unblock-reason"
-                value={unblockReason}
-                onChange={(event) => setUnblockReason(event.target.value)}
-              />
-            </label>
-            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-unblock-extra">
-              {t("task.action.unblockExtraAttempts")}
-              <Input
-                id="hub-unblock-extra"
-                type="number"
-                min={0}
-                max={25}
-                value={unblockExtra}
-                onChange={(event) => setUnblockExtra(event.target.value)}
-              />
-            </label>
-            <label className="flex items-center gap-1.5 text-xs text-secondary">
-              <input
-                type="checkbox"
-                checked={unblockResetStreak}
-                onChange={(event) => setUnblockResetStreak(event.target.checked)}
-                className="size-3.5 accent-[var(--atrium-brand)]"
-              />
-              {t("task.action.unblockResetStreak")}
-            </label>
-          </div>
-          <DialogFooter>
-            <Button variant="secondary" onClick={() => setUnblockOpen(false)} disabled={working}>
-              {t("common.cancel")}
-            </Button>
-            <Button variant="primary" onClick={handleUnblock} disabled={working}>
-              {pendingAction === "unblock"
-                ? t("task.action.working")
-                : blockedAgentBudget
-                  ? t("task.action.continueWithAttempts", {
-                      count: continueAttemptsCount,
-                    })
-                  : t("task.action.unblock")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={splitOpen} onOpenChange={setSplitOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("task.action.splitTitle")}</DialogTitle>
-            <DialogDescription>{t("task.action.splitDesc")}</DialogDescription>
-          </DialogHeader>
-          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-split-titles">
-            {t("task.action.splitChildren")}
-            <Textarea
-              id="hub-split-titles"
-              rows={4}
-              value={splitTitles}
-              onChange={(event) => setSplitTitles(event.target.value)}
-              aria-describedby={splitLines.length === 0 ? "hub-split-required" : undefined}
-            />
-          </label>
-          {splitTitles.length > 0 && splitLines.length === 0 ? (
-            <p id="hub-split-required" className="text-xs text-danger">
-              {t("task.action.splitRequired")}
-            </p>
-          ) : null}
-          <DialogFooter>
-            <Button variant="secondary" onClick={() => setSplitOpen(false)} disabled={working}>
-              {t("common.cancel")}
-            </Button>
-            <Button
-              variant="primary"
-              onClick={handleSplit}
-              disabled={working || splitLines.length === 0}
-            >
-              {pendingAction === "split" ? t("task.action.working") : t("task.action.split")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {recovery && recovery.taskId === task.id ? (
+        <TaskRecoveryDialog target={recovery} working={working} stale={recoveryChanged}
+          error={actionError} onUnblock={handleUnblock} onSplit={handleSplit}
+          onClose={() => {
+            if (working) return;
+            if (recoveryChanged || actionError) reloadAfterMutation();
+            setActionError(null);
+            setRecovery(null);
+          }} />
+      ) : null}
 
       <Dialog
-        open={reviewDecision !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setReviewDecision(null);
-            setReviewFeedback("");
-          }
-        }}
+        open={reviewTarget !== null && reviewTarget.taskId === task.id}
+        onOpenChange={(open) => { if (!open) closeReview(); }}
       >
         <DialogContent className="max-w-lg">
           <DialogHeader>
@@ -1382,18 +1361,15 @@ export function TaskDetail({
           {reviewDecision !== "approve" && reviewFeedback.trim().length === 0 ? (
             <p className="text-xs text-muted">{t("review.feedbackRequired")}</p>
           ) : null}
-          {actionError ? (
+          {actionError || reviewChanged ? (
             <p role="alert" className="text-xs text-danger">
-              {t("review.actionError")} {localizedError(i18n, actionError)}
+              {actionError ? `${t("review.actionError")} ${localizedError(i18n, actionError)}` : t("review.changed")}
             </p>
           ) : null}
           <DialogFooter>
             <Button
               variant="secondary"
-              onClick={() => {
-                setReviewDecision(null);
-                setReviewFeedback("");
-              }}
+              onClick={closeReview}
               disabled={working}
             >
               {t("common.cancel")}
@@ -1402,7 +1378,7 @@ export function TaskDetail({
               variant={reviewDecision === "approve" ? "primary" : reviewDecision === "reject" ? "danger" : "secondary"}
               onClick={handleReviewSubmit}
               disabled={
-                working ||
+                working || reviewChanged ||
                 (reviewDecision !== "approve" && reviewFeedback.trim().length === 0)
               }
             >
@@ -1442,11 +1418,11 @@ export function TaskDetail({
         </DialogContent>
       </Dialog>
 
-      <Dialog open={editOpen} onOpenChange={setEditOpen}>
-        <DialogContent className="max-w-lg">
+      <Dialog open={taskDialog?.kind === "edit"} onOpenChange={onDialogChange}>
+        <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{t("task.editTitle")}</DialogTitle>
-            <DialogDescription>{task.id}</DialogDescription>
+            <DialogDescription>{taskDialog?.title}</DialogDescription>
           </DialogHeader>
           <div className="grid gap-2">
             <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-edit-task-title">
@@ -1510,7 +1486,9 @@ export function TaskDetail({
                 {t("task.editDependencies")}
               </legend>
               <p className="text-xs text-muted">{t("task.editDependenciesHint")}</p>
-              {dependencyCandidates.length === 0 ? (
+              {linkedTasksError ?? (projectTasksQuery.isPending ? (
+                <p role="status" className="text-xs text-muted">{t("common.loading")}</p>
+              ) : dependencyCandidates.length === 0 ? (
                 <p className="text-xs text-muted">{t("task.editDependenciesEmpty")}</p>
               ) : (
                 <div className="max-h-40 overflow-auto">
@@ -1535,22 +1513,22 @@ export function TaskDetail({
                     ))}
                   </div>
                 </div>
-              )}
+              ))}
             </fieldset>
-            {editError ?? actionError ? (
+            {dialogMessage ? (
               <p role="alert" className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger">
-                {localizedError(i18n, editError ?? actionError)}
+                {dialogMessage}
               </p>
             ) : null}
           </div>
           <DialogFooter>
-            <Button variant="secondary" onClick={() => setEditOpen(false)} disabled={working}>
+            <Button variant="secondary" onClick={closeTaskDialog} disabled={working}>
               {t("common.cancel")}
             </Button>
             <Button
               variant="primary"
               onClick={handleEditTask}
-              disabled={working || !editTitle.trim()}
+              disabled={working || dialogBlocked || !editTitle.trim()}
             >
               {pendingAction === "edit" ? t("task.action.working") : t("common.save")}
             </Button>
@@ -1558,7 +1536,7 @@ export function TaskDetail({
         </DialogContent>
       </Dialog>
 
-      <Dialog open={retryOpen} onOpenChange={setRetryOpen}>
+      <Dialog open={taskDialog?.kind === "retry"} onOpenChange={onDialogChange}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>{t("task.editRetryTitle")}</DialogTitle>
@@ -1573,16 +1551,16 @@ export function TaskDetail({
               onChange={(event) => setRetryInput(event.target.value)}
             />
           </label>
-          {retryError ?? actionError ? (
+          {dialogMessage ? (
             <p role="alert" className="text-xs text-danger">
-              {localizedError(i18n, retryError ?? actionError)}
+              {dialogMessage}
             </p>
           ) : null}
           <DialogFooter>
-            <Button variant="secondary" onClick={() => setRetryOpen(false)} disabled={working}>
+            <Button variant="secondary" onClick={closeTaskDialog} disabled={working}>
               {t("common.cancel")}
             </Button>
-            <Button variant="primary" onClick={handleSaveRetry} disabled={working}>
+            <Button variant="primary" onClick={handleSaveRetry} disabled={working || dialogBlocked}>
               {pendingAction === "retry" ? t("task.action.working") : t("common.save")}
             </Button>
           </DialogFooter>
@@ -1590,10 +1568,15 @@ export function TaskDetail({
       </Dialog>
 
       <ConfirmDialog
-        open={deleteOpen}
-        onOpenChange={setDeleteOpen}
+        open={taskDialog?.kind === "delete"}
+        onOpenChange={onDialogChange}
         title={t("task.deleteTitle")}
-        description={t("task.deleteDesc")}
+        description={<>
+          <strong className="block [overflow-wrap:anywhere]">{taskDialog?.title}</strong>
+          {t("task.deleteDesc")}
+          {dialogMessage && <span role="alert" className="block text-xs text-danger">{dialogMessage}</span>}
+        </>}
+        confirmDisabled={dialogBlocked}
         consequences={[
           t("task.deleteConsequence1"),
           t("task.deleteConsequence2"),
@@ -1603,15 +1586,12 @@ export function TaskDetail({
         cancelLabel={t("common.cancel")}
         tone="destructive"
         loading={pendingAction === "delete"}
-        onConfirm={handleDeleteTask}
+        onConfirm={() => handleDeleteTask()}
       />
 
       <PermanentDeleteDialog
-        open={permanentDeleteOpen}
-        onOpenChange={(next) => {
-          setPermanentDeleteOpen(next);
-          if (!next) setPermanentDeleteError(null);
-        }}
+        open={taskDialog?.kind === "permanent-delete"}
+        onOpenChange={onDialogChange}
         title={t("task.permanentDeleteTitle")}
         description={t("task.permanentDeleteDesc")}
         consequences={[
@@ -1622,23 +1602,24 @@ export function TaskDetail({
         nameLabel={t("permanentDelete.taskNameLabel")}
         nameHint={t("permanentDelete.hint")}
         mismatchLabel={t("permanentDelete.mismatch")}
-        expectedName={task.title}
+        expectedName={taskDialog?.title ?? task.title}
+        confirmDisabled={dialogBlocked}
         confirmLabel={t("task.permanentDelete")}
         workingLabel={t("task.action.working")}
         cancelLabel={t("common.cancel")}
         loading={pendingAction === "permanent-delete"}
         error={
-          permanentDeleteError ? (
+          dialogMessage ? (
             <p
               role="alert"
               data-testid="permanent-delete-error"
               className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
             >
-              {localizedError(i18n, permanentDeleteError)}
+              {dialogMessage}
             </p>
           ) : null
         }
-        onConfirm={handlePermanentDeleteTask}
+        onConfirm={handleDeleteTask}
       />
     </section>
   );
@@ -1743,8 +1724,8 @@ function PanelSection({
   children: React.ReactNode;
 }) {
   return (
-    <section className="rounded-md border border-subtle bg-panel p-3">
-      <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-secondary">{title}</h3>
+    <section className="min-w-0 rounded-md border border-subtle bg-panel p-3">
+      <h3 className="mb-2 text-sm font-semibold text-primary">{title}</h3>
       {children}
     </section>
   );
@@ -1753,7 +1734,7 @@ function PanelSection({
 function MetaItem({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0">
-      <dt className="text-xs uppercase tracking-wide text-muted">{label}</dt>
+      <dt className="text-xs text-muted">{label}</dt>
       <dd className="break-words text-primary">{value}</dd>
     </div>
   );
@@ -1811,6 +1792,7 @@ function RunEvidencePanel({
         <RunFailureNotice
           failure={evidence.failure}
           events={events}
+          mergeHeldAt={run.merge_evidence_held_at}
           className="mt-2 text-xs"
         />
         {run.escalation ? (

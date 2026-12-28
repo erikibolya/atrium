@@ -36,14 +36,22 @@ pub struct TestApp {
 
 impl TestApp {
     pub fn new(db: &TestDatabase) -> Self {
-        Self::build(db, None)
+        Self::with_clock(db, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(db: &TestDatabase, clock: Arc<dyn atrium_server::auth::Clock>) -> Self {
+        Self::build(db, None, clock)
     }
 
     pub fn with_completion_hook(db: &TestDatabase, hook: Arc<dyn CommandCompletionHook>) -> Self {
-        Self::build(db, Some(hook))
+        Self::build(db, Some(hook), Arc::new(SystemClock))
     }
 
-    fn build(db: &TestDatabase, hook: Option<Arc<dyn CommandCompletionHook>>) -> Self {
+    fn build(
+        db: &TestDatabase,
+        hook: Option<Arc<dyn CommandCompletionHook>>,
+        clock: Arc<dyn atrium_server::auth::Clock>,
+    ) -> Self {
         let pool = db.pool().clone();
         let config = ServerConfig::from_lookup(|name| {
             (name == DATABASE_URL_ENV).then(|| db.url().to_owned())
@@ -53,11 +61,9 @@ impl TestApp {
             AuthConfig::from_server_config(&config).with_password_hasher(PasswordHasher::testing());
         let artifact_root = std::env::temp_dir().join(format!("atrium-p304-{}", Uuid::now_v7()));
         let mut state =
-            AppState::with_auth(pool.clone(), config, auth_config, Arc::new(SystemClock))
-                .with_artifact_store(ArtifactStore::new(ArtifactConfig::new(
-                    artifact_root.clone(),
-                    1024 * 1024,
-                )));
+            AppState::with_auth(pool.clone(), config, auth_config, clock).with_artifact_store(
+                ArtifactStore::new(ArtifactConfig::new(artifact_root.clone(), 1024 * 1024)),
+            );
         if let Some(hook) = hook {
             state = state.with_worker_completion_hook(hook);
         }

@@ -1,7 +1,8 @@
 # Capture → Design Studio: selected screenshot text
 
-Decision: use the description and annotation notes only. The original PNG stays in
-Capture. No image download, provider change, new worker endpoint or model activation.
+Decision: give Designer the written brief, selected screenshot notes and study
+comments. Capture keeps the original media. The server verifies the bytes locally
+and sends no image, video or trace content to the model.
 
 ## What changed
 
@@ -20,25 +21,51 @@ someone uploaded it before creating the study. A long brief also exposed the wor
 - Migration `0083_design_capture_source.sql` keeps the optional pair on the study and
   enforces the project/capture/original-round relation. No backfill or parsing of
   free-form IDs. A new taskless study without the pair uses only its brief and own
-  comments. A legacy task study can use up to 16 screenshots explicitly associated
-  with that task, including matching visual task links.
+  comments. A human upload can be an intake or a revision.
+- A task created from Capture keeps its original selection. The link, link event
+  and creation audit must agree on project, author, capture, intake copy and task.
+  The audit must also identify this study. If one record is lost, restore it.
+  A later screenshot on the task cannot replace it. Older tasks without any
+  record of a creation link can use up to 16 directly uploaded screenshots.
+  Select those uploads by creation time and ID before checking availability.
+- Migration `0097_visual_round_sources.sql` saves the precise source round and
+  an ordered worker proof manifest. Historical links without a stored selection
+  can establish only the original upload. A chosen proof requires the original
+  and all proof files. Only the chosen screenshot proof contributes notes and
+  image references. References identify the files on the server. They do not
+  grant download access or count as a review decision.
+- A task created from a video or trace still requires its original files.
+  Its study uses the supplied description or, when omitted, the title. Approved
+  documentation can follow the description. Keep the private turn ID, source
+  URL and automatic task description out of the generation prompt.
 - Creation, new generation and human retry require existing DesignWrite authorization
   and CSRF for cookie mutations. For linked input the server separately checks
   CaptureRead and ArtifactRead (`capture:read` and `artifact:read` for PATs).
-  Legacy task sources also require TaskRead and a matching team. Team-restricted
-  tokens cannot use a standalone source. Team-restricted workers can only claim
-  design generation for tasks in their team allowlist. Standalone studies require
-  a project worker without team restrictions. Recovery cannot initiate new source reads.
-- The server checks screenshot type, project, round, media link and retention. It
-  sanitizes and deduplicates selected text in annotation order. A reference to the
-  media artifact remains in job metadata. No other project images are enumerated.
-  The existing payload caps apply. Brief plus capture text has a 21,000-character
-  budget within the 24,000-character prompt. Diagnostics keep their original cap.
-- Human retry and worker claim compare the job's source metadata with current links
-  without loading notes again. A stale selection, expired asset or legacy implicit
-  context fails closed. Start a fresh generation for a changed task or a new text
-  study for an unavailable screenshot. Already delivered commands and historical
-  briefs are unchanged. Authorized clients can still resolve the original through
+  An upload that originally belonged to a task also requires TaskRead and
+  access to that team, even when the new study has no task. Check the original
+  round under lock. A later attachment cannot change this grant. These checks
+  also apply to replay, render, isolated resume and approval. Design routes
+  and Designer commands require a project-wide credential.
+- Capture can create a `design_study` with a supporting Backlog task. It
+  requires both intake and Design permissions. Do not pass `queue: true`.
+  The task preserves the source link and any pending approval. Start work in
+  Studio. The ordinary task composer, goal intake and MCP cannot create
+  this kind of task. New parent and dependency links are forbidden in both
+  directions. Removing an old link remains possible.
+- The server checks every pin, the media and any trace before deduplicating
+  notes in pin order. Study comments follow the notes. When replaying a plan,
+  use the event sequence of the first generation request as the cutoff, even
+  when a later comment has the same timestamp. The command accepts up to 64
+  entries. The brief, selected notes and separators (`- ` and newline per
+  note) must fit 21,000 Unicode characters within the 24,000-character prompt.
+  A larger selection rejects the whole request. Consider up to 32 comments in
+  creation order, skipping duplicates and stopping at the first new comment
+  that does not fit. Retain the full discussion in Studio.
+- Human retry, dispatch and worker claim recheck the selected files, annotation
+  text and references against the saved plan. A changed selection or expired
+  asset blocks delivery. Restore the exact input or start a new study. Manual
+  rendering and preview recovery also require the original files. Authorized
+  clients can still resolve the original through
   `GET /api/v1/captures/{capture_id}` and `GET /api/v1/artifacts/{artifact_id}`.
   The generic worker attachment route remains restricted to intake attachments.
 
@@ -47,11 +74,18 @@ someone uploaded it before creating the study. A long brief also exposed the wor
 - `p9_10_design_studio_e2e`: HTTP/PG with synthetic PNGs, unrelated same-project
   capture, foreign project, mismatched round, CSRF, PAT scopes, selected and legacy
   task generation, authorized retry and expiration between dispatch and claim.
-- `p9_09_design_generation` (server): unlinked project artifact excluded from persisted
-  job, dispatched command and lease; migration rerun. Worker suite: fake OpenCode
-  receives the note after a long brief and no inline PNG.
+- `p9_09_design_generation::{capture_source,isolated_generation}`: direct HTTP
+  and PostgreSQL checks for missing or changed notes, a missing audit or link,
+  late comments, reservation rollback, lease expiry and recovery of a cancelled
+  task's three notes. Worker suite: scripted OpenCode receives the note after
+  a long brief and no inline PNG.
+- `p5_06_worker_proof`: submit a revision and a worker proof. Verify the exact
+  notes and references saved in the plan. Remove each file in turn, confirm
+  that generation is refused and retry after restoring both files.
+- `visual_intake_writes`, `design_team_scope` and `team_pat`: remove each
+  source grant, retry a committed request, try the queue and dependency
+  routes and simulate a pre-upgrade lease. Check the study and its pending
+  approval, command status, reservations and the next eligible claim.
 - `p5_05_capture_ui`, `p6_05_runtime_wiring`, `p6_04_studio_api`: draw a rectangle,
   add a note, upload, create and open a study; verify accessible disclosure, typed
   source and the independent title/brief-only request.
-
-Generated schema files are intentionally outside this change.

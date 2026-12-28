@@ -54,6 +54,10 @@ pub struct RunView {
     /// Temporary externalist agent assigned to execute the run, when assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary_agent_id: Option<TemporaryAgentId>,
+    /// When a suspended review released its agent. The original assignment
+    /// and model remain visible in history even after a merge resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_released_at: Option<Timestamp>,
     /// Run lifecycle status.
     pub status: RunStatus,
     /// Classified failure class when failed.
@@ -77,6 +81,9 @@ pub struct RunView {
     /// Merge commit SHA when merged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_commit: Option<String>,
+    /// Since when a merge retry is held pending verification of its original review inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_evidence_held_at: Option<Timestamp>,
     /// Verify command that was executed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_command: Option<String>,
@@ -166,6 +173,10 @@ pub struct FailureSummaryView {
     /// `provider.auth`). Freeform failure text never sets this flag.
     #[serde(default)]
     pub provider_auth_required: bool,
+    /// An issued merge failed without a confirmed Git outcome. Check the target
+    /// branch for the approved commit before starting another implementation.
+    #[serde(default)]
+    pub merge_reconciliation_required: bool,
 }
 
 /// Knowledge citation included in a rendered run prompt.

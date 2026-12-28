@@ -5,6 +5,98 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
 
 ## Working model
 
+- [x] **Desktop workspaces (local)**: use one project switcher and consistent headers
+  across Hub, Design, Brief and Capture. Keep the roster alongside Hub navigation,
+  place the current tab summary above its results and preserve filters on return.
+  Verify narrow windows, larger text, keyboard navigation and a saved Capture pin.
+- [x] **Responsive navigation and Capture (local)**: show module names on wide
+  windows, preserve a manual choice, keep board filters together and offer import
+  when capture is unavailable. Verify portrait crops and protect unsaved media
+  across navigation and account changes. Bind recording controls to the initiating
+  window and recording ID. The recording backend remains a test fixture.
+- [x] **Desktop account isolation (local)**: bind Capture drafts, queue, REST and
+  live subscriptions to the verified account, profile and origin. Check a second
+  window during sign-in, offline logout, session rotation and delayed responses.
+  Leave drafts without a verified owner untouched and outside automatic upload.
+- [x] **Capture task recovery (local)**: use the exact account, task and round on
+  replay. Hide deleted tasks and use the persisted creation link to prevent a
+  duplicate after the desktop request key expires.
+- [x] **Design recovery (local)**: catch a missing managed Designer model at dispatch
+  and claim, retain the brief and link the failure to the editable role.
+- [x] **Designer deadlines (local)**: save the project or server agent timeout in
+  each new plan. Bound the complete session and show the saved limit on failure.
+  Keep the original deadline on retry and the separate ceiling on manual renders.
+- [x] **Render and rebuild recovery (local)**: admit compatible workers, isolate
+  invalid plans, verify the current source, round and command, replay the original
+  request safely and refresh the preview after a rebuild.
+- [x] **[Design approval and implementation](tasks/Design-previews.md#approve-a-variant) (local)**:
+  recheck both revisions and the active round before approval. Preserve the
+  original decision and member approval gate. Bind the run to the verified
+  publication, suspend on missing files and require fresh review after a change.
+- [x] **[Run admission](tasks/AT-S02.md#admission-contention-and-recovery) (local)**:
+  recheck prices, limits and authorization under lock. Settle the original
+  receipt once and retain reviewed plans when only some children fit. Release
+  idle estimates for prerequisites and readmit the original command. Invalidate
+  the single-use escalation when its retry loses funding.
+- [x] **[Worker presence](tasks/lease-delivery.md#operational-limits) (local)**:
+  use the configured heartbeat threshold for scheduling, claims and diagnostics.
+  Verify all five command kinds at the cutoff and require a fresh heartbeat
+  after a prolonged outage.
+- [x] **[Worker delivery](tasks/lease-delivery.md#temporary-delivery-conflicts) (local)**:
+  repeat only a confirmed temporary conflict under the same lease. Verify the
+  event sequence, single completion and all six preview artifacts after a
+  blocked write. Preserve the timeout and cancellation across retries.
+- [x] **[Worker updates](tasks/P3.md#p3-09-checkout-syncself-update-policy) (local)**:
+  check the original grants through commit, drain command and checkout leases,
+  require matching evidence on replay and verify the installed files before
+  restart. Test a lost restart reply with the runtime, HTTP and PostgreSQL.
+- [x] **Design availability (local)**: check the worker build on registration,
+  heartbeat, refresh and claim. Withhold an incompatible manual preview while
+  keeping independent static generation available.
+- [ ] **Worker release delivery**: provide the production verifier and artifact
+  transport, exercise the service handoff with owner approval and verify the
+  commit and adapters of the running replacement.
+- [ ] **Deployment verification**: check namespace isolation on the intended
+  renderer host and verify a preview with the configured Designer provider.
+- [x] **[One Design preview](tasks/Design-previews.md) (local)**: recover the
+  original Capture notes, allow one authorized claim, pause and require a new
+  manager decision before reopening the queue. Check saved previews, role
+  restrictions and lost responses with Chrome, HTTP and PostgreSQL.
+- [x] **[Waiting work](tasks/AT-S04.md) (local)**: show the current hold,
+  scoped prerequisite counts and links. Keep stopped work out of worker alerts.
+- [x] **[Windows reviewer](tasks/AT-S15.md) (local)**: verify the independent
+  reviewer on a 1 MiB stack and through the pinned CLI with a loopback provider.
+- [x] **Review recovery (local)**: surface the required human input, split current
+  findings into Backlog and reject stale dialogs. See [AT-S17](tasks/AT-S17.md).
+- [x] **[Unconfirmed merge](tasks/AT-S17.md#unknown-merge-outcome) (local)**:
+  preserve verification and approval, end a failed run's hold and release the
+  agent. Require branch evidence after a lost final lease or timeout. Verify
+  agreement between Hub, HTTP, MCP and subsequent recovery on PostgreSQL.
+- [x] **[Capture evidence](tasks/Design-capture-context.md) (local)**: retain the
+  selected round and proof manifest, check original permissions and command
+  limits, and bind review to both the task's inputs and the Design publication.
+  Keep the supporting Studio task out of implementation and merge queues.
+- [x] **Hub changes under concurrent use (local)**: check project revisions,
+  deletion receipts, current membership and account-specific notifications.
+  Keep unsaved text during lost access and reject late replies from other views.
+- [x] **[Hub reconnect and roster](tasks/P6.md) (local)**: refresh the team
+  list, active runs and evidence after lost events. Distinguish released
+  assignments and unreadable status. Reject incomplete approval, dependency
+  and beta lists. Keep removed tasks out of offline views and late responses.
+- [x] **[Deployment controls in the Hub](runbooks/environments.md) (local)**:
+  bind the selected tasks and destination to their displayed revisions. Recheck
+  review, approvals, configuration and access before publishing a candidate or
+  requesting a deployment. Recover a lost beta response, approve production and
+  reopen the task through Chrome, HTTP and PostgreSQL with an isolated provider.
+- [x] **[Preview retries and receipts](tasks/Design-previews.md#diagnose-before-retrying) (local)**:
+  verify the original generation, render and rebuild commands, claim history
+  and funding. Check cancellation, replay, delayed settlement and independent
+  progress under contention on PostgreSQL.
+- [x] **Regression checks (local)**: reconcile distinct same-phase
+  [calls](tasks/AT-S02.md), protect the one [escalation](tasks/AT-S05.md) from
+  runner summaries and preserve small [preview images](tasks/AT-S06.md).
+- [ ] Verify the actual Design study with an operator-approved model, a single
+  authorized generation and human selection. Keep the project queue on hold.
 - [x] Verify structured review retries and bounded diagnosis through worker HTTP,
   Git and PostgreSQL with scripted model responses.
 - [ ] Confirm a consecutive rejection and read-only diagnosis on a live autonomous run.
@@ -96,7 +188,8 @@ Tasks:
 - [x] **P2-02 Worker protocol**: registration, capabilities/toolchains/capacity, heartbeat,
   command envelope/result, streaming events, version mismatch/stale-build reporting.
 - [x] **P2-03 Worktree service**: one worktree per task run, base branch resolution, reuse +
-  clean sync with default branch, conflict abort, dirty tree rejection, cleanup; tests.
+  clean sync with default branch, conflict abort, dirty tree rejection, cleanup; tested with
+  long Windows paths through sync, pinned verification and Design retry cleanup.
 - [x] **P2-04 Command runner & process containment**: bounded output/timeouts/process groups,
   env allowlist, PATH/global-tool guards, shell/sandbox abstractions; tests.
 - [ ] **P2-05 OpenCode adapter**: session create/prompt/SSE/abort/stats through worker; fake
@@ -175,8 +268,15 @@ Tasks:
   screenshots/annotations/drafts/offline export.
 - [x] **P5-04 Extension recording/video**: tabCapture/offscreen/debugger trace/redaction caps,
   video annotation timeline/contact sheet; tests/e2e in Chromium.
-- [x] **P5-05 Desktop capture module**: Tauri hotkey/tray screenshot + region capture (Windows
-  first), frozen overlay/annotation, video/screen capture, local drafts/offline queue, upload.
+- [x] **P5-05 Desktop capture module**: Windows screenshot and region capture, annotation
+  editor, private versioned drafts, offline queue, verified upload and intake receipts.
+  - [x] Play a local video draft, draw at the paused frame and return to it from a saved note.
+    Chrome verifies decoded pixels and the overlay after restoring an offline WebM.
+  - [x] Recover a lost study creation response from the original draft and open
+    the saved variants. Local Chrome and PostgreSQL checks include an approval hold
+    on the separate task. Native tests cover restart, expiry and account isolation.
+  - [ ] Windows recording backend and clean-profile smoke for tray, hotkey, recording and
+    reconnect. Recording stays unavailable until a bounded, consent-aware backend is linked.
 - [x] **P5-06 Visual proof in runs/review**: agent prompt receives annotations; worker uploads
   proof artifacts/events; review UI/API compares original annotations and latest proof; no
   automerge bypass.
@@ -224,6 +324,8 @@ old AgentAtrium/Redline archived; release docs complete.
 Tasks:
 - [x] **P8-01 Brief/Task domain & canvas**: documents, flowchart/dependency/machine graph nodes,
   design proposal sketches, convert selected nodes to tasks/goals/acceptance criteria.
+  Edits made during a restore or a conflict reload stay in the draft. Only a
+  successful restore by this editor advances the draft's base revision.
 - [x] **P8-02 Knowledge/visual links**: briefs link to project/role knowledge and captures;
   review/approve flow.
 - [ ] **P8-03 History import/export**: export/import tools from old AgentAtrium Postgres and
@@ -340,7 +442,7 @@ Tasks:
   with additive contracts, pure core state machines/guards (alpha auto only for reviewed default
   branch commits after confirmed checkout sync with idempotency; beta immutable candidate
   manifests selecting done tasks/merge commits with conflict/test checks, server-authoritative
-  persisted verification/review evidence and contiguous merge-history validation at freeze and
+  persisted verification/review evidence and transitive merge prerequisites at freeze and
   promotion; production never automatic and only explicit human owner/manager approval of the
   latest current stable beta snapshot with durable distinct-approver thresholds
   (`required_approvals` 1–10) and no provider dispatch below threshold; rollback to previous
@@ -386,10 +488,8 @@ Tasks:
   exact composed commit SHA/tree SHA/immutable artifact digest/provider persisted on candidates) and
   `0066_environment_production_approval_replay.sql` (production approval request replay key per
   distinct approver);
-  existing dev migrations `0032`–`0036` including dev-synced
-  `0056_project_loop_configuration_pause.sql` remain unchanged and environment migrations are
-  additive `0037`–`0046`, covered by real-PostgreSQL fresh-install and dev-upgrade compatibility
-  tests),
+  published migrations through `0056_project_loop_configuration_pause.sql` retain their
+  checksums; real PostgreSQL tests cover fresh installation and the upgrade from `0056`),
   provider-delegated candidate composition/tests over the actual selected base/head source
   commits before freeze (composition conflicts/failed tests/source mismatches/missing identity/
   unproven baseline/unverified ancestry rejected before candidate/deployment persistence or
@@ -398,7 +498,7 @@ Tasks:
   production approval/rollback and task summaries all use the frozen composed identity, verified
   ancestry and selected contents; task environment membership follows verified commit ancestry
   from persisted merge evidence and fails closed when ancestry evidence is missing or tampered), project-scoped audited HTTP API + RBAC
-  (`environment:read/deploy/approve/manage`, PAT scopes, worker tokens denied), isolated provider
+  (scoped project PATs, interactive production operators, worker tokens denied), isolated provider
   adapter with fake + signed Gitea Actions/Watchtower-like fixture where success requires exact
   commit/tag confirmation bound to the exact dispatched provider handle/run and secrets never
   persist (provider config whitelist/URL validation, sanitized provider-returned run URLs,
@@ -416,15 +516,15 @@ Tasks:
   deployed custom environment can never establish production eligibility, rollback snapshots
   preserve the target deployment's original `environment_kind` provenance (so rollback cannot
   launder custom/alpha deployments into stable beta), candidate requests fail
-  closed on unverified or noncontiguous facts, dispatch
+  closed on unverified facts or missing transitive predecessors, dispatch
   run correlation required and dispatch persistence
   failure recovered to a durable failed deployment without duplicate triggers), approval-pending
   production refresh closed (409 for every queued pre-dispatch row regardless of mutable snapshot
   flags/thresholds, no provider poll), production kind immutable across reclassification in both
-  directions via pure core guard, service conflict and migration 0043 database trigger (no
+  directions via pure core guard, service conflict and migration 0063 database trigger (no
   custom/beta/alpha environment can become production with or without deployment history and
   production cannot be downgraded), approval policy explicitly disallowed outside production in
-  core/contracts/service + migration 0042 + desktop form (including contract PATCH kind/policy
+  core/contracts/service + migration 0062 + desktop form (including contract PATCH kind/policy
   pair validation and service required-approvals validation) so unsupported approval gates never
   silently behave as manual deployment, provider dispatch claims committed before external
   triggers so transaction/commit failures fail closed without duplicate provider requests, alpha
@@ -465,6 +565,36 @@ Tasks:
   `at-s16-environments.test.tsx` suites (real PostgreSQL + isolated provider; no live
   deployment).
 
+### Protected delivery
+
+- [x] **Direct alpha delivery (local)**: save the pending request with the
+  checkout, dispatch in order after commit and resume after contention or
+  restart. Show waiting work and unresolved provider requests in the Hub.
+  Keep the live version tied to its confirmed history through rollback.
+- [x] **Checkout history (local)**: migration 0100 checks the original request,
+  claim, retry, PR, merge and completion records through worker replay, delivery
+  and independent acceptance. Verify fresh installation and upgrade from 0088.
+  Stop automatic recovery when an issued lease has lost its supporting evidence.
+- [x] **Maintenance during delivery (local)**: count active Git and observation
+  leases, hold new claims and automatic provider work, allow authorized results
+  to finish and resume pending alpha commits in order. Verify worker drain,
+  revocation and concurrent writes through Ops and PostgreSQL. Reconfirm a
+  maintenance action if another operator replaced the window.
+- [x] **Local integration for AT-S16.1 and AT-S16.2**: exercise the worker,
+  local Git and SSH, loopback HTTP and real PostgreSQL. Verify the merged
+  history, push workflow, publish job, signed digests and independent
+  readiness with disposable fixtures. No live project was enabled.
+- [ ] **[AT-S16.1](tasks/AT-S16.1.md)** — verify owner-scoped Gitea PR publication,
+  exact reviewed history and remote ancestry in independent review. Resolve
+  the outstanding escalation through the owner's normal approval process.
+- [ ] **[AT-S16.2](tasks/AT-S16.2.md)** — observe the existing post-merge push workflow;
+  require the exact publication, signed registry and runtime digests, and independent
+  alpha readiness. Verify Git ancestry through service acceptance. Local fixtures
+  cover the read-only path; independent review and the owner’s evidence source are pending.
+- [ ] **AT-S16.3** — explicit owner authorization, version and permission checks,
+  then prove the first automatic delivery in the approved project. Preserve
+  historical jobs, manual beta promotion and protected production.
+
 ## Local worker integration
 
 - [x] **AT-S14 worker sign-in (local)**: renew a persistent ChatGPT connection, show
@@ -476,6 +606,12 @@ Tasks:
   Exercise signed discovery and cancellation through native IPC, protect hidden windows,
   drafts and active transfers. Build a test-signed Windows x64 NSIS package and verify its
   channel manifest, installer and checksums without installing it. See [desktop release](release/desktop.md).
+- [x] **Linux x86_64 desktop updates (local)**: build a native ELF, check a
+  separate signed channel at Hub startup, and exercise consent, same-PID
+  restart and recovery with a disposable installation and test key.
+- [ ] **Linux release check**: verify the published manifest and binary with
+  the owner-approved key, then confirm the live build, sign-in and profile
+  recovery on the workstation. Preserve the Windows channel.
 - [x] **Restart protection (local)**: preserve model defaults across Settings tabs, veto
   restart with pending inline edits or a missing reply, and block deep links while frozen.
 - [x] **Incomplete updates (local)**: recover a lost install reply using the native result

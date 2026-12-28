@@ -414,7 +414,7 @@ async fn proof_seam_confirm_and_compare_never_bypass_review() {
     confirm_ro.assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
 
     // Prompt evidence seam: bounded, delimited, redacted, injection stays data.
-    let context = load_visual_prompt_context(&app.pool, task_id, &VisualContextLimits::default())
+    let context = load_visual_prompt_context(&app.state, task_id, &VisualContextLimits::default())
         .await
         .expect("prompt context")
         .expect("context block");
@@ -429,13 +429,26 @@ async fn proof_seam_confirm_and_compare_never_bypass_review() {
     assert_eq!(context.matches(VISUAL_EVIDENCE_START).count(), 1);
     assert_eq!(context.matches(VISUAL_EVIDENCE_END).count(), 1);
     let tiny =
-        load_visual_prompt_context(&app.pool, task_id, &VisualContextLimits { max_bytes: 520 })
+        load_visual_prompt_context(&app.state, task_id, &VisualContextLimits { max_bytes: 520 })
             .await
             .expect("tiny context")
             .expect("tiny block");
     assert!(tiny.len() <= 520, "tiny context len {}", tiny.len());
     assert!(tiny.starts_with(VISUAL_EVIDENCE_START));
     assert!(tiny.contains("\"truncated\":true"));
+    let original =
+        serde_json::from_value(intake.body["capture"]["media"]["artifact_id"].clone()).unwrap();
+    let restore = app.lose_blob(original).await;
+    let missing =
+        load_visual_prompt_context(&app.state, task_id, &VisualContextLimits::default()).await;
+    assert_eq!(missing.unwrap_err().status(), StatusCode::CONFLICT);
+    restore();
+    assert_eq!(
+        load_visual_prompt_context(&app.state, task_id, &VisualContextLimits::default())
+            .await
+            .unwrap(),
+        Some(context)
+    );
     let worker_token = create_agent_token(&app.pool, owner, &[project]).await;
     let agent_confirm = send_json(
         &app,

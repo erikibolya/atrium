@@ -75,7 +75,7 @@ impl CommandHandler for StaleBuildGuard {
                     .events
                     .emit_log(
                         "warn",
-                        "design.render blocked: stale worker build or renderer",
+                        "Design command blocked: stale worker build or renderer",
                     )
                     .await;
                 return CommandExecutionResult::failed(error);
@@ -133,7 +133,13 @@ impl CommandHandler for UpdateAwareExecutor {
     fn handle(&self, context: CommandContext) -> HandlerFuture<'_> {
         Box::pin(async move {
             if let CommandPayload::WorkerUpdate(payload) = &context.command.payload {
-                let Some(dispatch) = self.dispatch_provider.dispatch_for(payload) else {
+                let Some(dispatch) =
+                    self.dispatch_provider
+                        .dispatch_for(payload)
+                        .filter(|dispatch| {
+                            dispatch.payload == *payload && !dispatch.status.is_terminal()
+                        })
+                else {
                     return CommandExecutionResult::failed(CommandError::new(
                         "missing_signed_manifest",
                         atrium_contracts::domain::ProtocolFailureClass::Infrastructure,
@@ -171,7 +177,7 @@ impl CommandHandler for UpdateAwareExecutor {
                         .events
                         .emit_log(
                             "warn",
-                            "design.render blocked: stale worker build or renderer",
+                            "Design command blocked: stale worker build or renderer",
                         )
                         .await;
                     return CommandExecutionResult::failed(error);

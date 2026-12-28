@@ -6,7 +6,7 @@ import type { ApiResponse, AuthSessionView, ProxyRequest } from "../src/lib/runt
 import type { DesktopRuntime } from "../src/lib/runtime/types";
 import { createFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import type { DesktopCaptureDraft } from "../src/modules/capture/types";
-import { defaultReceipt, makeDraft } from "./p5_05_fakes";
+import { createFakeStorage, defaultReceipt, makeDraft } from "./p5_05_fakes";
 import { makeBrief } from "./p8_01_brief_fakes";
 
 export const RUNTIME_ACCOUNT_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02";
@@ -439,11 +439,12 @@ export function makeRuntimeServer(options: {
     return notFound();
   };
 
-  return { handler, state, requestIds, designStudies };
+  return { handler, state, requestIds, designStudies, designGenerationJobs, session };
 }
 
 export function createRuntimeForTest(options: {
   server?: ReturnType<typeof makeRuntimeServer>;
+  credentialKind?: "session" | "pat";
   locale?: "en" | "cs";
   initialLabel?: "hub" | "studio" | "capture" | "brief";
   withCaptureInvoke?: boolean;
@@ -452,16 +453,17 @@ export function createRuntimeForTest(options: {
   const server = options.server ?? makeRuntimeServer();
   const fake = createFakeRuntime({
     initialAuth: "authenticated",
+    credentialKind: options.credentialKind ?? (server.session.principal.kind === "pat" ? "pat" : "session"),
     apiHandler: server.handler,
     session: {
-      account: makeRuntimeSession().account,
-      principal: makeRuntimeSession().principal,
-      available_projects: makeRuntimeSession().available_projects,
+      account: server.session.account,
+      principal: server.session.principal,
+      available_projects: server.session.available_projects,
     },
     settings: options.locale ? { locale: options.locale } : undefined,
   });
   const commands: Array<{ command: string; args?: Record<string, unknown> }> = [];
-  const draft = options.captureDraft ?? null;
+  const drafts = createFakeStorage(options.captureDraft ? [options.captureDraft] : []);
   const invoke = async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
     commands.push({ command, args });
     switch (command) {
@@ -487,11 +489,16 @@ export function createRuntimeForTest(options: {
       case "capture_upload":
         return defaultReceipt();
       case "capture_draft_list":
-        return draft ? [{ draft_id: draft.draft_id }] : [];
+        return drafts.list();
       case "capture_draft_load":
-        return draft && args?.draftId === draft.draft_id ? draft : null;
+        return drafts.load(String(args?.draftId));
       case "capture_draft_save":
+        return drafts.save(args?.draft as DesktopCaptureDraft, args?.expectedRevision as string | null);
+      case "capture_draft_study":
+        return drafts.studyRequest(String(args?.draftId), String(args?.captureId), String(args?.expectedRevision),
+          args?.operation as Parameters<typeof drafts.studyRequest>[3]);
       case "capture_draft_delete":
+        return drafts.delete(String(args?.draftId), String(args?.expectedRevision));
       case "capture_hotkey_unregister":
         return null;
       default:

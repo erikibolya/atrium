@@ -11,6 +11,8 @@
 )]
 
 mod p2_07_support;
+use p2_07_support as p207;
+mod p3_07_support;
 mod support;
 
 use atrium_contracts::domain::{
@@ -50,7 +52,7 @@ use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use p2_07_support::{TestApp, bearer_headers, seed_account, seed_project, seed_worker, send_json};
+use p2_07_support::{TestApp, bearer_headers, seed_account, seed_project, send_json};
 use support::db::migrated_test_db_or_skip;
 
 const BASE_UNIX: i64 = 1_800_000_000;
@@ -65,6 +67,10 @@ const ALL_WORKER_SCOPES: &[&str] = &[
 
 fn at(seconds: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(BASE_UNIX + seconds).expect("fixed timestamp")
+}
+
+async fn seed_worker(pool: &PgPool, key: &str) -> Uuid {
+    p2_07_support::seed_worker_at(pool, key, at(0)).await
 }
 
 fn new_id() -> Uuid {
@@ -847,6 +853,286 @@ fn base_input_for_limit_test() -> FeedbackGateEvaluationInput {
 }
 
 #[tokio::test]
+async fn recovery_after_an_unconfirmed_merge_requires_human_branch_evidence() {
+    check_merge_reconciliation(MergeStop::Archived).await;
+}
+
+#[tokio::test]
+async fn recovery_after_exhausting_merge_leases_still_requires_branch_evidence() {
+    check_merge_reconciliation(MergeStop::Expired).await;
+}
+
+#[tokio::test]
+async fn recovery_after_a_final_merge_timeout_requires_branch_evidence_only_for_that_run() {
+    check_merge_reconciliation(MergeStop::TimedOut).await;
+}
+
+enum MergeStop {
+    Archived,
+    Expired,
+    TimedOut,
+}
+
+async fn check_merge_reconciliation(stop: MergeStop) {
+    let archive = matches!(stop, MergeStop::Archived);
+    let Some(db) = migrated_test_db_or_skip("recovery_merge_check").await else {
+        return;
+    };
+    let clock = std::sync::Arc::new(atrium_server::auth::ManualClock::new(at(0)));
+    let app = TestApp::with_clock(&db, 4096, clock.clone());
+    let pool = &app.pool;
+    let email = "merge-recovery@example.test";
+    let owner = seed_account(pool, email, "owner").await;
+    let project = seed_project(pool, "reconcile", owner).await;
+    sqlx::query(
+        "UPDATE projects SET verify_command='verify.sh',review_policy='full_autonomy' WHERE id=$1",
+    )
+    .bind(project)
+    .execute(pool)
+    .await
+    .unwrap();
+    let worker = seed_worker(pool, "recovery-worker").await;
+    let service = QueueService::new(pool.clone());
+    let (id, _) = create_queued_task(
+        &service,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Check branch",
+        at(0),
+    )
+    .await;
+    if !archive {
+        set_task_limits(pool, id, 3, 1).await;
+    }
+    let claim = claim_next(&service, worker, project, at(1)).await;
+    complete_run_task(
+        &service,
+        &atrium_server::runs::RunsCompletionHook::new(),
+        &claim,
+        CommandCompletionStatus::Succeeded,
+        Some(approve_result(&format!("atrium/task-{id}"), "verify.sh")),
+        None,
+        at(2),
+    )
+    .await
+    .unwrap();
+    let lease = claim_next(&service, worker, project, at(3)).await;
+    assert_eq!(lease.command.kind, CommandKind::MergeRun);
+    if archive {
+        sqlx::query("UPDATE projects SET status='archived',archived_at=$2 WHERE id=$1")
+            .bind(project)
+            .bind(at(4))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    if matches!(stop, MergeStop::TimedOut) {
+        complete_run_task(
+            &service,
+            &atrium_server::runs::RunsCompletionHook::new(),
+            &lease,
+            CommandCompletionStatus::Failed,
+            None,
+            Some(CommandError {
+                code: "timeout".into(),
+                classification: ProtocolFailureClass::Infrastructure,
+                retryable: true,
+                message: "No confirmation before the merge deadline".into(),
+                details: serde_json::Map::new(),
+            }),
+            at(4),
+        )
+        .await
+        .unwrap();
+    } else {
+        service
+            .recover_expired(lease.lease_expires_at)
+            .await
+            .unwrap();
+    }
+    if archive {
+        sqlx::query("UPDATE projects SET status='active',archived_at=NULL WHERE id=$1")
+            .bind(project)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    clock.set(lease.lease_expires_at + time::Duration::seconds(1));
+    let blocked = service.get_task(id).await.unwrap().unwrap();
+    assert_eq!(
+        blocked.needs_attention_reason.as_deref(),
+        Some(if archive {
+            "merge_reconciliation_required"
+        } else {
+            "infrastructure_exhausted"
+        })
+    );
+    let session = p2_07_support::login(&app, email).await;
+    let detail = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/runs/{}", lease.command.run_id.unwrap()),
+        session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.text);
+    assert_eq!(detail.body["evidence"]["verify"]["output"], "tests passed");
+    assert_eq!(
+        detail.body["evidence"]["failure"]["merge_reconciliation_required"],
+        true
+    );
+    let pat = p2_07_support::create_pat(
+        pool,
+        owner,
+        &[project],
+        &["task:review", "run:read", "project:read"],
+        false,
+        "merge-review",
+    )
+    .await;
+    let mcp = p3_07_support::call_tool(
+        &app,
+        &pat,
+        1,
+        "atrium_run_evidence_get",
+        json!({"run_id":lease.command.run_id}),
+    )
+    .await;
+    let evidence_view = p3_07_support::assert_tool_ok(&mcp);
+    assert_eq!(
+        evidence_view["failure"]["merge_reconciliation_required"],
+        true
+    );
+    assert_eq!(evidence_view["verify"]["output"], "tests passed");
+    let evidence = "Checked dev: the approved head is absent. Re-run verification.";
+    let guided =
+        json!({"expected_revision":blocked.revision,"reason":format!("Guidance: {evidence}")});
+    for (action, headers, body) in [
+        (
+            "queue",
+            session.mutation_headers(),
+            json!({"expected_revision":blocked.revision}),
+        ),
+        (
+            "unblock",
+            session.mutation_headers(),
+            json!({"expected_revision":blocked.revision,"reason":"retry"}),
+        ),
+        ("unblock", bearer_headers(&pat), guided.clone()),
+        (
+            "unblock",
+            session.mutation_headers(),
+            json!({"reason":"Guidance: missing revision"}),
+        ),
+    ] {
+        let denied = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/tasks/{id}/{action}"),
+            headers,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(
+            denied.status,
+            StatusCode::CONFLICT,
+            "{action}: {}",
+            denied.text
+        );
+        assert_eq!(service.get_task(id).await.unwrap().unwrap(), blocked);
+        assert_eq!(queued_command_count(pool, id).await, 0);
+    }
+    let history = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/tasks/{id}/feedback"),
+        session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(history.body["unblock_guidance"], "evidence");
+    let allowed = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/tasks/{id}/unblock"),
+        session.mutation_headers(),
+        Some(&guided),
+    )
+    .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.text);
+    let ready = service.get_task(id).await.unwrap().unwrap();
+    assert_eq!(ready.retry_guidance.as_deref(), Some(evidence));
+    assert_eq!(ready.status, TaskStatus::Ready);
+    assert_eq!(ready.attempts_used, blocked.attempts_used);
+    assert_eq!(ready.infra_attempts, blocked.infra_attempts);
+    let commands: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM worker_commands WHERE task_id=$1 AND status='queued'")
+            .bind(id)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(commands, ["run_task"]);
+    if matches!(stop, MergeStop::TimedOut) {
+        // A later builder outage has no merge command of its own. The old
+        // review must never require the operator to reconcile Git twice.
+        let next = claim_next(
+            &service,
+            worker,
+            project,
+            lease.lease_expires_at + time::Duration::seconds(2),
+        )
+        .await;
+        assert_eq!(next.command.kind, CommandKind::RunTask);
+        service
+            .recover_expired(next.lease_expires_at)
+            .await
+            .unwrap();
+        clock.set(next.lease_expires_at + time::Duration::seconds(1));
+        let outage = service.get_task(id).await.unwrap().unwrap();
+        assert_eq!(
+            outage.needs_attention_reason.as_deref(),
+            Some("infrastructure_exhausted")
+        );
+        let detail = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/runs/{}", next.command.run_id.unwrap()),
+            session.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(detail.status, StatusCode::OK);
+        assert_eq!(
+            detail.body["evidence"]["failure"]["merge_reconciliation_required"],
+            false
+        );
+        let feedback = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/tasks/{id}/feedback"),
+            session.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(feedback.status, StatusCode::OK);
+        assert!(feedback.body["unblock_guidance"].is_null());
+        let restarted = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/tasks/{id}/queue"),
+            session.mutation_headers(),
+            Some(&json!({"expected_revision":outage.revision})),
+        )
+        .await;
+        assert_eq!(restarted.status, StatusCode::OK, "{}", restarted.text);
+        assert_eq!(queued_command_count(pool, id).await, 1);
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn recovery_external_rejections_require_guided_session_before_approval() {
     let Some(db) = migrated_test_db_or_skip("recovery_external").await else {
         return;
@@ -928,6 +1214,17 @@ async fn recovery_external_rejections_require_guided_session_before_approval() {
         assert_eq!(snapshot["requires_human_evidence"], true);
         assert_eq!(snapshot["limits"]["max_distinct_attempts"], 12);
         assert_eq!(snapshot["auto_extended_attempts"], 0);
+        let history = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/tasks/{id}/feedback"),
+            session.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(history.status, StatusCode::OK, "{}", history.text);
+        assert_eq!(history.body["unblock_guidance"], "evidence");
+        assert_eq!(history.body["task_revision"], blocked.revision);
         let url = format!("/api/v1/tasks/{id}/unblock");
         clock.set(at(t + 3));
         let guided = json!({
@@ -1067,7 +1364,11 @@ async fn recovery_last_attempt_external_block_preserves_grant_requirement() {
     let Some(db) = migrated_test_db_or_skip("recovery_last_attempt").await else {
         return;
     };
-    let app = TestApp::new(&db, 4096);
+    let app = TestApp::with_clock(
+        &db,
+        4096,
+        std::sync::Arc::new(atrium_server::auth::ManualClock::new(at(3))),
+    );
     let pool = &app.pool;
     let pg: String = sqlx::query_scalar("SHOW server_version")
         .fetch_one(pool)
@@ -1242,7 +1543,11 @@ async fn recovery_distinct_across_resets_escalates_and_offers_explicit_split() {
     let Some(db) = migrated_test_db_or_skip("recovery_distinct").await else {
         return;
     };
-    let app = TestApp::new(&db, 4096);
+    let app = TestApp::with_clock(
+        &db,
+        4096,
+        std::sync::Arc::new(atrium_server::auth::ManualClock::new(at(42))),
+    );
     let pool = &app.pool;
     let email = "scope@example.test";
     let owner = seed_account(pool, email, "owner").await;
@@ -1345,6 +1650,17 @@ async fn recovery_distinct_across_resets_escalates_and_offers_explicit_split() {
             assert_eq!(snapshot["action"], "split");
             assert_eq!(snapshot["prior_recovery_unblocks"], 2);
             assert_eq!(task.max_attempts, 4);
+            let history = send_json(
+                &app,
+                Method::GET,
+                &format!("/api/v1/tasks/{id}/feedback"),
+                session.read_headers(),
+                None,
+            )
+            .await;
+            assert_eq!(history.status, StatusCode::OK, "{}", history.text);
+            assert_eq!(history.body["unblock_guidance"], "revised_scope");
+            assert_eq!(history.body["task_revision"], task.revision);
             let denied = send_json(
                 &app,
                 Method::POST,
@@ -1378,10 +1694,20 @@ async fn recovery_distinct_across_resets_escalates_and_offers_explicit_split() {
                 Method::POST,
                 &format!("/api/v1/tasks/{id}/split"),
                 session.mutation_headers(),
-                Some(&json!({"findings":findings})),
+                Some(&json!({"findings":findings, "expected_revision":task.revision})),
             )
             .await;
             assert_eq!(split.status, StatusCode::OK, "{}", split.text);
+            assert!(split.body["parent"]["revision"].as_u64().unwrap() > task.revision);
+            let stale = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/tasks/{id}/split"),
+                session.mutation_headers(),
+                Some(&json!({"findings":findings, "expected_revision":task.revision})),
+            )
+            .await;
+            assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.text);
             let children: Vec<(String, String)> =
                 sqlx::query_as("SELECT status,title FROM tasks WHERE parent_id=$1")
                     .bind(id)
@@ -1436,7 +1762,11 @@ async fn progressing_rejection_returns_ready_and_carries_feedback_into_next_prom
     else {
         return;
     };
-    let app = TestApp::new(&db, 4096);
+    let app = TestApp::with_clock(
+        &db,
+        4096,
+        std::sync::Arc::new(atrium_server::auth::ManualClock::new(at(4))),
+    );
     let pool = app.pool.clone();
     let owner = seed_account(&pool, "p302-flow-owner@example.test", "owner").await;
     let project = seed_project(&pool, "p302-flow", owner).await;
@@ -1976,17 +2306,21 @@ async fn repeated_signature_blocks_and_unblock_resets_streak_and_grants_attempts
         reason: Some("Human reviewed the same-signature block".to_owned()),
         expected_revision: None,
     };
-    let unblocked = feedback_service
-        .unblock_task(
+    let unblocked = support::db::with_project_reader(
+        &pool,
+        project,
+        task_id,
+        Box::pin(feedback_service.unblock_task(
             task_id,
             &unblock_request,
             QueueActor::User(owner),
             Some(blocked.revision),
             None,
             at(6),
-        )
-        .await
-        .expect("unblock");
+        )),
+    )
+    .await
+    .expect("unblock");
     assert!(!unblocked.replayed);
     assert!(unblocked.reset_signature_streak);
     assert_eq!(unblocked.granted_extra_attempts, 2);
@@ -2339,8 +2673,11 @@ async fn feedback_gate_wrapper_delegates_to_existing_gate_and_failure_helpers() 
     let claimed = claim_next(&service, worker, project, at(1)).await;
     mark_command_completed(&pool, &claimed, at(1)).await;
     let run_id = claimed.run.as_ref().expect("run").id;
-    let outcome = gate_service
-        .apply(FeedbackGateApplyContext {
+    let outcome = support::db::with_project_reader(
+        &pool,
+        project,
+        task_id,
+        Box::pin(gate_service.apply(FeedbackGateApplyContext {
             task_id,
             run_id,
             source: ReviewDecisionSource::ReviewerAgent,
@@ -2366,9 +2703,10 @@ async fn feedback_gate_wrapper_delegates_to_existing_gate_and_failure_helpers() 
             limits: ReviewFeedbackLimits::DEFAULT,
             actor: QueueActor::Worker(worker),
             now: at(2),
-        })
-        .await
-        .expect("apply wrapper rejection");
+        })),
+    )
+    .await
+    .expect("apply wrapper rejection");
     assert_eq!(outcome.action, ReviewFeedbackAction::Retry);
     assert_eq!(outcome.reason, Some(ReviewFeedbackReason::NewFeedback));
     assert_eq!(outcome.next_status, TaskStatus::Ready);

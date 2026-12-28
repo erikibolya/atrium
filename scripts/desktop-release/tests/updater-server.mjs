@@ -1,14 +1,17 @@
-// Loopback-only integration fixture for the Windows Tauri IPC test. The test installer
-// is 34 bytes of plain text. Both throwaway private keys are held only in memory.
+// Loopback-only Tauri IPC fixture. Windows uses a non-executable payload;
+// Linux builds a small program that reports its PID after a real exec.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import https from "node:https";
 import path from "node:path";
-import { REPO_ROOT, validatePublicKeyBase64 } from "../lib.mjs";
+import { artifactName, LINUX_TARGET, PLATFORM_TARGET, REPO_ROOT, validatePublicKeyBase64 } from "../lib.mjs";
 import { packageRelease, signChannelManifest } from "../package.mjs";
 
 const cli = path.join(REPO_ROOT, "apps/desktop/node_modules/@tauri-apps/cli/tauri.js");
+const target = process.argv[2];
+assert.ok(target === PLATFORM_TARGET || target === LINUX_TARGET);
+const linux = target === LINUX_TARGET;
 const env = { CI: "true" };
 for (const name of ["PATH", "SYSTEMROOT", "USERPROFILE", "TEMP", "TMP", "HOME"]) {
   if (process.env[name]) env[name] = process.env[name];
@@ -39,7 +42,7 @@ const pair = run(process.execPath, [cli, "signer", "generate", "--ci"])
   .split(/\r?\n/).filter(line => /^[A-Za-z0-9+/=]{100,}$/.test(line));
 assert.equal(pair.length, 2);
 const pubkey = validatePublicKeyBase64(pair[1]);
-const base = `${origin}/atrium/dev/`;
+const base = `${origin}/atrium/${linux ? "linux-x86_64/" : ""}dev/`;
 const endpoint = `${base}latest.json`;
 Object.assign(env, {
   TAURI_SIGNING_PRIVATE_KEY: pair[0], TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "",
@@ -49,20 +52,29 @@ Object.assign(env, {
 const bundleDir = path.join(dir, "bundle");
 const outDir = path.join(dir, "release");
 const version = "1000.0.0-dev.1";
-const name = `Atrium_${version}_x64-setup.exe`;
-const payload = fs.readFileSync(path.join(import.meta.dirname, "fixtures/p6_07_test_only/artifact.bin"));
-assert.equal(payload.toString(), "atrium-p6-07-test-artifact-v0.2.0\n");
+const name = artifactName(target, version);
 fs.mkdirSync(bundleDir);
 const installer = path.join(bundleDir, name);
-fs.writeFileSync(installer, payload);
+if (linux) {
+  const { TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD } = env;
+  delete env.TAURI_SIGNING_PRIVATE_KEY;
+  delete env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
+  run(process.argv[3], [path.join(import.meta.dirname, "fixtures/linux_update.rs"), "-C", "strip=symbols", "-o", installer]);
+  Object.assign(env, { TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD });
+} else {
+  const payload = fs.readFileSync(path.join(import.meta.dirname, "fixtures/p6_07_test_only/artifact.bin"));
+  assert.equal(payload.toString(), "atrium-p6-07-test-artifact-v0.2.0\n");
+  fs.writeFileSync(installer, payload);
+}
 run(process.execPath, [cli, "signer", "sign", "--app-version", version, installer]);
 const staged = packageRelease({
-  root, bundleDir, outDir, channel: "dev", env, version, commit: "a".repeat(40),
+  root, bundleDir, outDir, channel: "dev", env, version, commit: "a".repeat(40), target,
 });
 const signed = signChannelManifest(root, staged, env);
 assert.equal(signed.files.length, 5);
 assert.equal(fs.readFileSync(path.join(outDir, "SHA256SUMS.txt"), "utf8").trim().split(/\r?\n/).length, 4);
 const requests = [];
+let corrupt = false;
 server.on("request", (req, res) => {
   assert.equal(req.headers.authorization, undefined);
   assert.equal(req.headers.cookie, undefined);
@@ -71,12 +83,18 @@ server.on("request", (req, res) => {
   if (req.url === "/redirect") return res.writeHead(302, { location: endpoint }).end();
   if (req.url === "/large") { res.write("123"); return res.end("456"); }
   if (req.url === "/missing") return res.writeHead(404).end();
-  const file = [name, "latest.json", "latest.json.sig"].find(value => `/atrium/dev/${value}` === req.url);
+  if (req.url === "/corrupt-next") { corrupt = true; return res.end("OK"); }
+  const file = [name, "latest.json", "latest.json.sig"].find(value => `${origin}${req.url}` === `${base}${value}`);
   assert.ok(file, "unexpected update path");
   requests.push(file);
-  return res.end(fs.readFileSync(path.join(outDir, file)));
+  const bytes = fs.readFileSync(path.join(outDir, file));
+  if (file === name && corrupt) {
+    corrupt = false;
+    bytes[bytes.length - 1] ^= 1;
+  }
+  return res.end(bytes);
 });
 process.stdin.resume();
 process.stdin.on("end", () => process.exit(0));
 setTimeout(() => process.exit(1), 90_000).unref();
-process.stdout.write(`${JSON.stringify({ endpoint, base, pubkey, cert })}\n`);
+process.stdout.write(`${JSON.stringify({ endpoint, base, pubkey, cert, outDir })}\n`);

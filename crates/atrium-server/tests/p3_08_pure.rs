@@ -539,6 +539,7 @@ fn worker_health_status_precedence_and_summary_are_deterministic() {
         registered_at_ms: ms("2026-12-15T10:00:00.000Z"),
         stale_build: false,
         capacity_slots: 2,
+        used_slots: 1,
         active_leases: 1,
     };
     assert_eq!(
@@ -603,6 +604,7 @@ fn worker_health_status_precedence_and_summary_are_deterministic() {
     let mut stale_build = base;
     stale_build.stale_build = true;
     stale_build.capacity_slots = 4;
+    stale_build.used_slots = 2;
     stale_build.active_leases = 2;
     let entries = vec![
         (atrium_contracts::metrics::WorkerHealthStatus::Idle, base),
@@ -648,6 +650,14 @@ fn worker_health_status_precedence_and_summary_are_deterministic() {
     assert_eq!(summary.used_slots, 9);
     assert_eq!(summary.active_leases, 9);
     assert!(summary.is_consistent());
+
+    let git = WorkerHealthFact {
+        active_leases: 2,
+        ..base
+    };
+    let mixed =
+        summarize_worker_health(&[(atrium_contracts::metrics::WorkerHealthStatus::Busy, git)]);
+    assert_eq!((mixed.used_slots, mixed.active_leases), (1, 2));
 
     let empty = summarize_worker_health(&[]);
     assert_eq!(empty.registered, 0);

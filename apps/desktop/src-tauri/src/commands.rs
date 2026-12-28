@@ -14,8 +14,9 @@ use crate::api::{
     should_revoke_on_unauthorized, ApiErrorPayload, ApiResponse, InviteAccepted,
     PasswordForgotAccepted, PasswordResetCompleted, ProxyRequest,
 };
-use crate::auth::{CredentialError, Profile, StoredCredential};
+use crate::auth::{Profile, StoredCredential};
 use crate::deeplink::DeepLinkAction;
+use crate::identity::{account_changed, AccountScope, ForgetOutcome};
 use crate::settings::{Settings, SettingsPatch};
 use crate::windows::WindowLabel;
 use crate::BackendState;
@@ -34,6 +35,9 @@ pub struct AuthStatusView {
     /// Credential kind (`pat` / `session`) without any secret material.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_kind: Option<String>,
+    /// Opaque identifier for forgetting this credential only, when offline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logout_ticket: Option<String>,
     /// Typed error when status is `offline`/`keyring_unavailable`/`signed_out`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ApiErrorPayload>,
@@ -88,10 +92,6 @@ pub struct ConnectionTest {
     pub server_url: String,
 }
 
-fn credential_error(error: CredentialError) -> ApiErrorPayload {
-    error.into()
-}
-
 fn resolve_profile(
     state: &BackendState,
     profile_id: Option<&str>,
@@ -113,6 +113,20 @@ fn resolve_profile(
     })
 }
 
+// A profile can be edited in another window while credentials are being entered.
+// Only send secrets to the origin that was visible on this form.
+fn login_profile(
+    state: &BackendState,
+    id: &str,
+    server_url: &str,
+) -> Result<Profile, ApiErrorPayload> {
+    let profile = resolve_profile(state, Some(id))?;
+    if profile.server_url != server_url {
+        return Err(account_changed());
+    }
+    Ok(profile)
+}
+
 fn profiles_view(state: &BackendState) -> ProfilesView {
     let settings = state.settings();
     ProfilesView {
@@ -122,12 +136,16 @@ fn profiles_view(state: &BackendState) -> ProfilesView {
     }
 }
 
-fn emit_event<T: Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
+fn emit_event<R: tauri::Runtime, T: Serialize + Clone>(
+    app: &AppHandle<R>,
+    event: &str,
+    payload: T,
+) {
     let _ = app.emit(event, payload);
 }
 
 fn parse_session_value(body: &str) -> Result<serde_json::Value, ApiErrorPayload> {
-    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+    let mut value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
         ApiErrorPayload::new(
             "invalid_server_response",
             "The server returned an unexpected authentication response.",
@@ -138,6 +156,10 @@ fn parse_session_value(body: &str) -> Result<serde_json::Value, ApiErrorPayload>
             "invalid_server_response",
             "The server returned an incomplete authentication response.",
         ));
+    }
+    // The session cookie and its CSRF credential are handled by the native proxy.
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("csrf_token");
     }
     Ok(value)
 }
@@ -153,6 +175,7 @@ fn authenticated_view(
         status: "authenticated".to_owned(),
         session: Some(session),
         credential_kind: Some(credential_kind.to_owned()),
+        logout_ticket: None,
         error: None,
         keyring,
     }
@@ -168,6 +191,7 @@ fn signed_out_view(
         status: "signed_out".to_owned(),
         session: None,
         credential_kind: None,
+        logout_ticket: None,
         error,
         keyring,
     }
@@ -181,7 +205,7 @@ pub async fn compute_auth_status(
     profile: &Profile,
 ) -> AuthStatusView {
     let keyring = state.credentials().kind().to_owned();
-    let credential = match state.credentials().get(&profile.id) {
+    let credential = match state.credential_for(profile) {
         Ok(Some(credential)) => credential,
         Ok(None) => return signed_out_view(Some(profile.clone()), None, keyring),
         Err(error) => {
@@ -190,32 +214,66 @@ pub async fn compute_auth_status(
                 status: "keyring_unavailable".to_owned(),
                 session: None,
                 credential_kind: None,
-                error: Some(credential_error(error)),
+                logout_ticket: None,
+                error: Some(error),
                 keyring,
             };
         }
     };
+    let offline = |error| {
+        let (ticket, error) = match state.offline_logout_ticket(profile, &credential) {
+            Ok(ticket) => (Some(ticket), error),
+            Err(error) => (None, error),
+        };
+        AuthStatusView {
+            profile: Some(profile.clone()),
+            status: if error.code == "keyring_unavailable" {
+                "keyring_unavailable"
+            } else {
+                "offline"
+            }
+            .into(),
+            session: None,
+            credential_kind: Some(credential.kind().to_owned()),
+            logout_ticket: ticket,
+            error: Some(error),
+            keyring: keyring.clone(),
+        }
+    };
+    let failed_removal = || AuthStatusView {
+        status: "keyring_unavailable".into(),
+        ..offline(ApiErrorPayload::new(
+            "logout_failed",
+            "The saved sign-in could not be removed.",
+        ))
+    };
+    if state.removal_pending(profile, &credential) {
+        return failed_removal();
+    }
     match fetch_me(state.api().http(), &profile.server_url, &credential).await {
-        Ok(response) if response.status == 200 => match parse_session_value(&response.body) {
+        Ok(response) if response.status == 200 => match parse_session_value(&response.body)
+            .and_then(|session| {
+                state.bind_account(profile, &credential, &session, None)?;
+                Ok(session)
+            }) {
             Ok(session) => authenticated_view(profile, credential.kind(), session, keyring),
-            Err(error) => AuthStatusView {
-                profile: Some(profile.clone()),
-                status: "offline".to_owned(),
-                session: None,
-                credential_kind: Some(credential.kind().to_owned()),
-                error: Some(error),
-                keyring,
-            },
+            Err(error) => offline(error),
         },
         Ok(response) if response.status == 401 => {
-            let _ = state.credentials().delete(&profile.id);
-            state.streams().cancel_profile(&profile.id);
-            if let Some(app) = app {
-                emit_event(
-                    app,
-                    "atrium://auth-revoked",
-                    serde_json::json!({ "profile_id": profile.id }),
-                );
+            let revoked = if let Some(app) = app {
+                crate::handle_revocation(app, state, profile, &credential)
+            } else {
+                match state.forget_credential(profile, Some(&credential)) {
+                    Ok(ForgetOutcome::Removed(_)) => true,
+                    Ok(ForgetOutcome::Changed) => false,
+                    Err(_) => return failed_removal(),
+                }
+            };
+            if !revoked {
+                return offline(account_changed());
+            }
+            if state.removal_pending(profile, &credential) {
+                return failed_removal();
             }
             let error = error_from_response(
                 response.status,
@@ -224,29 +282,12 @@ pub async fn compute_auth_status(
             );
             signed_out_view(Some(profile.clone()), Some(error), keyring)
         }
-        Ok(response) => {
-            let error = error_from_response(
-                response.status,
-                &response.body,
-                response.request_id.as_deref(),
-            );
-            AuthStatusView {
-                profile: Some(profile.clone()),
-                status: "offline".to_owned(),
-                session: None,
-                credential_kind: Some(credential.kind().to_owned()),
-                error: Some(error),
-                keyring,
-            }
-        }
-        Err(error) => AuthStatusView {
-            profile: Some(profile.clone()),
-            status: "offline".to_owned(),
-            session: None,
-            credential_kind: Some(credential.kind().to_owned()),
-            error: Some(error),
-            keyring,
-        },
+        Ok(response) => offline(error_from_response(
+            response.status,
+            &response.body,
+            response.request_id.as_deref(),
+        )),
+        Err(error) => offline(error),
     }
 }
 
@@ -305,6 +346,7 @@ pub fn save_profile(
     state: &BackendState,
     input: ProfileInput,
 ) -> Result<ProfileSaveOutcome, ApiErrorPayload> {
+    let mut accounts = state.accounts()?;
     let existing = match input.id.as_deref() {
         Some(id) => Some(state.settings().profile(id).cloned().ok_or_else(|| {
             ApiErrorPayload::new("profile_not_found", "Server profile was not found.")
@@ -322,6 +364,7 @@ pub fn save_profile(
         // Fail closed if the keyring delete fails: abort before changing the origin while the old
         // credential is still bound to the old server URL.
         state.credentials().delete(&profile.id)?;
+        accounts.invalidate(&profile.id);
         state.streams().cancel_profile(&profile.id);
     }
     state
@@ -367,6 +410,7 @@ pub fn profile_remove(
     profile_id: String,
 ) -> Result<ProfilesView, ApiErrorPayload> {
     let _work = state.updates.begin_work()?;
+    let mut accounts = state.accounts()?;
     let existed = state.settings().profile(&profile_id).is_some();
     if !existed {
         return Err(ApiErrorPayload::new(
@@ -375,6 +419,7 @@ pub fn profile_remove(
         ));
     }
     state.credentials().delete(&profile_id)?;
+    accounts.invalidate(&profile_id);
     state.streams().cancel_profile(&profile_id);
     state
         .update_settings(|settings| {
@@ -383,6 +428,7 @@ pub fn profile_remove(
         })
         .map_err(|(code, message)| ApiErrorPayload::new(code, message))?;
     let view = profiles_view(&state);
+    drop(accounts);
     emit_event(&app, "atrium://profiles-changed", view.clone());
     emit_event(
         &app,
@@ -400,13 +446,13 @@ pub fn profile_set_active(
     profile_id: String,
 ) -> Result<ProfilesView, ApiErrorPayload> {
     let _work = state.updates.begin_work()?;
+    let mut accounts = state.accounts()?;
     if state.settings().profile(&profile_id).is_none() {
         return Err(ApiErrorPayload::new(
             "profile_not_found",
             "Server profile was not found.",
         ));
     }
-    state.streams().cancel_all();
     state
         .update_settings(|settings| {
             settings.active_profile_id = Some(profile_id.clone());
@@ -414,6 +460,9 @@ pub fn profile_set_active(
         })
         .map_err(|(code, message)| ApiErrorPayload::new(code, message))?;
     let view = profiles_view(&state);
+    state.streams().cancel_all();
+    accounts.switch_profile();
+    drop(accounts);
     emit_event(
         &app,
         "atrium://auth-changed",
@@ -464,6 +513,7 @@ pub async fn auth_status(
             status: "unconfigured".to_owned(),
             session: None,
             credential_kind: None,
+            logout_ticket: None,
             error: None,
             keyring,
         });
@@ -473,25 +523,20 @@ pub async fn auth_status(
 
 /// Tauri command: sign in with a scoped PAT, validate it and store it in the OS keyring.
 #[tauri::command]
-pub async fn auth_login_pat(
-    app: AppHandle,
+pub async fn auth_login_pat<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, BackendState>,
     profile_id: String,
+    server_url: String,
     token: String,
 ) -> Result<AuthStatusView, ApiErrorPayload> {
     let _work = state.updates.begin_work()?;
-    let profile = resolve_profile(&state, Some(&profile_id))?;
+    let profile = login_profile(&state, &profile_id, &server_url)?;
+    let login = state.begin_login(&profile)?;
     let (credential, body) =
         login_with_pat(state.api().http(), &profile.server_url, &token).await?;
     let session = parse_session_value(&body)?;
-    state.streams().cancel_profile(&profile.id);
-    state.credentials().set(&profile.id, &credential)?;
-    state
-        .update_settings(|settings| {
-            settings.active_profile_id = Some(profile.id.clone());
-            Ok(())
-        })
-        .map_err(|(code, message)| ApiErrorPayload::new(code, message))?;
+    state.bind_account(&profile, &credential, &session, Some(login))?;
     let view = authenticated_view(
         &profile,
         credential.kind(),
@@ -501,33 +546,28 @@ pub async fn auth_login_pat(
     emit_event(
         &app,
         "atrium://auth-changed",
-        serde_json::json!({ "profile_id": profile.id, "status": "authenticated" }),
+        serde_json::json!({ "profile_id": profile.id, "status": "authenticated", "reason": "login" }),
     );
     Ok(view)
 }
 
 /// Tauri command: sign in with email + password (Rust performs the cookie/CSRF exchange).
 #[tauri::command]
-pub async fn auth_login_password(
-    app: AppHandle,
+pub async fn auth_login_password<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, BackendState>,
     profile_id: String,
+    server_url: String,
     email: String,
     password: String,
 ) -> Result<AuthStatusView, ApiErrorPayload> {
     let _work = state.updates.begin_work()?;
-    let profile = resolve_profile(&state, Some(&profile_id))?;
+    let profile = login_profile(&state, &profile_id, &server_url)?;
+    let login = state.begin_login(&profile)?;
     let (credential, body) =
         login_with_password(state.api().http(), &profile.server_url, &email, &password).await?;
     let session = parse_session_value(&body)?;
-    state.streams().cancel_profile(&profile.id);
-    state.credentials().set(&profile.id, &credential)?;
-    state
-        .update_settings(|settings| {
-            settings.active_profile_id = Some(profile.id.clone());
-            Ok(())
-        })
-        .map_err(|(code, message)| ApiErrorPayload::new(code, message))?;
+    state.bind_account(&profile, &credential, &session, Some(login))?;
     let view = authenticated_view(
         &profile,
         credential.kind(),
@@ -537,7 +577,7 @@ pub async fn auth_login_password(
     emit_event(
         &app,
         "atrium://auth-changed",
-        serde_json::json!({ "profile_id": profile.id, "status": "authenticated" }),
+        serde_json::json!({ "profile_id": profile.id, "status": "authenticated", "reason": "login" }),
     );
     Ok(view)
 }
@@ -545,10 +585,12 @@ pub async fn auth_login_password(
 /// Tauri command: sign out. Deletes keyring credential, closes streams and clears UI caches via
 /// auth-changed event. `revoke=true` additionally revokes the PAT/session server-side.
 #[tauri::command]
-pub async fn auth_logout(
-    app: AppHandle,
+pub async fn auth_logout<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, BackendState>,
     profile_id: Option<String>,
+    owner: Option<AccountScope>,
+    logout_ticket: Option<String>,
     revoke: bool,
 ) -> Result<AuthStatusView, ApiErrorPayload> {
     let _work = state.updates.begin_work()?;
@@ -563,30 +605,71 @@ pub async fn auth_logout(
             status: "unconfigured".to_owned(),
             session: None,
             credential_kind: None,
+            logout_ticket: None,
             error: None,
             keyring,
         });
     };
-    if let Ok(Some(credential)) = state.credentials().get(&profile.id) {
-        match &credential {
-            StoredCredential::Session { .. } => {
-                let _ = logout_session(state.api().http(), &profile.server_url, &credential).await;
-            }
-            StoredCredential::Pat { token } => {
-                if revoke {
-                    let _ = revoke_pat(state.api().http(), &profile.server_url, token).await;
+    if revoke && owner.is_none() {
+        return Err(account_changed());
+    }
+    let failure = |error: ApiErrorPayload| {
+        if error.code != "account_changed" {
+            emit_event(
+                &app,
+                "atrium://auth-changed",
+                serde_json::json!({
+                    "profile_id": profile.id, "server_url": profile.server_url,
+                    "account_id": owner.as_ref().map(|o| &o.account_id), "reason":"logout_failed",
+                }),
+            );
+        }
+        error
+    };
+    let attempt = state
+        .begin_logout(&profile, owner.as_ref(), logout_ticket.as_deref())
+        .map_err(failure)?;
+    let confirmed = match (attempt.remote, attempt.credential.as_ref(), owner.as_ref()) {
+        (true, Some(credential @ StoredCredential::Session { .. }), _) => {
+            logout_session(state.api().http(), &profile.server_url, credential).await
+        }
+        (true, Some(credential @ StoredCredential::Pat { .. }), Some(owner)) if revoke => {
+            match attempt.pat_id {
+                Some(id) => {
+                    revoke_pat(
+                        state.api().http(),
+                        &profile.server_url,
+                        credential,
+                        &owner.account_id,
+                        id,
+                    )
+                    .await
                 }
+                None => false,
             }
         }
-    }
-    state.credentials().delete(&profile.id)?;
-    state.streams().cancel_profile(&profile.id);
+        _ => !revoke && !attempt.revocation_unconfirmed,
+    };
+    let account_id = match state.finish_logout(&profile, attempt.credential.as_ref(), !confirmed) {
+        Ok(ForgetOutcome::Removed(id)) => id,
+        Ok(ForgetOutcome::Changed) => return Err(account_changed()),
+        Err(error) => return Err(failure(error)),
+    };
+    let error = (!confirmed).then(|| {
+        ApiErrorPayload::new(
+            "revocation_unconfirmed",
+            "Signed out on this device. The server did not confirm revocation.",
+        )
+    });
     emit_event(
         &app,
         "atrium://auth-changed",
-        serde_json::json!({ "profile_id": profile.id, "status": "signed_out" }),
+        serde_json::json!({
+            "profile_id": profile.id, "status": "signed_out", "account_id": account_id,
+            "server_url": profile.server_url, "reason": error.as_ref().map(|e| &e.code),
+        }),
     );
-    Ok(signed_out_view(Some(profile), None, keyring))
+    Ok(signed_out_view(Some(profile), error, keyring))
 }
 
 /// Tauri command: request a self-service password reset for the selected profile's server.
@@ -596,10 +679,11 @@ pub async fn auth_logout(
 pub async fn auth_password_forgot(
     state: State<'_, BackendState>,
     profile_id: String,
+    server_url: String,
     email: String,
 ) -> Result<PasswordForgotAccepted, ApiErrorPayload> {
     let _work = state.updates.begin_work()?;
-    let profile = resolve_profile(&state, Some(&profile_id))?;
+    let profile = login_profile(&state, &profile_id, &server_url)?;
     request_password_reset(state.api().http(), &profile.server_url, &email).await
 }
 
@@ -610,11 +694,12 @@ pub async fn auth_password_forgot(
 pub async fn auth_password_reset(
     state: State<'_, BackendState>,
     profile_id: String,
+    server_url: String,
     token: String,
     new_password: String,
 ) -> Result<PasswordResetCompleted, ApiErrorPayload> {
     let _work = state.updates.begin_work()?;
-    let profile = resolve_profile(&state, Some(&profile_id))?;
+    let profile = login_profile(&state, &profile_id, &server_url)?;
     reset_password(
         state.api().http(),
         &profile.server_url,
@@ -631,12 +716,13 @@ pub async fn auth_password_reset(
 pub async fn auth_invite_accept(
     state: State<'_, BackendState>,
     profile_id: String,
+    server_url: String,
     token: String,
     display_name: String,
     password: String,
 ) -> Result<InviteAccepted, ApiErrorPayload> {
     let _work = state.updates.begin_work()?;
-    let profile = resolve_profile(&state, Some(&profile_id))?;
+    let profile = login_profile(&state, &profile_id, &server_url)?;
     accept_invite(
         state.api().http(),
         &profile.server_url,
@@ -649,52 +735,77 @@ pub async fn auth_invite_accept(
 
 /// Tauri command: authenticated REST proxy for the active/selected profile.
 #[tauri::command]
-pub async fn api_request(
-    app: AppHandle,
+pub async fn api_request<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, BackendState>,
     profile_id: Option<String>,
+    owner: Option<AccountScope>,
     request: ProxyRequest,
 ) -> Result<ApiResponse, ApiErrorPayload> {
     let _work = match request.method.as_str() {
         "GET" | "HEAD" => None,
         _ => Some(state.updates.begin_work()?),
     };
-    let profile = resolve_profile(&state, profile_id.as_deref())?;
-    let credential = state.credentials().get(&profile.id)?;
-    let is_health = request.path == "/health/live" || request.path == "/health/ready";
-    if credential.is_none() && !is_health {
+    if matches!(request.path.as_str(), "/health/live" | "/health/ready") {
+        let profile = resolve_profile(&state, profile_id.as_deref())?;
+        return crate::api::execute_http(state.api().http(), &profile.server_url, None, &request)
+            .await;
+    }
+    let owner = owner.ok_or_else(account_changed)?;
+    if profile_id.as_ref() != Some(&owner.profile_id) {
+        return Err(account_changed());
+    }
+    let (profile, credential) = state.authorize_account(&owner)?;
+    let path = request.path.split('?').next().unwrap_or_default();
+    let password_change = is_password_change_request(&request.method, &request.path);
+    let session_response =
+        matches!(path, "/api/v1/auth/session" | "/api/v1/auth/me") || password_change;
+    if matches!(path, "/api/v1/auth/login" | "/api/v1/auth/logout")
+        || (session_response && request.response_binary)
+    {
         return Err(ApiErrorPayload::new(
-            "auth_required",
-            "Sign in before calling the Atrium API.",
+            "invalid_path",
+            "Use the native authentication commands.",
         ));
     }
-    let (response, set_cookies) = execute_http_with_cookies(
+    let (mut response, set_cookies) = execute_http_with_cookies(
         state.api().http(),
         &profile.server_url,
-        credential.as_ref(),
+        Some(&credential),
         &request,
     )
     .await?;
-    if response.status == 200 && is_password_change_request(&request.method, &request.path) {
-        if let Some(current) = credential.as_ref() {
-            if matches!(current, StoredCredential::Session { .. }) {
-                let Some(rotated) = rotated_session_credential(&set_cookies, current) else {
-                    return Err(ApiErrorPayload::new(
+    if should_revoke_on_unauthorized(response.status, &response.body) {
+        if !crate::handle_revocation(&app, &state, &profile, &credential) {
+            return Err(account_changed());
+        }
+        return Ok(response);
+    }
+    drop(state.recheck_account(&owner, &credential)?);
+    if response.status == 200 && session_response {
+        let session = parse_session_value(&response.body)?;
+        if AccountScope::authenticated(&profile, &credential, &session)? != owner {
+            return Err(ApiErrorPayload::new(
+                "invalid_server_response",
+                "The server returned a different account.",
+            ));
+        }
+        response.body = session.to_string();
+        if password_change {
+            let rotated =
+                rotated_session_credential(&set_cookies, &credential).ok_or_else(|| {
+                    ApiErrorPayload::new(
                         "invalid_server_response",
                         "The server did not return a rotated session.",
-                    ));
-                };
-                state.credentials().set(&profile.id, &rotated)?;
-                emit_event(
-                    &app,
-                    "atrium://auth-changed",
-                    serde_json::json!({ "profile_id": profile.id, "status": "authenticated" }),
-                );
-            }
+                    )
+                })?;
+            state.rotate_credential(&owner, &credential, &rotated)?;
+            emit_event(
+                &app,
+                "atrium://auth-changed",
+                serde_json::json!({ "profile_id": profile.id, "status": "authenticated" }),
+            );
         }
-    }
-    if should_revoke_on_unauthorized(response.status, &response.body) {
-        crate::handle_revocation(&app, &state, &profile.id);
     }
     Ok(response)
 }

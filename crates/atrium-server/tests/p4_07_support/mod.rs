@@ -128,6 +128,17 @@ pub async fn render_one_variant_with_token(
     preview_html: &[u8],
     token: String,
 ) -> RenderedVariant {
+    render_with_assets(app, session, project, preview_html, token, &[]).await
+}
+
+pub async fn render_with_assets(
+    app: &TestApp,
+    session: &Session,
+    project: Uuid,
+    preview_html: &[u8],
+    token: String,
+    assets: &[(&str, &[u8])],
+) -> RenderedVariant {
     let created = p406::create_study(
         app,
         session,
@@ -207,8 +218,16 @@ pub async fn render_one_variant_with_token(
             Some("desktop"),
         ),
     ];
-    let result =
-        p406::design_render_result(&request_id, "dev", manifest_variants, manifest_artifacts);
+    let result = result_with_assets(
+        app,
+        &token,
+        &command,
+        &request_id,
+        manifest_variants,
+        manifest_artifacts,
+        assets,
+    )
+    .await;
     let completed = p406::send_command_result(
         app,
         &token,
@@ -280,6 +299,7 @@ pub async fn approve_variant_decision(
         project,
         study_id,
         &CreateDesignDecisionRequest {
+            expected_variant_revision: None,
             decision: DesignDecisionKind::ApproveVariant,
             variant_id: Some(variant_key),
             feedback: None,
@@ -328,6 +348,79 @@ pub async fn complete_rebuild_with_preview(
     command: &Value,
     preview_html: &[u8],
 ) -> TestResponse {
+    let mut screenshot = png_bytes();
+    screenshot.extend_from_slice(b"rebuilt-screenshot");
+    complete_rebuild_with_assets(
+        app,
+        token,
+        worker_id,
+        command,
+        preview_html,
+        &screenshot,
+        &[],
+    )
+    .await
+}
+
+async fn result_with_assets(
+    app: &TestApp,
+    token: &str,
+    command: &Value,
+    request_id: &str,
+    mut variants: Vec<Value>,
+    mut artifacts: Vec<Value>,
+    assets: &[(&str, &[u8])],
+) -> Value {
+    for (name, data) in assets {
+        let response = p406::worker_upload_artifact(app, token, command, name, "asset", data).await;
+        let path = format!("assets/{name}");
+        variants[0]["artifact_paths"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(path));
+        artifacts.push(p406::manifest_artifact(
+            &path,
+            "asset",
+            response.body["mime"].as_str().unwrap(),
+            response.body["sha256"].as_str().unwrap(),
+            data.len(),
+            Some("desktop"),
+        ));
+    }
+    p406::design_render_result(request_id, "dev", variants, artifacts)
+}
+
+pub async fn complete_rebuild_with_assets(
+    app: &TestApp,
+    token: &str,
+    worker_id: Uuid,
+    command: &Value,
+    preview_html: &[u8],
+    screenshot: &[u8],
+    assets: &[(&str, &[u8])],
+) -> TestResponse {
+    let result = upload_rebuild(app, token, command, preview_html, screenshot, assets).await;
+    p406::send_command_result(
+        app,
+        token,
+        worker_id,
+        command,
+        "succeeded",
+        Some(result),
+        None,
+    )
+    .await
+}
+
+/// Upload first so quota serialization is separate from the result transaction.
+pub async fn upload_rebuild(
+    app: &TestApp,
+    token: &str,
+    command: &Value,
+    preview_html: &[u8],
+    screenshot: &[u8],
+    assets: &[(&str, &[u8])],
+) -> Value {
     let preview_upload = p406::worker_upload_artifact(
         app,
         token,
@@ -337,15 +430,13 @@ pub async fn complete_rebuild_with_preview(
         preview_html,
     )
     .await;
-    let mut screenshot = png_bytes();
-    screenshot.extend_from_slice(b"rebuilt-screenshot");
     let screenshot_upload = p406::worker_upload_artifact(
         app,
         token,
         command,
         "desktop-rebuilt.png",
         "screenshot",
-        &screenshot,
+        screenshot,
     )
     .await;
     let manifest_variants = vec![p406::manifest_variant(
@@ -380,16 +471,14 @@ pub async fn complete_rebuild_with_preview(
     let request_id = command["payload"]["request_id"]
         .as_str()
         .expect("rebuild render request id");
-    let result =
-        p406::design_render_result(request_id, "dev", manifest_variants, manifest_artifacts);
-    p406::send_command_result(
+    result_with_assets(
         app,
         token,
-        worker_id,
         command,
-        "succeeded",
-        Some(result),
-        None,
+        request_id,
+        manifest_variants,
+        manifest_artifacts,
+        assets,
     )
     .await
 }

@@ -39,9 +39,11 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::access::{Actor, check_pat_project, record_audit_in_tx, require_actor};
+use crate::api::access::{
+    Actor, MutationCredential, check_pat_project, record_audit_in_tx, require_actor,
+};
 use crate::api::http::{
-    check_expected_revision, conflict_error, database_error, json_ok, parse_if_match,
+    check_expected_revision, conflict_error, database_error, json_ok, lock_error, parse_if_match,
     parse_path_uuid, read_json_body, timestamp_from_datetime, validate_body,
 };
 use crate::audit::AuditRecord;
@@ -50,7 +52,6 @@ use crate::auth::{
 };
 use crate::authz::{AccessPolicy, Capability};
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::projects::http::BASELINE_REVISION;
 use crate::queue::QueueActor;
 use crate::queue::tx::{
     NewEvent, append_event_in_tx, record_audit_in_tx as record_queue_audit_in_tx,
@@ -94,6 +95,7 @@ pub(crate) fn router() -> Router<AppState> {
 struct LockedProject {
     name: String,
     status: String,
+    revision: u64,
     deleted_at: Option<OffsetDateTime>,
     permanently_deleted_at: Option<OffsetDateTime>,
 }
@@ -128,7 +130,7 @@ async fn lock_project_row(
     project_id: Uuid,
 ) -> ApiResult<Option<LockedProject>> {
     let row = sqlx::query(
-        "SELECT name, status, deleted_at, permanently_deleted_at \
+        "SELECT name, status, revision, deleted_at, permanently_deleted_at \
          FROM projects WHERE id = $1 FOR UPDATE",
     )
     .bind(project_id)
@@ -139,6 +141,10 @@ async fn lock_project_row(
         return Ok(None);
     };
     Ok(Some(LockedProject {
+        revision: parse_i64_revision(
+            row.try_get("revision")
+                .map_err(|_| ApiError::internal_error())?,
+        ),
         name: row
             .try_get("name")
             .map_err(|_| ApiError::internal_error())?,
@@ -256,28 +262,33 @@ async fn lock_and_authorize_lifecycle_project(
     actor: &Actor<'_>,
     allow_permanently_deleted_replay: bool,
 ) -> ApiResult<LockedProject> {
+    // The task route carries no project id. Hide projects outside the
+    // token's allowlist before looking up roles, confirmations or receipts.
+    let scope = if allow_permanently_deleted_replay {
+        "project:write"
+    } else {
+        "task:write"
+    };
+    check_pat_project(actor.principal, project_id, &[scope], true)?;
     let Some(project) = lock_project_row(tx, project_id).await? else {
         return Err(ApiError::not_found());
     };
+    if project.permanently_deleted_at.is_some() {
+        return if allow_permanently_deleted_replay
+            && actor.principal.kind == PrincipalKind::Session
+            && is_receipt_actor_or_admin(tx, project_id, actor).await?
+        {
+            Ok(project)
+        } else {
+            Err(ApiError::not_found())
+        };
+    }
     let role = project_role_in_tx(tx.as_mut(), project_id, actor.account_id).await?;
-    let can_view = AccessPolicy::can_view_project(actor.global_role, role);
-    let replay_actor = allow_permanently_deleted_replay
-        && project.permanently_deleted_at.is_some()
-        && !can_view
-        && is_receipt_actor_or_admin(tx, project_id, actor).await?;
-    if !can_view && !replay_actor {
+    if !AccessPolicy::can_view_project(actor.global_role, role) {
         return Err(ApiError::not_found());
     }
-    if !AccessPolicy::can(actor.global_role, role, Capability::ProjectArchive) && !replay_actor {
+    if !AccessPolicy::can(actor.global_role, role, Capability::ProjectArchive) {
         return Err(crate::api::http::forbidden_error());
-    }
-    if allow_permanently_deleted_replay {
-        check_pat_project(
-            actor.principal,
-            project_id,
-            &["project:write", "task:write"],
-            true,
-        )?;
     }
     Ok(project)
 }
@@ -478,7 +489,7 @@ async fn check_project_active_work(
 
     let pending_sync: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM checkout_sync_jobs \
-         WHERE project_id = $1 AND status IN ('queued', 'running') \
+         WHERE project_id = $1 AND status IN ('queued', 'running', 'awaiting_merge') \
          ORDER BY created_at ASC, id ASC LIMIT 1 FOR UPDATE",
     )
     .bind(project_id)
@@ -493,37 +504,13 @@ async fn check_project_active_work(
         ));
     }
 
-    let pending_render: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM design_render_jobs \
-         WHERE project_id = $1 AND state IN ('queued', 'running') \
-         ORDER BY created_at ASC, id ASC LIMIT 1 FOR UPDATE",
-    )
-    .bind(project_id)
-    .fetch_optional(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    if let Some(job_id) = pending_render {
+    if let Some((job_id, source)) =
+        crate::projects::pending_preview_job(tx.as_mut(), project_id).await?
+    {
         return Err(conflict_with_reason(
             "Project has pending worker jobs and cannot be permanently deleted.",
             "pending_commands",
-            json!({ "job_id": job_id, "source": "design_render" }),
-        ));
-    }
-
-    let pending_preview: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM preview_rebuild_jobs \
-         WHERE project_id = $1 AND state IN ('queued', 'running') \
-         ORDER BY created_at ASC, id ASC LIMIT 1 FOR UPDATE",
-    )
-    .bind(project_id)
-    .fetch_optional(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    if let Some(job_id) = pending_preview {
-        return Err(conflict_with_reason(
-            "Project has pending worker jobs and cannot be permanently deleted.",
-            "pending_commands",
-            json!({ "job_id": job_id, "source": "preview_rebuild" }),
+            json!({ "job_id": job_id, "source": source }),
         ));
     }
     Ok(())
@@ -598,7 +585,7 @@ async fn check_task_active_work(
 
     let pending_sync: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM checkout_sync_jobs \
-         WHERE task_id = $1 AND status IN ('queued', 'running') \
+         WHERE task_id = $1 AND status IN ('queued', 'running', 'awaiting_merge') \
          ORDER BY created_at ASC, id ASC LIMIT 1 FOR UPDATE",
     )
     .bind(task.id)
@@ -873,8 +860,9 @@ async fn insert_receipt_and_cleanup_job(
     target_id: Uuid,
     project_id: Uuid,
     target_name: &str,
+    target_revision: u64,
     actor_account_id: Uuid,
-    replacement_project_id: Option<Uuid>,
+    replacement: Option<(Uuid, i64)>,
     summary: &PermanentDeleteSummary,
     inventory: &DeleteCleanupInventory,
     now: OffsetDateTime,
@@ -884,8 +872,8 @@ async fn insert_receipt_and_cleanup_job(
     sqlx::query(
         "INSERT INTO delete_receipts \
          (id, target_type, target_id, project_id, target_name, actor_account_id, \
-          replacement_project_id, summary, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+          replacement_project_id, summary, created_at, target_revision, replacement_revision) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(receipt_id)
     .bind(target_type.as_str())
@@ -893,9 +881,11 @@ async fn insert_receipt_and_cleanup_job(
     .bind(project_id)
     .bind(target_name)
     .bind(actor_account_id)
-    .bind(replacement_project_id)
+    .bind(replacement.map(|(id, _)| id))
     .bind(Json(summary_json))
     .bind(now)
+    .bind(i64::try_from(target_revision).map_err(|_| ApiError::internal_error())?)
+    .bind(replacement.map(|(_, revision)| revision))
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -928,6 +918,10 @@ async fn load_receipt_replay(
     tx: &mut Transaction<'_, Postgres>,
     target_type: PermanentDeleteTargetType,
     target_id: Uuid,
+    expected: Option<u64>,
+    if_match: Option<u64>,
+    legacy_revision: u64,
+    expected_replacement: Option<u64>,
 ) -> ApiResult<(
     Uuid,
     Option<Uuid>,
@@ -935,7 +929,7 @@ async fn load_receipt_replay(
     DeleteCleanupJobView,
 )> {
     let row = sqlx::query(
-        "SELECT id, replacement_project_id, summary FROM delete_receipts \
+        "SELECT id, replacement_project_id, summary, target_revision, replacement_revision FROM delete_receipts \
          WHERE target_type = $1 AND target_id = $2",
     )
     .bind(target_type.as_str())
@@ -944,6 +938,22 @@ async fn load_receipt_replay(
     .await
     .map_err(|error| database_error(&error))?
     .ok_or_else(ApiError::internal_error)?;
+    let revision: Option<i64> = row
+        .try_get("target_revision")
+        .map_err(|_| ApiError::internal_error())?;
+    check_expected_revision(
+        expected,
+        if_match,
+        revision.map_or(legacy_revision, parse_i64_revision),
+    )?;
+    if let Some(expected) = expected_replacement {
+        let revision: Option<i64> = row
+            .try_get("replacement_revision")
+            .map_err(|_| ApiError::internal_error())?;
+        let revision = revision
+            .ok_or_else(|| conflict_error("The receipt has no recorded replacement revision."))?;
+        check_expected_revision(Some(expected), None, parse_i64_revision(revision))?;
+    }
     let receipt_id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
     let replacement_project_id: Option<Uuid> = row
         .try_get("replacement_project_id")
@@ -976,6 +986,7 @@ async fn permanently_delete_project(
 ) -> ApiResult<Response> {
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let if_match = parse_if_match(request.headers())?;
     let body: PermanentDeleteProjectRequest = read_json_body(request).await?;
     validate_body(&body)?;
@@ -988,7 +999,9 @@ async fn permanently_delete_project(
         .await
         .map_err(|error| database_error(&error))?;
     let project = lock_and_authorize_lifecycle_project(&mut tx, project_id, &actor, true).await?;
-    check_expected_revision(body.expected_revision, if_match, BASELINE_REVISION)?;
+    if project.permanently_deleted_at.is_none() {
+        check_expected_revision(body.expected_revision, if_match, project.revision)?;
+    }
 
     if confirmation != project.name {
         return Err(conflict_with_reason(
@@ -999,8 +1012,29 @@ async fn permanently_delete_project(
     }
 
     if project.permanently_deleted_at.is_some() {
-        let (receipt_id, replacement_project_id, summary, cleanup_job) =
-            load_receipt_replay(&mut tx, PermanentDeleteTargetType::Project, project_id).await?;
+        let (receipt_id, replacement_project_id, summary, cleanup_job) = load_receipt_replay(
+            &mut tx,
+            PermanentDeleteTargetType::Project,
+            project_id,
+            body.expected_revision,
+            if_match,
+            project.revision,
+            body.expected_replacement_revision,
+        )
+        .await?;
+        if body
+            .replacement_project_id
+            .is_some_and(|id| Some(id.as_uuid()) != replacement_project_id)
+        {
+            return Err(conflict_with_reason(
+                "Replacement project does not match the deletion receipt.",
+                "replacement_invalid",
+                json!({}),
+            ));
+        }
+        // Only the original receipt actor or an administrator can reach
+        // this branch. Permanent deletion already removed the membership.
+        credential.check_global(&state, tx.as_mut()).await?;
         tx.commit().await.map_err(|error| database_error(&error))?;
         let response = PermanentDeleteProjectResponse {
             deleted: true,
@@ -1016,20 +1050,22 @@ async fn permanently_delete_project(
         return json_ok(&response, None);
     }
 
-    // Determine the last-active-project/replacement rule under the project row lock.
+    // Keep one other active project stable until commit. Two deletions must
+    // never both count the other's uncommitted tombstone as their survivor.
+    // Don't wait in the opposite order if both already own their target.
     let target_is_active = project.status == "active" && project.deleted_at.is_none();
-    let another_active: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM projects \
-         WHERE id <> $1 AND status = 'active' AND deleted_at IS NULL \
-           AND permanently_deleted_at IS NULL)",
-    )
-    .bind(project_id)
-    .fetch_one(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    let last_active = target_is_active && !another_active;
+    let last_active = target_is_active
+        && sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM projects WHERE id <> $1 AND status = 'active' AND deleted_at IS NULL \
+           AND permanently_deleted_at IS NULL ORDER BY id LIMIT 1 FOR SHARE NOWAIT",
+        )
+        .bind(project_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| lock_error(&error))?
+        .is_none();
 
-    let mut replacement_project_id: Option<Uuid> = None;
+    let mut selected_replacement = None;
     if last_active {
         let Some(raw_replacement) = body.replacement_project_id else {
             let other_exists: bool = sqlx::query_scalar(
@@ -1055,6 +1091,7 @@ async fn permanently_delete_project(
             });
         };
         let replacement = raw_replacement.as_uuid();
+        check_pat_project(&principal, replacement, &["project:write"], true)?;
         if replacement == project_id {
             return Err(conflict_with_reason(
                 "Replacement project is invalid.",
@@ -1063,20 +1100,33 @@ async fn permanently_delete_project(
             ));
         }
         let row = sqlx::query(
-            "SELECT status, archived_at FROM projects \
-             WHERE id = $1 AND deleted_at IS NULL AND permanently_deleted_at IS NULL FOR UPDATE",
+            "SELECT status, archived_at, revision FROM projects \
+             WHERE id = $1 AND deleted_at IS NULL AND permanently_deleted_at IS NULL FOR UPDATE NOWAIT",
         )
         .bind(replacement)
         .fetch_optional(tx.as_mut())
         .await
-        .map_err(|error| database_error(&error))?;
-        let Some(row) = row else {
+        .map_err(|error| lock_error(&error))?;
+        let role = project_role_in_tx(tx.as_mut(), replacement, actor.account_id).await?;
+        let Some(row) = row.filter(|_| AccessPolicy::can_view_project(actor.global_role, role))
+        else {
             return Err(conflict_with_reason(
                 "Replacement project is invalid.",
                 "replacement_invalid",
                 json!({ "replacement_project_id": replacement }),
             ));
         };
+        if !AccessPolicy::can(actor.global_role, role, Capability::ProjectArchive) {
+            return Err(crate::api::http::forbidden_error());
+        }
+        let revision: i64 = row
+            .try_get("revision")
+            .map_err(|_| ApiError::internal_error())?;
+        check_expected_revision(
+            body.expected_replacement_revision,
+            None,
+            parse_i64_revision(revision),
+        )?;
         let replacement_status: String = row
             .try_get("status")
             .map_err(|_| ApiError::internal_error())?;
@@ -1084,17 +1134,26 @@ async fn permanently_delete_project(
             .try_get("archived_at")
             .map_err(|_| ApiError::internal_error())?;
         if replacement_status == "archived" || replacement_archived_at.is_some() {
-            sqlx::query(
+            let activated: i64 = sqlx::query_scalar(
                 "UPDATE projects SET status = 'active', archived_at = NULL, updated_at = $2 \
-                 WHERE id = $1",
+                 WHERE id = $1 RETURNING revision",
             )
             .bind(replacement)
             .bind(now)
-            .execute(tx.as_mut())
+            .fetch_one(tx.as_mut())
             .await
             .map_err(|error| database_error(&error))?;
+            crate::projects::ProjectChange::Restored
+                .record(
+                    &mut tx,
+                    actor.account_id,
+                    replacement,
+                    parse_i64_revision(activated),
+                    now,
+                )
+                .await?;
         }
-        replacement_project_id = Some(replacement);
+        selected_replacement = Some((replacement, revision));
     } else if body.replacement_project_id.is_some() {
         return Err(conflict_with_reason(
             "Replacement project is only valid when deleting the last active project.",
@@ -1212,18 +1271,17 @@ async fn permanently_delete_project(
             .rows_affected();
     summary.budgets_removed = summary.budgets_removed.saturating_add(project_budgets);
 
-    let memberships = sqlx::query("DELETE FROM project_memberships WHERE project_id = $1")
-        .bind(project_id)
-        .execute(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?
-        .rows_affected();
-    let pat_links = sqlx::query("DELETE FROM personal_access_token_projects WHERE project_id = $1")
-        .bind(project_id)
-        .execute(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?
-        .rows_affected();
+    // These are also authorization inputs. Retain them until after the
+    // receipt and audit, then require the actual cleanup to match the receipt.
+    let grants: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM project_memberships WHERE project_id=$1)
+              + (SELECT count(*) FROM personal_access_token_projects WHERE project_id=$1)",
+    )
+    .bind(project_id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|e| database_error(&e))?;
+    let grants = u64::try_from(grants).map_err(|_| ApiError::internal_error())?;
     let agent_links = sqlx::query("DELETE FROM agent_token_projects WHERE project_id = $1")
         .bind(project_id)
         .execute(tx.as_mut())
@@ -1242,36 +1300,37 @@ async fn permanently_delete_project(
         .await
         .map_err(|error| database_error(&error))?
         .rows_affected();
-    summary.membership_links_removed = memberships
-        .saturating_add(pat_links)
+    summary.membership_links_removed = grants
         .saturating_add(agent_links)
         .saturating_add(quotas)
         .saturating_add(roster);
 
-    let updated = sqlx::query(
+    let updated: Option<i64> = sqlx::query_scalar(
         "UPDATE projects SET deleted_at = COALESCE(deleted_at, $2), \
              permanently_deleted_at = $2, updated_at = $2 \
-         WHERE id = $1 AND permanently_deleted_at IS NULL RETURNING id",
+         WHERE id = $1 AND permanently_deleted_at IS NULL RETURNING revision",
     )
     .bind(project_id)
     .bind(now)
     .fetch_optional(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
-    if updated.is_none() {
+    let Some(deleted_revision) = updated else {
         return Err(conflict_error(
             "The project changed while it was being permanently deleted.",
         ));
-    }
+    };
 
+    let replacement_project_id = selected_replacement.map(|(id, _)| id);
     let (receipt_id, cleanup_job) = insert_receipt_and_cleanup_job(
         &mut tx,
         PermanentDeleteTargetType::Project,
         project_id,
         project_id,
         &project.name,
+        project.revision,
         actor.account_id,
-        replacement_project_id,
+        selected_replacement,
         &summary,
         &inventory,
         now,
@@ -1286,23 +1345,47 @@ async fn permanently_delete_project(
         "repository_untouched": true,
         "summary": summary,
     });
-    let event = NewEvent::new(
-        "project.permanently_deleted",
-        Some(project_id),
-        QueueActor::User(actor.account_id),
-        payload.clone(),
-        now,
-    )
-    .with_resource("project", project_id.to_string(), None);
-    append_event_in_tx(&mut tx, &event)
-        .await
-        .map_err(ApiError::from)?;
+    crate::projects::ProjectChange::PermanentlyDeleted
+        .record(
+            &mut tx,
+            actor.account_id,
+            project_id,
+            parse_i64_revision(deleted_revision),
+            now,
+        )
+        .await?;
 
     let audit = AuditRecord::custom(actor.audit_actor(), "project.permanently_deleted")
         .with_project_id(project_id)
         .with_target_ref("project", project_id)
         .with_metadata(payload);
     record_audit_in_tx(&mut tx, &context, audit).await?;
+    if let Some(replacement) = replacement_project_id {
+        credential
+            .check(&state, tx.as_mut(), replacement, Capability::ProjectArchive)
+            .await?;
+    }
+    let locked = credential
+        .lifecycle(&state, tx.as_mut(), project_id)
+        .await?;
+    let memberships = sqlx::query("DELETE FROM project_memberships WHERE project_id = $1")
+        .bind(project_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?
+        .rows_affected();
+    let pat_links = sqlx::query("DELETE FROM personal_access_token_projects WHERE project_id = $1")
+        .bind(project_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?
+        .rows_affected();
+    if memberships.saturating_add(pat_links) != grants {
+        return Err(conflict_error(
+            "Project grants changed during deletion. Refresh before retrying.",
+        ));
+    }
+    locked.current(&state)?;
     tx.commit().await.map_err(|error| database_error(&error))?;
 
     let response = PermanentDeleteProjectResponse {
@@ -1330,6 +1413,7 @@ async fn permanently_delete_task(
 ) -> ApiResult<Response> {
     let actor = require_actor(&principal)?;
     let task_id = parse_path_uuid(&task_id)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
     let if_match = parse_if_match(request.headers())?;
     let body: PermanentDeleteTaskRequest = read_json_body(request).await?;
     validate_body(&body)?;
@@ -1362,7 +1446,9 @@ async fn permanently_delete_task(
     if task.project_id != project_id {
         return Err(ApiError::not_found());
     }
-    check_expected_revision(body.expected_revision, if_match, task.revision)?;
+    if task.permanently_deleted_at.is_none() {
+        check_expected_revision(body.expected_revision, if_match, task.revision)?;
+    }
 
     if confirmation != task.title {
         return Err(conflict_with_reason(
@@ -1373,8 +1459,19 @@ async fn permanently_delete_task(
     }
 
     if task.permanently_deleted_at.is_some() {
-        let (receipt_id, _replacement, summary, cleanup_job) =
-            load_receipt_replay(&mut tx, PermanentDeleteTargetType::Task, task_id).await?;
+        let (receipt_id, _replacement, summary, cleanup_job) = load_receipt_replay(
+            &mut tx,
+            PermanentDeleteTargetType::Task,
+            task_id,
+            body.expected_revision,
+            if_match,
+            task.revision,
+            None,
+        )
+        .await?;
+        credential
+            .check(&state, tx.as_mut(), project_id, Capability::ProjectArchive)
+            .await?;
         tx.commit().await.map_err(|error| database_error(&error))?;
         let response = PermanentDeleteTaskResponse {
             deleted: true,
@@ -1439,6 +1536,7 @@ async fn permanently_delete_task(
         task_id,
         project_id,
         &task.title,
+        task.revision,
         actor.account_id,
         None,
         &summary,
@@ -1472,6 +1570,9 @@ async fn permanently_delete_task(
         .with_target_ref("task", task_id)
         .with_metadata(payload);
     record_audit_in_tx(&mut tx, &context, audit).await?;
+    credential
+        .check(&state, tx.as_mut(), project_id, Capability::ProjectArchive)
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
 
     let response = PermanentDeleteTaskResponse {

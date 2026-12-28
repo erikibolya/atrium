@@ -10,7 +10,9 @@ mod p2_07_support;
 #[path = "support/mod.rs"]
 mod support;
 
+use atrium_core::budget::BudgetLimit;
 use atrium_core::{TaskKind, TaskStatus};
+use atrium_server::budgets::{BudgetActor, BudgetLimitService, ReplaceBudgetLimitsInput};
 use atrium_server::queue::{
     ClaimContext, ClaimedCommand, CommandKind, CreateTaskInput, QueueActor, QueueService,
     QueueTaskRequest,
@@ -22,7 +24,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use p2_07_support::{
-    TestApp, add_membership, login, seed_account, seed_project, seed_worker, send_json,
+    TestApp, add_membership, login, seed_account, seed_project, seed_worker_at, send_json,
 };
 use support::db::migrated_test_db_or_skip;
 
@@ -275,11 +277,16 @@ async fn task_dependencies_validate_persist_return_in_views_and_cleanup_on_delet
     missing_patch.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
 
     // base -> other, then other -> base would create a cycle.
-    let base_depends_other = patch_task_via(
-        &app,
-        session.mutation_headers(),
-        &base_id,
-        json!({"depends_on_task_ids": [other_id]}),
+    let base_depends_other = support::db::with_project_reader(
+        &app.pool,
+        project_a,
+        Uuid::parse_str(&base_id).unwrap(),
+        patch_task_via(
+            &app,
+            session.mutation_headers(),
+            &base_id,
+            json!({"depends_on_task_ids": [other_id]}),
+        ),
     )
     .await;
     assert_eq!(
@@ -390,12 +397,17 @@ async fn task_dependencies_validate_persist_return_in_views_and_cleanup_on_delet
         .expect("reapply dependency migration second time");
 
     // Soft-deleting a prerequisite through the API removes edges that mention it.
-    let delete_base = send_json(
-        &app,
-        Method::DELETE,
-        &format!("/api/v1/tasks/{base_id}"),
-        session.mutation_headers(),
-        None,
+    let delete_base = support::db::with_project_reader(
+        &app.pool,
+        project_a,
+        Uuid::parse_str(&base_id).unwrap(),
+        send_json(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/tasks/{base_id}"),
+            session.mutation_headers(),
+            None,
+        ),
     )
     .await;
     assert_eq!(delete_base.status, StatusCode::OK, "{}", delete_base.text);
@@ -522,6 +534,15 @@ async fn finish_and_merge(
 
 #[tokio::test]
 async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_blocks() {
+    Box::pin(check_dependency_claims(false)).await;
+}
+
+#[tokio::test]
+async fn dependent_resumes_on_its_original_command_after_acceptance_and_readmission() {
+    Box::pin(check_dependency_claims(true)).await;
+}
+
+async fn check_dependency_claims(with_supervisor: bool) {
     let Some(db) = migrated_test_db_or_skip("p9_task_dependency_claim_gating").await else {
         return;
     };
@@ -531,12 +552,12 @@ async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_
     add_membership(&pool, project, owner, "manager", owner).await;
     sqlx::query("UPDATE projects SET review_policy='full_autonomy', verify_command='cargo test' WHERE id=$1")
         .bind(project).execute(&pool).await.unwrap();
-    let worker_one = seed_worker(&pool, "dep-worker-one").await;
-    let worker_two = seed_worker(&pool, "dep-worker-two").await;
-    let worker_three = seed_worker(&pool, "dep-worker-three").await;
-    let worker_four = seed_worker(&pool, "dep-worker-four").await;
-    let service = QueueService::new(pool.clone());
     let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("fixed timestamp");
+    let worker_one = seed_worker_at(&pool, "dep-worker-one", now).await;
+    let worker_two = seed_worker_at(&pool, "dep-worker-two", now).await;
+    let worker_three = seed_worker_at(&pool, "dep-worker-three", now).await;
+    let worker_four = seed_worker_at(&pool, "dep-worker-four", now).await;
+    let service = QueueService::new(pool.clone());
 
     let dependency = create_service_task(&service, project, owner, "Dependency", 1, now).await;
     let dependent = service
@@ -581,8 +602,42 @@ async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_
     assert_eq!(listed_dependent.depends_on_task_ids, vec![dependency.id]);
 
     // Queue the dependent first with higher priority to prove gating, not ordering, holds it.
-    queue_task(&service, dependent.id, owner, Some(10), now).await;
+    let payload = json!({"request":"preserve through dependency and budget waits"});
+    let command = service
+        .queue_task(&QueueTaskRequest {
+            task_id: dependent.id,
+            expected_revision: None,
+            payload: Some(payload.clone()),
+            priority: Some(10),
+            actor: QueueActor::User(owner),
+            now,
+        })
+        .await
+        .unwrap()
+        .command
+        .id;
     queue_task(&service, dependency.id, owner, Some(1), now).await;
+    let supervisor = atrium_server::supervisor::SupervisorService::new(pool.clone());
+    if with_supervisor {
+        supervisor.tick(now).await.unwrap();
+        let held: (String, Option<String>) = sqlx::query_as(
+            "SELECT status,released_reason FROM budget_reservations WHERE task_id=$1",
+        )
+        .bind(dependent.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(held, ("released".into(), Some("released".into())));
+        queue_task(&service, dependent.id, owner, Some(10), now).await;
+        let state: (i64,i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER(WHERE status='active') FROM budget_reservations WHERE task_id=$1"
+        ).bind(dependent.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            state,
+            (1, 0),
+            "replay must not reserve while a dependency is open"
+        );
+    }
 
     let first_claim = service
         .claim_next(&claim_context(worker_one, project, 1, now))
@@ -648,12 +703,108 @@ async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_
         TaskStatus::Done
     );
 
+    if with_supervisor {
+        // A worker can arrive after acceptance before the next tick.
+        // No paid work, cancellation or loss of the original request is allowed.
+        assert!(
+            service
+                .claim_next(&claim_context(worker_two, project, 1, now))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT c.status='queued' AND c.attempt=0 AND c.claimed_at IS NULL
+             AND t.status='ready' AND t.attempts_used=0 AND t.queue_epoch=1
+             AND NOT EXISTS(SELECT FROM budget_reservations b WHERE b.task_id=t.id AND b.status='active')
+             FROM worker_commands c JOIN tasks t ON t.id=c.task_id WHERE c.id=$1",
+        ).bind(command).fetch_one(&pool).await.unwrap();
+        assert!(untouched);
+        // A price change after acceptance can still prevent readmission.
+        sqlx::query(
+            "UPDATE projects SET settings=jsonb_set(settings,'{ai_budget}',$2) WHERE id=$1",
+        )
+        .bind(project)
+        .bind(json!({
+            "agent_input_tokens":40,"agent_output_tokens":20,
+            "reviewer_input_tokens":20,"reviewer_output_tokens":10
+        }))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let limits = BudgetLimitService::new(pool.clone());
+        let set_limit = async |tokens| {
+            limits
+                .replace_limits(
+                    project,
+                    &ReplaceBudgetLimitsInput {
+                        project_limit: BudgetLimit::new(None, tokens),
+                        daily_limit: BudgetLimit::default(),
+                        task_limits: Vec::new(),
+                        expected_revision: None,
+                        if_match: None,
+                    },
+                    now,
+                    None,
+                    &BudgetActor::system(),
+                )
+                .await
+                .unwrap();
+        };
+        set_limit(Some(89)).await;
+        supervisor.tick(now).await.unwrap();
+        assert!(matches!(
+            service
+                .queue_task(&QueueTaskRequest {
+                    task_id: dependent.id,
+                    expected_revision: None,
+                    payload: None,
+                    priority: None,
+                    actor: QueueActor::User(owner),
+                    now
+                })
+                .await,
+            Err(atrium_server::queue::QueueError::BudgetUnavailable(_))
+        ));
+        assert!(
+            service
+                .claim_next(&claim_context(worker_two, project, 1, now))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let waiting:bool=sqlx::query_scalar(
+            "SELECT c.status='queued' AND c.dependency_deferred_at IS NOT NULL AND c.attempt=0
+                AND t.attempts_used=0 AND t.status='ready' AND t.queue_epoch=1
+                AND EXISTS(SELECT FROM budget_waits WHERE task_id=t.id AND cleared_at IS NULL)
+                AND NOT EXISTS(SELECT FROM budget_reservations WHERE task_id=t.id AND status='active')
+             FROM worker_commands c JOIN tasks t ON t.id=c.task_id WHERE c.id=$1"
+        ).bind(command).fetch_one(&pool).await.unwrap();
+        assert!(waiting);
+        set_limit(Some(90)).await;
+        supervisor.tick(now).await.unwrap();
+        supervisor.tick(now).await.unwrap();
+        let reservations: (i64,i64) = sqlx::query_as(
+            "SELECT count(*),count(*) FILTER(WHERE status='active') FROM budget_reservations WHERE task_id=$1",
+        ).bind(dependent.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(reservations, (2, 1));
+        let restored:bool=sqlx::query_scalar(
+            "SELECT c.status='queued' AND c.dependency_deferred_at IS NULL AND t.queue_epoch=1
+               AND NOT EXISTS(SELECT FROM budget_waits WHERE task_id=t.id AND cleared_at IS NULL)
+               AND EXISTS(SELECT FROM budget_reservations WHERE task_id=t.id AND status='active' AND tokens=90)
+             FROM worker_commands c JOIN tasks t ON t.id=c.task_id WHERE c.id=$1"
+        ).bind(command).fetch_one(&pool).await.unwrap();
+        assert!(restored);
+        set_limit(None).await;
+    }
     let unblocked_claim = service
         .claim_next(&claim_context(worker_two, project, 1, now))
         .await
         .expect("claim after dependency done")
         .expect("dependent should be claimed once dependency is done");
     assert_eq!(unblocked_claim.command.task_id, Some(dependent.id));
+    assert_eq!(unblocked_claim.command.id, command);
+    assert_eq!(unblocked_claim.command.payload, payload);
     let claimed_dependent = service
         .get_task(dependent.id)
         .await

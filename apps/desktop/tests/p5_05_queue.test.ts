@@ -364,7 +364,8 @@ describe("P5-05 offline queue, redaction and typed errors", () => {
     });
     await queue.init();
     // Corrupt record in storage is skipped on init.
-    await storage.save({ ...makeDraft({ draft_id: DRAFT_ID_2 }), source: "extension" } as never);
+    const corruptId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9d03";
+    await storage.save({ ...makeDraft({ draft_id: corruptId }), source: "extension" } as never, null);
     const reloaded = new CaptureQueue({
       storage,
       api,
@@ -397,6 +398,7 @@ describe("P5-05 offline queue, redaction and typed errors", () => {
     await reloaded.deleteDraft(DRAFT_ID_2);
     expect(reloaded.getSnapshot().drafts.some((d) => d.draft_id === DRAFT_ID_2)).toBe(false);
     expect(storage.snapshot().some((d) => d.draft_id === DRAFT_ID_2)).toBe(false);
+    expect(storage.snapshot().find(d => d.draft_id === corruptId)?.source).toBe("extension");
 
     // Video drafts upload with duration/fps/frame metadata.
     const video = createVideoDraft(

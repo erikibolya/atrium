@@ -22,15 +22,15 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::queue::UpdateRunInput;
+use crate::queue::tx::{enqueue_approved_merge_in_tx, enqueue_retry_in_tx};
 use crate::queue::update_run_in_tx;
 use crate::queue::{
     CommandCompletionHook, CommandCompletionStatus, CommandKind, CompletionContext,
-    CompletionHookFuture, EnqueueMergeRunRequest, EnqueueRunTaskRequest, InsertReviewDecisionInput,
-    QueueActor, QueueError, ReviewDecisionSource, ReviewDecisionVerdict, RunRecord,
-    RunTransitionInput, TaskRecord, TaskReviewStateInput, TaskTransitionInput,
-    enqueue_merge_run_in_tx, enqueue_run_task_in_tx, insert_review_decision_in_tx, lock_run_in_tx,
-    lock_task_in_tx, record_audit_in_tx, transition_run_in_tx, transition_task_in_tx,
-    update_task_review_state_in_tx,
+    CompletionHookFuture, EnqueueMergeRunRequest, InsertReviewDecisionInput, QueueActor,
+    QueueError, ReviewDecisionSource, ReviewDecisionVerdict, RunRecord, RunTransitionInput,
+    TaskRecord, TaskReviewStateInput, TaskTransitionInput, insert_review_decision_in_tx,
+    lock_run_in_tx, lock_task_in_tx, record_audit_in_tx, transition_run_in_tx,
+    transition_task_in_tx, update_task_review_state_in_tx,
 };
 use crate::review::gate::{RejectionGateContext, SignatureEvidence, apply_rejection_gate_in_tx};
 use crate::review::policy::{
@@ -87,11 +87,25 @@ impl CommandCompletionHook for RunsCompletionHook {
         Box::pin(async move {
             let parsed = parse_stored_result(context)?;
             match context.kind {
-                CommandKind::RunTask => Box::pin(self.handle_run_task(context, &parsed, tx)).await,
+                CommandKind::RunTask => {
+                    Box::pin(self.handle_run_task(context, &parsed, tx, None)).await
+                }
                 CommandKind::MergeRun => self.handle_merge_run(context, &parsed, tx).await,
             }
         })
     }
+}
+
+/// No hook effects have been committed. Settle the original usage, keep
+/// verification evidence and refund the attempt without applying a verdict.
+pub(crate) async fn record_unavailable_result(
+    tx: &mut Transaction<'_, Postgres>,
+    context: &CompletionContext,
+    reason: &'static str,
+) -> Result<(), QueueError> {
+    let parsed = parse_stored_result(context)?;
+    crate::budgets::record_spend_after_run_completion(tx, context).await?;
+    Box::pin(RunsCompletionHook::new().handle_run_task(context, &parsed, tx, Some(reason))).await
 }
 
 fn wire_findings_to_core(
@@ -251,6 +265,7 @@ impl RunsCompletionHook {
         context: &CompletionContext,
         parsed: &ParsedStoredResult,
         tx: &mut Transaction<'_, Postgres>,
+        unavailable: Option<&'static str>,
     ) -> Result<(), QueueError> {
         let run_id = context
             .run_id
@@ -367,6 +382,26 @@ impl RunsCompletionHook {
         let parsed = &repaired;
         let run =
             persist_run_task_evidence_in_tx(tx, context, &run, &task, parsed, actor, now).await?;
+        if let Some(reason) = unavailable {
+            // Usage has been settled by the budget hook. Retain the exact
+            // worker receipt for replay and never convert this to an approval.
+            sqlx::query("UPDATE worker_commands SET status='failed' WHERE id=$1")
+                .bind(context.command_id)
+                .execute(tx.as_mut())
+                .await?;
+            return apply_infrastructure_failure_in_tx(
+                tx,
+                run.id,
+                task.id,
+                FailureReason::ArtifactIoFailed,
+                None,
+                Some(reason),
+                RunStatus::Failed,
+                actor,
+                now,
+            )
+            .await;
+        }
         let result = parsed.run_task.as_ref();
 
         if parsed.status != CommandCompletionStatus::Succeeded {
@@ -819,6 +854,41 @@ impl RunsCompletionHook {
     ) -> Result<(), QueueError> {
         let findings_json = serde_json::to_value(&reviewer.findings)
             .map_err(|_| QueueError::Internal("review findings encoding"))?;
+        // Retain the identity of the reviewed change, and the result of the
+        // session comparison without duplicating any builder session data.
+        // A prepared commit has no builder; admission pins the head and
+        // explicitly excludes builder output on this path.
+        let adopted_head = crate::queue::tx::verified_existing_head(tx, run.id).await?;
+        let builder = result
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.session_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !id.contains("[REDACTED]"));
+        let independent = reviewer
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|id| {
+                !id.is_empty()
+                    && !id.contains("[REDACTED]")
+                    && (builder.is_some_and(|builder| builder != id)
+                        || (adopted_head.is_some()
+                            && adopted_head == run.head_commit
+                            && builder.is_none()))
+            });
+        if project.protected_integration && task.kind == TaskKind::Implementation && !independent {
+            return apply_configuration_block_in_tx(
+                tx,
+                run.id,
+                task.id,
+                FailureReason::ReviewerConfigFailed,
+                Some("Protected publication requires a verifiable independent reviewer session."),
+                actor,
+                now,
+            )
+            .await;
+        }
         let decision = insert_review_decision_in_tx(
             tx,
             &InsertReviewDecisionInput {
@@ -832,6 +902,9 @@ impl RunsCompletionHook {
                 findings: findings_json,
                 policy_snapshot: json!({
                     "decision": "reviewer_approve",
+                    "independent_review": independent,
+                    "approved_base": run.base_commit,
+                    "approved_head": run.head_commit,
                     "review_policy": merge_policy_label(project.review_policy),
                     "task_kind": task.kind.as_str(),
                     "verify_exit_code": verify_exit_code,
@@ -857,9 +930,7 @@ impl RunsCompletionHook {
         // full-autonomy review mode. It waits for a human decision on the autonomy review surface.
         let autonomy_linked = task.autonomy_session_id.is_some();
         let auto_merge = !autonomy_linked
-            && crate::queue::tx::verified_existing_head(tx, run.id)
-                .await?
-                .is_none()
+            && adopted_head.is_none()
             && auto_merge_permitted(task.kind, project.review_policy, true, true, false);
         if auto_merge {
             if !merge_target_permitted(&project.default_branch) {
@@ -886,7 +957,7 @@ impl RunsCompletionHook {
             .await?;
             let task_branch = merge_task_branch(run, &updated_task);
             let target_branch = project.default_branch.trim().to_owned();
-            let enqueue = enqueue_merge_run_in_tx(
+            let enqueue = enqueue_approved_merge_in_tx(
                 tx,
                 &EnqueueMergeRunRequest {
                     run_id: run.id,
@@ -1291,6 +1362,8 @@ impl RunsCompletionHook {
                 ));
             };
             let merge_commit = bound_identifier(merge_commit, 128);
+            // The queue holds the evidence or has requested recovery. Keep
+            // the actual commit and require independent acceptance before Done.
             let updated_run = update_run_in_tx(
                 tx,
                 &UpdateRunInput {
@@ -1454,7 +1527,7 @@ impl RunsCompletionHook {
                     },
                 )
                 .await?;
-                let ready_task = transition_task_in_tx(
+                let mut ready_task = transition_task_in_tx(
                     tx,
                     &TaskTransitionInput {
                         task_id: review_state.id,
@@ -1468,19 +1541,14 @@ impl RunsCompletionHook {
                     },
                 )
                 .await?;
-                let enqueue = enqueue_run_task_in_tx(
-                    tx,
-                    &EnqueueRunTaskRequest {
-                        task_id: ready_task.id,
-                        idempotency_key: None,
-                        payload: json!({}),
-                        priority: None,
-                        actor,
-                        now,
-                    },
-                )
-                .await?;
-                next_command_id = Some(enqueue.command.id);
+                if (ready_task.design_handoff_id.is_none()
+                    || context.queue_config.artifact_store.is_some())
+                    && crate::queue::evidence::held(tx, &ready_task)
+                        .await?
+                        .is_none()
+                {
+                    next_command_id = enqueue_retry_in_tx(tx, &mut ready_task, actor, now).await?;
+                }
                 ready_task
             } else {
                 transition_task_in_tx(
@@ -1507,7 +1575,9 @@ impl RunsCompletionHook {
                     to: RunStatus::Failed,
                     failure_reason: Some(FailureReason::Unexpected),
                     failure_feedback: Some(conflict_message.clone()),
-                    failure_message: Some(conflict_message.clone()),
+                    // The run's verify output belongs to the reviewed commit.
+                    // Report the merge diagnostic in its own event below.
+                    failure_message: None,
                     actor,
                     now,
                 },
@@ -1615,7 +1685,7 @@ impl RunsCompletionHook {
                         to: RunStatus::Failed,
                         failure_reason: Some(reason),
                         failure_feedback: feedback.clone(),
-                        failure_message: diagnostic.clone(),
+                        failure_message: None,
                         actor,
                         now,
                     },
@@ -1633,6 +1703,8 @@ impl RunsCompletionHook {
                         "failure_class": "infrastructure",
                         "outcome": "budget_blocked",
                         "infrastructure_budget_exhausted": true,
+                        "attention_reason": "infrastructure_exhausted",
+                        "next_step": "Check the target branch for the approved commit and record the result before starting another run.",
                         "message": diagnostic,
                         "task_status": blocked_task.status.as_str(),
                         "run_status": failed_run.status.as_str(),
@@ -1674,7 +1746,7 @@ impl RunsCompletionHook {
                 ));
             }
             let task_branch = merge_task_branch(&run, &updated_task);
-            let enqueue = enqueue_merge_run_in_tx(
+            let enqueue = enqueue_approved_merge_in_tx(
                 tx,
                 &EnqueueMergeRunRequest {
                     run_id: run.id,
@@ -1754,7 +1826,7 @@ impl RunsCompletionHook {
                 to: RunStatus::Failed,
                 failure_reason: Some(reason),
                 failure_feedback: feedback.clone(),
-                failure_message: diagnostic.clone(),
+                failure_message: None,
                 actor,
                 now,
             },

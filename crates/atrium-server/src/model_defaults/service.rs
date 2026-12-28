@@ -28,7 +28,8 @@ use crate::api::http::{
 };
 use crate::audit::{AuditOutcome, AuditRecord, AuditRepository};
 use crate::auth::RequestContext;
-use crate::error::{ApiError, ApiResult, ErrorCode};
+use crate::error::ApiResult;
+use crate::queue::QueueError;
 
 /// Stable UUID of the singleton row in `instance_settings`.
 #[must_use]
@@ -163,14 +164,11 @@ pub(crate) async fn load_model_defaults(pool: &PgPool) -> ApiResult<StoredModelD
     })
 }
 
-fn invalid_prescribed_model() -> ApiError {
-    ApiError::new(
-        ErrorCode::Conflict,
-        "Prescribed model configuration is missing or invalid.",
-    )
+fn invalid_prescribed_model() -> QueueError {
+    QueueError::Conflict("Prescribed model configuration is missing or invalid.")
 }
 
-fn parse_configured_model(value: &str) -> ApiResult<RoleModelDefault> {
+fn parse_configured_model(value: &str) -> Result<RoleModelDefault, QueueError> {
     parse_model_reference(value).map_err(|_| invalid_prescribed_model())
 }
 
@@ -180,7 +178,7 @@ async fn role_layer_model(
     team_id: Option<Uuid>,
     role_key: &str,
     team_scoped: bool,
-) -> ApiResult<Option<Option<String>>> {
+) -> Result<Option<Option<String>>, QueueError> {
     let row = if team_scoped {
         let Some(team_id) = team_id else {
             return Ok(None);
@@ -192,8 +190,7 @@ async fn role_layer_model(
         .bind(team_id)
         .bind(role_key)
         .fetch_optional(&mut *conn)
-        .await
-        .map_err(|error| database_error(&error))?
+        .await?
     } else {
         sqlx::query(
             "SELECT model FROM roles WHERE project_id = $1 AND team_id IS NULL AND key = $2 AND status = 'active' ORDER BY created_at ASC, id ASC LIMIT 1",
@@ -201,39 +198,25 @@ async fn role_layer_model(
         .bind(project_id)
         .bind(role_key)
         .fetch_optional(&mut *conn)
-        .await
-        .map_err(|error| database_error(&error))?
+        .await?
     };
-    match row {
-        Some(row) => {
-            let model: Option<String> = row
-                .try_get("model")
-                .map_err(|error| internal_error("role model decode failed", &error))?;
-            Ok(Some(model))
-        }
-        None => Ok(None),
-    }
+    Ok(row.map(|row| row.try_get("model")).transpose()?)
 }
 
 async fn global_layer_model(
     conn: &mut PgConnection,
     role_key: &str,
-) -> ApiResult<Option<RoleModelDefault>> {
+) -> Result<Option<RoleModelDefault>, QueueError> {
     let row =
         sqlx::query("SELECT model, variant FROM instance_role_model_defaults WHERE role_key = $1")
             .bind(role_key)
             .fetch_optional(&mut *conn)
-            .await
-            .map_err(|error| database_error(&error))?;
+            .await?;
     let Some(row) = row else {
         return Ok(None);
     };
-    let model: String = row
-        .try_get("model")
-        .map_err(|error| internal_error("default model decode failed", &error))?;
-    let variant: Option<String> = row
-        .try_get("variant")
-        .map_err(|error| internal_error("default variant decode failed", &error))?;
+    let model: String = row.try_get("model")?;
+    let variant: Option<String> = row.try_get("variant")?;
     let parsed = parse_configured_model(&model)?;
     if let Some(variant) = variant.as_deref() {
         let mut issues = Vec::new();
@@ -268,7 +251,7 @@ pub(crate) async fn resolve_model_selection_in(
     team_id: Option<Uuid>,
     role_key: Option<&str>,
     explicit_agent_model: Option<&str>,
-) -> ApiResult<EffectiveModel> {
+) -> Result<EffectiveModel, QueueError> {
     if let Some(value) = explicit_agent_model {
         let parsed = parse_configured_model(value)?;
         return Ok(EffectiveModel::resolved(
@@ -322,7 +305,7 @@ pub(crate) async fn resolve_role_model_in(
     project_id: Uuid,
     team_id: Option<Uuid>,
     role_key: Option<&str>,
-) -> ApiResult<EffectiveModel> {
+) -> Result<EffectiveModel, QueueError> {
     resolve_model_selection_in(conn, project_id, team_id, role_key, None).await
 }
 
@@ -338,36 +321,8 @@ pub(crate) async fn resolve_agent_model_in(
     team_id: Option<Uuid>,
     role_key: Option<&str>,
     explicit_agent_model: Option<&str>,
-) -> ApiResult<EffectiveModel> {
+) -> Result<EffectiveModel, QueueError> {
     resolve_model_selection_in(conn, project_id, team_id, role_key, explicit_agent_model).await
-}
-
-/// Resolves the effective model selection for an already-selected phase agent using a pooled
-/// connection. Callers pass the exact agent model and effective team selected for the phase so
-/// model resolution can never pick a different competing agent or team role.
-///
-/// # Errors
-///
-/// Returns a redacted database/internal error or a prescribed-model conflict error.
-pub(crate) async fn resolve_phase_model_for_project(
-    pool: &PgPool,
-    project_id: Uuid,
-    team_id: Option<Uuid>,
-    role_key: Option<&str>,
-    explicit_agent_model: Option<&str>,
-) -> ApiResult<EffectiveModel> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|error| database_error(&error))?;
-    resolve_model_selection_in(
-        &mut conn,
-        project_id,
-        team_id,
-        role_key,
-        explicit_agent_model,
-    )
-    .await
 }
 
 /// Deterministic agent and team scope selected for a task-role model resolution.
@@ -392,7 +347,7 @@ pub(crate) async fn resolve_claim_phase_in(
     role_key: &str,
     assigned: Option<Uuid>,
     reviewer: bool,
-) -> ApiResult<(TaskModelScope, Option<EffectiveModel>)> {
+) -> Result<(TaskModelScope, Option<EffectiveModel>), QueueError> {
     let mut scope = TaskModelScope {
         agent_id: None,
         team_id,
@@ -411,22 +366,14 @@ pub(crate) async fn resolve_claim_phase_in(
         )
         .bind(project_id).bind(role_key).bind(team_id).bind(assigned).bind(reviewer)
         .fetch_optional(&mut *conn)
-        .await
-        .map_err(|error| database_error(&error))?;
+        .await?;
         if !reviewer && row.is_none() {
-            return Err(ApiError::internal_error());
+            return Err(QueueError::Internal("assigned agent unavailable"));
         }
         if let Some(row) = row {
-            scope.agent_id = Some(
-                row.try_get("agent_id")
-                    .map_err(|error| database_error(&error))?,
-            );
-            scope.agent_model = row
-                .try_get("model")
-                .map_err(|error| database_error(&error))?;
-            scope.team_id = team_id.or(row
-                .try_get("team_id")
-                .map_err(|error| database_error(&error))?);
+            scope.agent_id = Some(row.try_get("agent_id")?);
+            scope.agent_model = row.try_get("model")?;
+            scope.team_id = team_id.or(row.try_get("team_id")?);
         }
     }
     let selection = match resolve_model_selection_in(
@@ -439,7 +386,7 @@ pub(crate) async fn resolve_claim_phase_in(
     .await
     {
         Ok(model) => Some(model),
-        Err(error) if error.code() == ErrorCode::Conflict => None,
+        Err(QueueError::Conflict(_)) => None,
         Err(error) => return Err(error),
     };
     Ok((scope, selection))

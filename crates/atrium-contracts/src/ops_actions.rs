@@ -405,7 +405,7 @@ pub struct OpsWorkerRevokeResponse {
     pub status: String,
     /// Number of bound agent tokens revoked in the same transaction.
     pub revoked_agent_tokens: u64,
-    /// Number of active leases that will expire/recover under P2-01 policy.
+    /// Unexpired command and Git checkout leases awaiting expiry or recovery.
     pub active_leases: u64,
     /// True when the worker was already revoked.
     pub replayed: bool,

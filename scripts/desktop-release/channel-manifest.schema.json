@@ -43,10 +43,20 @@
     "platforms": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["windows-x86_64-nsis"],
+      "minProperties": 1,
+      "maxProperties": 1,
       "properties": {
         "windows-x86_64-nsis": {
-          "$ref": "#/$defs/platform"
+          "$ref": "#/$defs/platform",
+          "properties": {
+            "url": { "pattern": "^https://[^\\s/?#@]+/(?:[^\\s?#%]+/)?(?:dev|stable)/Atrium_[0-9a-zA-Z.%-]+_x64-setup\\.exe$" }
+          }
+        },
+        "linux-x86_64-elf": {
+          "$ref": "#/$defs/platform",
+          "properties": {
+            "url": { "pattern": "^https://[^\\s/?#@]+/(?:[^\\s?#%]+/)?linux-x86_64/(?:dev|stable)/Atrium_[0-9a-zA-Z.%-]+_linux-x86_64\\.bin$" }
+          }
         }
       }
     }
@@ -60,7 +70,7 @@
         "url": {
           "type": "string",
           "maxLength": 2048,
-          "pattern": "^https://[^\\s/?#@]+/(?:[^\\s?#%]+/)?(?:dev|stable)/Atrium_[0-9a-zA-Z.%-]+_x64-setup\\.exe$"
+          "pattern": "^https://"
         },
         "signature": {
           "type": "string",

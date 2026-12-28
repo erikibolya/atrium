@@ -73,6 +73,14 @@ The owner starts device authorization from the notification bell. Only that sess
 read the short-lived code. A successful worker report clears the sign-in notice and
 records a code-free audit event. Task and loop recovery remain explicit.
 
+The worker must have reported in the last 40 seconds to start a request. The
+request lasts up to ten minutes. Polling does not renew the owner's session.
+Logging out, losing the owner role or reaching the session deadline stops the
+exchange. The server serializes changes per worker, checks the active owner
+session, registration and `worker:heartbeat` grant after any audit wait, and
+publishes the new in-memory status only after commit. Other workers can
+continue to report. A server restart discards pending codes.
+
 The [test inventory](../TESTING.md#at-s14--worker-chatgpt-sign-in) covers the local
 flow with a simulated issuer. Live acceptance requires the owner to authorize the
 intended worker and check an independent review with the selected model.

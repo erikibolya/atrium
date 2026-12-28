@@ -860,6 +860,24 @@
       ],
       "type": "object"
     },
+    "CaptureEvidencePayload": {
+      "description": "Availability of all required Capture inputs for a task.",
+      "properties": {
+        "missing": {
+          "description": "True until the required inputs have been restored and verified.",
+          "type": "boolean"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task whose claim or review was affected."
+        }
+      },
+      "required": [
+        "missing",
+        "task_id"
+      ],
+      "type": "object"
+    },
     "CaptureId": {
       "description": "UUIDv7 string identifier (capture id)",
       "format": "uuid",
@@ -1165,6 +1183,50 @@
           "type": "string"
         }
       ]
+    },
+    "DesignHandoffEventPayload": {
+      "description": "Implementation handoff event payload.",
+      "properties": {
+        "decision_id": {
+          "$ref": "#/$defs/DesignDecisionId",
+          "description": "Decision id."
+        },
+        "handoff_id": {
+          "$ref": "#/$defs/DesignHandoffId",
+          "description": "Handoff id."
+        },
+        "implementation_task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Implementation task id."
+        },
+        "pending_rebuild": {
+          "description": "Pending rebuild marker.",
+          "type": "boolean"
+        },
+        "study_id": {
+          "$ref": "#/$defs/DesignStudyId",
+          "description": "Study id."
+        },
+        "variant_id": {
+          "$ref": "#/$defs/DesignVariantId",
+          "description": "Variant id."
+        }
+      },
+      "required": [
+        "decision_id",
+        "handoff_id",
+        "implementation_task_id",
+        "pending_rebuild",
+        "study_id",
+        "variant_id"
+      ],
+      "type": "object"
+    },
+    "DesignHandoffId": {
+      "description": "UUIDv7 string identifier (design handoff id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
     },
     "DesignRoundId": {
       "description": "UUIDv7 string identifier (design round id)",
@@ -1603,6 +1665,9 @@
         "project.created",
         "project.updated",
         "project.archived",
+        "project.restored",
+        "project.deleted",
+        "project.permanently_deleted",
         "membership.added",
         "membership.updated",
         "membership.removed",
@@ -1611,6 +1676,8 @@
         "token.revoked",
         "task.created",
         "task.updated",
+        "task.deleted",
+        "task.permanently_deleted",
         "task.status_changed",
         "task.feedback_updated",
         "task.unblocked",
@@ -1626,6 +1693,8 @@
         "loop.updated",
         "capture.created",
         "capture.updated",
+        "capture.evidence_missing",
+        "capture.evidence_restored",
         "round.created",
         "design.study_created",
         "design.generation_requested",
@@ -1635,6 +1704,9 @@
         "design.generation_cancelled",
         "design.variant_ready",
         "design.decision_recorded",
+        "design.handoff_created",
+        "design.handoff_pending_rebuild",
+        "design.handoff_restored",
         "knowledge.proposed",
         "knowledge.activated",
         "knowledge.superseded",
@@ -1681,6 +1753,7 @@
         "environment.updated",
         "environment.deleted",
         "environment.deployment_status_changed",
+        "environment.push_observed",
         "environment.candidate_created"
       ],
       "maxLength": 128,
@@ -1692,6 +1765,9 @@
         "project.created",
         "project.updated",
         "project.archived",
+        "project.restored",
+        "project.deleted",
+        "project.permanently_deleted",
         "membership.added",
         "membership.updated",
         "membership.removed",
@@ -1700,6 +1776,8 @@
         "token.revoked",
         "task.created",
         "task.updated",
+        "task.deleted",
+        "task.permanently_deleted",
         "task.status_changed",
         "task.feedback_updated",
         "task.unblocked",
@@ -1715,6 +1793,8 @@
         "loop.updated",
         "capture.created",
         "capture.updated",
+        "capture.evidence_missing",
+        "capture.evidence_restored",
         "round.created",
         "design.study_created",
         "design.generation_requested",
@@ -1724,6 +1804,9 @@
         "design.generation_cancelled",
         "design.variant_ready",
         "design.decision_recorded",
+        "design.handoff_created",
+        "design.handoff_pending_rebuild",
+        "design.handoff_restored",
         "knowledge.proposed",
         "knowledge.activated",
         "knowledge.superseded",
@@ -1770,6 +1853,7 @@
         "environment.updated",
         "environment.deleted",
         "environment.deployment_status_changed",
+        "environment.push_observed",
         "environment.candidate_created"
       ]
     },
@@ -2305,6 +2389,134 @@
         }
       ]
     },
+    "PushObservationEventPayload": {
+      "description": "Event and audit payload. It contains only identifiers and safe status codes.",
+      "properties": {
+        "commit_sha": {
+          "description": "Full commit from the merged PR.",
+          "type": "string"
+        },
+        "deployment_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvironmentDeploymentId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set only after confirmation."
+        },
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Alpha environment."
+        },
+        "image_digest": {
+          "description": "Immutable digest from the registry evidence.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job_id": {
+          "description": "Checkout whose Git verification led to the observation.",
+          "type": "string"
+        },
+        "local_commit": {
+          "description": "Original reviewed local merge.",
+          "type": "string"
+        },
+        "publish_job_id": {
+          "description": "Verified publish job.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Safe diagnostic code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_attempt": {
+          "description": "Attempt within that run.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "description": "Gitea Actions run identifier.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stage": {
+          "$ref": "#/$defs/PushObservationStage",
+          "description": "Latest delivery step."
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Originating task."
+        }
+      },
+      "required": [
+        "commit_sha",
+        "environment_id",
+        "job_id",
+        "local_commit",
+        "stage"
+      ],
+      "type": "object"
+    },
+    "PushObservationStage": {
+      "description": "Delivery progress of an existing push pipeline.",
+      "oneOf": [
+        {
+          "const": "push_ci",
+          "description": "Waiting for an exact, post-merge push run.",
+          "type": "string"
+        },
+        {
+          "const": "publish",
+          "description": "Waiting for the configured publish job.",
+          "type": "string"
+        },
+        {
+          "const": "activation",
+          "description": "Checking signed registry and runtime evidence.",
+          "type": "string"
+        },
+        {
+          "const": "readiness",
+          "description": "Verifying the environment is serving requests.",
+          "type": "string"
+        },
+        {
+          "const": "confirmed",
+          "description": "The environment was confirmed serving this digest.",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "Another build or destination took precedence.",
+          "type": "string"
+        }
+      ]
+    },
     "ReviewDecisionId": {
       "description": "UUIDv7 string identifier (review decision id)",
       "format": "uuid",
@@ -2545,6 +2757,17 @@
             "null"
           ]
         },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Associated task on server-generated evidence events."
+        },
         "temporary_agent_id": {
           "anyOf": [
             {
@@ -2632,6 +2855,17 @@
         "from_status": {
           "$ref": "#/$defs/RunStatus",
           "description": "Previous status."
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Task containing the run, absent from older events."
         },
         "to_status": {
           "$ref": "#/$defs/RunStatus",
@@ -2759,6 +2993,19 @@
         "priority",
         "status",
         "title"
+      ],
+      "type": "object"
+    },
+    "TaskDeletedPayload": {
+      "description": "Task identifier shared by soft and permanent deletion events.",
+      "properties": {
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task to remove from local snapshots."
+        }
+      },
+      "required": [
+        "task_id"
       ],
       "type": "object"
     },
@@ -3278,6 +3525,24 @@
       "version": 1
     },
     {
+      "payload_ref": "#/$defs/ProjectEventPayload",
+      "payload_schema": "ProjectEventPayload",
+      "type": "project.restored",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/ProjectEventPayload",
+      "payload_schema": "ProjectEventPayload",
+      "type": "project.deleted",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/ProjectEventPayload",
+      "payload_schema": "ProjectEventPayload",
+      "type": "project.permanently_deleted",
+      "version": 1
+    },
+    {
       "payload_ref": "#/$defs/MembershipEventPayload",
       "payload_schema": "MembershipEventPayload",
       "type": "membership.added",
@@ -3323,6 +3588,18 @@
       "payload_ref": "#/$defs/TaskUpdatedPayload",
       "payload_schema": "TaskUpdatedPayload",
       "type": "task.updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskDeletedPayload",
+      "payload_schema": "TaskDeletedPayload",
+      "type": "task.deleted",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskDeletedPayload",
+      "payload_schema": "TaskDeletedPayload",
+      "type": "task.permanently_deleted",
       "version": 1
     },
     {
@@ -3416,6 +3693,18 @@
       "version": 1
     },
     {
+      "payload_ref": "#/$defs/CaptureEvidencePayload",
+      "payload_schema": "CaptureEvidencePayload",
+      "type": "capture.evidence_missing",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/CaptureEvidencePayload",
+      "payload_schema": "CaptureEvidencePayload",
+      "type": "capture.evidence_restored",
+      "version": 1
+    },
+    {
       "payload_ref": "#/$defs/RoundCreatedPayload",
       "payload_schema": "RoundCreatedPayload",
       "type": "round.created",
@@ -3467,6 +3756,24 @@
       "payload_ref": "#/$defs/DesignDecisionEventPayload",
       "payload_schema": "DesignDecisionEventPayload",
       "type": "design.decision_recorded",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignHandoffEventPayload",
+      "payload_schema": "DesignHandoffEventPayload",
+      "type": "design.handoff_created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignHandoffEventPayload",
+      "payload_schema": "DesignHandoffEventPayload",
+      "type": "design.handoff_pending_rebuild",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignHandoffEventPayload",
+      "payload_schema": "DesignHandoffEventPayload",
+      "type": "design.handoff_restored",
       "version": 1
     },
     {
@@ -3743,6 +4050,12 @@
       "payload_ref": "#/$defs/EnvironmentDeploymentEventPayload",
       "payload_schema": "EnvironmentDeploymentEventPayload",
       "type": "environment.deployment_status_changed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/PushObservationEventPayload",
+      "payload_schema": "PushObservationEventPayload",
+      "type": "environment.push_observed",
       "version": 1
     },
     {

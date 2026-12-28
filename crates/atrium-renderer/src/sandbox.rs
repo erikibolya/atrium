@@ -265,6 +265,38 @@ pub fn probe_sandbox_capabilities(config: &SandboxConfig) -> SandboxCapabilities
     }
 }
 
+/// Use the same namespace, session and system mount requirements at registration
+/// and at launch. A probe never needs the host root, a project or an adapter.
+fn bubblewrap_base_args() -> Vec<&'static str> {
+    let mut args = vec![
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-net",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--clearenv",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+    ];
+    for path in [
+        "/usr",
+        "/bin",
+        "/lib",
+        "/lib64",
+        "/sbin",
+        "/etc/ld.so.cache",
+    ] {
+        if Path::new(path).exists() {
+            args.extend(["--ro-bind", path, path]);
+        }
+    }
+    args
+}
+
 fn probe_bubblewrap(config: &SandboxConfig) -> SandboxModeProbe {
     let env = probe_env();
     let Some((success, stdout, _stderr)) = run_probe(
@@ -290,17 +322,13 @@ fn probe_bubblewrap(config: &SandboxConfig) -> SandboxModeProbe {
         .split_whitespace()
         .next_back()
         .map(str::to_owned);
-    // Probe unprivileged user namespace creation with a minimal read-only rootfs mapping.
-    let probe_args = [
-        "--unshare-user",
-        "--unshare-net",
-        "--die-with-parent",
-        "--ro-bind",
-        "/",
-        "/",
+    let mut probe_args = bubblewrap_base_args();
+    probe_args.extend([
         "--",
-        "/bin/true",
-    ];
+        "/bin/sh",
+        "-c",
+        "test -r /proc/self/status && test -c /dev/null",
+    ]);
     let probe = run_probe(&config.bwrap_bin, &probe_args, &env, config.probe_timeout);
     match probe {
         Some((true, _, _)) => SandboxModeProbe {
@@ -312,7 +340,7 @@ fn probe_bubblewrap(config: &SandboxConfig) -> SandboxModeProbe {
             available: false,
             version,
             reason: Some(
-                "bubblewrap user namespaces are not permitted in this environment".to_owned(),
+                "bubblewrap could not start the required namespaces, mounts and shell".to_owned(),
             ),
         },
         None => SandboxModeProbe {
@@ -744,33 +772,10 @@ fn build_bubblewrap_launch(
         &config.toolchain_paths,
         true,
     );
-    let mut args: Vec<String> = vec![
-        "--die-with-parent".to_owned(),
-        "--new-session".to_owned(),
-        "--unshare-user".to_owned(),
-        "--unshare-pid".to_owned(),
-        "--unshare-net".to_owned(),
-        "--unshare-ipc".to_owned(),
-        "--unshare-uts".to_owned(),
-        "--clearenv".to_owned(),
-        "--proc".to_owned(),
-        "/proc".to_owned(),
-        "--dev".to_owned(),
-        "/dev".to_owned(),
-    ];
-    for source in ["/usr", "/bin", "/lib", "/lib64", "/sbin"] {
-        let path = Path::new(source);
-        if path.exists() {
-            args.push("--ro-bind".to_owned());
-            args.push(source.to_owned());
-            args.push(source.to_owned());
-        }
-    }
-    if Path::new("/etc/ld.so.cache").exists() {
-        args.push("--ro-bind".to_owned());
-        args.push("/etc/ld.so.cache".to_owned());
-        args.push("/etc/ld.so.cache".to_owned());
-    }
+    let mut args: Vec<String> = bubblewrap_base_args()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     args.push("--dir".to_owned());
     args.push("/opt".to_owned());
     args.push("--dir".to_owned());

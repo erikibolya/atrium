@@ -381,10 +381,14 @@ async fn artifact_project_api_upload_download_dedup_media_validation_and_paginat
             "/file"
         );
     }
+    // A valid request ID can contain the same three hex digits as the filename prefix.
+    let request_id = "019b99f1-55d0-744a-9b15-b1ac7b2febad";
+    let mut nul_headers = member_session.mutation_headers();
+    nul_headers.insert("x-request-id", HeaderValue::from_static(request_id));
     let nul_headers_rejected = upload_project_artifact(
         &app,
         &project.to_string(),
-        &member_session.mutation_headers(),
+        &nul_headers,
         &[file_part("file", Some("bad\u{0000}name.png"), None, &png)],
     )
     .await;
@@ -396,7 +400,15 @@ async fn artifact_project_api_upload_download_dedup_media_validation_and_paginat
         "NUL filename must be rejected safely: {}",
         nul_headers_rejected.text
     );
-    assert!(!nul_headers_rejected.text.contains("bad"));
+    assert_eq!(
+        nul_headers_rejected.header("x-request-id"),
+        Some(request_id)
+    );
+    let mut envelope = nul_headers_rejected.body;
+    assert_eq!(envelope["error"]["request_id"].take(), request_id);
+    let remaining = envelope.to_string();
+    assert!(!remaining.contains("bad"));
+    assert!(!remaining.contains("name.png"));
     let mut bad_raw_headers = member_session.mutation_headers();
     bad_raw_headers.insert(
         header::CONTENT_TYPE,

@@ -505,6 +505,8 @@ impl CapturedVideo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoStatusView {
     pub recording: bool,
+    /// Native session identity, returned only to the window that started it.
+    pub recording_id: Option<String>,
     pub started_at_ms: Option<u64>,
     pub max_duration_ms: u64,
 }
@@ -519,7 +521,9 @@ pub trait CaptureBackend: Send + Sync {
     fn capture_thumbnail(&self, request: &ThumbnailRequest) -> CaptureResult<CapturedThumbnail>;
 }
 
-/// Injectable bounded video backend.
+/// Injectable bounded video backend. The backend enforces the requested
+/// duration even if its window stops responding. A successful stop or cancel
+/// (or `video_not_recording`) confirms the backend released the device.
 pub trait VideoBackend: Send + Sync {
     fn backend_name(&self) -> &str;
     fn capabilities(&self) -> VideoCapabilities;

@@ -14,6 +14,7 @@ import {
   STUDIO_VARIANT_B_ID,
   createFakeStudioApi,
   makeGenerationJob,
+  makeJob,
   makeRound,
   makeSecondVariant,
   makeStudy,
@@ -66,6 +67,144 @@ function renderLive(api: FakeStudioApi, emitBridge: ReturnType<typeof eventBridg
 }
 
 describe("Studio automatic generation, live updates and human-approved handoff", () => {
+  it.each(["requestGeneration", "retryGeneration"] as const)(
+    "keeps one key across a lost %s reply and recovers the queued job", async (method) => {
+      const user = userEvent.setup();
+      const job = makeGenerationJob({ state: "failed", retryable: true, failure_code: "timeout" });
+      const api = createFakeStudioApi({
+        study: makeStudy({ state: "generation_failed", status: "failed", generation_state: "failed",
+          generation_job_id: job.id, generation_retryable: true, generation_failure_code: "timeout" }),
+        generationJobs: [job], variants: [], rounds: [makeRound({ state: "failed" })],
+      });
+      const saved = api[method].bind(api);
+      const keys: (string | undefined)[] = [];
+      let accepted: Awaited<ReturnType<typeof saved>> | undefined;
+      const execute = async (...args: Parameters<typeof saved>) => {
+        keys.push(args[4]);
+        if (accepted && args[4] && keys[0] === args[4]) return { ...accepted, replayed: true };
+        accepted = await (saved as typeof api.requestGeneration)(...args as Parameters<typeof api.requestGeneration>);
+        throw new TypeError("fetch interrupted");
+      };
+      api[method] = execute;
+      renderLive(api, eventBridge());
+      const action = method === "retryGeneration" ? "Retry generation" : "Generate again";
+      await user.click(await screen.findByRole("button", { name: action }));
+      expect(keys).toHaveLength(1);
+      expect(keys[0]).toBeTruthy();
+      await user.click(screen.getByRole("button", { name: action }));
+      await waitFor(() => expect(document.querySelector("[data-generation-state=queued]")).toBeVisible());
+      expect(keys).toEqual([keys[0], keys[0]]);
+      expect(api.state.studies[STUDIO_STUDY_ID]?.revision).toBe(6);
+      expect(api.state.generationJobs[STUDIO_STUDY_ID]?.filter(j => j.state === "queued")).toHaveLength(1);
+      expect(document.querySelector("[data-studio-notice='studio.generation.replayed']")).toBeVisible();
+    },
+  );
+  it("keeps a completed generation when its older queued response arrives during an outage", async () => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({ study: makeStudy({ state: "brief_approved", status: "brief_ready" }),
+      rounds: [makeRound({ state: "brief_ready" })], variants: [] });
+    const bridge = eventBridge();
+    const submit = api.requestGeneration.bind(api);
+    let release!: () => void;
+    api.requestGeneration = async (...args) => {
+      const response = await submit(...args);
+      await new Promise<void>(resolve => { release = resolve; });
+      return response;
+    };
+    renderLive(api, bridge);
+    await user.click(await screen.findByRole("button", { name: "Generate variants" }));
+    Object.assign(api.state.studies[STUDIO_STUDY_ID]!, { state: "variants_ready", revision: 7,
+      generation_state: "succeeded", status: "awaiting_decision" });
+    api.state.generationJobs[STUDIO_STUDY_ID]![0]!.state = "succeeded";
+    api.state.variants[STUDIO_STUDY_ID] = [makeVariant()];
+    await act(async () => bridge.emit({ type: "design.generation_completed", project_id: STUDIO_PROJECT_ID,
+      payload: { study_id: STUDIO_STUDY_ID } }));
+    expect(document.querySelector("[data-generation-state=succeeded]")).toBeVisible();
+    api.failNext.getStudy = new TypeError("network disconnected");
+    await act(async () => release());
+    expect(document.querySelector("[data-study-state=variants_ready]")).toBeVisible();
+    expect(document.querySelector("[data-generation-state=succeeded]")).toBeVisible();
+    expect(document.querySelector("[data-studio-notice='studio.generation.requested']")).toBeNull();
+    expect(document.querySelector("[data-variant-id]")).toBeVisible();
+  });
+  it("does not start a new round while a preview rebuild owns this study", async () => {
+    const api = createFakeStudioApi({ study: makeStudy({ generation_state: "succeeded" }),
+      generationJobs: [makeGenerationJob({ state: "succeeded" })], jobs: [makeJob({ state: "running" })] });
+    renderLive(api, eventBridge());
+    await waitFor(() => expect(document.querySelector("[data-generation-state=succeeded]")).toBeVisible());
+    expect(screen.queryByRole("button", { name: "Generate again" })).toBeNull();
+    api.state.jobs[STUDIO_STUDY_ID]![0]!.state = "succeeded";
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await user.click(await screen.findByRole("button", { name: "Generate again" }));
+    await waitFor(() => expect(document.querySelector("[data-generation-state=queued]")).toBeVisible());
+    expect(api.state.rounds[STUDIO_STUDY_ID]).toHaveLength(2);
+  });
+  it("runs just the reviewed preview after confirmation and preserves the queued study across reopen", async () => {
+    const user = userEvent.setup();
+    const job = makeGenerationJob({ state: "queued", metadata: {
+      availability: { generation: "loop_paused", loop_revision: 23 },
+    } });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generating", generation_state: "queued", generation_job_id: job.id }),
+      generationJobs: [job], variants: [],
+    });
+    api.state.session.available_projects[0]!.role = "manager";
+    const props = { api, locale: "cs" as const, initialStudyId: STUDIO_STUDY_ID,
+      runtime: { session: api.state.session, projects: api.state.projects } };
+    const mount = render(<StudioModule {...props} />);
+    const run = await screen.findByRole("button", { name: "Spustit jen tento návrh" });
+    await user.click(run);
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText(/Ostatní úkoly/)).toBeVisible();
+    expect(dialog.getByText(/15 minut/)).toBeVisible();
+    await user.click(dialog.getByRole("button", { name: "Zrušit" }));
+    expect(api.calls.some(c => c.method === "runOnlyGeneration")).toBe(false);
+    await user.click(run);
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Spustit návrh" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.calls.filter(c => c.method === "runOnlyGeneration").map(c => c.args)).toEqual([
+      [STUDIO_PROJECT_ID, job.id, 5, 23],
+    ]);
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]).toHaveLength(1);
+    mount.unmount();
+    render(<StudioModule {...props} />);
+    expect(await screen.findByText(/Spustí se jen tento návrh/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Spustit jen tento návrh" })).toBeNull();
+  });
+
+  it.each(["member", "pat", "stale", "old-server", "restricted"])("keeps isolated preview authority scoped: %s", async (mode) => {
+    const user = userEvent.setup();
+    const job = makeGenerationJob({ state: "queued", metadata: { availability: {
+      generation: mode === "restricted" ? "task_only" : "loop_paused",
+      ...(mode === "old-server" ? {} : { loop_revision: 23 }),
+    } } });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generating", generation_state: "queued", generation_job_id: job.id }),
+      generationJobs: [job], variants: [],
+    });
+    if (mode !== "member") api.state.session.available_projects[0]!.role = "manager";
+    if (mode === "pat") Object.assign(api.state.session.principal, {
+      project_ids: [STUDIO_PROJECT_ID],
+      kind: "pat", scopes: ["design:*", "project:*", "task:*", "capture:*", "artifact:*"],
+    });
+    const bridge = eventBridge();
+    renderLive(api, bridge);
+    await screen.findByRole("progressbar");
+    const name = "Run this preview only";
+    if (mode === "stale") {
+      await user.click(await screen.findByRole("button", { name }));
+      const dialog = within(await screen.findByRole("dialog"));
+      job.metadata = { availability: { generation: "loop_paused", loop_revision: 25 } };
+      await act(async () => bridge.emit({ type: "design.generation_requested", project_id: STUDIO_PROJECT_ID,
+        payload: { study_id: STUDIO_STUDY_ID, job_id: job.id } }));
+      await waitFor(() => expect(dialog.getByRole("button", { name: "Run preview" })).toBeDisabled());
+    } else {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    expect(api.calls.some(c => c.method === "runOnlyGeneration")).toBe(false);
+  });
+
   it.each([
     ["draft", "en", "Generate variants", "Candidate variants"],
     ["brief_approved", "cs", "Vygenerovat varianty", "Kandidátní varianty"],
@@ -281,6 +420,13 @@ describe("Studio automatic generation, live updates and human-approved handoff",
   it.each([
     ["loop_paused", "en", "The project loop is paused"],
     ["task_only", "cs", "Projekt teď zpracovává jen vybraný úkol"],
+    ["outside_schedule", "en", "The project is outside its scheduled hours"],
+    ["outside_schedule", "cs", "Projekt je mimo naplánovaný čas"],
+    ["project_inactive", "cs", "Projekt je neaktivní"],
+    ["budget_wait", "en", "The project or daily budget cannot cover this preview"],
+    ["budget_wait", "cs", "Rozpočet projektu nebo denní limit na tento náhled nestačí"],
+    ["task_budget_exhausted", "en", "The linked task’s budget cannot cover this preview"],
+    ["task_budget_exhausted", "cs", "Rozpočet propojeného úkolu na tento náhled nestačí"],
     ["designer_model_unavailable", "en", "No connected worker offers the selected Designer model"],
     ["designer_model_unavailable", "cs", "Vybraný model pro návrhy není dostupný"],
   ] as const)("shows why generation is waiting on %s and leaves the queue alone", async (generation, locale, text) => {
@@ -539,6 +685,35 @@ describe("Studio automatic generation, live updates and human-approved handoff",
     expect(api.state.generationJobs[STUDIO_STUDY_ID]?.[0]?.id).toBe(failedJob.id);
   });
 
+  it.each([
+    ["timeout", "en", 180_000, "Designer time limit: 3 min", "Retry keeps this limit", "Generate again"],
+    ["opencode_timeout", "cs", 90_125, "Limit Designéra: 90,125 s", "Opakování zachová tento limit", "Vygenerovat znovu"],
+  ] as const)("distinguishes the saved %s from a new Designer plan (%s)", async (code, locale, time, limit, hint, action) => {
+    const user = userEvent.setup();
+    const job = makeGenerationJob({
+      state: "failed", failure_class: "infrastructure", failure_code: code, retryable: true,
+      limits: { ...makeGenerationJob().limits!, wall_timeout_ms: time },
+    });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generation_failed", status: "failed", generation_state: "failed",
+        generation_job_id: job.id, selected_variant_id: undefined }),
+      generationJobs: [job], variants: [],
+    });
+    render(<StudioModule api={api} locale={locale} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+    const failure = await screen.findByText(limit);
+    expect(failure).toBeVisible();
+    const alert = failure.closest("[role=alert]");
+    expect(alert).toHaveTextContent(hint);
+    expect(alert).toHaveTextContent(action);
+    await user.click(screen.getByRole("button", { name: action }));
+    await waitFor(() => expect(document.querySelector("[data-generation-state=queued]")).toBeVisible());
+    expect(screen.queryByText(limit)).toBeNull();
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]).toHaveLength(2);
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]?.[1]?.limits?.wall_timeout_ms).toBe(time);
+    expect(api.calls.some(c => c.method === "retryGeneration")).toBe(false);
+  });
+
   it("does not retry a different job when the current snapshot is missing", async () => {
     const api = createFakeStudioApi({
       study: makeStudy({
@@ -551,6 +726,89 @@ describe("Studio automatic generation, live updates and human-approved handoff",
     expect(await screen.findByText("Current failure")).toBeVisible();
     expect(screen.queryByText("Old failure")).toBeNull();
     expect(screen.queryByRole("button", { name: "Retry generation" })).toBeNull();
+  });
+
+  it.each([
+    ["designer_model_required", "en", "Project settings → Roles & Agents", "Generate again"],
+    ["opencode_config_invalid", "cs", "Nastavení projektu → Role a agenti", "Vygenerovat znovu"],
+  ] as const)("explains %s without blaming the brief or retrying a misconfigured designer", async (code, locale, step, action) => {
+    const user = userEvent.setup();
+    const job = makeGenerationJob({
+      state: "failed", failure_class: "configuration", failure_code: code, retryable: false,
+      failure_message: "Managed sign-in requires an explicit provider/model.",
+    });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generation_failed", status: "failed", generation_state: "failed",
+        generation_job_id: job.id, selected_variant_id: undefined }),
+      generationJobs: [job], variants: [],
+    });
+    render(<StudioModule api={api} locale={locale} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+    const alert = await waitFor(() => {
+      const el = document.querySelector("[data-generation-failure]");
+      expect(el).toBeVisible();
+      return el!;
+    });
+    expect(alert).toHaveTextContent(step);
+    expect(alert).not.toHaveTextContent(/Task-attributable failure|Selhání úkolu/);
+    expect(alert.querySelector("[data-generation-retry]")).toBeNull();
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: action }));
+    await waitFor(() => expect(document.querySelector("[data-generation-state=queued]")).toBeVisible());
+    expect(api.calls.filter(c => c.method === "requestGeneration")).toHaveLength(1);
+  });
+
+  it.each([
+    ["generation_payload_too_large", "en", "Shorten the brief", "Generate again"],
+    ["generation_plan_invalid", "cs", "Zkontrolujte zadání", "Vygenerovat znovu"],
+  ] as const)("gives a way out of %s without retrying an earlier generation", async (code, locale, step, action) => {
+    const user = userEvent.setup();
+    const noPlan = code === "generation_plan_invalid";
+    const job = makeGenerationJob({
+      state: "failed", failure_class: noPlan ? "infrastructure" : "configuration",
+      failure_code: noPlan ? "timeout" : code, retryable: noPlan,
+      failure_message: noPlan ? "Earlier timeout" : "Generation payload is too large.",
+    });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generation_failed", status: "failed", generation_state: "failed",
+        generation_job_id: noPlan ? undefined : job.id, generation_failure_code: code,
+        generation_failure_class: "configuration", generation_retryable: false, selected_variant_id: undefined }),
+      generationJobs: [job], variants: [],
+    });
+    render(<StudioModule api={api} locale={locale} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+    await waitFor(() => expect(document.querySelector("[data-generation-failure]")).toHaveTextContent(step));
+    expect(screen.queryByText("Earlier timeout")).toBeNull();
+    expect(document.querySelector("[data-generation-retry]")).toBeNull();
+    await user.click(screen.getByRole("button", { name: action }));
+    await waitFor(() => expect(document.querySelector("[data-generation-state=queued]")).toBeVisible());
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]).toHaveLength(2);
+    expect(api.calls.some(c => c.method === "retryGeneration")).toBe(false);
+  });
+
+  it.each([
+    ["en", "The source screenshot changed or expired", "New study", "Technical details"],
+    ["cs", "Zdrojový snímek se změnil nebo vypršela jeho platnost", "Nová studie", "Technické podrobnosti"],
+  ] as const)("explains how to replace lost Capture evidence in %s", async (locale, explanation, action, details) => {
+    const user = userEvent.setup();
+    const job = makeGenerationJob({ state: "failed", failure_class: "configuration",
+      failure_code: "capture_unavailable", failure_message: "Original server diagnostic", retryable: false });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generation_failed", status: "failed", generation_state: "failed",
+        generation_job_id: job.id, generation_retryable: false, selected_variant_id: undefined }),
+      generationJobs: [job], variants: [],
+    });
+    render(<StudioModule api={api} locale={locale} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+    const hint = await screen.findByText(explanation, { exact: false });
+    expect(hint).toBeVisible();
+    expect(hint).toHaveTextContent(action);
+    expect(screen.getByText("Original server diagnostic")).not.toBeVisible();
+    await user.click(screen.getByText(details));
+    expect(screen.getByText("Original server diagnostic")).toBeVisible();
+    expect(document.querySelector("[data-generation-retry]")).toBeNull();
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]).toHaveLength(1);
+    expect(api.calls.some(c => c.method === "requestGeneration")).toBe(false);
   });
 
   it("shows non-retryable failure messaging and starts a fresh 2-variant generation", async () => {

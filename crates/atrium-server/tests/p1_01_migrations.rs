@@ -214,6 +214,8 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "deleted_at",
             // Added additively by forward migration 0031_permanent_delete_lifecycle.sql (P9-08).
             "permanently_deleted_at",
+            // 0099_project_revisions.sql: optimistic concurrency for project lifecycle changes.
+            "revision",
         ]),
     );
     tables.insert(
@@ -463,6 +465,10 @@ async fn assert_schema_columns(pool: &PgPool) {
         .expect("personal_access_tokens.scopes exists");
     assert_eq!(scopes.0, "ARRAY");
     assert_eq!(scopes.1, "_text");
+    let revision = &actual["projects"]["revision"];
+    assert_eq!(revision.0, "bigint");
+    assert_eq!(revision.2, "NO");
+    assert_eq!(revision.3.as_deref(), Some("1"));
     let settings = actual
         .get("projects")
         .and_then(|columns| columns.get("settings"))
@@ -1470,4 +1476,59 @@ async fn fixture_isolates_parallel_databases_and_cleans_up() {
     admin_pool.close().await;
 
     second.cleanup().await.expect("cleanup second database");
+}
+
+#[tokio::test]
+async fn overlapping_fixtures_copy_one_migration_history_and_keep_writes_private() {
+    async fn history(pool: &PgPool) -> (i64, Vec<String>) {
+        let oid = sqlx::query_scalar("SELECT 'public._sqlx_migrations'::regclass::oid::bigint")
+            .fetch_one(pool)
+            .await
+            .expect("migration table identity");
+        let rows = sqlx::query_scalar(
+            "SELECT row_to_json(m)::text FROM _sqlx_migrations m ORDER BY version",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("complete SQLx history");
+        (oid, rows)
+    }
+
+    let Some(first) = migrated_test_db_or_skip("first migrated fixture").await else {
+        return;
+    };
+    let (oid, rows) = history(first.pool()).await;
+    assert_eq!(rows.len(), migrations::embedded_versions().len());
+    insert_account(first.pool(), "private@example.test").await;
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version=1")
+        .execute(first.pool())
+        .await
+        .expect("alter only the first copy");
+
+    let second = migrated_test_db_or_skip("second migrated fixture")
+        .await
+        .unwrap();
+    assert_ne!(first.name(), second.name());
+    let (other_oid, other_rows) = history(second.pool()).await;
+    // PostgreSQL copies relation OIDs and exact installation times from a template.
+    assert_eq!(
+        oid, other_oid,
+        "overlapping fixtures repeated the migration work"
+    );
+    assert_eq!(rows, other_rows);
+    first.cleanup().await.expect("drop the first copy");
+
+    let third = migrated_test_db_or_skip("third migrated fixture")
+        .await
+        .unwrap();
+    assert_ne!(second.name(), third.name());
+    drop(second);
+    third.run_migrations().await.expect("validate checksums");
+    assert_eq!(history(third.pool()).await, (oid, rows));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM accounts")
+        .fetch_one(third.pool())
+        .await
+        .expect("count accounts in the last copy");
+    assert_eq!(count, 0);
+    third.cleanup().await.expect("drop the last copy");
 }

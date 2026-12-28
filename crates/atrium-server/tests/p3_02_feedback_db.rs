@@ -300,7 +300,8 @@ async fn split_service_persists_ordered_children_idempotent_replay_and_conflicts
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(parent_after.revision, parent_before.revision);
+    assert_eq!(parent_after.revision, parent_before.revision + 1);
+    assert_eq!(outcome.parent.revision, parent_after.revision);
     assert!(existing_child != outcome.children[0].1.id);
     assert_no_secret(&pool, secret).await;
     assert_no_secret(&pool, token_secret).await;
@@ -318,6 +319,7 @@ async fn split_service_persists_ordered_children_idempotent_replay_and_conflicts
         .await
         .expect("replay split");
     assert!(replay.replayed);
+    assert_eq!(replay.parent.revision, parent_after.revision);
     assert_eq!(replay.children.len(), 2);
     assert_eq!(replay.children[0].1.id, outcome.children[0].1.id);
     assert_eq!(replay.children[1].1.id, outcome.children[1].1.id);

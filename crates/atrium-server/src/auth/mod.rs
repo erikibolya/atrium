@@ -84,6 +84,7 @@ pub use cookies::{
 };
 pub use csrf::{CsrfFailure, method_requires_csrf, validate_csrf};
 pub use extractor::{BearerAuthFuture, BearerTokenAuthenticator, Principal, SessionDetails};
+pub(crate) use extractor::{bearer_digest, invalid_token_error, session_expired_error};
 pub use handlers::MAX_AUTH_JSON_BODY_BYTES;
 pub use password::{
     Argon2Config, DEFAULT_MIN_PASSWORD_CHARS, PasswordError, PasswordHasher, PasswordPolicy,

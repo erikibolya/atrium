@@ -83,6 +83,7 @@ pub struct AppState {
     openai_signins: Arc<openai_signin::SignIns>,
     worker_completion_hook: Arc<dyn queue::CommandCompletionHook>,
     environment_providers: Arc<environments::EnvironmentProviderRegistry>,
+    gitea_pull_requests: Arc<updates::GiteaPullRequestClient>,
 }
 
 impl AppState {
@@ -124,6 +125,7 @@ impl AppState {
                 orchestrator_completion::OrchestratorCompletionHook::new(),
             ),
             environment_providers: Arc::new(environments::EnvironmentProviderRegistry::default()),
+            gitea_pull_requests: Arc::default(),
         }
     }
 
@@ -190,6 +192,19 @@ impl AppState {
         providers: environments::EnvironmentProviderRegistry,
     ) -> Self {
         self.environment_providers = Arc::new(providers);
+        self
+    }
+
+    /// Returns the server-side Gitea client used for protected integration.
+    #[must_use]
+    pub fn gitea_pull_requests(&self) -> &updates::GiteaPullRequestClient {
+        &self.gitea_pull_requests
+    }
+
+    /// Replaces the Gitea client for isolated HTTP tests.
+    #[must_use]
+    pub fn with_gitea_pull_requests(mut self, client: updates::GiteaPullRequestClient) -> Self {
+        self.gitea_pull_requests = Arc::new(client);
         self
     }
 

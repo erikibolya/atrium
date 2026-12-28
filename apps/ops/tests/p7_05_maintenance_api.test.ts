@@ -33,7 +33,7 @@ describe("P7-05 maintenance drain API client", () => {
 
     const started = await api.startDeployDrain(
       { reason: "planned deploy", timeout_ms: 30000 },
-      { idempotencyKey: "drain-key-1", csrfToken: "TEST_CSRF" },
+      { idempotencyKey: "drain-key-1", csrfToken: "TEST_CSRF", expectedRevision: 1 },
     );
     expect(requests[1]).toMatchObject({
       method: "POST",
@@ -43,6 +43,7 @@ describe("P7-05 maintenance drain API client", () => {
         "Content-Type": "application/json",
         "Idempotency-Key": "drain-key-1",
         "X-CSRF-Token": "TEST_CSRF",
+        "If-Match": 'W/"1"',
       },
       body: { reason: "planned deploy", timeout_ms: 30000 },
     });
@@ -50,27 +51,27 @@ describe("P7-05 maintenance drain API client", () => {
     expect(started.requestId).toBe("req-drain-1");
     expect(started.idempotentReplay).toBe(false);
 
-    await api.waitDeployDrain({ timeout_ms: 1000 }, { idempotencyKey: "drain-key-2" });
+    await api.waitDeployDrain({ timeout_ms: 1000 }, { idempotencyKey: "drain-key-2", expectedRevision: 2 });
     expect(requests[2]).toMatchObject({
       method: "POST",
       path: "/api/v1/ops/drain/wait",
-      headers: { "Idempotency-Key": "drain-key-2" },
+      headers: { "Idempotency-Key": "drain-key-2", "If-Match": 'W/"2"' },
       body: { timeout_ms: 1000 },
     });
 
-    await api.resumeDeployDrain({ idempotencyKey: "drain-key-3" });
+    await api.resumeDeployDrain({ idempotencyKey: "drain-key-3", expectedRevision: 2 });
     expect(requests[3]).toMatchObject({
       method: "POST",
       path: "/api/v1/ops/drain/resume",
-      headers: { "Idempotency-Key": "drain-key-3" },
+      headers: { "Idempotency-Key": "drain-key-3", "If-Match": 'W/"2"' },
       body: {},
     });
 
-    await api.abortDeployDrain({ idempotencyKey: "drain-key-4" });
+    await api.abortDeployDrain({ idempotencyKey: "drain-key-4", expectedRevision: 5 });
     expect(requests[4]).toMatchObject({
       method: "POST",
       path: "/api/v1/ops/drain/abort",
-      headers: { "Idempotency-Key": "drain-key-4" },
+      headers: { "Idempotency-Key": "drain-key-4", "If-Match": 'W/"5"' },
       body: {},
     });
   });

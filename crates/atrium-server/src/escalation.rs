@@ -185,10 +185,11 @@ pub(crate) const TASK_WORKER_TAGS: &str = concat!(
 );
 
 /// `t` is the candidate task, `w` the worker, $3 the evaluation time and $4 the
-/// oldest acceptable heartbeat. One live token must cover both project and team.
+/// exclusive heartbeat cutoff. One live token must cover both project and team.
 pub(crate) const ELIGIBLE_WORKER: &str = "
-    w.revoked_at IS NULL AND w.status NOT IN ('offline', 'draining', 'updating')
-    AND w.last_heartbeat_at >= $4
+    w.revoked_at IS NULL AND w.status IN ('idle', 'busy', 'degraded')
+    AND NOT EXISTS (SELECT FROM active_worker_updates u WHERE u.worker_id=w.id)
+    AND w.last_heartbeat_at > $4
     AND w.capabilities->'command_kinds' @> '[\"run_task\"]'::jsonb
     AND EXISTS (
         SELECT 1 FROM agent_tokens tok
@@ -312,8 +313,9 @@ pub(crate) async fn dispatch_target_in_tx(
     else {
         return Ok(None);
     };
+    let retry_command_id: Uuid = row.try_get("retry_command_id")?;
     let mut pending = PendingEscalation {
-        same_retry: row.try_get::<Uuid, _>("retry_command_id")? == command_id
+        same_retry: retry_command_id == command_id
             && u64::try_from(row.try_get::<i64, _>("retry_revision")?).ok() == Some(task.revision),
         id: row.try_get("id")?,
         reason: row.try_get("reason")?,
@@ -335,16 +337,19 @@ pub(crate) async fn dispatch_target_in_tx(
     )
     .await?
     {
-        invalidate_pending_escalation_in_tx(
+        if !invalidate_pending_escalation_in_tx(
             tx,
             task.project_id,
             task.id,
-            &pending,
+            retry_command_id,
             reason,
             QueueActor::Worker(context.worker_id),
             context.now,
         )
-        .await?;
+        .await?
+        {
+            return Err(QueueError::Internal("escalation invalidation race"));
+        }
         return Ok(None);
     }
     Ok(Some(pending))
@@ -461,8 +466,9 @@ async fn advance_revision(
     u64::try_from(revision).map_err(|_| QueueError::CorruptRow("escalation revision"))
 }
 
-/// Marks a pending escalation consumed-but-not-applied after dispatch revalidation failed and
-/// appends the visible `run.escalation_skipped` event to the triggering run in the same transaction.
+/// Invalidate only the override owned by this command, including when a
+/// budget decision cancels the command before model selection. Return false
+/// if this retry had no outstanding override.
 ///
 /// The durable `task_escalations` row stays (so the one-transition-per-task invariant remains) and
 /// later attempts return to the normal model.
@@ -474,24 +480,28 @@ pub(crate) async fn invalidate_pending_escalation_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     task_id: Uuid,
-    escalation: &PendingEscalation,
+    retry_command_id: Uuid,
     reason: EscalationSkipReason,
     actor: QueueActor,
     now: OffsetDateTime,
-) -> Result<(), QueueError> {
-    let updated = sqlx::query(
+) -> Result<bool, QueueError> {
+    let Some(row) = sqlx::query(
         "UPDATE task_escalations SET invalidated_at = $2, invalidation_reason = $3 \
-         WHERE task_id = $1 AND escalated_run_id IS NULL AND invalidated_at IS NULL",
+         WHERE task_id = $1 AND project_id=$4 AND retry_command_id=$5 \
+           AND escalated_run_id IS NULL AND invalidated_at IS NULL \
+         RETURNING id, trigger_run_id, failure_reason, to_model",
     )
     .bind(task_id)
     .bind(now)
     .bind(reason.as_str())
-    .execute(tx.as_mut())
-    .await?;
-    if updated.rows_affected() != 1 {
-        return Err(QueueError::Internal("escalation invalidation race"));
-    }
-    let trigger_run = load_run_in_tx(tx, escalation.trigger_run_id)
+    .bind(project_id)
+    .bind(retry_command_id)
+    .fetch_optional(tx.as_mut())
+    .await?
+    else {
+        return Ok(false);
+    };
+    let trigger_run = load_run_in_tx(tx, row.try_get("trigger_run_id")?)
         .await?
         .ok_or(QueueError::CorruptRow("escalation trigger run"))?;
     let revision = advance_revision(tx, trigger_run.id, now).await?;
@@ -499,22 +509,23 @@ pub(crate) async fn invalidate_pending_escalation_in_tx(
         tx,
         project_id,
         task_id,
-        escalation.trigger_run_id,
+        trigger_run.id,
         trigger_run.worker_id,
         "run.escalation_skipped",
         json!({
             "reason": reason.as_str(),
-            "failure_reason": escalation.failure_reason,
+            "failure_reason": row.try_get::<&str,_>("failure_reason")?,
             "policy": "enabled",
             "phase": "dispatch_revalidation",
-            "escalation_id": escalation.id,
-            "model": escalation.to_model,
+            "escalation_id": row.try_get::<Uuid,_>("id")?,
+            "model": row.try_get::<&str,_>("to_model")?,
         }),
         actor,
         now,
         Some(revision),
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 /// Resolves the implementation model that the failed/next normal attempt actually uses.
@@ -568,8 +579,7 @@ async fn current_implementation_model_in_tx(
         Some(&role_key),
         agent_model.as_deref(),
     )
-    .await
-    .map_err(|_| QueueError::Internal("implementation model resolution"))?;
+    .await?;
     Ok(selection.full_reference())
 }
 

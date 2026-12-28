@@ -11,7 +11,7 @@ use atrium_core::FailureReason;
 use atrium_core::prompt::PromptCaps;
 use serde_json::{Value, json};
 use sqlx::types::Json;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::audit::{AuditActor, AuditError, AuditRecord, AuditRepository};
@@ -23,7 +23,7 @@ const DIAGNOSIS_OFFER: &str = "run.review_diagnosis_offered";
 /// Bind the optional session to this delivery, before returning its configuration.
 /// The worker must still renew its live reviewer reservation immediately before use.
 pub(crate) async fn record_diagnosis_offer(
-    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
     run_id: Uuid,
     command: &WorkerCommandRecord,
 ) -> Result<(), AuditError> {
@@ -33,7 +33,7 @@ pub(crate) async fn record_diagnosis_offer(
         .with_metadata(json!({
             "command_id": command.id, "worker_id": command.worker_id, "attempt": command.attempt
         }));
-    AuditRepository::new(pool.clone()).record(&offer).await?;
+    AuditRepository::record_in_tx(tx, &offer).await?;
     Ok(())
 }
 
@@ -71,7 +71,7 @@ pub(super) async fn authorized_diagnosis(
 /// decision. Recover just its findings after the decision passed team scoping.
 /// Never replay diagnostic advice or rewrite the historical signature.
 async fn legacy_findings(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     task: Uuid,
     run: Uuid,
 ) -> Result<Option<Value>, QueueError> {
@@ -87,7 +87,7 @@ async fn legacy_findings(
     )
     .bind(task)
     .bind(run)
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?;
     if let Some((Json(value), command)) = row
         && let Ok(result) = serde_json::from_value::<RunTaskResult>(value)
@@ -177,13 +177,13 @@ pub async fn load_task_feedback_for_run(
     task_id: Uuid,
     current_run_id: Option<Uuid>,
 ) -> Result<Option<TaskFeedbackContext>, QueueError> {
-    load_scoped_feedback(pool, task_id, current_run_id, None).await
+    load_scoped_feedback(&mut *pool.acquire().await?, task_id, current_run_id, None).await
 }
 
 /// Never replay an earlier, obsolete decision when the latest decision is
 /// outside the worker's grant. Preserve the task's retry counters either way.
 pub(crate) async fn load_scoped_feedback(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     task_id: Uuid,
     current_run_id: Option<Uuid>,
     teams: Option<&[Uuid]>,
@@ -193,7 +193,7 @@ pub(crate) async fn load_scoped_feedback(
          FROM tasks WHERE id = $1",
     )
     .bind(task_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some(task_row) = task_row else {
         return Ok(None);
@@ -219,7 +219,7 @@ pub(crate) async fn load_scoped_feedback(
     )
     .bind(task_id)
     .bind(teams)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     let mut previous_feedback = None;
     let mut reviewer_rejected = false;
@@ -232,7 +232,7 @@ pub(crate) async fn load_scoped_feedback(
         let advice: Option<String> = row.try_get("diagnosis")?;
         let trusted_advice = advice.as_deref().filter(|_| reviewer_rejected);
         if row.try_get::<bool, _>("legacy")?
-            && let Some(recovered) = legacy_findings(pool, task_id, row.try_get("run_id")?).await?
+            && let Some(recovered) = legacy_findings(conn, task_id, row.try_get("run_id")?).await?
         {
             findings = recovered;
             reviewer_rejected = true;
@@ -254,7 +254,7 @@ pub(crate) async fn load_scoped_feedback(
     .bind(task_id)
     .bind(current_run_id)
     .bind(teams)
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?;
     let failure_reason = previous_failure_raw
         .as_deref()

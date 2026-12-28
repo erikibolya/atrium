@@ -651,6 +651,14 @@ pub fn to_prompt_visual_context(
                     .map(|viewport| bounded_field(&viewport, 64, redaction)),
                 summary,
                 annotations,
+                trace_excerpts: capture
+                    .trace_entries
+                    .iter()
+                    .take(limits.max_trace_entries)
+                    .map(|entry| {
+                        bounded_field(&entry.summary, limits.max_trace_entry_bytes, redaction)
+                    })
+                    .collect(),
             }
         })
         .collect()

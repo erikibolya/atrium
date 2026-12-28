@@ -6,6 +6,39 @@ use std::path::{Path, PathBuf};
 
 use crate::worktree::error::WorktreeError;
 
+// Git for Windows 2.37 passes <worktree>/.git to child processes during
+// both add and remove. Its GIT_DIR limit applies even with core.longpaths.
+const WINDOWS_WORKTREE_BYTES: usize = 215;
+
+/// Select the same leaf for preparation, verification, release and cleanup.
+/// The caller has validated the identifiers and the task directory layout.
+pub(crate) fn run_path(task: &Path, run_id: &str) -> Result<PathBuf, WorktreeError> {
+    let path = task.join(format!("run-{run_id}"));
+    if !cfg!(windows) || git_path_arg(&path).len() <= WINDOWS_WORKTREE_BYTES {
+        return Ok(path);
+    }
+
+    // Keep every UUID bit in a case-insensitive alphabet. An opaque run ID
+    // must start with an alphanumeric character, so it cannot alias this form.
+    if let Ok(id) = atrium_contracts::ids::RunId::parse(run_id) {
+        let mut value = id.as_uuid().as_u128();
+        let mut digits = Vec::with_capacity(25);
+        while value != 0 {
+            let digit = u32::try_from(value % 36).expect("base-36 remainder fits u32");
+            digits.push(char::from_digit(digit, 36).expect("base-36 digit"));
+            value /= 36;
+        }
+        let suffix: String = digits.into_iter().rev().collect();
+        let compact = task.join(format!("run-_{suffix}"));
+        if git_path_arg(&compact).len() <= WINDOWS_WORKTREE_BYTES {
+            return Ok(compact);
+        }
+    }
+    Err(WorktreeError::InvalidConfig(format!(
+        "Git for Windows needs a shorter worktree root (maximum {WINDOWS_WORKTREE_BYTES} bytes including the run directory)"
+    )))
+}
+
 /// Canonicalizes an existing absolute root directory.
 pub(crate) fn canonical_root(path: &Path, label: &str) -> Result<PathBuf, WorktreeError> {
     if !path.is_absolute() {

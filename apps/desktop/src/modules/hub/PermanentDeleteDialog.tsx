@@ -25,6 +25,7 @@ export interface PermanentDeleteDialogProps {
   workingLabel: string;
   cancelLabel: string;
   loading: boolean;
+  confirmDisabled?: boolean;
   error?: React.ReactNode;
   extra?: React.ReactNode;
   onConfirm: (confirmation: string) => void;
@@ -49,6 +50,7 @@ export function PermanentDeleteDialog({
   workingLabel,
   cancelLabel,
   loading,
+  confirmDisabled,
   error,
   extra,
   onConfirm,
@@ -129,7 +131,7 @@ export function PermanentDeleteDialog({
           <Button
             variant="danger"
             onClick={() => onConfirm(confirmation)}
-            disabled={loading || !matches}
+            disabled={loading || confirmDisabled || !matches}
             data-testid="permanent-delete-confirm"
           >
             {loading ? workingLabel : confirmLabel}

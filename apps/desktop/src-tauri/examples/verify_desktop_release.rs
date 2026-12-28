@@ -1,5 +1,5 @@
 //! Release job gate. This program never installs the staged update.
-use atrium_desktop_lib::updater::{verify_staged_release, UpdateChannel};
+use atrium_desktop_lib::updater::{verify_staged_release, DesktopTarget, UpdateChannel};
 use atrium_desktop_lib::version::DESKTOP_VERSION;
 use std::path::Path;
 
@@ -18,6 +18,7 @@ fn main() -> Result<(), &'static str> {
         commit,
         &base,
         &key,
+        DesktopTarget::current().map_err(|err| err.code())?,
     )
     .map_err(|err| err.code())?;
     println!(

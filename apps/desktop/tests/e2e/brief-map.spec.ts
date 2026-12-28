@@ -5,6 +5,44 @@ const inspect = (page: Page) => page.evaluate(() => (window as unknown as {
   inspectBrief(): {requests: string[]; revision: number; intact: boolean};
 }).inspectBrief());
 
+test("a small shared PNG keeps a decodable workspace preview after the original is lost", async ({ page }) => {
+  await page.goto(`${url}?small`);
+  const select = async () => {
+    const search = page.getByRole("searchbox", {name:"Search"});
+    await search.fill("Screen 0");
+    await search.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await expect(page.locator("aside h3")).toHaveText("Screen 0");
+  };
+  await select();
+  const image = page.getByAltText("Preview 0.0");
+  const pixels = () => image.evaluate(async (img: HTMLImageElement) => {
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const context = canvas.getContext("2d")!;
+    context.drawImage(img, 0, 0);
+    const data = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    return [canvas.width, canvas.height, data.filter((a, i) => i % 4 === 3 && a > 0).length];
+  });
+  await expect(image).toHaveAttribute("src", /^data:image\/png/);
+  expect(await pixels()).toEqual([44, 32, 240]);
+  await page.getByRole("button", { name: "Share original" }).click();
+  await page.getByRole("button", { name: "Save", exact:true }).click();
+  await expect(page.locator("[data-brief-revision]")).toHaveAttribute("data-brief-revision","2");
+  await page.getByRole("button", {name:"Project contents"}).click();
+  expect(await page.evaluate(() => (window as unknown as {loseOriginal(): boolean}).loseOriginal())).toBe(true);
+  await page.getByRole("button", {name:/^Open brief:/}).click();
+  await select();
+  await expect(image).toHaveAttribute("src", /^data:image\/webp/);
+  const [width, height, ink] = await pixels();
+  expect([width, height]).toEqual([320, 180]);
+  expect(ink).toBeGreaterThan(10);
+  expect((await inspect(page)).requests.at(-1)).toMatch(/da001\/content$/);
+  await expect(page.getByRole("button", {name:"Share original"})).toHaveCount(0);
+});
+
 test("large map timings and bounded rendering", async ({page}) => {
   console.log("browser", page.context().browser()?.version());
   const samples: Record<string, number[]> = { open: [], search: [], frame: [], map: [], filter: [] };
