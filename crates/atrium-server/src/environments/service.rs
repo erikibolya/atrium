@@ -7906,11 +7906,11 @@ pub(crate) async fn queue_alpha_after_checkout_sync_in_tx(
         )
         .await;
         match outcome {
-            Ok(inserted) => {
+            Ok(wake_after_commit) => {
                 sqlx::query("RELEASE SAVEPOINT atrium_alpha_auto_env")
                     .execute(tx.as_mut())
                     .await?;
-                if inserted {
+                if wake_after_commit {
                     pending.push(environment.id);
                 }
             }
@@ -8012,7 +8012,10 @@ async fn queue_alpha_for_environment(
     )
     .await?
     else {
-        return Ok(false);
+        // The original checkout's NOWAIT wakeup may have hit our environment
+        // lock. Wake the FIFO after our commit too. Its original receipt and
+        // review still control dispatch; the duplicate adds no row or audit.
+        return Ok(true);
     };
     let action = if deferred {
         "environment.alpha_auto_deploy_deferred"

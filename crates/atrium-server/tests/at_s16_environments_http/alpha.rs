@@ -1544,6 +1544,92 @@ async fn a_busy_alpha_destination_or_binding_defers_dispatch_and_poll_without_a_
 }
 
 #[tokio::test]
+async fn duplicate_checkout_wakes_the_original_pending_alpha_and_rechecks_its_review() {
+    for rejected in [false, true] {
+        let Some(db) = migrated_test_db_or_skip("env_alpha_duplicate_wakeup").await else {
+            return;
+        };
+        let test = Alpha::new(&db).await;
+        let pool = &test.app.pool;
+        let job = test.enqueue(MERGE_A).await;
+        let claim = test.claim().await;
+        assert_eq!(claim.status, StatusCode::OK);
+
+        // Force the first post-commit wakeup to miss its lock. Both checkouts
+        // can still commit, just as when the second one holds the environment.
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("SELECT project_id FROM project_loops WHERE project_id=$1 FOR UPDATE")
+            .bind(test.project)
+            .fetch_one(gate.as_mut())
+            .await
+            .unwrap();
+        let result = test
+            .result(
+                job,
+                &json!({
+                    "worker_id":test.worker, "lease_id":claim.body["job"]["lease_id"],
+                    "lease_token":claim.body["job"]["lease_token"], "status":"succeeded",
+                    "remote_head":MERGE_A
+                }),
+            )
+            .await;
+        assert_eq!(result.status, StatusCode::OK);
+        assert_eq!(result.body["status"], "succeeded");
+        test.check(&[], &[MERGE_A]).await;
+        let original: Uuid = sqlx::query_scalar(
+            "SELECT task_id FROM environment_pending_alpha_deployments
+             WHERE environment_id=$1 AND snapshot->>'checkout_sync_job_id'=$2",
+        )
+        .bind(test.env)
+        .bind(job.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        gate.rollback().await.unwrap();
+        if rejected {
+            sqlx::query(
+                "UPDATE review_decisions SET verdict='reject' WHERE task_id=$1 RETURNING id",
+            )
+            .bind(original)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        }
+
+        assert_ne!(test.synced(MERGE_A).await, original);
+        let dispatched = if rejected { vec![] } else { vec![MERGE_A] };
+        test.check(&dispatched, &[]).await;
+        let tasks: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT task_id FROM environment_deployments WHERE environment_id=$1",
+        )
+        .bind(test.env)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(tasks, if rejected { vec![] } else { vec![original] });
+        let actions: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM audit_events WHERE project_id=$1
+             AND action LIKE 'environment.alpha_auto_deploy_%' ORDER BY seq",
+        )
+        .bind(test.project)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let outcome = if rejected {
+            "environment.alpha_auto_deploy_discarded"
+        } else {
+            "environment.alpha_auto_deploy_triggered"
+        };
+        assert_eq!(actions, ["environment.alpha_auto_deploy_queued", outcome]);
+        let sweep = reconcile_environment_deployments_once(&test.app.state)
+            .await
+            .unwrap();
+        assert_eq!(sweep.alpha_deployments_dispatched, 0);
+        test.check(&dispatched, &[]).await;
+    }
+}
+
+#[tokio::test]
 async fn uncommitted_review_change_defers_the_first_dispatch_until_reconciliation() {
     let Some(db) = migrated_test_db_or_skip("env_alpha_busy_first").await else {
         return;
