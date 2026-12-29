@@ -128,6 +128,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       if (command === "capture_video_start") {
         return { recording: true, recording_id: CAPTURE_ID, started_at_ms: 1, max_duration_ms: 120000 };
       }
+      if (command === "capture_video_finished") return true;
       if (command === "capture_video_cancel") {
         return { recording: false, recording_id: null, started_at_ms: null, max_duration_ms: 120000 };
       }
@@ -188,6 +189,8 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     });
     // Optional fields are sent as explicit nulls for Rust Option deserialization.
     const second = await provider.startVideo({ source_id: "screen-1", consent: true });
+    expect(await provider.videoFinished!(second)).toBe(true);
+    expect(find("capture_video_finished")?.args).toEqual({ recordingId: second });
     expect(await provider.stopVideo(second)).toMatchObject({ media_data_url: TINY_WEBM_DATA_URL });
     expect(find("capture_video_stop")?.args).toEqual({ recordingId: second });
     const starts = calls.filter((call) => call.command === "capture_video_start");

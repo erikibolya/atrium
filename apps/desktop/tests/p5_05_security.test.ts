@@ -123,6 +123,7 @@ describe("P5-05 desktop capture security gates (static)", () => {
       "capture_snapshot",
       "capture_thumbnail",
       "capture_video_start",
+      "capture_video_finished",
       "capture_video_stop",
       "capture_video_cancel",
       "capture_hotkey_status",

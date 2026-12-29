@@ -241,6 +241,14 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
       return "capture.designStudy.unavailable";
     case "capture_backend_unavailable":
       return "capture.error.captureBackend";
+    case "capture_failed":
+      return "capture.capture.failed";
+    case "capture_cancelled":
+      return "capture.portal.cancelled";
+    case "capture_timeout":
+      return "capture.portal.timeout";
+    case "capture_busy":
+      return "capture.portal.busy";
     case "hotkey_unavailable":
     case "hotkey_conflict":
     case "invalid_hotkey":

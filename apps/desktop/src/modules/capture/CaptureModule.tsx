@@ -90,7 +90,8 @@ import {
   captureWaitingReason,
   type CaptureQueueSnapshot,
 } from "./queue";
-import { clipboardImageFile, importScreenshotFile } from "./screenshot-import";
+import { usesPortal } from "./provider";
+import { clipboardImageFile, cropFrozenScreen, importScreenshotFile, validateFrozenScreen } from "./screenshot-import";
 import type {
   ApprovedDraft,
   CaptureApi,
@@ -105,6 +106,7 @@ import type {
   CaptureMode,
   CaptureProvider,
   CaptureRuntimeContext,
+  CaptureSnapshot,
   CaptureTaskReceipt,
   CaptureTool,
   DesktopCaptureDraft,
@@ -376,6 +378,7 @@ function CaptureModuleInner({
       setCapabilitiesLoading(false);
       if (caps.screenshots || caps.video.available) {
         setMode((current) =>
+          usesPortal(caps) && !caps.regions && caps.windows ? "window" :
           (current === "window" && !caps.windows) ||
           (current === "region" && (!caps.screenshots || !caps.regions)) ? "screen" : current
         );
@@ -414,7 +417,13 @@ function CaptureModuleInner({
   const [mode, setMode] = React.useState<CaptureMode>("screen");
   const [selectedSourceId, setSelectedSourceId] = React.useState<string | null>(null);
   const [region, setRegion] = React.useState<NormalizedRegion | null>(null);
+  const [frozenScreen, setFrozenScreen] = React.useState<CaptureSnapshot | null>(null);
   const [regionError, setRegionError] = React.useState(false);
+  const clearPreview = React.useCallback(() => {
+    setFrozenScreen(null);
+    setRegion(null);
+    setRegionError(false);
+  }, []);
 
   const wantedKind: "screen" | "window" = mode === "window" ? "window" : "screen";
   const modeSources = React.useMemo(
@@ -429,10 +438,7 @@ function CaptureModuleInner({
   }, [modeSources, selectedSourceId]);
   const selectedSource =
     modeSources.find((source) => source.id === selectedSourceId) ?? null;
-  React.useLayoutEffect(() => {
-    setRegion(null);
-    setRegionError(false);
-  }, [mode, selectedSource]);
+  React.useLayoutEffect(clearPreview, [mode, selectedSource, clearPreview]);
 
   // Capture / video state.
   const [captureBusy, setCaptureBusy] = React.useState(false);
@@ -440,10 +446,20 @@ function CaptureModuleInner({
   const [importBusy, setImportBusy] = React.useState(false);
   const [importError, setImportError] = React.useState<unknown>(null);
   const [videoConsent, setVideoConsent] = React.useState(false);
-  const video = useCaptureRecording(now);
+  const video = useCaptureRecording(now, () => void handleStopVideo());
   const setupBusy = video.locked || captureBusy || importBusy;
   React.useEffect(() => {
+    if (!frozenScreen || setupBusy) return;
+    const discard = (event: KeyboardEvent) => {
+      if (event.key === "Escape") clearPreview();
+    };
+    window.addEventListener("keydown", discard);
+    return () => window.removeEventListener("keydown", discard);
+  }, [clearPreview, frozenScreen, setupBusy]);
+  React.useEffect(() => {
     setVideoConsent(false);
+    setCaptureError(null);
+    video.clearError();
   }, [mode, selectedSource, provider]);
 
   // Working draft / editor state.
@@ -562,6 +578,7 @@ function CaptureModuleInner({
 
   const openDraftInEditor = React.useCallback(
     (draft: DesktopCaptureDraft, restored: boolean) => {
+      clearPreview();
       // Reopening, even under the same ID, releases the old player and drag.
       // Ordinary saves and copies retain the current paused frame.
       setEditorSession(session => session + 1);
@@ -586,7 +603,7 @@ function CaptureModuleInner({
       setSaveError(null);
       invalidateAction();
     },
-    [invalidateAction],
+    [clearPreview, invalidateAction],
   );
 
   const initialRestoredRef = React.useRef(false);
@@ -641,21 +658,29 @@ function CaptureModuleInner({
       );
       return;
     }
-    if (mode === "region" && !region) {
+    const portalRegion = mode === "region" && usesPortal(capabilities);
+    if (mode === "region" && !region && !(portalRegion && !frozenScreen)) {
       setRegionError(true);
       return;
     }
     setCaptureBusy(true);
     const sourceGeneration = loadSeqRef.current;
     try {
-      const snapshot =
-        mode === "region"
-          ? await provider.captureSnapshot({
-              mode,
-              source_id: selectedSource.id,
-              region,
-            })
-          : await provider.captureSnapshot({ mode, source_id: selectedSource.id });
+      if (portalRegion && !frozenScreen) {
+        const frame = await provider.captureSnapshot({ mode: "screen", source_id: selectedSource.id });
+        if (sourceGeneration !== loadSeqRef.current) return;
+        validateFrozenScreen(frame);
+        if (frame.source_id !== selectedSource.id) {
+          throw new CaptureApiError({ code: "invalid_source", message: "Capture source changed." });
+        }
+        setFrozenScreen(frame);
+        return;
+      }
+      const snapshot = portalRegion && frozenScreen && region
+        ? await cropFrozenScreen(frozenScreen, region)
+        : await provider.captureSnapshot({
+            mode, source_id: selectedSource.id, ...(mode === "region" ? { region } : {}),
+          });
       if (sourceGeneration !== loadSeqRef.current) return;
       if (snapshot.mode !== mode || snapshot.source_id !== selectedSource.id) {
         throw new CaptureApiError({ code: "invalid_source", message: "Capture source changed." });
@@ -1482,6 +1507,8 @@ function CaptureModuleInner({
                 )
               }
               region={region}
+              frozenScreen={frozenScreen}
+              onDiscardPreview={clearPreview}
               onRegionChange={(next) => {
                 setRegion(next);
                 setRegionError(false);

@@ -365,6 +365,7 @@ pub fn run() {
             capture::commands::capture_snapshot,
             capture::commands::capture_thumbnail,
             capture::commands::capture_video_start,
+            capture::commands::capture_video_finished,
             capture::commands::capture_video_stop,
             capture::commands::capture_video_cancel,
             capture::commands::capture_hotkey_status,
@@ -416,6 +417,13 @@ pub fn run() {
                     .try_state::<BackendState>()
                     .is_some_and(|state| state.is_exit_requested());
                 if !exiting {
+                    if app
+                        .try_state::<capture::CaptureState>()
+                        .is_some_and(|s| s.keep_visible(window.label()))
+                    {
+                        api.prevent_close();
+                        return;
+                    }
                     // Remember bounds before hiding to tray (non-secret settings only).
                     if let Some(label) = WindowLabel::parse(window.label()) {
                         if let Some(webview_window) = app.get_webview_window(window.label()) {

@@ -38,7 +38,7 @@ feature without an automated test; no bug fix without a regression test that fai
 | Module names and Hub filters | `packages/ui/tests/shell.test.tsx` and `workspaces.spec.ts` resize across 80rem, save an explicit rail choice and reload. Check the roster drawer closes when docked and the board keeps search, priority and create together under the tabs at laptop widths. |
 | Capture source, region and import | `workspaces.spec.ts` draws a region on a portrait image, verifies its overlay coordinates, sampled pixels and full fit after save and reopen. Check import at 680×540 and 125%. `p5_05_capture_ui`, `p5_05_capture_thumbnails`, `p5_05_capture_import` and native `p5_05_capture` cover missing modes, source changes, stale previews, abandoned selections and mismatched results. |
 | Capture editor at 680 and 800 px | `workspaces.spec.ts` imports a 700×400 image, wraps the shortcut hint, checks preview width and aspect ratio, saves and reopens a pin, adds a second note and enlarges the summary. The preview stays wider than 360 px and the side panel scrolls independently. |
-| Capture navigation and recording | `p6_05_runtime_wiring`, `settings-account`, `p5_05_capture_ui` and `p5_05_tauri_bridge` cover unsaved media, paste, module and project changes, profile changes, logout, source-specific consent and lost responses. Native `p5_05_capture` invokes Tauri from two windows, verifies the session ID, restart veto, stop and cancel failures, and output limits. Video uses a test backend; production builds still report recording unavailable. |
+| Capture navigation and recording | `p6_05_runtime_wiring`, `settings-account`, `p5_05_capture_ui` and `p5_05_tauri_bridge` cover unsaved media, paste, module and project changes, profile changes, logout, source-specific consent and lost responses. Native `p5_05_capture` invokes Tauri from two windows, verifies the session ID, restart veto, stop and cancel failures, delayed collection and output limits. See [Linux Capture](#linux-capture) for real recording checks. |
 | Capture saves, conflicts and recovery | `capture-queue-races`, `p5_05_capture_ui` and `p5_05_capture_import` edit, cancel, restore, delete, import and retry under concurrent writes and disk failures. Check both versions after **Save a copy**, retry reads and pending writes via **Retry storage**, preserve edits during deletion, and inspect remaining copies after partial import. Native `p5_05_capture` verifies atomic replacement, media integrity, Windows sharing failures and conservative cleanup. |
 | Capture upload and task receipts | `capture-queue-races`, `p5_05_queue`, `p5_05_tauri_bridge`, `p5_05_capture_ui`, native `capture::drafts::tests` and `p5_05_capture/accounts.rs`: two windows, stale permissions and revisions, changed destination before send, conflicting or missing acknowledgements, stalled body, expired handoff and failed receipt write. Reopen after a lost reply, check upload count, key and saved receipt. PostgreSQL `p5_02_upload` and `p5_07_intake` exercise HTTP replay, digest, linked identities and a member's single Backlog task awaiting approval with zero worker commands. |
 | Capture task recovery | `p5_07_intake::capture_task_*` uses PostgreSQL and HTTP to verify simultaneous creation, the 24-hour boundary, a missing cache entry, deletion, reverse timestamps and repair of a historical mismatched link. `capture-study-replay` checks EN/CS project guidance after reopening. |
@@ -206,6 +206,39 @@ merge recovery and failure handling. `p8_01_http.rs` covers Brief classification
 7. **End-to-end smoke** — vertical slice from project/task creation through worker run, verify,
    review, artifact persistence and realtime UI update. Runs in CI and against the local WSL
    worker before cutover.
+
+### Linux Capture
+
+Install the [Linux media dependencies](release/desktop.md#linux-x86_64-build-sign-and-bootstrap).
+Run `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets`
+as a regular user. `capture::linux` uses generated video, the real VP8 encoder,
+WebM muxer and decoder, and a short native deadline. It does not open a real
+screen share. Run `npm test --prefix apps/desktop -- tests/linux-capture.test.tsx`
+for portal mode selection, frozen-frame geometry, cancellation, local persistence,
+source-specific consent, automatic stop and missing services.
+
+For a release, run the actual ELF in a disposable desktop with its own home, D-Bus,
+keyring, compositor, portal, PipeWire and test account. Use only a synthetic window
+with known color boundaries and a moving marker. Never share a personal desktop.
+
+1. Open Capture. Check that opening and switching modes create no ScreenCast session.
+   Cancel the picker: the window returns, with no PipeWire remote or local draft.
+2. Select a screen and then a window. Verify each grant requests one source of
+   the right type with persistence disabled. Check the dimensions, edge pixels,
+   color channels and absence of Capture controls in each saved PNG.
+3. In **Region**, confirm sharing ends before drawing. Escape discards the frame.
+   Drag a selection across a color boundary and save. Verify one grant, one cropped
+   draft and no full-frame copy.
+4. Require the checkbox before recording. Verify stop, cancel, source loss and
+   the two-minute native limit. Play, seek, save and reopen the silent WebM.
+   Use a multi-megabyte recording for the full duration. Check that the clock
+   advances normally and seek both ways in WebKitGTK, including after restore.
+   Compare the decoded motion, track count, dimensions, duration, frame count
+   and `media_sha256` with the stored metadata. Check file mode `0600`, parent
+   `0700`, a local upload state and zero upload requests.
+5. Remove the good plugins from the test environment. Confirm the video guidance
+   appears and a screenshot still works. With the portal unavailable, check retry
+   and manual image import.
 
 ## Security tests (required gates)
 

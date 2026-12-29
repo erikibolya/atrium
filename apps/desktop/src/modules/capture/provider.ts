@@ -81,7 +81,12 @@ export function createUnavailableCaptureProvider(
   return unavailableProvider(reason);
 }
 
-/** Tauri Rust-backed capture provider (Windows-first backend; fail-closed when unavailable). */
+/** The desktop portal advertises source types until the user grants access. */
+export function usesPortal(caps: CaptureCapabilities | null): boolean {
+  return caps?.backend === "xdg-desktop-portal";
+}
+
+/** Tauri Rust-backed capture provider. */
 export function createTauriCaptureProvider(invoke: CaptureInvoke): CaptureProvider {
   const invalidRecording = () => new CaptureApiError({
     code: "invalid_capture",
@@ -130,6 +135,9 @@ export function createTauriCaptureProvider(invoke: CaptureInvoke): CaptureProvid
       });
       if (status?.recording !== true || !isUuid(status.recording_id)) throw invalidRecording();
       return status.recording_id;
+    },
+    async videoFinished(recordingId) {
+      return (await call<unknown>("capture_video_finished", { recordingId })) === true;
     },
     async stopVideo(recordingId) {
       const video = await call<CaptureVideoResult>("capture_video_stop", { recordingId });

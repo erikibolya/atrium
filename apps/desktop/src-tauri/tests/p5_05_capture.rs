@@ -294,6 +294,7 @@ fn video_caps_available() -> VideoCapabilities {
 
 struct FakeVideoBackend {
     started: AtomicBool,
+    finished: AtomicBool,
     stopped: AtomicBool,
     cancelled: AtomicBool,
     fail_stop: AtomicBool,
@@ -305,6 +306,7 @@ impl FakeVideoBackend {
     fn new() -> Self {
         Self {
             started: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             fail_stop: AtomicBool::new(false),
@@ -332,7 +334,12 @@ impl VideoBackend for FakeVideoBackend {
 
     fn start(&self, _request: &VideoStartRequest) -> CaptureResult<()> {
         self.started.store(true, Ordering::SeqCst);
+        self.finished.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
     }
 
     fn stop(&self) -> CaptureResult<CapturedVideo> {
@@ -564,6 +571,7 @@ fn hotkeys_validate_and_handle_conflicts_idempotently() {
 fn system_backend_reports_platform_capabilities_and_validates_inputs() {
     let state = CaptureState::new(temp_dir("system"));
     let caps = state.capabilities();
+    #[cfg(not(target_os = "linux"))]
     assert!(!caps.video.available);
     assert_eq!(caps.platform, std::env::consts::OS);
     #[cfg(windows)]
@@ -581,7 +589,55 @@ fn system_backend_reports_platform_capabilities_and_validates_inputs() {
             "invalid_hotkey"
         );
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(caps.backend, "xdg-desktop-portal");
+        assert!(!caps.video.available || caps.screenshots);
+        assert_eq!(caps.screenshots, caps.unavailable_reason.is_none());
+        assert_eq!(state.hotkey_status().backend, "unavailable");
+        assert!(!state.hotkey_status().supported);
+        if caps.screenshots {
+            let sources = state.list_sources().unwrap();
+            assert!(!sources.is_empty());
+            for source in sources {
+                assert_eq!(source.id, format!("portal:{}", source.kind));
+                assert!(source.preview_data_url.is_none());
+            }
+        } else {
+            assert!(!caps.windows && !caps.regions);
+            assert_eq!(
+                state.list_sources().unwrap_err().code,
+                "capture_backend_unavailable"
+            );
+        }
+        // A forged ID must fail before asking the desktop for access, even
+        // on a headless test runner. Thumbnails can never start a portal.
+        for (mode, id) in [
+            ("screen", "screen-1"),
+            ("window", "portal:screen"),
+            ("screen", "portal:window"),
+            ("screen", "portal:99"),
+        ] {
+            let invalid = state
+                .capture_snapshot(&SnapshotRequest {
+                    mode: mode.into(),
+                    source_id: Some(id.into()),
+                    region: None,
+                })
+                .unwrap_err();
+            assert_eq!(invalid.code, "invalid_source");
+        }
+        assert_eq!(
+            state
+                .capture_thumbnail(&ThumbnailRequest {
+                    source_id: "portal:screen".into(),
+                })
+                .unwrap_err()
+                .code,
+            "capture_consent_required"
+        );
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         assert!(!caps.screenshots);
         assert!(!caps.regions);
@@ -654,7 +710,9 @@ fn system_backend_reports_platform_capabilities_and_validates_inputs() {
         assert!(backend.capabilities().regions);
         assert!(backend.capabilities().windows);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    assert_eq!(backend.backend_name(), "xdg-desktop-portal");
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         assert_eq!(backend.backend_name(), "unavailable");
         assert!(!backend.capabilities().screenshots);
@@ -843,10 +901,12 @@ fn capture_thumbnail_validates_source_id_output_bounds_and_errors() {
         "invalid_capture"
     );
 
-    // Unavailable production backend fails closed after validating the request.
+    // The Linux portal never grants a passive thumbnail.
     let unavailable = CaptureState::new(temp_dir("thumbnail-unavailable"));
     let error = unavailable.capture_thumbnail(&request).unwrap_err();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    assert_eq!(error.code, "capture_consent_required");
+    #[cfg(not(any(windows, target_os = "linux")))]
     assert_eq!(error.code, "capture_backend_unavailable");
     #[cfg(windows)]
     assert!(error.code == "invalid_source" || error.code == "capture_failed");
@@ -892,6 +952,7 @@ fn video_ipc_requires_the_initiating_window_and_current_recording() {
         .manage(state_with_fakes(dir, now, video.clone()))
         .invoke_handler(tauri::generate_handler![
             commands::capture_video_start,
+            commands::capture_video_finished,
             commands::capture_video_stop,
             commands::capture_video_cancel,
         ])
@@ -916,7 +977,15 @@ fn video_ipc_requires_the_initiating_window_and_current_recording() {
     };
     let first = start();
     let args = json!({"recordingId":first["recording_id"],"window":"hub"});
-    for command in ["capture_video_stop", "capture_video_cancel"] {
+    assert_eq!(
+        invoke(&hub, "capture_video_finished", args.clone()).unwrap(),
+        false
+    );
+    for command in [
+        "capture_video_stop",
+        "capture_video_cancel",
+        "capture_video_finished",
+    ] {
         assert!(invoke(&other, command, args.clone()).is_err());
         assert!(invoke(&hub, command, json!({})).is_err());
         assert!(state.recording());
@@ -931,7 +1000,11 @@ fn video_ipc_requires_the_initiating_window_and_current_recording() {
     );
     let next = start();
     assert_ne!(first["recording_id"], next["recording_id"]);
-    for command in ["capture_video_stop", "capture_video_cancel"] {
+    for command in [
+        "capture_video_stop",
+        "capture_video_cancel",
+        "capture_video_finished",
+    ] {
         assert!(invoke(&hub, command, args.clone()).is_err());
         assert!(state.recording());
     }
@@ -943,6 +1016,47 @@ fn video_ipc_requires_the_initiating_window_and_current_recording() {
     );
     assert!(!state.recording());
     assert!(video.cancelled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn throttled_window_can_collect_a_natively_finished_clip_once_within_its_original_limits() {
+    let now = Arc::new(AtomicU64::new(1_000));
+    let video = Arc::new(FakeVideoBackend::new());
+    let state = state_with_fakes(temp_dir("video-late"), now.clone(), video.clone());
+    for limit in [1_000, 500] {
+        let id = state
+            .video_start(
+                "capture",
+                &VideoStartRequest {
+                    source_id: "screen-1".into(),
+                    consent: true,
+                    max_duration_ms: Some(limit),
+                    width: None,
+                    height: None,
+                    fps: None,
+                },
+            )
+            .unwrap()
+            .recording_id
+            .unwrap();
+        assert!(!state.video_finished("capture", &id).unwrap());
+        video.finished.store(true, Ordering::SeqCst);
+        now.fetch_add(60_000, Ordering::SeqCst);
+        assert!(state.video_finished("capture", &id).unwrap());
+        assert!(state.recording());
+        let result = state.video_stop("capture", &id);
+        if limit == 1_000 {
+            assert_eq!(result.unwrap().duration_ms, limit);
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.code, "video_duration_exceeded");
+            assert!(err.recording_ended);
+        }
+        assert!(!state.recording());
+        assert!(!video.cancelled.load(Ordering::SeqCst));
+        assert!(state.video_finished("capture", &id).is_err());
+        assert!(state.video_stop("capture", &id).is_err());
+    }
 }
 
 #[test]
