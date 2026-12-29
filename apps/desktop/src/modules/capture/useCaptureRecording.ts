@@ -16,7 +16,7 @@ type Session = {
 
 /** Only cancel a recording this window successfully started. Another window
  * can own the native recorder even when this provider advertises video. */
-export function useCaptureRecording(now: () => Date) {
+export function useCaptureRecording(now: () => Date, onNativeStop: () => void) {
   const session = React.useRef<Session | null>(null);
   const [recording, setRecording] = React.useState<{
     startedAt: number;
@@ -26,6 +26,7 @@ export function useCaptureRecording(now: () => Date) {
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<unknown>(null);
   const locked = busy || recording !== null;
+  const collect = React.useEffectEvent(onNativeStop);
 
   React.useLayoutEffect(() => {
     const abandon = () => {
@@ -41,6 +42,25 @@ export function useCaptureRecording(now: () => Date) {
   }, []);
 
   const startedAt = recording?.startedAt;
+  React.useEffect(() => {
+    const owned = session.current;
+    if (startedAt === undefined || owned?.phase !== "active" || !owned.provider.videoFinished) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const inspect = async () => {
+      // The portal can close before the duration limit. A missed response
+      // leaves manual stop/cancel intact and never starts another recording.
+      const ended = await owned.provider.videoFinished!(owned.id).catch(() => false);
+      if (disposed || owned !== session.current || owned.phase !== "active") return;
+      if (ended) collect();
+      else timer = setTimeout(inspect, 750);
+    };
+    timer = setTimeout(inspect, 750);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [startedAt]);
   React.useEffect(() => {
     if (startedAt === undefined) return;
     const timer = setInterval(() => {

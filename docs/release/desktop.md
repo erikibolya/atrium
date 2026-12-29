@@ -206,10 +206,27 @@ node scripts/desktop-release/manifest.mjs verify --manifest latest.json --channe
 ### Linux x86_64: build, sign and bootstrap
 
 Use a Linux x86_64 builder with the target distribution's GTK 3, WebKitGTK 4.1,
-Ayatana AppIndicator, development libraries, Rust stable, Node 24 and the locked
-desktop dependencies. The artifact is dynamically linked. Check `ldd` on the
-target system and verify that the desktop session provides D-Bus and an unlocked
-Secret Service for account credentials.
+Ayatana AppIndicator, GStreamer 1.20+ (core, app and video development files),
+Rust stable, Node 24 and the locked desktop dependencies. The artifact is
+dynamically linked. Check `ldd` on the target system and verify that the desktop
+session provides D-Bus and an unlocked Secret Service for account credentials.
+
+For Capture, use PipeWire, a session manager and `xdg-desktop-portal` with a
+desktop backend that implements ScreenCast. The compositor determines whether
+monitor and window selection are available. Install GStreamer's base, PipeWire
+and good plugins (Arch: `gst-plugins-base`, `gst-plugin-pipewire`,
+`gst-plugins-good`). Check these elements in the environment used to launch Atrium:
+
+```bash
+for element in pipewiresrc videoconvert appsink appsrc videoconvertscale capsfilter \
+  vp8enc webmmux filesink matroskademux vp8dec autoaudiosink; do
+  gst-inspect-1.0 "$element" >/dev/null || exit 1
+done
+```
+
+Missing recording plugins should leave screenshots usable. Check playback
+in the WebKitGTK editor as well as native encoding. See the [isolated Capture
+checks](../TESTING.md#linux-capture).
 
 1. Use a clean, approved checkout. Set `ATRIUM_BUILD_COMMIT` to the full Git SHA,
    `ATRIUM_UPDATER_PUBKEY` to the approved Linux public key and

@@ -13,7 +13,7 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
   windows, preserve a manual choice, keep board filters together and offer import
   when capture is unavailable. Verify portrait crops and protect unsaved media
   across navigation and account changes. Bind recording controls to the initiating
-  window and recording ID. The recording backend remains a test fixture.
+  window and recording ID. Linux recording checks are listed under P5-05.
 - [x] **Desktop account isolation (local)**: bind Capture drafts, queue, REST and
   live subscriptions to the verified account, profile and origin. Check a second
   window during sign-in, offline logout, session rotation and delayed responses.
@@ -268,15 +268,21 @@ Tasks:
   screenshots/annotations/drafts/offline export.
 - [x] **P5-04 Extension recording/video**: tabCapture/offscreen/debugger trace/redaction caps,
   video annotation timeline/contact sheet; tests/e2e in Chromium.
-- [x] **P5-05 Desktop capture module**: Windows screenshot and region capture, annotation
+- [x] **P5-05 Desktop capture module**: Windows and Linux screenshots, annotation
   editor, private versioned drafts, offline queue, verified upload and intake receipts.
+  - [x] Linux screen, window and region screenshots via the ScreenCast portal and
+    PipeWire. Check exact pixels, one grant per image, cancellation, private draft
+    storage and clipboard import without a portal on a disposable KDE Wayland desktop.
+  - [x] Linux silent WebM recording with explicit consent and native limits. Check
+    stop, cancel, source loss, playback, seek and local draft integrity. Keep
+    screenshots available when video plugins are missing. See [Linux Capture](TESTING.md#linux-capture).
   - [x] Play a local video draft, draw at the paused frame and return to it from a saved note.
     Chrome verifies decoded pixels and the overlay after restoring an offline WebM.
   - [x] Recover a lost study creation response from the original draft and open
     the saved variants. Local Chrome and PostgreSQL checks include an approval hold
     on the separate task. Native tests cover restart, expiry and account isolation.
   - [ ] Windows recording backend and clean-profile smoke for tray, hotkey, recording and
-    reconnect. Recording stays unavailable until a bounded, consent-aware backend is linked.
+    reconnect. Native recording remains unavailable on Windows.
 - [x] **P5-06 Visual proof in runs/review**: agent prompt receives annotations; worker uploads
   proof artifacts/events; review UI/API compares original annotations and latest proof; no
   automerge bypass.

@@ -124,7 +124,12 @@ fn focus_or_toggle_hub(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("hub") {
         let visible = window.is_visible().unwrap_or(false);
         let focused = window.is_focused().unwrap_or(false);
-        if visible && focused {
+        if visible
+            && focused
+            && !app
+                .try_state::<crate::capture::CaptureState>()
+                .is_some_and(|s| s.keep_visible("hub"))
+        {
             let _ = window.hide();
         } else {
             let _ = window.unminimize();

@@ -129,15 +129,21 @@ immediately and starts saving a recovery copy on the first edit.
 
 - `capture_capabilities`, `capture_list_sources`, `capture_snapshot` — validated source
   enumeration and frozen PNG snapshot handoff.
-- `capture_thumbnail` — bounded (480×270, 512 KiB) live PNG thumbnail for one validated
-  screen/window `source_id`; the Capture setup cards poll it while visible and stop on mode/source
-  change, unmount or hidden document. `SystemCaptureBackend` uses GDI on Windows.
-  Other platforms report `capture_backend_unavailable`. `geometry.rs` implements
-  multi-monitor/DPI/normalized-region math.
-- `capture_video_start`, `capture_video_stop`, `capture_video_cancel` — explicit consent +
-  bounded session state machine (caps 120s/1920x1080/30fps/500 MiB, injectable clock/backend).
-  Production `UnavailableVideoBackend` fails closed with `video_capture_unavailable`; the UI
-  shows the clear unavailable seam and disables recording.
+- `capture_thumbnail` — on Windows, the visible setup cards poll GDI for a bounded PNG
+  preview (480×270, 512 KiB). `geometry.rs` handles multi-monitor and DPI coordinates.
+- Linux lists only the source types offered by the ScreenCast portal. `portal:screen`
+  and `portal:window` use unit bounds until the user picks a source. No thumbnails or
+  restore tokens are requested. For a screenshot the calling window hides, receives
+  one PipeWire frame and returns after the share closes. **Region** crops those same
+  pixels locally. Escape discards the preview. Only the crop enters the draft.
+- `capture_video_start`, `capture_video_finished`, `capture_video_stop` and
+  `capture_video_cancel` bind a consented recording to the calling window and session ID.
+  The Linux recorder encodes silent VP8/WebM in an anonymous file (120 s, 1920×1080,
+  30 fps, 64 MiB maximum). Its own clock stops capture even when the WebView is
+  suspended. A closed or resized source ends the clip early. The owner can collect
+  the result once or discard it. Windows recording remains unavailable.
+- See [Linux dependencies](../../../../../docs/release/desktop.md#linux-x86_64-build-sign-and-bootstrap).
+  Pasting and importing images remain available without a working portal or encoder.
 - `capture_hotkey_status`, `capture_hotkey_register`, `capture_hotkey_unregister` — accelerator
   validation and conflict handling. Windows uses `WindowsHotkeyRegistrar`;
   other platforms report `hotkey_unavailable`.

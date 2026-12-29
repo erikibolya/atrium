@@ -1,10 +1,7 @@
 //! Capture source/snapshot/video types, validation and injectable backend traits.
 //!
-//! On Windows the production `SystemCaptureBackend` uses the native GDI backend
-//! (`capture::windows`); on other platforms it fails closed with `capture_backend_unavailable`.
-//! Production video remains fail-closed (`video_capture_unavailable`). The same traits accept
-//! platform backends or deterministic test fakes. No always-on/background capture exists: video
-//! needs explicit consent + start/stop/cancel.
+//! Windows uses GDI and Linux requests a fresh desktop portal grant. Unsupported
+//! backends fail closed. Video needs explicit consent + start/stop/cancel.
 
 use serde::{Deserialize, Serialize};
 
@@ -468,7 +465,7 @@ impl CapturedVideo {
         if self.bytes.is_empty() || self.bytes.len() as u64 > caps.max_bytes {
             return Err(CaptureCommandError::new(
                 "payload_too_large",
-                "Video exceeds the 500 MiB cap.",
+                "Video is empty or exceeds the recording size limit.",
             ));
         }
         let magic_ok = if self.mime == "video/webm" {
@@ -530,9 +527,14 @@ pub trait VideoBackend: Send + Sync {
     fn start(&self, request: &VideoStartRequest) -> CaptureResult<()>;
     fn stop(&self) -> CaptureResult<CapturedVideo>;
     fn cancel(&self) -> CaptureResult<()>;
+    /// True only when a recorder stopped independently and its bounded
+    /// result (or terminal error) can be collected by its owner.
+    fn finished(&self) -> bool {
+        false
+    }
 }
 
-/// Production capture backend: native Windows GDI capture on Windows, fail-closed elsewhere.
+/// Production capture backend. Linux implementation lives in `capture::linux`.
 pub struct SystemCaptureBackend;
 
 #[cfg(windows)]
@@ -562,7 +564,7 @@ impl CaptureBackend for SystemCaptureBackend {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl CaptureBackend for SystemCaptureBackend {
     fn backend_name(&self) -> &str {
         "unavailable"
@@ -608,7 +610,7 @@ impl CaptureBackend for SystemCaptureBackend {
     }
 }
 
-/// Production video backend placeholder: fail closed until a bounded recorder is linked.
+/// Fail closed on platforms without a bounded recorder.
 pub struct UnavailableVideoBackend;
 
 impl VideoBackend for UnavailableVideoBackend {

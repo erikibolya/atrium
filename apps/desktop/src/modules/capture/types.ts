@@ -163,6 +163,8 @@ export interface CaptureProvider {
   captureThumbnail(request: CaptureThumbnailRequest): Promise<CaptureThumbnail>;
   /** The session ID is local to the initiating window and never saved in a draft. */
   startVideo(request: CaptureVideoStartRequest): Promise<string>;
+  /** Read-only check for the native duration limit or a revoked screen share. */
+  videoFinished?(recordingId: string): Promise<boolean>;
   stopVideo(recordingId: string): Promise<CaptureVideoResult>;
   cancelVideo(recordingId: string): Promise<void>;
 }

@@ -11,8 +11,8 @@ use super::error::{CaptureCommandError, CaptureResult};
 use super::hotkey::{HotkeyManager, HotkeyRegistrar, HotkeyStatus, SystemHotkeyRegistrar};
 use super::media::{
     self, CaptureBackend, CaptureCapabilities, CaptureSnapshotView, CaptureSourceInfo,
-    CaptureThumbnailView, SnapshotRequest, SystemCaptureBackend, ThumbnailRequest,
-    UnavailableVideoBackend, VideoBackend, VideoCapabilities, VideoStartRequest, VideoStatusView,
+    CaptureThumbnailView, SnapshotRequest, SystemCaptureBackend, ThumbnailRequest, VideoBackend,
+    VideoCapabilities, VideoStartRequest, VideoStatusView,
 };
 use super::{format_unix_ms_rfc3339, unix_ms_now};
 
@@ -41,13 +41,15 @@ pub struct CaptureState {
 }
 
 impl CaptureState {
-    /// Production state: native Windows capture/hotkey backends (fail-closed elsewhere),
-    /// fail-closed video backend and app-data draft store.
+    /// Production state: platform capture backends and app-data draft store.
     #[must_use]
     pub fn new(app_data_dir: PathBuf) -> Self {
         Self::with_parts(
             Arc::new(SystemCaptureBackend),
-            Arc::new(UnavailableVideoBackend),
+            #[cfg(target_os = "linux")]
+            Arc::new(super::linux::Recorder::default()),
+            #[cfg(not(target_os = "linux"))]
+            Arc::new(media::UnavailableVideoBackend),
             Arc::new(SystemHotkeyRegistrar::new()),
             DraftStore::new(app_data_dir),
             Arc::new(unix_ms_now),
@@ -149,8 +151,26 @@ impl CaptureState {
     #[must_use]
     pub fn recording(&self) -> bool {
         self.video_session
-            .lock()
+            .try_lock()
             .map_or(true, |session| session.is_some())
+    }
+
+    /// Keep stop/cancel accessible. Never wait for the portal on the GTK thread.
+    pub(crate) fn keep_visible(&self, label: &str) -> bool {
+        self.video_session.try_lock().map_or(true, |s| {
+            s.as_ref().is_some_and(|session| session.window == label)
+        })
+    }
+
+    /// A window can collect only its own recording after the native timer
+    /// ends, including when its JavaScript timers were throttled.
+    pub fn video_finished(&self, window: &str, recording_id: &str) -> CaptureResult<bool> {
+        let guard = self.video_session.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .filter(|s| s.window == window && s.id == recording_id)
+            .ok_or_else(video_not_recording)?;
+        Ok(self.video_backend.finished())
     }
 
     /// Starts an explicit, consented, bounded recording session.
@@ -201,8 +221,9 @@ impl CaptureState {
                 "A recording session is already active.",
             ));
         }
-        let started_ms = self.now_ms();
         self.video_backend.start(request)?;
+        // Time spent choosing a source is not part of the recording.
+        let started_ms = self.now_ms();
         let id = Uuid::new_v4().to_string();
         *guard = Some(VideoSession {
             window: window.to_owned(),
@@ -247,7 +268,7 @@ impl CaptureState {
             .filter(|session| session.window == window && session.id == recording_id)
             .ok_or_else(video_not_recording)?;
         let elapsed = self.now_ms().saturating_sub(session.started_ms);
-        if elapsed > session.limits.max_duration_ms {
+        if elapsed > session.limits.max_duration_ms && !self.video_backend.finished() {
             self.cancel_backend()?;
             *guard = None;
             return Err(CaptureCommandError::new(
@@ -263,7 +284,7 @@ impl CaptureState {
                     self.cancel_backend()?;
                     *guard = None;
                     return Err(error.after_recording());
-                } else if error.code == "video_not_recording" {
+                } else if error.code == "video_not_recording" || error.recording_ended {
                     *guard = None;
                 }
                 return Err(error);
