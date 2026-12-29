@@ -1,12 +1,13 @@
 //! Atrium Capture desktop engine (P5-05).
 //!
-//! Windows-first capture engine with injectable backends for tests:
+//! Native capture engine with injectable backends for tests:
 //! - `geometry`: multi-monitor / DPI / normalized-region coordinate math.
 //! - `image`: bounded BGRA/RGBA conversion, cropping and PNG encoding for native capture.
 //! - `plan`: pure snapshot -> bounded physical pixel plan resolution.
 //! - `windows` (cfg(windows)): GDI screen/region/window capture and Win32 global hotkeys.
+//! - `linux`: portal-authorized PipeWire frames, cropped PNGs and bounded WebM recordings.
 //! - `media`: source/snapshot/video types, validation, `CaptureBackend` / `VideoBackend` traits,
-//!   and production `SystemCaptureBackend` (Windows GDI backend; fail-closed elsewhere).
+//!   and production `SystemCaptureBackend`.
 //! - `hotkey`: accelerator validation and conflict-safe registration manager (Windows backend,
 //!   fail-closed elsewhere).
 //! - `drafts`: user-scoped app-data draft store with redaction, path containment, bounded files
@@ -15,7 +16,7 @@
 //!   using the P6-01 keyring credential and authenticated transport.
 //! - `state` / `commands`: application state and Tauri command wrappers.
 //!
-//! Video production remains fail-closed (`video_capture_unavailable`). Tokens never enter
+//! Unsupported platforms report unavailable capabilities. Tokens never enter
 //! WebView payloads, drafts, offline exports or command errors. No raw shell commands or host
 //! configuration writes exist in this module.
 
@@ -27,6 +28,8 @@ pub mod geometry;
 pub mod hotkey;
 pub mod image;
 pub mod limits;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod media;
 pub mod plan;
 pub mod redaction;

@@ -48,6 +48,7 @@ export function useVideoPreview(
   const data = draft.kind === "video" ? draft.media_data_url : null;
   const { mime, size_bytes, width, height } = draft.media;
   const duration = draft.media.duration_ms ?? 0;
+  const portalClip = draft.capture_source_id === "portal:screen" || draft.capture_source_id === "portal:window";
 
   const pause = React.useCallback((video: HTMLVideoElement) => {
     ++playRequest.current;
@@ -194,6 +195,9 @@ export function useVideoPreview(
     ready, failed: state === "failed", playing, position, duration, pauseAtFrame, seek, toggle,
     videoProps: {
       ref, muted: true, playsInline: true, disableRemotePlayback: true, disablePictureInPicture: true,
+      // Avoid WebKitGTK's download buffer for local portal WebMs. Prefetching
+      // the entire blob can corrupt range reads when the demuxer seeks.
+      preload: portalClip ? "metadata" as const : undefined,
       onLoadedData: checkFrame, onError: fail,
       onPlay: () => {
         const video = ref.current;

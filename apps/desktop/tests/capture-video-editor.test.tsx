@@ -52,6 +52,20 @@ afterEach(() => {
 });
 
 describe("Capture video playback and timed annotations", () => {
+  it.each(["screen", "window"] as const)("loads the %s portal clip on demand and keeps it seekable", async mode => {
+    const draft = recording();
+    draft.capture_mode = mode;
+    draft.capture_source_id = `portal:${mode}`;
+    const { storage, api } = open([draft]);
+    const { video } = await loadFrame();
+    expect(video).toHaveAttribute("preload", "metadata");
+    expect(video).toHaveAttribute("src", "blob:test-video/webm");
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "1120" } });
+    expect(video.currentTime).toBe(1.12);
+    expect(storage.snapshot()).toEqual([draft]);
+    expect(api.calls.upload).toEqual([]);
+  });
+
   it("saves the actual paused frame, hides it at other times and seeks back from the note after reopening", async () => {
     const user = userEvent.setup();
     const first = open();

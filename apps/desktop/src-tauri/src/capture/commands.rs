@@ -8,10 +8,10 @@
 //! Capabilities stay `core:default` only: custom app commands do not need plugin permissions.
 
 use serde_json::Value;
-use tauri::{AppHandle, Runtime, State, WebviewWindow};
+use tauri::{AppHandle, Manager, Runtime, State, WebviewWindow};
 
 use super::drafts::{DraftSummaryView, SavedDraftView, StudyOperation, StudyRequestView};
-use super::error::CaptureResult;
+use super::error::{CaptureCommandError, CaptureResult};
 use super::hotkey::HotkeyStatus;
 use super::media::{
     CaptureCapabilities, CaptureSnapshotView, CaptureSourceInfo, CaptureThumbnailView,
@@ -22,26 +22,58 @@ use super::{media::CaptureVideoResultView, CaptureState};
 use crate::identity::AccountScope;
 use crate::BackendState;
 
-#[tauri::command]
-pub fn capture_capabilities(state: State<'_, CaptureState>) -> CaptureCapabilities {
-    state.capabilities()
+// Keep GTK and the async executor responsive while waiting for portal
+// consent, a frame or the WebM trailer.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> CaptureResult<T> + Send + 'static,
+) -> CaptureResult<T> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|_| CaptureCommandError::new("capture_failed", "Capture failed."))?
 }
 
 #[tauri::command]
-pub fn capture_list_sources(
-    state: State<'_, CaptureState>,
+pub async fn capture_capabilities<R: Runtime>(
+    app: AppHandle<R>,
+) -> CaptureResult<CaptureCapabilities> {
+    blocking(move || Ok(app.state::<CaptureState>().capabilities())).await
+}
+
+#[tauri::command]
+pub async fn capture_list_sources<R: Runtime>(
+    app: AppHandle<R>,
 ) -> CaptureResult<Vec<CaptureSourceInfo>> {
-    state.list_sources()
+    blocking(move || app.state::<CaptureState>().list_sources()).await
 }
 
 #[tauri::command]
-pub fn capture_snapshot(
-    state: State<'_, CaptureState>,
-    desktop: State<'_, BackendState>,
+pub async fn capture_snapshot<R: Runtime>(
+    window: WebviewWindow<R>,
     request: SnapshotRequest,
 ) -> CaptureResult<CaptureSnapshotView> {
-    let _work = desktop.updates.begin_work()?;
-    state.capture_snapshot(&request)
+    #[cfg(target_os = "linux")]
+    let restore = window.clone();
+    let result = blocking(move || {
+        let desktop = window.state::<BackendState>();
+        let _work = desktop.updates.begin_work()?;
+        let state = window.state::<CaptureState>();
+        #[cfg(target_os = "linux")]
+        {
+            super::media::validate_snapshot_request(&request)?;
+            // Keep the requesting Capture window out of the selected screen.
+            window.hide().map_err(|_| {
+                CaptureCommandError::new("capture_failed", "Could not hide Capture.")
+            })?;
+        }
+        state.capture_snapshot(&request)
+    })
+    .await;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = restore.show();
+        let _ = restore.set_focus();
+    }
+    result
 }
 
 #[tauri::command]
@@ -53,34 +85,59 @@ pub fn capture_thumbnail(
 }
 
 #[tauri::command]
-pub fn capture_video_start<R: Runtime>(
+pub async fn capture_video_start<R: Runtime>(
     window: WebviewWindow<R>,
-    state: State<'_, CaptureState>,
-    desktop: State<'_, BackendState>,
     request: VideoStartRequest,
 ) -> CaptureResult<VideoStatusView> {
-    let _work = desktop.updates.begin_work()?;
-    state.video_start(window.label(), &request)
+    blocking(move || {
+        let desktop = window.state::<BackendState>();
+        let _work = desktop.updates.begin_work()?;
+        window
+            .state::<CaptureState>()
+            .video_start(window.label(), &request)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn capture_video_stop<R: Runtime>(
+pub async fn capture_video_finished<R: Runtime>(
     window: WebviewWindow<R>,
-    state: State<'_, CaptureState>,
-    desktop: State<'_, BackendState>,
+    recording_id: String,
+) -> CaptureResult<bool> {
+    blocking(move || {
+        window
+            .state::<CaptureState>()
+            .video_finished(window.label(), &recording_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn capture_video_stop<R: Runtime>(
+    window: WebviewWindow<R>,
     recording_id: String,
 ) -> CaptureResult<CaptureVideoResultView> {
-    let _work = desktop.updates.begin_work()?;
-    state.video_stop(window.label(), &recording_id)
+    blocking(move || {
+        let desktop = window.state::<BackendState>();
+        let _work = desktop.updates.begin_work()?;
+        window
+            .state::<CaptureState>()
+            .video_stop(window.label(), &recording_id)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn capture_video_cancel<R: Runtime>(
+pub async fn capture_video_cancel<R: Runtime>(
     window: WebviewWindow<R>,
-    state: State<'_, CaptureState>,
     recording_id: String,
 ) -> CaptureResult<VideoStatusView> {
-    state.video_cancel(window.label(), &recording_id)
+    blocking(move || {
+        window
+            .state::<CaptureState>()
+            .video_cancel(window.label(), &recording_id)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -192,7 +249,6 @@ pub async fn capture_upload<R: Runtime>(
     expected_revision: String,
     request: UploadRequest,
 ) -> CaptureResult<Value> {
-    use tauri::Manager;
     let _work = state.updates.begin_work()?;
     let store = capture.account_drafts(&state, &owner)?;
     let envelope = upload::build_upload_envelope(&request)?;

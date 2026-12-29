@@ -10,9 +10,10 @@ import type { CaptureMessageKey } from "./catalog";
 import {
   MAX_IMAGE_BYTES,
   bytesToBase64,
+  isValidRegion,
   parseMediaDataUrl,
 } from "./draft";
-import type { CaptureSnapshot } from "./types";
+import type { CaptureSnapshot, NormalizedRegion } from "./types";
 
 export type ScreenshotImportMime = "image/png" | "image/jpeg" | "image/webp";
 export type ScreenshotImportErrorCode =
@@ -203,6 +204,45 @@ function validatePngDataUrl(dataUrl: string): void {
   if (parsed.decodedBytes > MAX_IMAGE_BYTES) {
     throw new ScreenshotImportError("too_large", "Image exceeds the 25 MiB limit.");
   }
+}
+
+/** A portal share ends as soon as the first frame arrives. The selection
+ * must crop that exact frame, even if the desktop changes in the meantime. */
+export function validateFrozenScreen(frame: CaptureSnapshot): void {
+  validateDimensions(frame.width, frame.height);
+  validatePngDataUrl(frame.image_data_url);
+  if (frame.mode !== "screen" || frame.mime !== "image/png" || frame.source_id !== "portal:screen") {
+    throw new ScreenshotImportError("decode_failed", "Invalid shared screen.");
+  }
+}
+
+export async function cropFrozenScreen(frame: CaptureSnapshot, region: NormalizedRegion): Promise<CaptureSnapshot> {
+  validateFrozenScreen(frame);
+  if (!isValidRegion(region)) throw new ScreenshotImportError("invalid_dimensions", "Invalid crop.");
+  const image = await loadImageElement(frame.image_data_url);
+  if (image.naturalWidth !== frame.width || image.naturalHeight !== frame.height) {
+    throw new ScreenshotImportError("invalid_dimensions", "Unexpected screen dimensions.");
+  }
+  const x = Math.round(frame.width * region.x);
+  const y = Math.round(frame.height * region.y);
+  const width = Math.min(frame.width, Math.round(frame.width * (region.x + region.width))) - x;
+  const height = Math.min(frame.height, Math.round(frame.height * (region.y + region.height))) - y;
+  validateDimensions(width, height);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new ScreenshotImportError("decode_failed", "Could not crop the screenshot.");
+  ctx.drawImage(image, x, y, width, height, 0, 0, width, height);
+  const png = canvas.toDataURL("image/png");
+  validatePngDataUrl(png);
+  const scale = frame.scale_factor;
+  return {
+    ...frame, mode: "region", width, height,
+    logical_width: Math.max(1, Math.round(width / scale)),
+    logical_height: Math.max(1, Math.round(height / scale)),
+    image_data_url: png, size_bytes: parseMediaDataUrl(png)!.decodedBytes,
+  };
 }
 
 export interface ScreenshotImportOptions {
