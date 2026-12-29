@@ -231,6 +231,8 @@ with known color boundaries and a moving marker. Never share a personal desktop.
    draft and no full-frame copy.
 4. Require the checkbox before recording. Verify stop, cancel, source loss and
    the two-minute native limit. Play, seek, save and reopen the silent WebM.
+   Use a multi-megabyte recording for the full duration. Check that the clock
+   advances normally and seek both ways in WebKitGTK, including after restore.
    Compare the decoded motion, track count, dimensions, duration, frame count
    and `media_sha256` with the stored metadata. Check file mode `0600`, parent
    `0700`, a local upload state and zero upload requests.
