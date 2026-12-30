@@ -7,6 +7,10 @@ if [[ $EUID == 0 || ${TEST_DATABASE_URL:-} != postgres://atrium:atrium@127.0.0.1
 fi
 
 source "$(dirname "$0")/bubblewrap.sh"
+if [[ $# -gt 1 || ( $# -eq 1 && ${1:-} != --preflight ) ]]; then
+  echo "Usage: bash scripts/ci/decoder.sh [--preflight]" >&2
+  exit 2
+fi
 
 run_suite() {
   local log name
@@ -31,6 +35,10 @@ visual::derivation::contact::tests::real_webm_contact_sheet
 visual::derivation::contact::webm::input_packet_and_duration_limits
 visual::derivation::contact::webm::last_packet_can_land_on_but_not_beyond_the_duration
 TESTS
+
+if [[ ${1:-} == --preflight ]]; then
+  exit 0
+fi
 
 run_suite --test p5_02_contact <<'TESTS'
 streaming_webm_keeps_last_pts_at_duration

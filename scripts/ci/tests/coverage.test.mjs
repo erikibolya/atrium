@@ -287,3 +287,13 @@ test("decoder runs the actual named contact, MP4 and worker video tests includin
   assert.ok(suites[2][1].includes("mp4_with_trailing_moov_and_audio_first"));
   assert.deepEqual(suites[3][1], [video]);
 });
+
+test("the MV3 preview job verifies the sandboxed FFmpeg and synthetic frames before browser intake", () => {
+  const step = job("extension").split("\n      - ").find(s => s.includes("ATRIUM_VISUAL_WEBM_CONTACT_SHEETS: '1'"));
+  const check = step.indexOf("bash scripts/ci/decoder.sh --preflight");
+  assert.ok(check >= 0 && check < step.indexOf("npm run test:browser"));
+  const decoder = read("scripts/ci/decoder.sh");
+  const stop = decoder.indexOf('if [[ ${1:-} == --preflight ]]');
+  assert.ok(stop > decoder.indexOf("::tests::real_webm_contact_sheet\n") &&
+    stop < decoder.indexOf("run_suite --test p5_02_contact"));
+});

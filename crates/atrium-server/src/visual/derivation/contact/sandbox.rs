@@ -152,12 +152,7 @@ fn exchange(
     None
 }
 
-pub(super) fn run(
-    bytes: &[u8],
-    filter: &str,
-    limit: usize,
-    timeout: Duration,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+fn decoder() -> Command {
     let mut command = isolated(&[]);
     command.args([
         "--",
@@ -169,6 +164,18 @@ pub(super) fn run(
         "--fsize=0",
         "--",
         "/ffmpeg",
+    ]);
+    command
+}
+
+pub(super) fn run(
+    bytes: &[u8],
+    filter: &str,
+    limit: usize,
+    timeout: Duration,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut command = decoder();
+    command.args([
         "-nostdin",
         "-loglevel",
         "quiet",
@@ -217,6 +224,16 @@ pub(super) fn run(
 #[ignore = "requires Linux user namespaces and bubblewrap"]
 fn real_webm_contact_sandbox() {
     use std::process::Stdio;
+
+    // Surface dynamic loader and resource-limit errors separately from
+    // decoding. Only this fixed version probe inherits the test's stderr.
+    let version = decoder()
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(version.success(), "isolated FFmpeg startup: {version}");
 
     // This trusted probe replaces FFmpeg inside the same namespace setup.
     let probe = isolated(&["--ro-bind", "/usr/bin/python3", "/usr/bin/python3"]);
