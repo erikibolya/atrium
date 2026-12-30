@@ -6,14 +6,22 @@ on:
   pull_request:
     branches: [main, dev]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  # Keep the workspace, browser fixtures and replacement binary on the same
+  # build profiles on hosted runners with limited scratch space.
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   rust:
     name: Rust workspace
-    runs-on: ubuntu-latest
-    services:
+    runs-on: ubuntu-24.04
+    services: &test-services
       postgres:
         image: postgres:17-alpine
         env:
@@ -21,7 +29,7 @@ jobs:
           POSTGRES_PASSWORD: atrium
           POSTGRES_DB: atrium_test
         ports:
-          - 5432:5432
+          - "127.0.0.1:5432:5432"
         options: >-
           --shm-size=512m
           --health-cmd "pg_isready -U atrium -d atrium_test"
@@ -29,26 +37,54 @@ jobs:
           --health-timeout 3s
           --health-retries 20
     env:
-      DATABASE_URL: postgres://atrium:atrium@localhost:5432/atrium_test
-      TEST_DATABASE_URL: postgres://atrium:atrium@localhost:5432/atrium_test
+      DATABASE_URL: &test-url postgres://atrium:atrium@127.0.0.1:5432/atrium_test
+      TEST_DATABASE_URL: *test-url
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: .node-version
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - name: Install bubblewrap for containment tests
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
-      - name: Worker plugin and legacy import fixtures
+      - name: Ubuntu Noble dependencies for containment, WebM and PostgreSQL fixtures
         run: |
-          node --test packages/atrium-modulator/tests/*.test.mjs scripts/legacy-import/tests/*.test.mjs crates/atrium-worker/tests/*.test.mjs
+          sudo apt-get update --error-on=any
+          sudo apt-get install -y bubblewrap iproute2 util-linux python3 ffmpeg ca-certificates curl gpgv \
+            libicu74 libldap2 libxml2 libxslt1.1 libreadline8t64 liblz4-1 libzstd1 \
+            libpam0g libsystemd0 libssl3t64 libgssapi-krb5-2 libuuid1 zlib1g
+          source scripts/ci/bubblewrap.sh
+          test -x /opt/google/chrome/chrome
+          df -h .
+      - name: Worker plugin and dogfood fixtures
+        run: |
+          bash deploy/wsl/lint-templates.sh
+          bash deploy/wsl/smoke.sh --self-test
+          node --test packages/atrium-modulator/tests/*.test.mjs crates/atrium-worker/tests/*.test.mjs
+          node --test scripts/dogfood/check.test.mjs
+          node --test scripts/ci/opencode-smoke.test.mjs
           npm run replay --prefix packages/atrium-modulator
+      - name: Release identity, asset and Rust notice regressions
+        run: |
+          node scripts/release/identity.mjs
+          node --test scripts/release/identity.test.mjs
+          node --test scripts/notices/assets.test.mjs
+          echo "::warning::Release blocked by unresolved Rust and asset notices. See docs/release/rust-notices.md and docs/release/asset-notices.md."
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            cargo fetch --locked --target "$target"
+            cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target "$target"
+          done
+          node --test scripts/notices/rust{,-windows}.test.mjs
+          (cd apps/desktop/src-tauri && node --test ../../../scripts/notices/rust{,-windows}.test.mjs)
+      - name: Legacy import sources and CLI roundtrip (private PostgreSQL 17 clusters)
+        run: bash scripts/ci/legacy-import.sh
       - name: Worker disk protection from a Windows Git archive
         run: |
           snapshot="$(mktemp -d)"
@@ -59,9 +95,27 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace --all-targets
+        env:
+          ATRIUM_REQUIRE_PG_TOOLS: '1'
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/scripts/ci/test-runner.sh
+          ATRIUM_RENDERER_BROWSER_BIN: /opt/google/chrome/chrome
+        run: |
+          df -h .
+          du -sh target
+          cargo test --locked --workspace --all-targets
+      - name: Managed worker replacement and registration (loopback only)
+        run: |
+          df -h .
+          du -sh target
+          node scripts/ci-managed-worker.mjs
+      - name: Pinned OpenCode 2.5.1 with isolated provider and worker
+        run: |
+          source scripts/ci/bubblewrap.sh
+          "${scope[@]}" node scripts/ci/opencode-smoke.mjs
+      - name: Isolated WebM decoder, persisted contact sheets, MP4 headers and video proof
+        run: bash scripts/ci/decoder.sh
 
   annotations:
     name: Annotations package
@@ -70,10 +124,10 @@ jobs:
       run:
         working-directory: packages/annotations
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: npm
           cache-dependency-path: packages/annotations/package-lock.json
       - name: Install
@@ -85,16 +139,22 @@ jobs:
 
   extension:
     name: Atrium Capture extension
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    services: *test-services
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: npm
           cache-dependency-path: |
+            packages/tokens/package-lock.json
             packages/annotations/package-lock.json
             apps/extension/package-lock.json
+      - name: Build shared tokens
+        run: npm ci --prefix packages/tokens && npm run build --prefix packages/tokens
       - name: Build shared annotations package
         run: npm ci --prefix packages/annotations && npm run build --prefix packages/annotations
       - name: Install extension
@@ -103,21 +163,75 @@ jobs:
         run: npm run typecheck --prefix apps/extension
       - name: Test
         run: npm test --prefix apps/extension
+      - name: Package Capture and verify ZIP notices
+        run: |
+          npm run package --prefix apps/extension
+          node --test scripts/notices/extension.test.mjs
+          node apps/extension/tests/limits/large-video.mjs
+      - name: Install headed Chromium and private display dependencies
+        run: |
+          apps/extension/node_modules/.bin/playwright install --with-deps chromium
+          sudo apt-get install -y xvfb xdotool python3 bubblewrap util-linux ffmpeg
+          source scripts/ci/bubblewrap.sh
+      - name: Capture automatic stop and recovery from an IndexedDB quota error
+        timeout-minutes: 7
+        run: |
+          node apps/extension/tests/limits/quota/recording.mjs
+          node apps/extension/tests/limits/duration/recording.mjs
+      - name: Capture recording integrity, multiple panels and worker restart
+        timeout-minutes: 10
+        # Each script rebuilds dist and owns a private Xvfb until teardown.
+        run: |
+          node apps/extension/tests/limits/integrity/recording.mjs
+          node apps/extension/tests/limits/panels/recording.mjs
+          node apps/extension/tests/limits/restart/recording.mjs
+      - name: Capture 500 MiB VP8 storage, playback and server transfer
+        shell: bash
+        env:
+          TEST_DATABASE_URL: *test-url
+        run: |
+          df -h "$RUNNER_TEMP"
+          node apps/extension/tests/limits/chromium/storage.mjs
+          cargo test --locked -p atrium-server --test p5_04_large_video -- \
+            --ignored --nocapture --format pretty --color never | tee "$RUNNER_TEMP/large-video.log"
+          grep -Fq 'extension_video_at_limit ... ok' "$RUNNER_TEMP/large-video.log"
+      - name: Capture browser intake without preview decoding (PostgreSQL 17)
+        env:
+          TEST_DATABASE_URL: *test-url
+        run: npm run test:browser --prefix apps/extension
+      - name: Capture browser intake with isolated WebM previews (PostgreSQL 17)
+        env:
+          TEST_DATABASE_URL: *test-url
+          ATRIUM_VISUAL_WEBM_CONTACT_SHEETS: '1'
+        run: |
+          source scripts/ci/bubblewrap.sh
+          "${scope[@]}" npm run test:browser --prefix apps/extension
 
   desktop-ui:
     name: Shared UI and desktop shell
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    services: *test-services
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: npm
           cache-dependency-path: |
             packages/tokens/package-lock.json
             packages/annotations/package-lock.json
             packages/ui/package-lock.json
             apps/desktop/package-lock.json
+            apps/ops/package-lock.json
       - name: Build tokens
         run: npm ci --prefix packages/tokens && npm run build --prefix packages/tokens
       - name: Build annotations
@@ -125,32 +239,168 @@ jobs:
       - name: Shared UI
         run: npm ci --prefix packages/ui && npm run typecheck --prefix packages/ui && npm test --prefix packages/ui && npm run build --prefix packages/ui
       - name: Desktop shell
-        run: npm ci --prefix apps/desktop && npm run typecheck --prefix apps/desktop && npm test --prefix apps/desktop && npm run build --prefix apps/desktop
+        run: |
+          npm ci --prefix apps/desktop
+          npm run typecheck --prefix apps/desktop
+          npm test --prefix apps/desktop -- --maxWorkers=2
+          npm run build --prefix apps/desktop
+      - name: Desktop and shared UI semantic colors
+        run: |
+          npm run lint:colors --prefix packages/ui
+          npm run lint:colors --prefix apps/desktop
+      - name: Windows recording engine (portable tests and real MSVC target)
+        working-directory: apps/desktop/src-tauri
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked -p atrium-windows-capture --all-targets
+          cargo clippy --locked -p atrium-windows-capture --all-targets -- -D warnings
+          cargo clippy --locked -p atrium-windows-capture --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+      - name: Linux native desktop tests and synthetic H.264 roundtrip
+        working-directory: apps/desktop/src-tauri
+        shell: bash
+        run: |
+          sudo apt-get update --error-on=any
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good ffmpeg
+          df -h .
+          cargo test --locked -p atrium-desktop --all-targets
+          cargo test --locked -p atrium-desktop --test p5_05_capture_mp4 -- \
+            --include-ignored --format pretty --color never | tee "$RUNNER_TEMP/native-mp4.log"
+          grep -Fq 'silent_h264_survives_restart_and_uploads_only_as_its_owner ... ok' "$RUNNER_TEMP/native-mp4.log"
       - name: Desktop release policy and workstation checks
         run: node --test scripts/desktop-release/tests/*.test.mjs
+      - name: Desktop, Ops and shared web notices
+        run: |
+          npm ci --prefix apps/ops
+          node --test scripts/notices/web.test.mjs
       - name: Chrome settings and Brief smoke tests
         working-directory: apps/desktop
-        run: npm exec -- playwright test --config playwright.config.ts
+        run: |
+          test -x /opt/google/chrome/chrome
+          npm exec -- playwright test --config playwright.config.ts
+      - name: Capture MP4 playback and timed annotations with a synthetic Windows picker
+        working-directory: apps/desktop
+        env:
+          MP4_BROWSER: chrome
+        run: node node_modules/@playwright/test/cli.js test -c tests/recording-mp4/playwright.config.ts
+      - name: Studio, Capture, Hub and visual proof against the server (PostgreSQL 17)
+        env:
+          TEST_DATABASE_URL: *test-url
+          BRIEF_BROWSER: chromium
+        run: |
+          apps/desktop/node_modules/.bin/playwright install --with-deps chromium
+          npm run test:studio --prefix apps/desktop -- --reporter=list
+      - name: Check Hub submissions after losing a committed response (PostgreSQL 17)
+        shell: bash
+        env:
+          TEST_DATABASE_URL: *test-url
+        run: |
+          # Child processes can print between the test name and "ok" on a single-core runner.
+          cargo test --locked -p atrium-server --test p6_03_submission_browser -- \
+            --ignored --exact hub_checks_committed_backlog_and_intake_after_response_loss \
+            --nocapture --format pretty --color never | tee "$RUNNER_TEMP/hub-submission.log"
+          grep -Fq 'test hub_checks_committed_backlog_and_intake_after_response_loss ... ' "$RUNNER_TEMP/hub-submission.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/hub-submission.log"
+      - name: Check Brief review with saved Capture and proposed knowledge (PostgreSQL 17)
+        shell: bash
+        env:
+          TEST_DATABASE_URL: *test-url
+        run: |
+          cargo test --locked -p atrium-server --test p8_02_brief_browser -- \
+            --ignored --exact brief_reviews_saved_capture_and_preserves_proposed_knowledge \
+            --nocapture --format pretty --color never | tee "$RUNNER_TEMP/brief-browser.log"
+          grep -Fq 'test brief_reviews_saved_capture_and_preserves_proposed_knowledge ... ' "$RUNNER_TEMP/brief-browser.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/brief-browser.log"
+
+  windows-native:
+    name: Windows native desktop tests
+    runs-on: windows-latest
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+      - name: Check workspace formatting on Windows
+        run: cargo fmt --all -- --check
+      - name: Check committed contract schemas on Windows
+        run: cargo test --locked -p atrium-contracts --test schema_export
+      - name: Windows recording engine
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked -p atrium-windows-capture --all-targets
+      # Limit library tests to Capture: the updater IPC fixture signs a disposable payload.
+      - name: Default desktop Capture and GDI backend
+        working-directory: apps/desktop/src-tauri
+        shell: bash
+        run: |
+          cargo test --locked -p atrium-desktop --lib capture::
+          cargo test --locked -p atrium-desktop --test p5_05_capture --test p5_05_capture_backend --test p5_05_capture_concurrency --test windows_capture_sources -- --format pretty --color never | tee windows-default.log
+          grep -Fq 'windows_backend::fake_driver_exercises_screen_region_and_window_capture_to_png ... ok' windows-default.log
+      - name: Opt-in recording with synthetic inputs only
+        working-directory: apps/desktop/src-tauri
+        shell: bash
+        run: |
+          cargo test --locked -p atrium-desktop --features windows-recording --lib capture:: -- --format pretty --color never | tee windows-recording.log
+          grep -Fq 'capture::windows_video::tests::absent_dispatcher_stale_owner_and_invalid_sources_do_not_open_a_picker ... ok' windows-recording.log
+          cargo test --locked -p atrium-desktop --features windows-recording --test p5_05_capture --test p5_05_capture_backend
 
   ops:
     name: Atrium Ops web UI
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    services: *test-services
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: npm
           cache-dependency-path: |
             packages/tokens/package-lock.json
             packages/ui/package-lock.json
             apps/ops/package-lock.json
+            apps/desktop/package-lock.json
       - name: Build tokens
         run: npm ci --prefix packages/tokens && npm run build --prefix packages/tokens
       - name: Build shared UI
         run: npm ci --prefix packages/ui && npm run build --prefix packages/ui
       - name: Ops UI
-        run: npm ci --prefix apps/ops && npm run typecheck --prefix apps/ops && npm test --prefix apps/ops && npm run build --prefix apps/ops
+        run: |
+          npm ci --prefix apps/ops
+          npm run typecheck --prefix apps/ops
+          ATRIUM_CHECK_CLEAN_OPS=1 node --test scripts/ci/tests/coverage.test.mjs
+          npm run build --prefix apps/ops
+          ATRIUM_OPS_REQUIRE_DIST=1 npm test --prefix apps/ops -- --maxWorkers=2
+      - name: Ops semantic colors
+        run: npm run lint:colors --prefix apps/ops
+      - name: Ops access, workers, queue, logs and metrics with desktop's locked Playwright
+        run: |
+          npm ci --prefix apps/desktop
+          apps/desktop/node_modules/.bin/playwright install --with-deps chromium
+          node apps/ops/tests/e2e/access.mjs
+          node apps/ops/tests/e2e/queue.mjs
+          node apps/ops/tests/e2e/logs.mjs
+          node apps/ops/tests/e2e/metrics.mjs
+      - name: Ops production build served by Axum (PostgreSQL 17)
+        env:
+          TEST_DATABASE_URL: *test-url
+        run: node apps/ops/tests/e2e/server.mjs
+      - name: Recover an interrupted worker update after a lost response (PostgreSQL 17)
+        shell: bash
+        env:
+          TEST_DATABASE_URL: *test-url
+        run: |
+          cargo test --locked -p atrium-server --test p3_09_ops_browser -- \
+            --ignored --exact ops_reloads_interrupted_install_after_losing_abandon_response \
+            --nocapture --format pretty --color never | tee "$RUNNER_TEMP/ops-update.log"
+          grep -Fq 'test ops_reloads_interrupted_install_after_losing_abandon_response ... ' "$RUNNER_TEMP/ops-update.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/ops-update.log"
 
   tokens:
     name: Design tokens package
@@ -159,10 +409,10 @@ jobs:
       run:
         working-directory: packages/tokens
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: npm
           cache-dependency-path: packages/tokens/package-lock.json
       - name: Install
