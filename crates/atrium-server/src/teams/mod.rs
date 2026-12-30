@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use atrium_contracts::common::{Metadata, PageQuery};
-use atrium_contracts::time::Timestamp;
+pub use atrium_contracts::teams::{TeamCountsView, TeamPage, TeamView};
 use atrium_contracts::validation::ValidationIssue;
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -134,68 +134,6 @@ impl TeamRow {
             updated_at: timestamp_from_datetime(self.updated_at)?,
         })
     }
-}
-
-/// Team read model returned by team endpoints.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TeamView {
-    /// Team id.
-    pub id: Uuid,
-    /// Owning project id.
-    pub project_id: Uuid,
-    /// Display name.
-    pub name: String,
-    /// Stable slug.
-    pub slug: String,
-    /// Lowercase `#rrggbb` color.
-    pub color: String,
-    /// Icon token.
-    pub icon: String,
-    /// Optional description.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Preset token.
-    pub preset: String,
-    /// True for the single default team.
-    pub is_default: bool,
-    /// Archive timestamp when archived.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub archived_at: Option<Timestamp>,
-    /// Optimistic concurrency revision.
-    pub revision: u64,
-    /// Usage counts for the team.
-    pub counts: TeamCountsView,
-    /// Creation timestamp.
-    pub created_at: Timestamp,
-    /// Last update timestamp.
-    pub updated_at: Timestamp,
-}
-
-/// Team usage counters.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-pub struct TeamCountsView {
-    /// All agents in the team.
-    pub agents: u64,
-    /// Enabled agents in the team.
-    pub active_agents: u64,
-    /// Non-deleted tasks in the team.
-    pub tasks: u64,
-    /// Roles scoped to the team.
-    pub roles: u64,
-    /// Boosts targeting the team.
-    pub boosts: u64,
-}
-
-/// Cursor page of teams.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TeamPage {
-    /// Team items in newest-first order.
-    pub items: Vec<TeamView>,
-    /// Opaque cursor for the next page.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
-    /// True when more items exist beyond this page.
-    pub has_more: bool,
 }
 
 /// `POST /api/v1/projects/{project_id}/teams` request body.

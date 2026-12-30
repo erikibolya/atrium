@@ -178,7 +178,8 @@ fn supports_team_pat(method: &Method, path: &str) -> bool {
         ),
         Method::POST => matches!(
             parts.as_slice(),
-            ["projects", _, "tasks" | "quota" | "knowledge"]
+            ["projects", _, "tasks" | "intake" | "quota" | "knowledge"]
+                | ["projects", _, "tasks" | "intake", "replay"]
                 | ["projects", _, "knowledge", "proposals"]
                 | [
                     "tasks",
@@ -242,6 +243,27 @@ async fn enforce_pat(
         // P3-07: the MCP endpoint is POST-only JSON-RPC, so HTTP-method-based read-only rejection
         // would block read tools. The MCP handler enforces bearer-PAT-only auth, tool scopes,
         // read-only write rejection and project allowlists per tool call.
+        return Ok(PolicyDecision::default());
+    }
+    if path_matches_prefix(path, "/api/v1/ops/imports")
+        || path_matches_prefix(path, "/api/v1/ops/exports")
+    {
+        // Bulk exports are privileged even for GET and HEAD. Apply this gate
+        // before any project lookup or multipart consumption.
+        if !crate::migration::operator_pat(principal) {
+            audit_authorization_denied(
+                state,
+                principal,
+                method,
+                path,
+                "operator_required",
+                context,
+            )
+            .await;
+            return Err(insufficient_scope(
+                "History transfer requires an unrestricted Ops action credential.",
+            ));
+        }
         return Ok(PolicyDecision::default());
     }
     if !principal.team_ids.is_empty() && !supports_team_pat(method, path) {

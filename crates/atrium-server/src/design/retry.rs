@@ -114,7 +114,9 @@ impl RetryRequest {
                 ErrorCode::IdempotencyConflict,
                 "The retry key was already used with different revision requirements.",
             )),
-            IdempotencyBegin::Replay { status: 200, body } => {
+            IdempotencyBegin::Replay {
+                status: 200, body, ..
+            } => {
                 authorize_replay(tx, actor, study, job, body["revision"].as_u64()).await?;
                 Ok(Action::Replay)
             }

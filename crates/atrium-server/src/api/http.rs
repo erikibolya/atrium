@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult, ErrorCode};
 
-/// Maximum JSON body accepted by the P2-07 task/run/loop/review endpoints (64 KiB).
+/// Default body cap for P2-07 operations; task editing and submission have a larger UTF-8 budget.
 pub const MAX_API_JSON_BODY_BYTES: usize = 64 * 1024;
 /// Maximum JSON body accepted by Brief workspace create/update endpoints (12 MiB; leaves room
 /// for the 7 MiB validated workspace plus brief fields and JSON escaping).
