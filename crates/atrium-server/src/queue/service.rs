@@ -1418,6 +1418,9 @@ impl QueueService {
             .authorize(&mut tx, delivery, &["worker:lease"], Check::Observe)
             .await?;
         if !locked.active(now) {
+            // Release FOR UPDATE before reporting lease loss. A rollback queued
+            // on drop can leave the command invisible to an immediate SKIP LOCKED sweep.
+            tx.rollback().await?;
             return Err(QueueError::LeaseLost);
         }
         let expires_at = self.config.renewed_lease_expiry(now, request.extend_ms)?;
