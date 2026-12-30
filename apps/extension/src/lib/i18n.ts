@@ -339,6 +339,7 @@ const en = {
   "error.recordingInvalidMetadata": "The recorder returned invalid video metadata.",
   "error.traceFinalizeFailed": "The trace could not be saved as a draft.",
   "error.recordingFailed": "Recording failed.",
+  "error.recordingQuotaExceeded": "The browser storage limit was reached. This recording wasn’t saved. Try a shorter recording or free up space outside Atrium.",
   "error.network": "Atrium is unreachable. The draft stays local and will be queued for retry.",
   "error.authRequired": "Connect Atrium with a scoped PAT first.",
   "error.hostPermission": "Reconnect to Atrium and allow access to the server in Chrome.",
@@ -768,6 +769,7 @@ const cs: Record<CatalogKey, string> = {
   "error.recordingInvalidMetadata": "Nahrávač vrátil neplatná metadata videa.",
   "error.traceFinalizeFailed": "Stopu se nepodařilo uložit jako koncept.",
   "error.recordingFailed": "Nahrávání selhalo.",
+  "error.recordingQuotaExceeded": "Úložiště prohlížeče dosáhlo svého limitu. Nahrávka se neuložila. Zkuste kratší nahrávku nebo uvolněte místo mimo Atrium.",
   "error.network": "Atrium není dostupné. Koncept zůstává místně a bude zařazen k opakování.",
   "error.authRequired": "Nejprve se k Atriu připojte omezeným PAT.",
   "error.hostPermission": "Připojte se znovu k Atriu a povolte v Chromu přístup k serveru.",
@@ -1072,6 +1074,8 @@ export function describeError(
       return t("error.recordingInvalidMetadata", undefined, language);
     case "trace_finalize_failed":
       return t("error.traceFinalizeFailed", undefined, language);
+    case "recording_quota_exceeded":
+      return t("error.recordingQuotaExceeded", undefined, language);
     case "recording_failed":
     case "recording_chunk_failed":
       return t("error.recordingFailed", undefined, language);

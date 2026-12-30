@@ -1114,7 +1114,8 @@ export class IndexedDbRecordingMediaStore implements RecordingMediaStore {
           store.put(newUuidV7(), ["revision", key]);
         };
         tx.oncomplete = () => resolve(total);
-        tx.onerror = () => reject(tx.error ?? new Error("IndexedDB append failed."));
+        // A request error bubbles before tx.error is set. Let IndexedDB abort
+        // the transaction and report its cause, including commit-time quota.
         tx.onabort = () => reject(tx.error ?? new Error("IndexedDB append aborted."));
       });
     } finally {

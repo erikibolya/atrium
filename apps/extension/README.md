@@ -63,6 +63,9 @@ These are ceilings. Browser quotas, available memory, codecs and server limits c
 capacity. Trace data, metadata, small images, the queue and up to 10 receipts share
 `chrome.storage.local`. Reopen the panel to retry unavailable screenshots. Export and
 verify recoverable work before discarding drafts to free space.
+If the browser runs out of storage while writing video, Capture stops the stream
+and discards the incomplete recording. Previously saved drafts are kept. Free
+space outside Atrium or record a shorter clip, then check the new preview.
 
 ## Connect and send
 
@@ -252,6 +255,25 @@ returned the original capture and round. History showed three receipts and one
 Backlog task. Both decoder modes passed, including a four-frame preview on request
 when enabled. Chrome/Edge release checks and distribution approval remain open.
 
+### Recording limits and recovery
+
+Run these checks individually from the repository root with the headed Chromium
+prerequisites above. Each uses a fresh profile, a private display and a synthetic
+tab. Neither requires a server account.
+
+```sh
+node apps/extension/tests/limits/quota/recording.mjs
+node apps/extension/tests/limits/duration/recording.mjs
+```
+
+The quota check lowers the extension origin's limit during the second recording
+and observes a real IndexedDB `QuotaExceededError`. It checks the EN/CS message,
+cleanup and recovery, including the first draft's bytes, revision and playback
+after reload. The duration check records for two real minutes without clicking
+Stop. It verifies increasing byte counts, the automatic stop, released stream
+and permissions, a 120,000 ms draft and playback near the end after reload.
+The WebM's last frame can precede the recording timer.
+
 ### Large video limits
 
 Run these checks sequentially from the repository root after building the shared
@@ -281,8 +303,8 @@ cargo test --locked -p atrium-server --test p5_04_large_video -- --ignored --noc
 
 Both VP8 tests use ten synthetic frames and an EBML Void element to reach
 524,288,000 bytes. They exercise storage and transfer at the byte limit.
-Live recording throughput, quota exhaustion and managed browser limits
-still depend on the target machine.
+These checks do not establish sustained high-bitrate recording performance,
+peak memory on every machine or compatibility with managed browser policies.
 
 ### Package and release gate
 

@@ -6,6 +6,7 @@ import { createOffscreenHandler, type OffscreenRuntime } from "../src/offscreen/
 import type { MediaRecorderLike } from "../src/offscreen/recorder-core.ts";
 import { createMemoryStorage } from "../src/lib/storage.ts";
 import { MSG } from "../src/lib/messages.ts";
+import { recordingStatusModel } from "../src/sidepanel/record-model.ts";
 import {
   MAX_RECORDING_DRAFTS, MAX_TRACE_DRAFTS, MemoryRecordingMediaStore,
   RECORDING_STATE_STORAGE_KEY, RECORDINGS_STORAGE_KEY,
@@ -129,6 +130,38 @@ test("recovery checks document ownership, preserves processing and reconciles co
   await h.manager.startRecording(input);
   h.deps.offscreen!.send = async () => ({ ok: false });
   assert.equal((await new RecordingManager(h.deps).recover()).error?.code, "recording_interrupted");
+});
+
+for (const failure of [
+  new DOMException("", "QuotaExceededError"),
+  new DOMException("private details", "QuotaExceededError"),
+  new DOMException("private details", "AbortError"),
+  new DOMException("QuotaExceededError: private details", "UnknownError"),
+  new Error("QuotaExceededError: private details"),
+]) test(`recording append: ${failure.name} (${failure.message}) persists only safe diagnostics`, async () => {
+  const { manager, storage, mediaStore, calls } = harness();
+  const id = (await manager.startRecording(input)).recording_id!;
+  const { chunk } = events(id);
+  await manager.handleOffscreenMessage(chunk);
+  mediaStore.appendChunk = async () => { throw failure; };
+  const result = await manager.handleOffscreenMessage({ ...chunk, seq: 2 });
+  const status = await loadRecordingStatus(storage);
+  assert.equal(status.state, "error");
+  assert.deepEqual(status.error, result.error);
+  if (failure.name === "QuotaExceededError") {
+    assert.deepEqual(status.error, { code: "recording_quota_exceeded", message: "Recording storage quota exceeded." });
+    assert.equal(recordingStatusModel(status, "en").detail,
+      "The browser storage limit was reached. This recording wasn’t saved. Try a shorter recording or free up space outside Atrium.");
+    assert.equal(recordingStatusModel(status, "cs").detail,
+      "Úložiště prohlížeče dosáhlo svého limitu. Nahrávka se neuložila. Zkuste kratší nahrávku nebo uvolněte místo mimo Atrium.");
+  } else {
+    assert.deepEqual(status.error, { code: "recording_chunk_failed", message: "Recording chunk failed." });
+    assert.equal(recordingStatusModel(status, "en").detail, "Recording failed.");
+    assert.equal(recordingStatusModel(status, "cs").detail, "Nahrávání selhalo.");
+  }
+  assert.equal(await manager.activeSession(), null);
+  assert.equal(mediaStore.size(id), 0);
+  assert.ok(calls.closed && calls.removed);
 });
 
 test("invalid sequence, final MIME or byte count and failed appends discard partial media", async () => {

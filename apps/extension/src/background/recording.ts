@@ -814,7 +814,13 @@ export class RecordingManager {
       try {
         return await this.#handleChunk(session, raw);
       } catch (error) {
-        await this.#abortActive(session, "recording_chunk_failed", errorMessage(error));
+        // Chromium may leave the quota exception's message empty. Never persist
+        // browser diagnostics or infer quota from the text of another error.
+        if (error instanceof DOMException && error.name === "QuotaExceededError") {
+          await this.#abortActive(session, "recording_quota_exceeded", "Recording storage quota exceeded.");
+        } else {
+          await this.#abortActive(session, "recording_chunk_failed", "Recording chunk failed.");
+        }
         return this.getStatus();
       }
     }
