@@ -1,4 +1,4 @@
-// Opt-in: python3 -Bu .tools/next-check.py e2e node apps/extension/tests/limits/panels/recording.mjs
+// Run in an isolated Linux test environment: node apps/extension/tests/limits/panels/recording.mjs
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";

@@ -257,7 +257,7 @@ pub struct TaskMetricsView {
     pub by_status: TaskStatusCountsView,
     /// Tasks in `blocked` (same value as `by_status.blocked`).
     pub blocked_tasks: u64,
-    /// Tasks that are blocked or carry a non-empty `needs_attention_reason`.
+    /// Tasks flagged by the Board attention rules, counted once before pagination.
     pub needs_attention_tasks: u64,
     /// Tasks with `same_signature_streak > 1` (repeated identical review/failure signature).
     pub repeated_failure_tasks: u64,
@@ -459,7 +459,7 @@ pub struct ProjectLoopSummaryView {
     pub running_tasks: u64,
     /// Tasks currently in `blocked`.
     pub blocked_tasks: u64,
-    /// Tasks blocked or carrying a non-empty attention reason.
+    /// Tasks flagged by the Board attention rules, counted once before pagination.
     pub needs_attention_tasks: u64,
     /// `worker_commands` currently `queued`.
     pub queued_commands: u64,
@@ -887,7 +887,7 @@ pub struct ProjectQueueSummaryView {
     pub running_tasks: u64,
     /// Tasks currently blocked.
     pub blocked_tasks: u64,
-    /// Tasks blocked or carrying a non-empty attention reason.
+    /// Tasks flagged by the Board attention rules, counted once before pagination.
     pub needs_attention_tasks: u64,
     /// Commands currently queued.
     pub queued_commands: u64,

@@ -16087,7 +16087,7 @@
             "description": "Optional wall-clock loop deadline."
           },
           "needs_attention_tasks": {
-            "description": "Tasks blocked or carrying a non-empty attention reason.",
+            "description": "Tasks flagged by the Board attention rules, counted once before pagination.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -21546,7 +21546,7 @@
             "type": "integer"
           },
           "needs_attention_tasks": {
-            "description": "Tasks that are blocked or carry a non-empty `needs_attention_reason`.",
+            "description": "Tasks flagged by the Board attention rules, counted once before pagination.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

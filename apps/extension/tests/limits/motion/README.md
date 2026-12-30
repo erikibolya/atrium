@@ -1,10 +1,11 @@
 # P5-04 — sustained motion at the recording limit
 
-Manual Linux integration test, outside CI. From the Atrium workspace containing
-the isolated `atrium-next` checkout and its provisioned Bubblewrap runner:
+Manual Linux integration test, outside CI. Use an isolated test environment
+with Node 24, the extension dependencies, built tokens and annotations,
+Playwright Chromium, Xvfb, xdotool and FFmpeg. From the repository root:
 
 ```sh
-python3 -Bu .tools/next-check.py e2e env RUNNER_TEMP=/work/home node apps/extension/tests/limits/motion/recording.mjs
+node apps/extension/tests/limits/motion/recording.mjs
 ```
 
 Allow several minutes and provision `ffprobe` and `ffmpeg` in the runner.
@@ -127,10 +128,15 @@ verification. Seek to 117 s completed in 1,110 ms while duration was still
   1,510 ms at 111,738 ms. Last packet reported 50 ms duration. Final
   decoded marker 2,373 maps to estimated 119,817 ms. First two markers
   read zero, so first draw identity and full drift range are unavailable.
-  After the run the drift summary was changed to exclude unmapped draws;
-  that reporting change has not been rerun.
+  Later runs exclude unmapped draws from the drift summary.
 - The long gaps are in the file. Canvas timing alone cannot explain them;
   the counts are consistent with gaps already at track delivery. No direct
   CPU pressure measurement or per-frame track timestamps pinpoint a stage.
   This run did not reproduce either preceding failure. Earlier temporary
   files were removed, so their last decoded PTS cannot be reconstructed.
+
+After separating elapsed time from the playable timeline, the moving canvas
+test passed with 119,899 ms elapsed and a last decoded PTS of 119,457 ms.
+Chromium reached 117 s in 1,067 ms and ended at 119.457 s. FFmpeg decoded
+1,120 frames. The offline panel identified the longest gap, 62,073–69,580 ms,
+and navigated to it. This verifies the reported timing for that recording.
