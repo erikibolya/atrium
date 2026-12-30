@@ -245,10 +245,44 @@ pass on that isolated Linux host, repeat with
 `ATRIUM_VISUAL_WEBM_CONTACT_SHEETS=1 npm run test:browser` to check the four-frame path.
 
 **Evidence (2026-12-30):** Headed Chromium with PostgreSQL 17 exercised the toolbar,
-screenshot, video, trace, export, permission grants and revocation, upload cancellation
-and replay. The run produced three receipts and one Backlog task. Additional history
-and MV3 worker suspension/restart checks are in progress. This result covers the
-tested Chromium build only. Chrome/Edge release checks and distribution approval remain open.
+screenshot, video, paged trace review, both exports, permission revocation and retry.
+After a committed upload lost its response, the test stopped and restarted the MV3
+worker. The unchanged draft and queue survived. No background POST ran. Manual replay
+returned the original capture and round. History showed three receipts and one
+Backlog task. Both decoder modes passed, including a four-frame preview on request
+when enabled. Chrome/Edge release checks and distribution approval remain open.
+
+### Large video limits
+
+Run these checks sequentially from the repository root after building the shared
+packages and installing the extension dependencies. The last two require FFmpeg
+with libvpx and ffprobe. Use a disposable environment with at least 2 GiB free
+for media, in addition to the build cache. `RUNNER_TEMP` or `TMPDIR` selects
+the scratch volume for the isolated browser profile.
+
+```sh
+node apps/extension/tests/limits/large-video.mjs
+node apps/extension/tests/limits/chromium/storage.mjs
+# Requires the disposable PostgreSQL 17 TEST_DATABASE_URL described above.
+cargo test --locked -p atrium-server --test p5_04_large_video -- --ignored --nocapture
+```
+
+1. Generated blocks with a WebM signature check 125 sequential 4 MiB SHA-256
+   reads, every ZIP entry and CRC, and early rejection above the 500 MiB video
+   and 640 MiB archive limits.
+2. Headless Chromium stores an actual 500 MiB VP8 WebM in the extension's
+   IndexedDB without `unlimitedStorage`. After deleting the input and reopening
+   the profile, check the revision, metadata, digest, playback and pixels at
+   two positions. Discard through the side panel and verify another restart.
+3. The extension API sends a 500 MiB WebM over loopback HTTP to Axum. Check
+   the receipt, original bytes and decoded frames, one persisted capture, round
+   and artifact, and cleanup. An extra byte is rejected locally, and a separate
+   oversized multipart request returns HTTP 413.
+
+Both VP8 tests use ten synthetic frames and an EBML Void element to reach
+524,288,000 bytes. They exercise storage and transfer at the byte limit.
+Live recording throughput, quota exhaustion and managed browser limits
+still depend on the target machine.
 
 ### Package and release gate
 

@@ -82,19 +82,27 @@ function panelControls(send, onLoad) {
     if (!result) throw new Error(`Panel did not satisfy ${fn}${typeof value === "string" && value.startsWith("#") ? `: ${value}` : ""}`);
   }
   async function click(selector) {
-    await waitFor(sel => {
-      const el = document.querySelector(sel);
-      return el && !el.disabled && el.getBoundingClientRect().width;
-    }, selector);
     const pos = await evaluate(async sel => {
-      const el = document.querySelector(sel);
-      el.scrollIntoView({ block: "center", behavior: "instant" });
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const rect = el.getBoundingClientRect();
-      const x = rect.x + rect.width / 2;
-      const y = rect.y + rect.height / 2;
-      if (!el.contains(document.elementFromPoint(x, y))) throw new Error(`Inaccessible control: ${sel}`);
-      return { x, y };
+      // The panel may still be opening when its video becomes playable.
+      // Recheck the rendered hit target through layout changes. Never retry
+      // the mouse gesture itself: a second click could confirm a discard.
+      const deadline = performance.now() + 10_000;
+      let previous;
+      do {
+        const el = document.querySelector(sel);
+        if (el && !el.disabled) {
+          el.scrollIntoView({ block: "center", behavior: "instant" });
+          const rect = el.getBoundingClientRect();
+          const x = rect.x + rect.width / 2;
+          const y = rect.y + rect.height / 2;
+          if (rect.width && rect.height && el.contains(document.elementFromPoint(x, y))) {
+            if (previous?.el === el && previous.x === x && previous.y === y) return { x, y };
+            previous = { el, x, y };
+          } else previous = undefined;
+        } else previous = undefined;
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      } while (performance.now() < deadline);
+      throw new Error(`Inaccessible control: ${sel} in ${innerWidth}×${innerHeight}`);
     }, selector);
     for (const type of ["mousePressed", "mouseReleased"]) {
       await send("Input.dispatchMouseEvent", { ...pos, type, button: "left", clickCount: 1 });
