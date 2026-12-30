@@ -63,7 +63,7 @@ const SECRET_FIELD_SUBSTRINGS = [
 export function isSecretFieldName(name) {
   const normalized = String(name).toLowerCase().replace(/[^a-z0-9]/g, "");
   if (!normalized) return false;
-  if (SECRET_FIELD_EXACT.has(normalized)) return true;
+  if (normalized.endsWith("token") || SECRET_FIELD_EXACT.has(normalized)) return true;
   return SECRET_FIELD_SUBSTRINGS.some((part) => normalized.includes(part));
 }
 
@@ -135,7 +135,7 @@ const TEXT_PATTERNS = [
   },
   {
     kind: "generic_assignment",
-    regex: /\b(password|passwd|secret)\s*[:=](?!\s*\[REDACTED\])[^\s,;]+/gi,
+    regex: /\b((?:[a-z0-9]+_)*(?:password|passwd|secret|token|api_key|apikey|pwd|private_key|password_hash))\s*[:=](?!\s*\[REDACTED\])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi,
     replace: (_match, key) => `${key}=[REDACTED]`,
   },
 ];
@@ -245,4 +245,19 @@ export function scanTextForSecrets(text) {
     }
   }
   return hits;
+}
+
+// Inspect decoded strings as well as serialized reports: JSON escaping can hide
+// credentials. Some fixed report keys describe redaction counters themselves.
+const inspector = createRedactor();
+const redactionKinds = new Set(TEXT_PATTERNS.map(pattern => pattern.kind));
+export const isRedactionKind = key => redactionKinds.has(key);
+export function unsafeJson(value, depth = 0) {
+  if (depth > 72) return true;
+  if (typeof value === "number") return !Number.isFinite(value);
+  if (typeof value === "string") return !value.isWellFormed() || inspector.redactText(value) !== value;
+  if (Array.isArray(value)) return value.some(item => unsafeJson(item, depth + 1));
+  if (!value || typeof value !== "object") return false;
+  return Object.keys(value).some(key => isSecretFieldName(key) ||
+    unsafeJson(key, depth + 1) || unsafeJson(value[key], depth + 1));
 }

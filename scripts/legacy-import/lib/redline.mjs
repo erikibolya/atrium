@@ -7,6 +7,7 @@ import {
   isPlainObject,
   normalizeTimestamp,
   slugify,
+  deduplicateSlug,
   isValidSlug,
   clamp,
 } from "./util.mjs";
@@ -184,8 +185,7 @@ export function convertRedline(rawExport, options = {}) {
       ? record.slug.trim()
       : slugify(name, `project-${id.slice(0, 8)}`);
     if (usedSlugs.has(slug)) {
-      slug = slugify(`${slug}-${id.slice(0, 8)}`, `project-${id.slice(0, 8)}`);
-      if (usedSlugs.has(slug)) slug = `project-${id.slice(0, 13)}`;
+      slug = deduplicateSlug(slug, id, usedSlugs);
       ctx.addWarning("project_slug_deduplicated", { entity: "project", legacy_id: record.id, path: `${path}/slug` });
     }
     usedSlugs.add(slug);
@@ -309,8 +309,28 @@ export function convertRedline(rawExport, options = {}) {
       ctx.addWarning("missing_created_at_using_exported_at", { entity: "session", legacy_id: tag, path: `${path}/meta/created_at` });
       createdAt = exportedAt;
     }
-    const submittedAt = optionalTimestamp(meta.submitted_at, `${path}/meta/submitted_at`, ctx);
+    const metaSubmission = optionalTimestamp(meta.submitted_at, `${path}/meta/submitted_at`, ctx);
+    const annotationSubmission = optionalTimestamp(session.annotations?.submitted_at, `${path}/annotations/submitted_at`, ctx);
+    if (metaSubmission && annotationSubmission && metaSubmission !== annotationSubmission) {
+      ctx.addError("submission_mismatch", `${path}/annotations/submitted_at`, "Redline submission times disagree.");
+    }
+    const submittedAt = metaSubmission ?? annotationSubmission;
+    if (!metaSubmission && annotationSubmission) {
+      ctx.addWarning("submitted_at_from_annotations", {
+        entity: "session", legacy_id: tag, path: `${path}/annotations/submitted_at`,
+      });
+    }
+    const updatedAt = optionalTimestamp(meta.updated_at, `${path}/meta/updated_at`, ctx);
     const resolvedAt = optionalTimestamp(meta.resolved_at, `${path}/meta/resolved_at`, ctx);
+    for (const [field, value, earliest] of [
+      [metaSubmission ? "meta/submitted_at" : "annotations/submitted_at", submittedAt, createdAt],
+      ["meta/updated_at", updatedAt, createdAt],
+      ["meta/resolved_at", resolvedAt, submittedAt ?? createdAt],
+    ]) {
+      if (value && value < earliest) {
+        ctx.addError("invalid_chronology", `${path}/${field}`, "Redline session times are out of order.");
+      }
+    }
     const confirmedAt = optionalTimestamp(meta.feature_confirmed_at, `${path}/meta/feature_confirmed_at`, ctx);
     const cancelledAt = optionalTimestamp(meta.feature_cancelled_at, `${path}/meta/feature_cancelled_at`, ctx);
     if (meta.branch !== undefined && meta.branch !== null) {
@@ -359,7 +379,7 @@ export function convertRedline(rawExport, options = {}) {
       legacy_status: legacyStatus,
       ...(url ? { legacy_url: url } : {}),
       legacy_created_at: createdAt,
-      ...(submittedAt ? { legacy_updated_at: submittedAt } : {}),
+      ...(updatedAt ? { legacy_updated_at: updatedAt } : {}),
     };
     tasks.push(task);
 
@@ -407,6 +427,8 @@ export function convertRedline(rawExport, options = {}) {
         }
       }
     }
+    const sourceAnnotations = Array.isArray(annotationsContainer?.annotations) ? annotationsContainer.annotations : [];
+    annotationSourceCount += sourceAnnotations.length;
     const metaMedia = isPlainObject(meta.media) ? meta.media : null;
     if (meta.media !== undefined && meta.media !== null && !metaMedia) {
       ctx.addError("invalid_type", `${path}/meta/media`, "Session media must be an object.");
@@ -471,10 +493,6 @@ export function convertRedline(rawExport, options = {}) {
       const traceArtifact = fileArtifactByRole.get("trace")?.entry;
       if (primary) {
         // --- annotations ---
-        const sourceAnnotations = annotationsContainer && Array.isArray(annotationsContainer.annotations)
-          ? annotationsContainer.annotations
-          : [];
-        annotationSourceCount += sourceAnnotations.length;
         const captureAnnotations = [];
         let pinNumber = 0;
         sourceAnnotations.forEach((rawAnnotation, aIndex) => {
@@ -626,6 +644,11 @@ export function convertRedline(rawExport, options = {}) {
         });
 
         const summary = note ? ctx.cleanText(note, { path: `${path}/meta/note`, entity: "capture", legacy_id: tag, maxChars: LIMITS.maxCaptureSummaryChars, field: "summary" }) : undefined;
+        if (!submittedAt) {
+          ctx.addWarning("submitted_at_inferred_from_created_at", {
+            entity: "session", legacy_id: tag, path: `${path}/meta/submitted_at`,
+          });
+        }
         const capture = {
           schema_version: 1,
           id: captureId,
@@ -637,6 +660,11 @@ export function convertRedline(rawExport, options = {}) {
           kind: isVideo ? "video" : "screenshot",
           source: "extension",
           created_at: createdAt,
+          legacy_times: {
+            submitted_at: submittedAt ?? null,
+            updated_at: updatedAt ?? null,
+            resolved_at: resolvedAt ?? null,
+          },
           created_by: captureActor,
           ...(url ? { url } : {}),
           page_title: title,
@@ -695,8 +723,8 @@ export function convertRedline(rawExport, options = {}) {
       } else {
         ctx.addWarning("capture_media_missing", { entity: "capture", legacy_id: tag, path: `${path}/files` });
       }
-    } else if (files.length > 0 || annotationSourceCount > 0 || (annotationsContainer?.annotations?.length ?? 0) > 0) {
-      const reason = !isVideo && !screenshotFile ? "capture_media_missing"
+    } else {
+      const reason = !(isVideo ? videoFile : screenshotFile) ? "capture_media_missing"
         : isVideo && mediaWidth !== null && mediaHeight !== null && durationMs === null ? "video_duration_missing"
           : "capture_dimensions_missing";
       ctx.addWarning(reason, { entity: "capture", legacy_id: tag, path: `${path}/files` });

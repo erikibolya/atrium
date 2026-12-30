@@ -28,6 +28,7 @@
 
 mod acceptance;
 mod control;
+mod migrate;
 mod ops;
 
 use std::env;
@@ -99,6 +100,12 @@ COMMANDS:
   run review RUN_ID approve|reject|request-changes [--feedback TEXT]
   artifact upload --run RUN_ID --file PATH [--kind KIND]
   artifact download ARTIFACT_ID --output PATH
+
+  migrate import --bundle DIR [--dry-run | --commit --plan-sha256 sha256:HEX]
+                                               Upload verified scripts/legacy-import output
+                                               (dry run by default; lowercase digest)
+  export project PROJECT_ID --output DIR       Write a new private portable project directory
+  export verify --dir DIR                      Verify a portable project offline (no token)
 
   ops backup create --backup-dir DIR --artifact-root DIR
                   [--database-url-env VAR] [--pg-dump-tool PATH]
@@ -1545,6 +1552,9 @@ fn run() -> Result<u8, CliError> {
     }
     let command = options.args[0].as_str();
     let args = &options.args[1..];
+    if matches!(command, "migrate" | "export") {
+        return migrate::run(&options);
+    }
     if command == "ops" {
         return crate::ops::run_ops(args, options.json_output);
     }

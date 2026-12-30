@@ -7,6 +7,7 @@ import {
   isPlainObject,
   normalizeTimestamp,
   slugify,
+  deduplicateSlug,
   isValidSlug,
 } from "./util.mjs";
 import {
@@ -161,7 +162,7 @@ function validEmail(value) {
   return typeof value === "string" && value.length <= 254 && /^[^\s@]+@[^\s@]+$/.test(value.trim());
 }
 
-function canonicalKnowledgeKey(value) {
+export function canonicalKnowledgeKey(value) {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (!/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(trimmed) || trimmed.includes("--")) return null;
@@ -222,6 +223,10 @@ export function convertAgentAtrium(rawExport, options = {}) {
       return;
     }
     if (!validateLegacyId(record.id, `${path}/id`, ctx.errors, "role id")) return;
+    if (roleNames.has(record.id)) {
+      ctx.addError("duplicate_legacy_id", `${path}/id`, "Duplicate legacy role id.");
+      return;
+    }
     checkRecordFields(record, ROLE_FIELDS, path, ctx, "role", record.id);
     if (typeof record.name !== "string" || !record.name.trim()) {
       ctx.addError("required", `${path}/name`, "Role name is required.");
@@ -236,6 +241,7 @@ export function convertAgentAtrium(rawExport, options = {}) {
   ]);
   const accounts = [];
   const accountById = new Map();
+  const mappedTargets = new Set();
   const accountsRaw = optionalArray(rawExport.accounts, "/accounts", ctx.errors);
   sourceCounts.accounts = accountsRaw.length;
   const accountCounts = { mapped: 0, unmapped: 0 };
@@ -272,6 +278,14 @@ export function convertAgentAtrium(rawExport, options = {}) {
       ctx.addWarning("legacy_global_admin_not_granted", { entity: "account", legacy_id: record.id, path });
     }
     const mappedAccountId = ctx.mapAccount({ id: record.id, email });
+    // A shared map may contain aliases for other snapshots. Only resolved
+    // identities in this source must be one-to-one, even without memberships.
+    if (mappedAccountId && mappedTargets.has(mappedAccountId)) {
+      ctx.addError("ambiguous_account_mapping", path,
+        "Multiple legacy accounts map to one target account. Review the user map.");
+      return;
+    }
+    if (mappedAccountId) mappedTargets.add(mappedAccountId);
     if (mappedAccountId) accountCounts.mapped += 1;
     else accountCounts.unmapped += 1;
     const createdAt = optionalTimestamp(record.created_at, `${path}/created_at`, ctx);
@@ -288,6 +302,9 @@ export function convertAgentAtrium(rawExport, options = {}) {
     accounts.push(account);
     accountById.set(record.id, { ...account, legacyEmail: emailRaw });
   });
+  if (ctx.errors.some(e => e.code === "ambiguous_account_mapping")) {
+    return { ok: false, errors: sortErrors(ctx.errors), warnings: [], redactions: ctx.redactor.summary() };
+  }
   accounts.sort((a, b) => compareStrings(a.legacy_id, b.legacy_id));
 
   // --- projects ---
@@ -330,8 +347,7 @@ export function convertAgentAtrium(rawExport, options = {}) {
       ? record.slug.trim()
       : slugify(name, `project-${id.slice(0, 8)}`);
     if (usedSlugs.has(slug)) {
-      slug = slugify(`${slug}-${id.slice(0, 8)}`, `project-${id.slice(0, 8)}`);
-      if (usedSlugs.has(slug)) slug = `project-${id.slice(0, 13)}`;
+      slug = deduplicateSlug(slug, id, usedSlugs);
       ctx.addWarning("project_slug_deduplicated", { entity: "project", legacy_id: record.id, path: `${path}/slug` });
     }
     usedSlugs.add(slug);
@@ -388,7 +404,7 @@ export function convertAgentAtrium(rawExport, options = {}) {
       review_policy: reviewPolicy,
       status,
       ...(archivedAt ? { legacy_archived_at: archivedAt } : {}),
-      ...(ownerAccountId ? { legacy_owner_account_id: ownerAccountId } : {}),
+      ...(accountById.has(ownerAccountId) ? { legacy_owner_account_id: ownerAccountId } : {}),
       ...(createdAt ? { legacy_created_at: createdAt } : {}),
       ...(updatedAt ? { legacy_updated_at: updatedAt } : {}),
     };
@@ -405,7 +421,7 @@ export function convertAgentAtrium(rawExport, options = {}) {
   sourceCounts.memberships = membershipsRaw.length;
   let membershipMappedCount = 0;
   let membershipSkippedCount = 0;
-  function addMembership(legacyProjectId, legacyAccountId, role, path) {
+  function addMembership(legacyProjectId, legacyAccountId, role, path, implicitOwner = false) {
     if (!projectIds.has(legacyProjectId)) {
       ctx.addError("unknown_project_reference", path, "Membership references an unknown project.");
       return;
@@ -429,7 +445,8 @@ export function convertAgentAtrium(rawExport, options = {}) {
     const existing = membershipByKey.get(key);
     if (existing) {
       if (membershipRoleRank[role] > membershipRoleRank[existing.role]) existing.role = role;
-      ctx.addWarning("duplicate_membership_merged", { entity: "membership", legacy_id: combinedKey, path });
+      // Only duplicate source rows count towards the membership inventory.
+      if (!implicitOwner) ctx.addWarning("duplicate_membership_merged", { entity: "membership", legacy_id: combinedKey, path });
       return;
     }
     const membership = {
@@ -488,21 +505,8 @@ export function convertAgentAtrium(rawExport, options = {}) {
   // Ensure mapped legacy project owners have a manager membership (least privilege manager, never global admin).
   for (const [legacyProjectId, project] of projectIds) {
     if (!project.ownerAccountId) continue;
-    const owner = accountById.get(project.ownerAccountId);
-    if (!owner) continue;
-    if (!owner.mapped_account_id) {
-      membershipSkippedCount += 1;
-      ctx.addWarning("unmapped_account_membership_skipped", {
-        entity: "membership",
-        legacy_id: `${legacyProjectId}:${project.ownerAccountId}`,
-        path: "/projects",
-      });
-      continue;
-    }
-    const key = `${legacyProjectId}\0${project.ownerAccountId}`;
-    if (!membershipByKey.has(key)) {
-      addMembership(legacyProjectId, project.ownerAccountId, "manager", "/projects");
-    }
+    if (!accountById.has(project.ownerAccountId)) continue;
+    addMembership(legacyProjectId, project.ownerAccountId, "manager", "/projects", true);
   }
   const memberships = [...membershipByKey.values()].sort((a, b) =>
     compareStrings(a.project_id, b.project_id) || compareStrings(a.account_id, b.account_id));
@@ -549,10 +553,11 @@ export function convertAgentAtrium(rawExport, options = {}) {
     if (statusRaw === null) return;
     const status = normalizeEnum(statusRaw, `${path}/status`, ctx.errors, TASK_STATUS, "task status");
     if (!status) return;
-    if (normalizeKey(statusRaw) === "ready") {
+    const legacyStatus = normalizeKey(statusRaw);
+    if (legacyStatus === "ready") {
       taskFieldCounts.readyDowngraded += 1;
       ctx.addWarning("legacy_ready_mapped_to_backlog_to_avoid_autoqueue", { entity: "task", legacy_id: record.id, path: `${path}/status` });
-    } else if (normalizeKey(statusRaw) === "running") {
+    } else if (legacyStatus === "running") {
       taskFieldCounts.runningDowngraded += 1;
       ctx.addWarning("legacy_running_mapped_to_backlog_to_avoid_autoqueue", { entity: "task", legacy_id: record.id, path: `${path}/status` });
     }
@@ -598,6 +603,7 @@ export function convertAgentAtrium(rawExport, options = {}) {
       title,
       kind,
       status,
+      legacy_status: legacyStatus,
       priority,
       max_attempts: maxAttempts,
       attempts_used: attemptsUsed,
@@ -900,7 +906,14 @@ export function convertAgentAtrium(rawExport, options = {}) {
     }
     const citations = [];
     if (Array.isArray(record.citations)) {
-      for (const citation of record.citations.slice(0, 16)) {
+      const limit = 16;
+      if (record.citations.length > limit) {
+        ctx.addWarning("knowledge_citations_truncated", {
+          entity: "knowledge_document", legacy_id: record.id, path: `${path}/citations`,
+          detail: `omitted=${record.citations.length - limit}`,
+        });
+      }
+      for (const citation of record.citations.slice(0, limit)) {
         if (!isPlainObject(citation) || typeof citation.kind !== "string") {
           ctx.addWarning("knowledge_citation_skipped", { entity: "knowledge_document", legacy_id: record.id, path: `${path}/citations` });
           continue;
@@ -935,7 +948,6 @@ export function convertAgentAtrium(rawExport, options = {}) {
         citations.push({ kind, reference, ...(label ? { label } : {}) });
       }
     }
-    if (citations.length > 16) citations.length = 16;
     const id = recordId("knowledge_document", record.id);
     const createdAt = optionalTimestamp(record.created_at, `${path}/created_at`, ctx);
     const updatedAt = optionalTimestamp(record.updated_at, `${path}/updated_at`, ctx);
@@ -1069,12 +1081,13 @@ export function convertAgentAtrium(rawExport, options = {}) {
       const normalized = normalizeKey(kindRaw);
       let mappedDecision = null;
       let variantId = null;
-      if (["approve", "approvebrief", "approve_brief"].includes(normalized)) {
+      if (normalized === "approve") {
         // Legacy study-level "Approve" maps to approve_brief; a decision carrying variant_id maps to approve_variant.
         mappedDecision = decision.variant_id !== undefined && decision.variant_id !== null
           ? "approve_variant"
           : "approve_brief";
-      } else if (["approvevariant", "approve_variant"].includes(normalized)) mappedDecision = "approve_variant";
+      } else if (["approvebrief", "approve_brief"].includes(normalized)) mappedDecision = "approve_brief";
+      else if (["approvevariant", "approve_variant"].includes(normalized)) mappedDecision = "approve_variant";
       else if (["rejectvariant", "reject_variant", "reject"].includes(normalized)) mappedDecision = "reject_variant";
       else if (["requestrevision", "request_revision", "revision"].includes(normalized)) mappedDecision = "request_revision";
       else if (["cancel", "cancelled", "canceled"].includes(normalized)) {
@@ -1098,8 +1111,7 @@ export function convertAgentAtrium(rawExport, options = {}) {
         return;
       }
       if (mappedDecision === "approve_brief" && variantId) {
-        ctx.addWarning("legacy_design_decision_skipped", { entity: "design_decision", legacy_id: decision.id, path: dPath });
-        designCounts.skipped_decisions += 1;
+        ctx.addError("invalid_variant_reference", `${dPath}/variant_id`, "Brief approval cannot reference a design variant.");
         return;
       }
       const feedbackRaw = decision.note ?? decision.feedback;
