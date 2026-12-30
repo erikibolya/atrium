@@ -62,6 +62,7 @@ function contributors(inputs) {
       assert.match(file, /^node_modules\/@noble\/hashes\/[^/]+\.js$/, `Unreviewed dependency: ${file}`);
       packages.add("@noble/hashes");
     } else {
+      assert.ok(!file.startsWith("../../packages/annotations/dist/test/"), `Annotation test input: ${file}`);
       assert.ok(file.startsWith("src/") || file.startsWith("../../packages/annotations/dist/"),
         `Unreviewed source: ${file}`);
     }
@@ -73,6 +74,14 @@ test("Capture: exclude tree-shaken inputs and reject unreviewed runtime imports"
   const file = `${noble}/node_modules/other/index.js`;
   assert.deepEqual(contributors({ [file]: { bytesInOutput: 0 } }), []);
   assert.throws(() => contributors({ [file]: { bytesInOutput: 1 } }), /Unreviewed dependency/);
+});
+
+test("Capture: annotation test fixtures must contribute no bytes to ZIP bundles", () => {
+  for (const name of ["fixtures.js", "validation.test.js"]) {
+    const file = `../../packages/annotations/dist/test/${name}`;
+    assert.deepEqual(contributors({ [file]: { bytesInOutput: 0 } }), []);
+    assert.throws(() => contributors({ [file]: { bytesInOutput: 1 } }), /Annotation test input/);
+  }
 });
 
 test("Capture: reproduce reviewed bundles, assets and notices in the release ZIP", async t => {
