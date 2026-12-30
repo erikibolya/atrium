@@ -1,4 +1,3 @@
-import { vi } from "vitest";
 import { OpsApiError } from "../src/lib/api";
 import type {
   AccountPreferencesView,
@@ -1392,5 +1391,3 @@ export function customThemeDocument() {
     },
   };
 }
-
-export { vi };

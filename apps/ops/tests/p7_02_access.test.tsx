@@ -30,6 +30,40 @@ function renderAccess(
 }
 
 describe("Ops access metadata views", () => {
+  it("wraps the six access tabs and keeps long results scrollable in the active panel", async () => {
+    renderAccess(createFakeApi());
+    const list = await screen.findByRole("tablist", { name: "Access metadata sections" });
+    expect(within(list).getAllByRole("tab")).toHaveLength(6);
+    expect(list).toHaveClass("h-auto", "flex-wrap");
+    expect(screen.getByRole("tabpanel", { name: "Accounts" })).toHaveClass("overflow-auto");
+  });
+
+  it("keeps the rail in sync with keyboard tab changes and lets Audit reopen its events", async () => {
+    const user = userEvent.setup();
+    renderAccess(createFakeApi(), "audit");
+    const audit = await screen.findByRole("tab", { name: "Audit events", selected: true });
+    const rail = within(screen.getByRole("navigation", { name: "Ops sections" }));
+    const auditButton = rail.getByRole("button", { name: "Audit" });
+    await user.click(audit);
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Sessions", selected: true })).toHaveFocus());
+    expect(screen.getByTestId("access-sessions")).toBeInTheDocument();
+    expect(rail.getByRole("button", { name: "Tokens & sessions" })).toHaveAttribute("aria-current", "page");
+    await user.click(auditButton);
+    expect(await screen.findByText("token.revoked")).toBeInTheDocument();
+    expect(auditButton).toHaveAttribute("aria-current", "page");
+    expect(audit).toHaveAttribute("aria-selected", "true");
+    await user.click(audit);
+    await user.keyboard("{Home}");
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Accounts", selected: true })).toHaveFocus());
+    await user.keyboard("{End}");
+    await waitFor(() => expect(audit).toHaveFocus());
+    expect(auditButton).toHaveAttribute("aria-current", "page");
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("token.revoked")).toBeInTheDocument();
+    expect(audit).toHaveAttribute("aria-selected", "true");
+  });
+
   it("renders accounts, filters, pagination and never shows secret fields", async () => {
     const user = userEvent.setup();
     const secondPage = fixtureAccounts();

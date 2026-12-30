@@ -19,6 +19,9 @@ export default defineConfig({
     // Dedupe React so the Ops bundle and tests share one React instance.
     dedupe: ["react", "react-dom"],
     alias: [
+      // Keep the workspace UI's public barrel tree-shakeable across lazy views.
+      // Its prebundled distribution folds otherwise unused Radix modules together.
+      { find: /^@atrium\/ui$/, replacement: path.resolve(rootDir, "../../packages/ui/src/index.ts") },
       { find: /^react$/, replacement: path.resolve(rootDir, "node_modules/react") },
       { find: /^react-dom$/, replacement: path.resolve(rootDir, "node_modules/react-dom") },
     ],

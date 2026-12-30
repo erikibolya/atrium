@@ -61,6 +61,7 @@ function loopStopReasonLabel(t: OpsI18n["t"], reason: string): string {
 
 interface RunsState {
   items: OpsRunView[];
+  sequence?: number;
   summary?: OpsRunSummaryView;
   stuckCriteria?: string;
   nextCursor?: string;
@@ -83,6 +84,11 @@ export function QueueRunsView({
   const [category, setCategory] = React.useState<OpsRunCategory | "all">("all");
   const [projectId, setProjectId] = React.useState(initialProjectId);
   const [selectedRunId, setSelectedRunId] = React.useState<string | undefined>(undefined);
+  const selectedButton = React.useRef<HTMLButtonElement>(null);
+  const backButton = React.useRef<HTMLButtonElement>(null);
+  React.useLayoutEffect(() => {
+    if (selectedRunId) backButton.current?.focus();
+  }, [selectedRunId]);
   const queueQuery = useOpsQuery((signal) => api.getQueue(signal), [api, refreshKey], onAuthError);
 
   const [runs, setRuns] = React.useState<RunsState>({
@@ -97,11 +103,10 @@ export function QueueRunsView({
     async (cursor: string | undefined, append: boolean, signal?: AbortSignal) => {
       const requestId = ++runsRequestRef.current;
       setRuns((previous) => ({
-        ...previous,
+        ...(append ? previous : { items: [], hasMore: false }),
         loading: !append,
         loadingMore: append,
         error: undefined,
-        ...(append ? {} : { items: [] }),
       }));
       try {
         const page = await api.getRuns(
@@ -114,15 +119,24 @@ export function QueueRunsView({
           signal,
         );
         if (requestId !== runsRequestRef.current) return;
-        setRuns((previous) => ({
-          items: append ? [...previous.items, ...page.items] : page.items,
-          summary: page.summary,
-          stuckCriteria: page.stuck_criteria,
-          nextCursor: page.next_cursor,
-          hasMore: page.has_more,
-          loading: false,
-          loadingMore: false,
-        }));
+        setRuns((previous) => {
+          // A moving cursor can return a run again. Keep its position and latest action state.
+          const older = append && page.as_of_seq < (previous.sequence ?? 0);
+          const items = new Map((append ? previous.items : []).map(run => [run.run_id, run]));
+          for (const run of page.items) {
+            if (!older || !items.has(run.run_id)) items.set(run.run_id, run);
+          }
+          return {
+            items: [...items.values()],
+            sequence: older ? previous.sequence : page.as_of_seq,
+            summary: older ? previous.summary : page.summary,
+            stuckCriteria: older ? previous.stuckCriteria : page.stuck_criteria,
+            nextCursor: page.next_cursor,
+            hasMore: page.has_more,
+            loading: false,
+            loadingMore: false,
+          };
+        });
       } catch (error) {
         if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) return;
         if (requestId !== runsRequestRef.current) return;
@@ -166,7 +180,7 @@ export function QueueRunsView({
             title={t("queue.health")}
             icon={<ListTree aria-hidden="true" />}
           >
-            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-6">
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-6 [&_.truncate]:whitespace-normal [&_.truncate]:wrap-anywhere">
               <MetricTile
                 label={t("queue.commands")}
                 value={formatNumber(queueQuery.data.health.commands.total)}
@@ -219,7 +233,8 @@ export function QueueRunsView({
               />
             </div>
 
-            <div className="mt-2 overflow-auto">
+            <div className="mt-2 overflow-auto focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus-ring"
+              role="region" aria-label={t("queue.projects")} tabIndex={0}>
               <table data-slot="ops-table" aria-label={t("queue.projects")}>
                 <caption className="sr-only">{t("queue.projects")}</caption>
                 <thead>
@@ -239,7 +254,7 @@ export function QueueRunsView({
                 <tbody>
                   {queueQuery.data.projects.map((project) => (
                     <tr key={project.project_id}>
-                      <td>
+                      <td className="min-w-36 max-w-64 wrap-anywhere">
                         <div className="text-xs font-medium text-primary">{project.project_name}</div>
                         <div className="font-mono text-[10px] text-muted">{project.project_id}</div>
                       </td>
@@ -251,7 +266,7 @@ export function QueueRunsView({
                         {project.loop_stop_reason || project.loop_stop_detail ? (
                           <div
                             data-testid="loop-stop-detail"
-                            className="mt-0.5 max-w-xs text-[10px] text-muted"
+                            className="mt-0.5 max-w-xs wrap-anywhere text-xs text-muted"
                           >
                             {project.loop_stop_reason ? (
                               <span>
@@ -305,11 +320,12 @@ export function QueueRunsView({
 
       <OpsPanel
         data-testid="runs-panel"
+        className="[&>[data-slot=panel-header]]:min-h-10"
         title={t("runs.title")}
         icon={<ListTree aria-hidden="true" />}
         bodyClassName="p-0"
         actions={
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="grid items-center gap-2 md:grid-cols-[10rem_12rem]">
             <Select
               aria-label={t("runs.category")}
               className="w-40"
@@ -380,7 +396,8 @@ export function QueueRunsView({
           <EmptyState message={t("runs.empty")} />
         ) : (
           <div className="grid min-h-0 grid-cols-1 gap-2 p-2 2xl:grid-cols-[minmax(0,1fr)_24rem]">
-            <div className="min-w-0 overflow-auto">
+            <div className="min-w-0 overflow-auto focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus-ring"
+              role="region" aria-label={t("runs.title")} tabIndex={0}>
               <table data-slot="ops-table" aria-label={t("runs.title")}>
                 <thead>
                   <tr>
@@ -404,10 +421,11 @@ export function QueueRunsView({
                             type="button"
                             aria-label={`${t("runs.showDetail")}: ${run.run_id}`}
                             aria-pressed={selected}
-                            onClick={() => setSelectedRunId(run.run_id)}
+                            ref={selected ? selectedButton : undefined}
+                            onClick={() => selected ? backButton.current?.focus() : setSelectedRunId(run.run_id)}
                             className="font-mono text-[11px] text-link hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                           >
-                            {run.run_id.slice(0, 8)}…
+                            {run.run_id.slice(0, 8)}…{run.run_id.slice(-4)}
                           </button>
                           <div className="font-mono text-[10px] text-muted">{run.run_id}</div>
                         </td>
@@ -490,14 +508,22 @@ export function QueueRunsView({
 
             <aside
               aria-label={t("runs.detailTitle")}
-              className="min-w-0 rounded-sm border border-subtle bg-panel p-2"
+              className="min-w-0 self-start rounded-sm border border-subtle bg-panel p-2"
             >
+              {selectedRun ? (
+                <Button ref={backButton} variant="secondary" size="xs" className="mb-2"
+                  onClick={() => selectedButton.current?.focus()}>
+                  {t("runs.backToList")}
+                </Button>
+              ) : null}
               <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-[11px] font-semibold uppercase tracking-wide text-secondary">
                   {t("runs.detailTitle")}
                 </h2>
                 {selectedRun ? (
                   <OpsActionSlot
+                    key={JSON.stringify([selectedRun.run_id, selectedRun.status, selectedRun.stuck,
+                      selectedRun.lease_id, selectedRun.lease_expired, permissions.canMutate])}
                     target={{
                       kind: "run",
                       id: selectedRun.run_id,

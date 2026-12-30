@@ -62,6 +62,34 @@ export function WorkersView({
   const [statusFilter, setStatusFilter] = React.useState<string>("all");
   const [nameFilter, setNameFilter] = React.useState("");
   const [selectedId, setSelectedId] = React.useState<string | undefined>(undefined);
+  const selectedRow = React.useRef<HTMLButtonElement>(null);
+  const backToList = React.useRef<HTMLButtonElement>(null);
+  const dialogTrigger = React.useRef<HTMLButtonElement | null>(null);
+  const dialogObserver = React.useRef<MutationObserver | null>(null);
+
+  React.useEffect(() => () => dialogObserver.current?.disconnect(), []);
+
+  // Worker dialogs are opened programmatically, without a Radix DialogTrigger.
+  // React focus events from its portal still reach the originating view.
+  function trackDialogFocus(event: React.FocusEvent<HTMLDivElement>) {
+    const target = event.target;
+    if (event.currentTarget.contains(target)) {
+      dialogTrigger.current = target instanceof HTMLButtonElement ? target : null;
+      return;
+    }
+    const trigger = dialogTrigger.current;
+    const dialog = target.closest('[role="dialog"]');
+    if (!trigger || !dialog?.parentNode || dialogObserver.current) return;
+    const observer = new MutationObserver(() => {
+      if (dialog.isConnected) return;
+      observer.disconnect();
+      dialogObserver.current = null;
+      dialogTrigger.current = null;
+      if (trigger.isConnected && document.activeElement === document.body) trigger.focus();
+    });
+    dialogObserver.current = observer;
+    observer.observe(dialog.parentNode, { childList: true });
+  }
   const [updatesReloadKey, setUpdatesReloadKey] = React.useState(0);
   const [jobDetailId, setJobDetailId] = React.useState<string | undefined>(undefined);
   const [scheduleTarget, setScheduleTarget] = React.useState<{
@@ -130,13 +158,17 @@ export function WorkersView({
   }, [listQuery.data, statusFilter, nameFilter]);
 
   React.useEffect(() => {
-    if (selectedId && listQuery.data && !listQuery.data.workers.some((w) => w.worker_id === selectedId)) {
+    if (selectedId && listQuery.data && !workers.some((w) => w.worker_id === selectedId)) {
       setSelectedId(undefined);
     }
-  }, [listQuery.data, selectedId]);
+  }, [listQuery.data, workers, selectedId]);
+
+  React.useLayoutEffect(() => {
+    if (selectedId) backToList.current?.focus();
+  }, [selectedId]);
 
   return (
-    <div data-testid="ops-workers" className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2">
+    <div data-testid="ops-workers" onFocusCapture={trackDialogFocus} className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-sm font-semibold text-primary">{t("workers.title")}</h1>
         <Button
@@ -216,18 +248,27 @@ export function WorkersView({
                 />
               ) : (
                 <div className="overflow-auto">
-                  <table data-slot="ops-table" aria-label={t("workers.title")}>
+                  <table
+                    data-slot="ops-table"
+                    aria-label={t("workers.title")}
+                    onFocus={(event) => {
+                      // Native Tab navigation can leave a partly visible action clipped.
+                      if (event.currentTarget.contains(event.target)) {
+                        event.target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+                      }
+                    }}
+                  >
                     <thead>
                       <tr>
                         <th>{t("workers.name")}</th>
                         <th>{t("workers.status")}</th>
+                        <th>{t("workers.staleBuild")}</th>
                         <th>{t("workers.heartbeat")}</th>
                         <th>{t("workers.version")}</th>
                         <th>{t("workers.commit")}</th>
                         <th>{t("workers.opencode")}</th>
                         <th>{t("workers.platform")}</th>
                         <th>{t("workers.capacity")}</th>
-                        <th>{t("workers.staleBuild")}</th>
                         {renderAction ? <th>{t("common.actions")}</th> : null}
                       </tr>
                     </thead>
@@ -241,8 +282,12 @@ export function WorkersView({
                                 type="button"
                                 aria-label={`${t("workers.select")}: ${worker.name}`}
                                 aria-pressed={selected}
-                                onClick={() => setSelectedId(worker.worker_id)}
-                                className="text-left text-xs font-medium text-link hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                                ref={selected ? selectedRow : undefined}
+                                onClick={() => {
+                                  if (selected) backToList.current?.focus();
+                                  else setSelectedId(worker.worker_id);
+                                }}
+                                className="max-w-48 text-left text-xs font-medium text-link [overflow-wrap:anywhere] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                               >
                                 {worker.name}
                               </button>
@@ -252,6 +297,12 @@ export function WorkersView({
                               <StateBadge
                                 state={worker.status}
                                 label={statusLabel(t, worker.status)}
+                              />
+                            </td>
+                            <td>
+                              <StateBadge
+                                state={worker.stale_build ? "warning" : "normal"}
+                                label={worker.stale_build ? t("common.yes") : t("common.no")}
                               />
                             </td>
                             <td className="whitespace-nowrap">
@@ -286,12 +337,6 @@ export function WorkersView({
                                 {t("workers.buildCapacity")} {formatNumber(worker.build_capacity_slots)}
                               </div>
                             </td>
-                            <td>
-                              <StateBadge
-                                state={worker.stale_build ? "warning" : "normal"}
-                                label={worker.stale_build ? t("common.yes") : t("common.no")}
-                              />
-                            </td>
                             {renderAction ? (
                               <td>
                                 <OpsActionSlot
@@ -316,10 +361,22 @@ export function WorkersView({
             </OpsPanel>
 
             <OpsPanel title={t("workers.detailTitle")} icon={<Server aria-hidden="true" />}>
+              {selectedId && (
+                <Button
+                  type="button"
+                  size="xs"
+                  className="mb-2"
+                  ref={backToList}
+                  onClick={() => selectedRow.current?.focus()}
+                >
+                  {t("workers.backToList")}
+                </Button>
+              )}
               {!selectedId ? (
                 <EmptyState message={t("workers.detailEmpty")} />
               ) : (
                 <WorkerDetail
+                  key={selectedId}
                   api={api}
                   workerId={selectedId}
                   canMutate={permissions.canMutate}
@@ -378,6 +435,24 @@ export function WorkersView({
         />
       ) : null}
     </div>
+  );
+}
+
+function BuildReason({ reason }: { reason: unknown }) {
+  const { t } = useOpsI18n();
+  if (typeof reason === "string") return <li>{reason}</li>;
+  if (!reason || typeof reason !== "object") return <li>{t("common.unknown")}</li>;
+  const { code, component, expected, actual } = reason as Record<string, unknown>;
+  const label = code === "build_commit_mismatch"
+    ? t("workers.commitMismatch")
+    : typeof code === "string" ? code : t("common.unknown");
+  return (
+    <li>
+      <strong>{label}</strong>
+      {typeof component === "string" && ` · ${component}`}
+      {typeof actual === "string" && <div>{t("workers.reasonActual")}: <code>{actual}</code></div>}
+      {typeof expected === "string" && <div>{t("workers.reasonExpected")}: <code>{expected}</code></div>}
+    </li>
   );
 }
 
@@ -475,12 +550,18 @@ function WorkerDetail({
         : t("access.locked.scope")
       : undefined;
   return (
-    <div data-testid="worker-detail" className="flex flex-col gap-2">
+    <div data-testid="worker-detail" className="flex min-w-0 flex-col gap-2 [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
+        <div className="min-w-0">
           <div className="text-xs font-semibold text-primary">{detail.name}</div>
           <div className="font-mono text-[10px] text-muted">{detail.worker_id}</div>
         </div>
+        {detail.stale_build && (
+          <p className="m-0 text-xs text-secondary">{t("workers.staleHint")}</p>
+        )}
+        {detail.status === "draining" && (
+          <p className="m-0 text-xs text-secondary">{t("workers.drainHint")}</p>
+        )}
         <div className="flex flex-wrap items-center gap-1">
           <Button
             type="button"
@@ -507,6 +588,9 @@ function WorkerDetail({
             renderAction={renderAction}
           />
         </div>
+        {requestLocked && (
+          <p className="m-0 text-xs text-muted">{t("workers.updates.request")}: {requestLocked}</p>
+        )}
       </div>
       <dl className="m-0">
         <KeyValue label={t("workers.status")}>
@@ -913,9 +997,13 @@ function WorkerDetail({
               {formatDateTime(detail.build_status.evaluated_at)}
             </KeyValue>
             <KeyValue label={t("workers.reasons")}>
-              {(detail.build_status.reasons ?? []).length > 0
-                ? JSON.stringify(detail.build_status.reasons)
-                : t("common.none")}
+              {detail.build_status.reasons?.length ? (
+                <ul className="m-0 grid grid-cols-1 list-none gap-2 p-0 [overflow-wrap:anywhere]">
+                  {detail.build_status.reasons.map((reason, index) => (
+                    <BuildReason key={index} reason={reason} />
+                  ))}
+                </ul>
+              ) : t("common.none")}
             </KeyValue>
           </dl>
         ) : (
