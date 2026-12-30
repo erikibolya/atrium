@@ -2,6 +2,19 @@
 //! the entire operation, including the capability probe and cancellation.
 #![cfg(windows)]
 
+// Keep native failures visible in the synthetic test before the public API
+// reduces them to a capability flag. Never log frame or stream contents.
+macro_rules! mf {
+    ($operation:expr, $call:expr) => {{
+        let result = $call;
+        #[cfg(test)]
+        if let Err(error) = &result {
+            eprintln!("{}: {error:?}", $operation);
+        }
+        result
+    }};
+}
+
 mod runtime;
 #[cfg(test)]
 mod tests;
@@ -25,15 +38,23 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn supported() -> bool {
-        let Ok(mut encoder) = Self::new((320, 240), 30) else {
+        let Ok(mut encoder) = mf!("probe setup", Self::new((320, 240), 30)) else {
             return false;
         };
         let mut black = vec![128; 320 * 240 * 3 / 2];
         black[..320 * 240].fill(16);
-        encoder.write(&black, 0, 333_333).is_ok()
-            && encoder
-                .finish()
-                .is_ok_and(|mp4| mp4.get(4..8) == Some(b"ftyp"))
+        if mf!("probe write", encoder.write(&black, 0, 333_333)).is_err() {
+            return false;
+        }
+        let Ok(mp4) = mf!("probe finish", encoder.finish()) else {
+            return false;
+        };
+        let valid = mp4.get(4..8) == Some(b"ftyp");
+        #[cfg(test)]
+        if !valid {
+            eprintln!("probe: missing leading ftyp ({} bytes)", mp4.len());
+        }
+        valid
     }
 
     pub fn new(size: (u32, u32), fps: u32) -> Result<Self, Error> {
@@ -45,10 +66,11 @@ impl Encoder {
         {
             return Err(Error::InvalidSettings);
         }
-        let runtime = Runtime::start().map_err(|_| Error::Unavailable)?;
+        let runtime = mf!("MF startup", Runtime::start()).map_err(|_| Error::Unavailable)?;
         let (stream, output) = stream::new();
-        let writer = runtime.writer(&stream).map_err(|_| Error::Unavailable)?;
-        let index = configure(&runtime, &writer, w, h, fps).map_err(|_| Error::Unavailable)?;
+        let writer = mf!("sink writer", runtime.writer(&stream)).map_err(|_| Error::Unavailable)?;
+        let index = mf!("media types", configure(&runtime, &writer, w, h, fps))
+            .map_err(|_| Error::Unavailable)?;
         Ok(Self {
             writer,
             output: Some(output),
@@ -80,7 +102,7 @@ impl Encoder {
         {
             return Err(Error::InvalidSettings);
         }
-        if self.submit(nv12, start_100ns, duration_100ns).is_err() {
+        if mf!("submit", self.submit(nv12, start_100ns, duration_100ns)).is_err() {
             // A native write failure permanently invalidates the recording.
             return Err(failure(self.output.take()));
         }
@@ -117,7 +139,7 @@ impl Encoder {
         }
         // SAFETY: BeginWriting succeeded; no callback was registered, so
         // Finalize drains synchronously. Consuming self prevents a retry.
-        let result = unsafe { self.writer.Finalize() };
+        let result = mf!("Finalize", unsafe { self.writer.Finalize() });
         drop(self.writer);
         if result.is_err() {
             return Err(failure(self.output));
@@ -163,9 +185,12 @@ fn configure(
         input.SetUINT32(&MF_MT_DEFAULT_STRIDE, w)?;
         input.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)?;
         input.SetUINT32(&MF_MT_SAMPLE_SIZE, w * h * 3 / 2)?;
-        let index = writer.AddStream(&output)?;
-        writer.SetInputMediaType(index, &input, None)?;
-        writer.BeginWriting()?;
+        let index = mf!("AddStream H.264", writer.AddStream(&output))?;
+        mf!(
+            "SetInputMediaType NV12",
+            writer.SetInputMediaType(index, &input, None)
+        )?;
+        mf!("BeginWriting", writer.BeginWriting())?;
         Ok(index)
     }
 }

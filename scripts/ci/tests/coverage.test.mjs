@@ -108,6 +108,18 @@ test("MV3 recordings run serially after installing headed Chromium and private d
   }
 });
 
+test("sandbox jobs use the Ubuntu release with a packaged Bubblewrap profile and matching PGDG libraries", () => {
+  for (const name of ["rust", "extension"]) {
+    const section = job(name);
+    assert.match(section, /runs-on: ubuntu-26\.04\b/);
+    assert.match(section, /source scripts\/ci\/bubblewrap\.sh/);
+    assert.doesNotMatch(section, /sysctl|apparmor_parser|aa-disable|--privileged|continue-on-error/);
+  }
+  assert.match(read("scripts/ci/bubblewrap.sh"), /--unshare-all --unshare-user --disable-userns/);
+  assert.match(job("rust"), /\blibicu78\b.*\blibxml2-16\b/);
+  assert.match(read("scripts/ci/legacy-import.sh"), /\/apt resolute-pgdg main/);
+});
+
 test("only the workspace test step requires the provisioned PostgreSQL clients", () => {
   const rust = job("rust");
   const step = rust.split("\n      - ").find(s => s.includes("cargo test --locked --workspace --all-targets"));
@@ -196,6 +208,17 @@ test("Windows checks formatting and committed schemas from the workspace root", 
     assert.ok(index > setup, command);
     assert.doesNotMatch(steps[index], /working-directory:|continue-on-error:/);
   }
+});
+
+test("Windows provisions Media Foundation before requiring the real in-memory AVC test", () => {
+  const steps = job("windows-native").split("\n      - ");
+  const setup = steps.findIndex(step => step.includes("Get-WindowsFeature Server-Media-Foundation"));
+  const engine = steps.findIndex(step => step.includes("cargo test --locked -p atrium-windows-capture --all-targets"));
+  assert.ok(setup > 0 && engine > setup);
+  assert.match(steps[setup], /Install-WindowsFeature Server-Media-Foundation/);
+  assert.match(steps[setup], /throw /);
+  assert.doesNotMatch(steps[setup] + steps[engine], /continue-on-error|--skip|--exclude/);
+  assert.match(steps[engine], /encoder::tests::synthetic_nv12_produces_one_avc_track_in_memory \.\.\. ok/);
 });
 
 test("Windows reparse point test fails in CI before allowing a local privilege skip", () => {

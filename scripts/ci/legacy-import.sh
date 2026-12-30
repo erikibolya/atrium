@@ -10,7 +10,7 @@ export LEGACY_TEST_PG17_BIN="$tools/usr/lib/postgresql/17/bin"
   cd "$tools"
   curl -fsSLo pgdg.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
   key=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
-  echo "deb [signed-by=$tools/pgdg.asc,$key] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" > pgdg.list
+  echo "deb [signed-by=$tools/pgdg.asc,$key] https://apt.postgresql.org/pub/repos/apt resolute-pgdg main" > pgdg.list
   mkdir -p lists/partial cache/archives/partial
   # Ignore installed versions (including a newer runner libpq) when selecting
   # the packages for this private tree.

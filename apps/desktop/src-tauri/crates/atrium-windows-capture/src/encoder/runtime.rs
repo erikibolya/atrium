@@ -55,19 +55,12 @@ impl Runtime {
         // SAFETY: fixed system DLLs and literal exports, with signatures from
         // the Win32 MF bindings. No function pointer escapes the module owners.
         unsafe {
-            let platform = Module(LoadLibraryExW(
-                w!("mfplat.dll"),
-                None,
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )?);
-            let readwrite = Module(LoadLibraryExW(
-                w!("mfreadwrite.dll"),
-                None,
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )?);
+            let load = |name| LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32).map(Module);
+            let platform = mf!("Load mfplat.dll", load(w!("mfplat.dll")))?;
+            let readwrite = mf!("Load mfreadwrite.dll", load(w!("mfreadwrite.dll")))?;
             macro_rules! resolve {
                 ($dll:ident, $name:literal, $signature:ty) => {{
-                    let proc = GetProcAddress($dll.0, s!($name)).ok_or(E_FAIL)?;
+                    let proc = mf!($name, GetProcAddress($dll.0, s!($name)).ok_or(E_FAIL))?;
                     std::mem::transmute::<unsafe extern "system" fn() -> isize, $signature>(proc)
                 }};
             }
@@ -114,10 +107,16 @@ impl Runtime {
         // SAFETY: each out type matches the export; borrowed COM arguments
         // remain alive through each call. The sink retains its own references.
         unsafe {
-            let bytes: IMFByteStream = create(|out| (self.stream)(stream.as_raw(), out))?;
+            let bytes: IMFByteStream = mf!(
+                "MFCreateMFByteStreamOnStream",
+                create(|out| (self.stream)(stream.as_raw(), out))
+            )?;
             let attrs: IMFAttributes = create(|out| (self.attributes)(out, 1))?;
             attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-            create(|out| (self.writer)(PCWSTR::null(), bytes.as_raw(), attrs.as_raw(), out))
+            mf!(
+                "MFCreateSinkWriterFromURL",
+                create(|out| (self.writer)(PCWSTR::null(), bytes.as_raw(), attrs.as_raw(), out))
+            )
         }
     }
 }

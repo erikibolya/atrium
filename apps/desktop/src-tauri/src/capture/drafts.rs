@@ -1337,15 +1337,21 @@ mod tests {
     #[test]
     fn interrupted_cleanup_preserves_linked_objects_and_their_siblings() {
         let fixture = std::env::temp_dir().join(format!("cleanup-{}", Uuid::new_v4()));
-        let store = DraftStore::new(fixture.clone());
+        let store = DraftStore::with_limits(fixture.clone(), DraftLimits::default());
         store.list_drafts().unwrap();
         let dir = store.root().join(format!(".deleting-{}", Uuid::new_v4()));
-        fs::create_dir(&dir).unwrap();
-        fs::write(dir.join(DRAFT_FILE), b"keep").unwrap();
+        directory::create(&dir).unwrap();
+        create_private_file(&dir.join(DRAFT_FILE))
+            .unwrap()
+            .write_all(b"keep")
+            .unwrap();
         fs::hard_link(dir.join(DRAFT_FILE), dir.join(MEDIA_FILE)).unwrap();
         store.list_drafts().unwrap();
         assert_eq!(fs::read(dir.join(MEDIA_FILE)).unwrap(), b"keep");
         assert_eq!(fs::read(dir.join(DRAFT_FILE)).unwrap(), b"keep");
+        fs::remove_file(dir.join(MEDIA_FILE)).unwrap();
+        store.list_drafts().unwrap();
+        assert!(!dir.exists());
         fs::remove_dir_all(fixture).unwrap();
     }
 

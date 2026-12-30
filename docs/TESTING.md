@@ -261,6 +261,12 @@ cargo test --locked -p atrium-server --test p8_02_brief_browser -- --ignored --e
 Use the [extension setup and limit fixtures](../apps/extension/README.md) on Linux
 with headed Chromium, private Xvfb, xdotool, FFmpeg and working bubblewrap isolation.
 Run the recording scripts sequentially; each rebuilds the extension.
+The Rust and extension jobs use Ubuntu 26.04 with the distribution's Bubblewrap
+profile. The probe must create isolated user and network namespaces without
+changing host policy. The Rust job uses matching Resolute PGDG packages.
+On the disposable Windows Server runner, require Media Foundation, encode real
+synthetic NV12 frames and check NTFS inheritance on fixtures owned by the test
+user, including when the runner's default owner is Administrators.
 
 ```bash
 npm test --prefix apps/extension

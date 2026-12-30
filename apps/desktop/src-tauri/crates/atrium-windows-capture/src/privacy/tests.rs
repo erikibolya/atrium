@@ -22,7 +22,7 @@ impl Scratch {
             .as_nanos();
         let path =
             std::env::temp_dir().join(format!("atrium-privacy-{}-{nonce}", std::process::id()));
-        fs::create_dir(&path).unwrap();
+        create_directory(&path).unwrap();
         Self(path)
     }
 }
@@ -39,6 +39,38 @@ fn inspect(path: &Path) -> File {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .unwrap()
+}
+
+// Elevated tokens can default to Administrators as owner. Specify TokenUser
+// at creation, leaving the DACL absent so Windows inherits the fixture ACL.
+fn create_inheriting(path: &Path, directory: bool) {
+    let name = wide_path(path).unwrap();
+    let user = User::current().unwrap();
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let attrs = attributes(&mut descriptor);
+    let sd = attrs.lpSecurityDescriptor;
+    // SAFETY: name, descriptor and owner SID remain live through creation.
+    unsafe {
+        assert_ne!(InitializeSecurityDescriptor(sd, 1), 0);
+        assert_ne!(SetSecurityDescriptorOwner(sd, user.sid(), 0), 0);
+        if directory {
+            assert_ne!(CreateDirectoryW(name.as_ptr(), &attrs), 0);
+        } else {
+            let handle = CreateFileW(
+                name.as_ptr(),
+                FILE_GENERIC_WRITE,
+                0,
+                &attrs,
+                CREATE_NEW,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            );
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            drop(OwnedHandle::from_raw_handle(handle));
+        }
+    }
+    let security = Security::query(&inspect(path), &user).expect("fixture must be user-owned");
+    assert_eq!(security.control().unwrap() & SE_DACL_PROTECTED, 0);
 }
 
 // Give the owner full access and Everyone read access to this empty fixture.
@@ -142,7 +174,7 @@ fn public_acl_is_never_adopted_even_without_an_outstanding_writer() {
         &root.0,
         &format!("D:AI(A;OICI;FA;;;{})(A;OICI;FR;;;WD)", user_sid()),
     );
-    File::create(&path).unwrap();
+    create_inheriting(&path, false);
     for held in [true, false] {
         let _writer = held.then(|| inspect(&path));
         let _directory_writer = held.then(|| inspect(&root.0));
@@ -164,6 +196,9 @@ fn private_directory_is_protected_before_any_guard_opens_it() {
     create_directory(&path).unwrap();
     assert_private(&inspect(&path));
     assert_eq!(create_directory(&path), Err(InsecureStorage));
+    let media = root.0.join("media.bin");
+    assert_private(&create_file(&media).unwrap());
+    assert_private(&inspect(&media));
     assert_legacy(&root.0);
 }
 
@@ -197,9 +232,9 @@ fn trusted_inheritance_is_hardened_individually_and_exclusively() {
         ),
     );
     let dir = root.0.join("drafts");
-    fs::create_dir(&dir).unwrap();
+    create_inheriting(&dir, true);
     let path = dir.join("draft.json");
-    File::create(&path).unwrap();
+    create_inheriting(&path, false);
     protect_directory(&dir).unwrap();
     assert_private(&inspect(&dir));
     let alias = dir.join("alias");
@@ -221,7 +256,7 @@ fn trusted_inheritance_is_hardened_individually_and_exclusively() {
 fn profile_guard_and_cleanup_leave_legacy_acls_alone() {
     let root = Scratch::new();
     let path = root.0.join("media.bin");
-    File::create(&path).unwrap();
+    create_file(&path).unwrap();
     legacy(&path);
     legacy(&root.0);
     let profile = directory_guard(&root.0, true, false).unwrap();
@@ -250,7 +285,7 @@ fn profile_guard_and_cleanup_leave_legacy_acls_alone() {
 fn rejects_aliases_and_wrong_types_before_changing_security() {
     let root = Scratch::new();
     let path = root.0.join("draft.json");
-    File::create(&path).unwrap();
+    create_file(&path).unwrap();
     legacy(&path);
     assert_eq!(protect_directory(&path), Err(InsecureStorage));
     assert_eq!(read_file(&root.0).unwrap_err(), InsecureStorage);
@@ -269,7 +304,7 @@ fn rejects_aliases_and_wrong_types_before_changing_security() {
 fn rejects_reparse_points_when_symlink_privilege_is_available() {
     let root = Scratch::new();
     let path = root.0.join("draft.json");
-    File::create(&path).unwrap();
+    create_file(&path).unwrap();
     legacy(&path);
     let link = root.0.join("link");
     if let Err(error) = symlink_file(&path, &link) {
@@ -289,7 +324,7 @@ fn rejects_reparse_points_when_symlink_privilege_is_available() {
     assert_eq!(read_file(&link).unwrap_err(), InsecureStorage);
     assert_legacy(&path);
     let dir = root.0.join("dir");
-    fs::create_dir(&dir).unwrap();
+    create_directory(&dir).unwrap();
     legacy(&dir);
     let alias = root.0.join("alias");
     symlink_dir(&dir, &alias).unwrap();

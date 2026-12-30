@@ -56,8 +56,44 @@ fn temp_dir(name: &str) -> PathBuf {
         std::process::id(),
         Uuid::new_v4().simple()
     ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    private_directory(&dir);
+    // Model an existing user-owned profile even on elevated Windows runners
+    // whose default owner for new objects may be Administrators.
+    #[cfg(windows)]
+    private_directory(&dir.join("capture"));
     dir
+}
+
+fn private_directory(path: &std::path::Path) {
+    #[cfg(windows)]
+    atrium_windows_capture::privacy::create_directory(path).unwrap();
+    #[cfg(not(windows))]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path).unwrap();
+    }
+}
+
+fn private_write(path: &std::path::Path, bytes: &[u8]) {
+    use std::io::Write;
+    #[cfg(windows)]
+    let mut file = atrium_windows_capture::privacy::create_file(path).unwrap();
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.create_new(true).write(true).open(path).unwrap()
+    };
+    file.write_all(bytes).unwrap();
 }
 
 fn new_draft_id() -> String {
@@ -1747,19 +1783,40 @@ fn list_cleans_only_temporary_draft_files_owned_by_the_store_after_interruption(
     let before = store.load_draft(&id).unwrap().unwrap();
     let temp_file = format!(".draft.json.{}.tmp", Uuid::new_v4());
     let live_dir = store.root().join(&id);
-    std::fs::write(live_dir.join(&temp_file), b"interrupted update").unwrap();
+    private_write(&live_dir.join(&temp_file), b"interrupted update");
     let foreign = store.root().join(".creating-manual");
-    std::fs::create_dir(&foreign).unwrap();
-    std::fs::write(foreign.join("media.bin"), b"keep").unwrap();
+    private_directory(&foreign);
+    private_write(&foreign.join("media.bin"), b"keep");
     let unrelated = store.root().join(format!(".deleting-{}", Uuid::new_v4()));
-    std::fs::create_dir(&unrelated).unwrap();
-    std::fs::write(unrelated.join("other.txt"), b"keep").unwrap();
-    std::fs::write(unrelated.join("media.bin"), b"keep too").unwrap();
+    private_directory(&unrelated);
+    private_write(&unrelated.join("other.txt"), b"keep");
+    private_write(&unrelated.join("media.bin"), b"keep too");
     for prefix in [".creating-", ".deleting-"] {
         let interrupted = store.root().join(format!("{prefix}{}", Uuid::new_v4()));
-        std::fs::create_dir(&interrupted).unwrap();
-        std::fs::write(interrupted.join(&temp_file), b"incomplete").unwrap();
-        std::fs::write(interrupted.join("media.bin"), tiny_png()).unwrap();
+        private_directory(&interrupted);
+        private_write(&interrupted.join(&temp_file), b"incomplete");
+        private_write(&interrupted.join("media.bin"), &tiny_png());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Even a recognized name is insufficient when the object is exposed.
+            for path in [interrupted.clone(), interrupted.join("media.bin")] {
+                let original = path.metadata().unwrap().permissions();
+                let mut exposed = original.clone();
+                exposed.set_mode(original.mode() | 0o040);
+                std::fs::set_permissions(&path, exposed).unwrap();
+                assert_eq!(store.list_drafts().unwrap().len(), 1);
+                assert_eq!(
+                    std::fs::read(interrupted.join(&temp_file)).unwrap(),
+                    b"incomplete"
+                );
+                assert_eq!(
+                    std::fs::read(interrupted.join("media.bin")).unwrap(),
+                    tiny_png()
+                );
+                std::fs::set_permissions(path, original).unwrap();
+            }
+        }
         assert_eq!(store.list_drafts().unwrap().len(), 1);
         assert!(!interrupted.exists());
         assert_eq!(store.load_draft(&id).unwrap().unwrap(), before);
