@@ -34,6 +34,8 @@ fi
 
 # The adapter relies on outer isolation. Include the browser probe and the
 # test listener in the same private network; expose no runner home or database.
+# Keep resources beside Chrome, but put just the probed executable in the
+# adapter's search directory. The sibling google-chrome script needs coreutils.
 browser=${ATRIUM_RENDERER_BROWSER_BIN:?}
 node=$(command -v node)
 fixtures=$PWD/adapters/playwright-web/fixtures
@@ -44,6 +46,7 @@ exec "${scope[@]}" /usr/bin/bwrap --unshare-all --unshare-user --disable-userns 
   --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
   --dev /dev --proc /proc --tmpfs /tmp --chdir /tmp \
   --ro-bind "$node" /node/bin/node --ro-bind "${browser%/*}" /browser \
+  --dir /browser-bin --symlink "/browser/${browser##*/}" /browser-bin/chrome \
   --ro-bind "$fixtures" "$fixtures" --ro-bind "$adapter" "$adapter" --ro-bind "$1" "$1" \
   --setenv PATH /node/bin:/usr/bin --setenv HOME /tmp --setenv CI true \
-  --setenv ATRIUM_RENDERER_BROWSER_BIN "/browser/${browser##*/}" -- "$@"
+  --setenv ATRIUM_RENDERER_BROWSER_BIN /browser-bin/chrome -- "$@"

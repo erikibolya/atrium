@@ -93,6 +93,32 @@ exit "$STATUS"
   }
 });
 
+test("the renderer finds the probed Chrome binary without its sibling shell launcher", t => {
+  const dir = mkdtempDisposableSync(resolve(tmpdir(), "browser-runner-"));
+  t.after(() => dir.remove());
+  // Inspect the runner's actual bwrap arguments without needing user namespaces in Ops.
+  writeFileSync(resolve(dir.path, "runner.sh"), read("scripts/ci/test-runner.sh"));
+  writeFileSync(resolve(dir.path, "bubblewrap.sh"), `scope=(/usr/bin/printf '%s\\0')\n`);
+  const result = spawnSync("bash", ["runner.sh", "/tests/p4_04_playwright_web-abc123"], {
+    cwd: dir.path, encoding: "utf8", env: {
+      PATH: process.env.PATH, GITHUB_WORKSPACE: "/tests",
+      ATRIUM_RENDERER_BROWSER_BIN: "/opt/google/chrome/chrome",
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const argv = result.stdout.split("\0");
+  const bundle = argv[argv.indexOf("/opt/google/chrome") + 1];
+  const executable = argv[argv.indexOf("ATRIUM_RENDERER_BROWSER_BIN") + 1];
+  assert.equal(bundle, "/browser");
+  // The adapter gets only the executable's parent on PATH. The original bundle
+  // also contains google-chrome, which the adapter would choose before chrome.
+  assert.equal(executable, "/browser-bin/chrome");
+  const link = argv.indexOf(executable);
+  assert.deepEqual(argv.slice(link - 2, link), ["--symlink", `${bundle}/chrome`]);
+  assert.equal(argv[argv.indexOf("PATH") + 1], "/node/bin:/usr/bin");
+  for (const flag of ["--unshare-all", "--disable-userns", "--clearenv"]) assert.ok(argv.includes(flag));
+});
+
 test("MV3 recordings run serially after installing headed Chromium and private display tools", () => {
   const extension = job("extension");
   assert.match(extension, /runs-on: ubuntu-/);
