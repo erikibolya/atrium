@@ -995,6 +995,22 @@ fn export_checks_wire_content_and_verifies_offline() {
     );
     let blob = out.join("artifacts").join(artifact);
     assert_eq!(fs::read(&blob).unwrap(), raw);
+    let manifest = out.join("manifest.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Check the CLI's files before the missing-blob case recreates one under the test's umask.
+        for path in [
+            &out,
+            &out.join("artifacts"),
+            &blob,
+            &manifest,
+            &out.join("projects.jsonl"),
+        ] {
+            let mode = path.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{}: mode {mode:o}", path.display());
+        }
+    }
     let verify = || {
         tmp.cli(&["export", "verify", "--dir", "out"])
             .output()
@@ -1005,7 +1021,6 @@ fn export_checks_wire_content_and_verifies_offline() {
     result(&verify(), false);
     fs::write(&blob, raw).unwrap();
     result(&cmd().output().unwrap(), false);
-    let manifest = out.join("manifest.json");
     let original = fs::read(&manifest).unwrap();
     let mut modified = original.clone();
     modified.push(b'\n');
@@ -1014,9 +1029,7 @@ fn export_checks_wire_content_and_verifies_offline() {
     fs::write(&manifest, original).unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        assert_eq!(out.metadata().unwrap().permissions().mode() & 0o077, 0);
-        assert_eq!(blob.metadata().unwrap().permissions().mode() & 0o077, 0);
+        use std::os::unix::fs::symlink;
         let copy = tmp.0.join("copy");
         fs::rename(&blob, &copy).unwrap();
         symlink(copy, &blob).unwrap();
