@@ -295,10 +295,17 @@ test("Hub teams: late cursor, project switch and native account change", async (
   const switcher = page.locator('[data-slot="project-switcher-trigger"]');
   await switcher.click();
   await page.getByRole("menuitemradio", { name: "Billing Portal" }).click();
+  await expect(switcher).toBeFocused();
   await expect(board.getByText("Invoice review")).toBeVisible();
   await expect(select).toHaveValue("");
   await expect(select.locator("option")).toHaveCount(2);
   await select.selectOption(finance);
+  await expect(select).toHaveValue(finance);
+  // The unfiltered Billing board also shows Invoice review.
+  await expect.poll(() => state.calls.some(url =>
+    url.pathname === `/api/v1/projects/${billing}/board` && url.searchParams.get("team_id") === finance,
+  )).toBe(true);
+  await expect(board.getByText("Invoice review")).toBeVisible();
   await switcher.click();
   await page.getByRole("menuitemradio", { name: "Checkout Revamp" }).click();
   await expect(select).toHaveValue("");
