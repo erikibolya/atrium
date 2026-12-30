@@ -1048,7 +1048,7 @@ pub(crate) async fn complete_render_in_tx(
         .bind(job.study_id)
         .execute(tx.as_mut())
         .await?;
-        let _ = &study;
+        super::notifications::decision_pending(tx, &study, job.round_id, now).await?;
         for (variant_id, name) in &variants_created {
             let payload = serde_json::to_value(DesignVariantReadyPayload {
                 study_id: DesignStudyId::from_uuid(job.study_id),

@@ -4,12 +4,16 @@
 
 #![allow(clippy::too_many_lines, clippy::similar_names)]
 
+#[path = "p5_06_worker_proof/browser.rs"]
+mod browser;
 #[path = "p2_07_support/mod.rs"]
 mod p2_07_support;
 #[path = "p5_02_support/mod.rs"]
 mod p5_support;
 #[path = "support/mod.rs"]
 mod support;
+#[path = "p5_06_worker_proof/timeline.rs"]
+mod timeline;
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -166,12 +170,22 @@ fn proof_parts(
     if let Some(mime) = declared_mime {
         metadata["artifacts"][0]["mime"] = json!(mime);
     }
+    proof_file_parts(command, &metadata, filename, "image/png", file_bytes)
+}
+
+fn proof_file_parts(
+    command: &atrium_server::queue::ClaimedCommand,
+    metadata: &Value,
+    filename: &str,
+    mime: &str,
+    file_bytes: &[u8],
+) -> Vec<MultipartPart> {
     vec![
         text_part("metadata", &metadata.to_string()),
         text_part("command_id", &command.command.id.to_string()),
         text_part("lease_id", &command.lease_id.to_string()),
         text_part("lease_token", &command.lease_token),
-        file_part("artifact_0", Some(filename), Some("image/png"), file_bytes),
+        file_part("artifact_0", Some(filename), Some(mime), file_bytes),
     ]
 }
 
@@ -190,6 +204,35 @@ struct Setup {
 }
 
 async fn setup(app: &TestApp, label: &str) -> Setup {
+    setup_with_intake(app, label, &png_bytes(320, 200, 0)).await
+}
+
+async fn setup_with_intake(app: &TestApp, label: &str, shot: &[u8]) -> Setup {
+    let mut metadata = screenshot_metadata(
+        320,
+        200,
+        vec![annotation_rect(
+            0.2,
+            0.2,
+            0.3,
+            0.3,
+            Some("Move button to the left"),
+        )],
+    );
+    metadata["summary"] = json!("Button overlaps footer");
+    setup_with_media(app, label, metadata, shot, "intake.png", "image/png")
+        .await
+        .0
+}
+
+async fn setup_with_media(
+    app: &TestApp,
+    label: &str,
+    mut metadata: Value,
+    bytes: &[u8],
+    filename: &str,
+    mime: &str,
+) -> (Setup, Value) {
     let owner = seed_account(&app.pool, &format!("{label}-owner@example.test"), "owner").await;
     let project = seed_project(&app.pool, &format!("{label}-p5"), owner).await;
     let other_project = seed_project(&app.pool, &format!("{label}-other"), owner).await;
@@ -209,36 +252,23 @@ async fn setup(app: &TestApp, label: &str) -> Setup {
             .await;
     let claimed = claim_task(&app.pool, project, worker_id).await;
     let run_id = claimed.run.as_ref().expect("run").id;
-    let shot = png_bytes(320, 200, 0);
-    let mut metadata = screenshot_metadata(
-        320,
-        200,
-        vec![annotation_rect(
-            0.2,
-            0.2,
-            0.3,
-            0.3,
-            Some("Move button to the left"),
-        )],
-    );
     metadata["task_id"] = json!(task_id.to_string());
-    metadata["summary"] = json!("Button overlaps footer");
     let intake = upload_capture(
         app,
         project,
         &session.mutation_headers(),
         &metadata,
-        Some(&shot),
+        Some(bytes),
         None,
         None,
-        "intake.png",
-        Some("image/png"),
+        filename,
+        Some(mime),
     )
     .await;
     assert_eq!(intake.status, StatusCode::OK, "{}", intake.text);
     let capture_id = intake.body["capture"]["id"].as_str().unwrap().to_owned();
     let intake_round_id = intake.body["round"]["id"].as_str().unwrap().to_owned();
-    Setup {
+    let setup = Setup {
         owner,
         project,
         other_project,
@@ -250,7 +280,8 @@ async fn setup(app: &TestApp, label: &str) -> Setup {
         run_id,
         capture_id,
         intake_round_id,
-    }
+    };
+    (setup, intake.body)
 }
 
 #[tokio::test]

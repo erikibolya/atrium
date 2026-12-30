@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 use atrium_contracts::HEADER_IDEMPOTENCY_KEY;
 use atrium_contracts::auth::PrincipalKind;
-use atrium_contracts::capture::RoundArtifactKind;
+use atrium_contracts::capture::{CaptureKind, RoundArtifactKind};
 use atrium_contracts::proof::{
     MAX_PROOF_METADATA_BYTES, ProofRoundUploadMetadata, proof_annotation_issues,
 };
@@ -364,6 +364,7 @@ async fn parse_proof_multipart(state: &AppState, request: Request) -> ApiResult<
 
 struct PreparedArtifact {
     kind: RoundArtifactKind,
+    duration_ms: Option<u64>,
     part_name: String,
     filename: String,
     kind_label: String,
@@ -480,6 +481,7 @@ fn prepare_artifacts(
         };
         prepared.push(PreparedArtifact {
             kind: descriptor.kind,
+            duration_ms: inspected.media.duration_ms,
             part_name: descriptor.part_name.clone(),
             filename,
             kind_label: round_artifact_kind_label(descriptor.kind).to_owned(),
@@ -499,6 +501,47 @@ fn prepare_artifacts(
         ));
     }
     Ok(prepared)
+}
+
+fn validate_proof_timeline(
+    metadata: &ProofRoundUploadMetadata,
+    prepared: &[PreparedArtifact],
+) -> ApiResult<()> {
+    // The metadata validator already checked untimed round notes. V1 has no per-file target.
+    let Some(index) = metadata
+        .annotations
+        .iter()
+        .position(|note| note.time.is_some())
+    else {
+        return Ok(());
+    };
+    let mut visuals = prepared.iter().filter(|file| {
+        matches!(
+            file.kind,
+            RoundArtifactKind::Video
+                | RoundArtifactKind::Screenshot
+                | RoundArtifactKind::AnnotatedPng
+                | RoundArtifactKind::ContactSheet
+        )
+    });
+    let (Some(video), None) = (
+        visuals
+            .next()
+            .filter(|file| file.kind == RoundArtifactKind::Video),
+        visuals.next(),
+    ) else {
+        return Err(validation_issue(
+            &format!("/annotations/{index}/time"),
+            "invalid_value",
+            "Timecodes require a single proof video as the only visual artifact.",
+        ));
+    };
+    let issues =
+        proof_annotation_issues(&metadata.annotations, CaptureKind::Video, video.duration_ms);
+    if !issues.is_empty() {
+        return Err(validation_failed_error(issues));
+    }
+    Ok(())
 }
 
 fn display_filename(index: usize, mime: &str) -> String {
@@ -642,14 +685,6 @@ async fn upload_proof_round(
         now,
     )
     .await?;
-    let annotation_issues = proof_annotation_issues(
-        &metadata.annotations,
-        worker_ctx.capture_kind,
-        worker_ctx.capture_duration_ms,
-    );
-    if !annotation_issues.is_empty() {
-        return Err(validation_failed_error(annotation_issues));
-    }
     let sanitized_annotations = metadata
         .annotations
         .iter()
@@ -690,7 +725,7 @@ async fn upload_proof_round(
         .await?
         {
             IdempotencyBegin::New => {}
-            IdempotencyBegin::Replay { body, status } => {
+            IdempotencyBegin::Replay { body, status, .. } => {
                 let response: atrium_contracts::proof::ProofRoundUploadResponse =
                     serde_json::from_value(body).map_err(|_| {
                         crate::api::http::conflict_error("The proof receipt is incomplete.")
@@ -732,6 +767,8 @@ async fn upload_proof_round(
             }
         }
     }
+    // Existing receipts predate proof-relative timecodes. Only validate new submissions.
+    validate_proof_timeline(&metadata, &prepared)?;
     let mut artifact_inputs = Vec::with_capacity(prepared.len());
     for artifact in prepared {
         let view = upload

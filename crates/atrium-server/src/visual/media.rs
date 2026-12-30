@@ -5,6 +5,7 @@
 //! overridden with `ATRIUM_VISUAL_*` environment variables. Tests may install an explicit
 //! [`VisualConfig`] once per process through [`install_visual_config`].
 
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::OnceLock;
 
 use atrium_contracts::capture::CaptureKind;
@@ -23,8 +24,14 @@ use crate::api::http::{
     body_validation_failed, malformed_body_error, payload_too_large_error,
     unsupported_media_type_error,
 };
-use crate::artifacts::detect_mime;
+use crate::artifacts::service::store_error;
+use crate::artifacts::{StagedUpload, detect_mime};
 use crate::error::{ApiError, ApiResult, ErrorCode};
+
+mod stream;
+mod video;
+use stream::Framing;
+pub(super) use video::validate_reader as validate_staged_video;
 
 /// Environment variable overriding maximum metadata JSON bytes.
 pub const VISUAL_MAX_METADATA_BYTES_ENV: &str = "ATRIUM_VISUAL_MAX_METADATA_BYTES";
@@ -61,6 +68,12 @@ pub const ALLOWED_TRACE_MIMES: &[&str] = &["application/json"];
 /// Visual upload/decoder/prompt caps loaded from configuration.
 #[derive(Debug, Clone)]
 pub struct VisualConfig {
+    /// Opt in to bounded, best-effort thumbnails for new PNG screenshots.
+    pub png_thumbnails: bool,
+    /// Render submitted shapes into a separate PNG without copying note text.
+    pub png_annotated: bool,
+    /// Sample four frames of eligible VP8 uploads in an isolated Linux process.
+    pub webm_contact_sheets: bool,
     /// Pure caps used for validation and bounded processing.
     pub caps: VisualCaps,
     /// Allowlisted image MIME types.
@@ -74,6 +87,9 @@ pub struct VisualConfig {
 impl Default for VisualConfig {
     fn default() -> Self {
         Self {
+            png_thumbnails: false,
+            png_annotated: false,
+            webm_contact_sheets: false,
             caps: VisualCaps::default(),
             allowed_image_mimes: ALLOWED_IMAGE_MIMES
                 .iter()
@@ -156,6 +172,10 @@ impl VisualConfig {
             ),
         };
         Self {
+            png_thumbnails: lookup("ATRIUM_VISUAL_PNG_THUMBNAILS").as_deref() == Some("1"),
+            png_annotated: lookup("ATRIUM_VISUAL_PNG_ANNOTATED").as_deref() == Some("1"),
+            webm_contact_sheets: lookup("ATRIUM_VISUAL_WEBM_CONTACT_SHEETS").as_deref()
+                == Some("1"),
             caps,
             allowed_image_mimes: ALLOWED_IMAGE_MIMES
                 .iter()
@@ -242,15 +262,30 @@ fn validation_issue(path: &str, code: &str, message: &str) -> ApiError {
 pub struct ParsedCaptureUpload {
     /// Parsed strict metadata JSON part.
     pub metadata: CaptureUploadMetadata,
-    /// Media file bytes (if provided).
-    pub media: Option<Vec<u8>>,
-    /// Trace JSON bytes (if provided).
+    /// One hashed temporary file, removed on drop until promotion.
+    pub media: Option<StagedUpload>,
+    /// Raw trace JSON stays in memory until scrubbed.
     pub trace: Option<Vec<u8>>,
 }
 
-async fn read_bounded_field(mut field: Field<'_>, max_bytes: u64) -> ApiResult<Vec<u8>> {
+fn require_unique_part(name: &str, present: bool) -> ApiResult<()> {
+    if present {
+        return Err(validation_issue(
+            &format!("/{name}"),
+            "duplicate",
+            &format!("Only one {name} part is allowed."),
+        ));
+    }
+    Ok(())
+}
+
+async fn read_bounded_field(
+    framing: &Framing,
+    mut field: Field<'_>,
+    max_bytes: u64,
+) -> ApiResult<Vec<u8>> {
     let mut data = Vec::new();
-    while let Some(chunk) = field.chunk().await.map_err(|_| multipart_error())? {
+    while let Some(chunk) = framing.chunk(&mut field).await? {
         let next_len = data.len().saturating_add(chunk.len());
         if u64::try_from(next_len).unwrap_or(u64::MAX) > max_bytes {
             return Err(payload_too_large_error(max_bytes));
@@ -271,7 +306,6 @@ async fn read_bounded_field(mut field: Field<'_>, max_bytes: u64) -> ApiResult<V
 ///
 /// Returns `413 payload_too_large` while streaming when a cap is exceeded, `415` for wrong
 /// content type, `400` for malformed multipart/metadata JSON and `422` for missing required parts.
-#[allow(clippy::too_many_lines)]
 pub async fn read_capture_multipart(
     state: &AppState,
     request: Request,
@@ -286,64 +320,43 @@ pub async fn read_capture_multipart(
     if !content_type.starts_with("multipart/form-data") {
         return Err(unsupported_media_type_error());
     }
+    let (request, framing) = Framing::pace(request);
     let mut multipart = Multipart::from_request(request, state)
         .await
         .map_err(|_| multipart_error())?;
     let mut metadata: Option<CaptureUploadMetadata> = None;
-    let mut media: Option<Vec<u8>> = None;
+    let mut media: Option<StagedUpload> = None;
     let mut trace: Option<Vec<u8>> = None;
     while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|_| multipart_error())?
     {
-        let Some(name) = field.name().map(str::to_owned) else {
-            return Err(multipart_error());
-        };
-        match name.as_str() {
+        match field.name().ok_or_else(multipart_error)? {
             "metadata" => {
-                if metadata.is_some() {
-                    return Err(validation_issue(
-                        "/metadata",
-                        "duplicate",
-                        "Only one metadata part is allowed.",
-                    ));
-                }
-                let bytes = read_bounded_field(field, config.caps.max_metadata_bytes).await?;
+                require_unique_part("metadata", metadata.is_some())?;
+                let bytes =
+                    read_bounded_field(&framing, field, config.caps.max_metadata_bytes).await?;
                 let parsed: CaptureUploadMetadata =
                     serde_json::from_slice(&bytes).map_err(|_| malformed_body_error())?;
+                let cap = config.max_media_bytes(parsed.kind);
+                if media.as_ref().is_some_and(|file| file.size_bytes() > cap) {
+                    return Err(payload_too_large_error(cap));
+                }
                 metadata = Some(parsed);
             }
             "media" => {
-                if media.is_some() {
-                    return Err(validation_issue(
-                        "/media",
-                        "duplicate",
-                        "Only one media part is allowed.",
-                    ));
-                }
+                require_unique_part("media", media.is_some())?;
                 let cap = metadata.as_ref().map_or_else(
                     || config.caps.max_image_bytes.max(config.caps.max_video_bytes),
                     |meta| config.max_media_bytes(meta.kind),
                 );
-                let bytes = read_bounded_field(field, cap).await?;
-                if let Some(meta) = metadata.as_ref() {
-                    let kind_cap = config.max_media_bytes(meta.kind);
-                    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > kind_cap {
-                        return Err(payload_too_large_error(kind_cap));
-                    }
-                }
-                media = Some(bytes);
+                media = Some(framing.media(field, state.artifact_store(), cap).await?);
             }
             "trace" => {
-                if trace.is_some() {
-                    return Err(validation_issue(
-                        "/trace",
-                        "duplicate",
-                        "Only one trace part is allowed.",
-                    ));
-                }
-                let bytes = read_bounded_field(field, config.caps.max_trace_bytes).await?;
+                require_unique_part("trace", trace.is_some())?;
+                let bytes =
+                    read_bounded_field(&framing, field, config.caps.max_trace_bytes).await?;
                 trace = Some(bytes);
             }
             other => {
@@ -362,38 +375,22 @@ pub async fn read_capture_multipart(
             "A metadata JSON part is required.",
         ));
     };
-    if let Some(bytes) = &media {
-        let kind_cap = config.max_media_bytes(metadata.kind);
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > kind_cap {
-            return Err(payload_too_large_error(kind_cap));
-        }
-    }
     match metadata.kind {
-        CaptureKind::Screenshot | CaptureKind::Video => {
-            if media.is_none() {
-                return Err(validation_issue(
-                    "/media",
-                    "required",
-                    "A media file part is required.",
-                ));
-            }
+        CaptureKind::Screenshot | CaptureKind::Video if media.is_none() => {
+            return Err(validation_issue(
+                "/media",
+                "required",
+                "A media file part is required.",
+            ));
         }
-        CaptureKind::Trace => {
-            if trace.is_none() {
-                return Err(validation_issue(
-                    "/trace",
-                    "required",
-                    "A trace JSON part is required for trace captures.",
-                ));
-            }
+        CaptureKind::Trace if trace.is_none() => {
+            return Err(validation_issue(
+                "/trace",
+                "required",
+                "A trace JSON part is required for trace captures.",
+            ));
         }
-    }
-    if trace.is_some() && metadata.kind != CaptureKind::Trace && media.is_none() {
-        return Err(validation_issue(
-            "/media",
-            "required",
-            "A media file part is required.",
-        ));
+        _ => {}
     }
     Ok(ParsedCaptureUpload {
         metadata,
@@ -402,14 +399,42 @@ pub async fn read_capture_multipart(
     })
 }
 
-/// Sniffed media metadata verified from bytes (never trusts client Content-Type/filename).
+fn check_dimensions(
+    width: u32,
+    height: u32,
+    declared_width: u32,
+    declared_height: u32,
+) -> ApiResult<()> {
+    let mut issues = Vec::new();
+    if width != declared_width {
+        issues.push(atrium_contracts::validation::ValidationIssue::body(
+            "/media/width",
+            "invalid_value",
+            "Declared width must match the media header.",
+        ));
+    }
+    if height != declared_height {
+        issues.push(atrium_contracts::validation::ValidationIssue::body(
+            "/media/height",
+            "invalid_value",
+            "Declared height must match the media header.",
+        ));
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(body_validation_failed(issues))
+    }
+}
+
+/// Sniffed media metadata (never trusts client Content-Type/filename).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedMedia {
     /// Sniffed lowercase MIME type.
     pub mime: String,
-    /// Detected natural width (header-derived for images; metadata-verified for video).
+    /// Natural width (declared for video when geometry cannot be established).
     pub width: u32,
-    /// Detected natural height.
+    /// Natural height, with the same fallback as width.
     pub height: u32,
 }
 
@@ -419,7 +444,7 @@ pub struct DetectedMedia {
 ///
 /// Returns `415 unsupported_media_type` for disallowed/malformed magic/header, `413` when the
 /// media exceeds the configured kind cap and `422 validation_failed` when declared dimensions do
-/// not match the image header or exceed configured caps.
+/// not match the media header or exceed configured caps.
 pub fn detect_and_validate_media(
     kind: CaptureKind,
     declared_width: u32,
@@ -427,13 +452,38 @@ pub fn detect_and_validate_media(
     bytes: &[u8],
     config: &VisualConfig,
 ) -> ApiResult<DetectedMedia> {
-    let cap = match kind {
-        CaptureKind::Video => config.caps.max_video_bytes,
-        CaptureKind::Screenshot | CaptureKind::Trace => config.caps.max_image_bytes,
-    };
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
+    let detected = detect_media(
+        kind,
+        declared_width,
+        declared_height,
+        Cursor::new(bytes),
+        bytes.len() as u64,
+        config,
+    )?;
+    video::validate(&detected, bytes, &[], config)?;
+    Ok(detected)
+}
+
+pub(super) fn detect_media(
+    kind: CaptureKind,
+    declared_width: u32,
+    declared_height: u32,
+    mut reader: impl Read + Seek,
+    size: u64,
+    config: &VisualConfig,
+) -> ApiResult<DetectedMedia> {
+    let cap = config.max_media_bytes(kind);
+    if size > cap {
         return Err(payload_too_large_error(cap));
     }
+    let mut prefix = [0; 30];
+    let len = usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .min(prefix.len());
+    let bytes = &mut prefix[..len];
+    reader
+        .read_exact(bytes)
+        .map_err(|e| store_error(&e.into()))?;
     let Some(mime) = detect_mime(bytes) else {
         return Err(unsupported_media_type_error());
     };
@@ -448,9 +498,23 @@ pub fn detect_and_validate_media(
         "image/png" => parse_png_dimensions(bytes).ok_or_else(|| {
             ApiError::new(ErrorCode::UnsupportedMediaType, "Image media is malformed.")
         })?,
-        "image/jpeg" => parse_jpeg_dimensions(bytes).ok_or_else(|| {
-            ApiError::new(ErrorCode::UnsupportedMediaType, "Image media is malformed.")
-        })?,
+        "image/jpeg" => {
+            reader
+                .seek(SeekFrom::Start(2))
+                .map_err(|e| store_error(&e.into()))?;
+            match parse_jpeg_dimensions(BufReader::new(reader.take(size - 2))) {
+                Ok(Some(dimensions)) => dimensions,
+                Err(e) if e.kind() != io::ErrorKind::UnexpectedEof => {
+                    return Err(store_error(&e.into()));
+                }
+                _ => {
+                    return Err(ApiError::new(
+                        ErrorCode::UnsupportedMediaType,
+                        "Image media is malformed.",
+                    ));
+                }
+            }
+        }
         "image/webp" => parse_webp_dimensions(bytes).ok_or_else(|| {
             ApiError::new(ErrorCode::UnsupportedMediaType, "Image media is malformed.")
         })?,
@@ -474,24 +538,7 @@ pub fn detect_and_validate_media(
         }
         _ => return Err(unsupported_media_type_error()),
     };
-    if width != declared_width || height != declared_height {
-        let mut issues = Vec::new();
-        if width != declared_width {
-            issues.push(atrium_contracts::validation::ValidationIssue::body(
-                "/media/width",
-                "invalid_value",
-                "Declared width must match the media header.",
-            ));
-        }
-        if height != declared_height {
-            issues.push(atrium_contracts::validation::ValidationIssue::body(
-                "/media/height",
-                "invalid_value",
-                "Declared height must match the media header.",
-            ));
-        }
-        return Err(body_validation_failed(issues));
-    }
+    check_dimensions(width, height, declared_width, declared_height)?;
     if width == 0
         || height == 0
         || width > config.caps.max_dimension
@@ -535,34 +582,26 @@ fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
-fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF {
-        return None;
-    }
-    let mut index = 2usize;
-    while index + 1 < bytes.len() {
-        if bytes[index] != 0xFF {
-            index += 1;
-            continue;
+// The frame header may follow many APP/EXIF segments. Start after the
+// already sniffed SOI; skip the length-delimited data with bounded memory.
+fn parse_jpeg_dimensions(mut reader: impl BufRead) -> io::Result<Option<(u32, u32)>> {
+    while reader.skip_until(0xff)? != 0 {
+        let mut byte = [0xff];
+        while byte[0] == 0xff {
+            reader.read_exact(&mut byte)?;
         }
-        while index < bytes.len() && bytes[index] == 0xFF {
-            index += 1;
-        }
-        let marker = *bytes.get(index)?;
-        index += 1;
+        let marker = byte[0];
         if marker == 0xD9 || marker == 0xDA {
             break;
         }
         if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
             continue;
         }
-        if index + 2 > bytes.len() {
-            return None;
-        }
-        let length = usize::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
-        if length < 2 || index + length > bytes.len() {
-            return None;
-        }
+        let mut length = [0; 2];
+        reader.read_exact(&mut length)?;
+        let Some(payload) = u16::from_be_bytes(length).checked_sub(2) else {
+            return Ok(None);
+        };
         let is_sof = matches!(
             marker,
             0xC0 | 0xC1
@@ -578,20 +617,22 @@ fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 | 0xCE
                 | 0xCF
         );
+        let mut segment = reader.by_ref().take(u64::from(payload));
+        let mut dims = [0; 5];
         if is_sof {
-            if length < 7 {
-                return None;
-            }
-            let height = u32::from(u16::from_be_bytes([bytes[index + 3], bytes[index + 4]]));
-            let width = u32::from(u16::from_be_bytes([bytes[index + 5], bytes[index + 6]]));
-            if width == 0 || height == 0 {
-                return None;
-            }
-            return Some((width, height));
+            segment.read_exact(&mut dims)?;
         }
-        index += length;
+        io::copy(&mut segment, &mut io::sink())?;
+        if segment.limit() != 0 {
+            return Ok(None);
+        }
+        if is_sof {
+            let height = u32::from(u16::from_be_bytes([dims[1], dims[2]]));
+            let width = u32::from(u16::from_be_bytes([dims[3], dims[4]]));
+            return Ok((width > 0 && height > 0).then_some((width, height)));
+        }
     }
-    None
+    Ok(None)
 }
 
 fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {

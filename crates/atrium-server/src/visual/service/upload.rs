@@ -11,32 +11,72 @@ use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::api::http::body_validation_failed;
-use crate::artifacts::service::{PendingBlob, store_error};
+use crate::api::http::{body_validation_failed, database_error};
+use crate::artifacts::service::{PendingBlob, PublishedBlobs, store_error};
 use crate::artifacts::{ArtifactService, ArtifactStore, StagedUpload, storage_key_for};
+use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult};
+use crate::visual::derivation::{self, Preview};
 use crate::visual::media::{
-    ParsedCaptureUpload, detect_and_validate_media, parse_and_scrub_trace, visual_config,
+    ParsedCaptureUpload, detect_media, parse_and_scrub_trace, validate_staged_video, visual_config,
 };
 use crate::visual::repo;
 use crate::visual::write::CaptureWrite;
 
+// Field order is significant: remove newly installed files before dropping
+// the transaction that holds their per-hash locks. This also applies if the
+// request goes away while the blocking task is running or returning its result.
+pub(super) struct Publication {
+    pub files: Vec<PublishedBlobs>,
+    pub tx: Transaction<'static, Postgres>,
+}
+
+impl Publication {
+    pub async fn finish(
+        mut self,
+        write: &CaptureWrite<'_>,
+        capability: Capability,
+        expiry: Option<OffsetDateTime>,
+        pending: Vec<PendingBlob>,
+    ) -> ApiResult<()> {
+        write.check(&mut self.tx, capability, None, expiry).await?;
+        // Promotion rehashes the staged file and any deduplicated destination.
+        // Move the entire publication, including previews, across this await.
+        let store = write.state.artifact_store().clone();
+        let mut published = tokio::task::spawn_blocking(move || {
+            self.files.push(PendingBlob::publish_all(&store, pending)?);
+            Ok::<_, ApiError>(self)
+        })
+        .await
+        .map_err(|_| ApiError::internal_error())??;
+        write
+            .check(&mut published.tx, capability, None, expiry)
+            .await?;
+        for files in published.files {
+            files.before_commit();
+        }
+        published.tx.commit().await.map_err(|e| database_error(&e))
+    }
+}
+
 pub(super) struct PreparedUpload {
     pub request_hash: String,
+    pub video_error: Option<ApiError>,
     pub parts: Vec<UploadPartMetadata>,
     pub trace: Option<TraceSummary>,
+    pub previews: Vec<Preview>,
     files: Vec<StagedUpload>,
 }
 
 impl PreparedUpload {
     pub async fn prepare(store: &ArtifactStore, upload: ParsedCaptureUpload) -> ApiResult<Self> {
         let store = store.clone();
-        tokio::task::spawn_blocking(move || Self::stage(&store, &upload))
+        tokio::task::spawn_blocking(move || Self::stage(&store, upload))
             .await
             .map_err(|_| ApiError::internal_error())?
     }
 
-    fn stage(store: &ArtifactStore, upload: &ParsedCaptureUpload) -> ApiResult<Self> {
+    fn stage(store: &ArtifactStore, upload: ParsedCaptureUpload) -> ApiResult<Self> {
         let config = visual_config();
         let metadata = &upload.metadata;
         let scrubbed = upload
@@ -52,20 +92,42 @@ impl PreparedUpload {
             )]));
         }
         let mut prepared = Self {
-            request_hash: String::new(),
+            // Fingerprint the streamed digest and the original, pre-redaction
+            // trace exactly as before. Only the scrubbed trace goes to disk.
+            request_hash: super::upload_request_hash(&upload)?,
+            video_error: None,
             parts: Vec::with_capacity(2),
             trace: None,
+            previews: Vec::new(),
             files: Vec::with_capacity(2),
         };
-        if let Some(bytes) = &upload.media {
-            let detected = detect_and_validate_media(
+        if let Some(mut file) = upload.media {
+            let mut reader = file.finish_reader().map_err(|e| store_error(&e))?;
+            let detected = detect_media(
                 metadata.kind,
                 metadata.media.width,
                 metadata.media.height,
-                bytes,
+                &mut reader,
+                file.size_bytes(),
                 config,
             )?;
-            prepared.add(store, "media", detected.mime, bytes)?;
+            // Only defer metadata mismatches for historical receipts. Actual
+            // disk errors fail preparation, even on a duplicate request.
+            match validate_staged_video(
+                &detected,
+                &mut reader,
+                file.size_bytes(),
+                &metadata.annotations,
+                config,
+            ) {
+                Err(error) if error.status().is_server_error() => return Err(error),
+                Err(error) => prepared.video_error = Some(error),
+                Ok(()) => {
+                    prepared.previews =
+                        derivation::prepare(store, config, metadata, &detected, &file, &mut reader);
+                }
+            }
+            prepared.add("media", detected.mime, file)?;
         } else if metadata.kind != CaptureKind::Trace {
             return Err(body_validation_failed(vec![ValidationIssue::body(
                 "/media",
@@ -73,32 +135,18 @@ impl PreparedUpload {
                 "A media file part is required.",
             )]));
         }
-        // Keep the existing request fingerprint, including the original
-        // (pre-redaction) trace hash. Avoid hashing a large video twice.
-        prepared.request_hash = super::upload_request_hash(upload, prepared.files.first())?;
         if let Some(trace) = scrubbed {
-            prepared.add(
-                store,
-                "trace",
-                "application/json".to_owned(),
-                &trace.canonical_bytes,
-            )?;
+            let mut file = store.stage_upload().map_err(|e| store_error(&e))?;
+            file.append(&trace.canonical_bytes)
+                .and_then(|()| file.finish())
+                .map_err(|e| store_error(&e))?;
+            prepared.add("trace", "application/json".to_owned(), file)?;
             prepared.trace = Some(trace.summary);
         }
         Ok(prepared)
     }
 
-    fn add(
-        &mut self,
-        store: &ArtifactStore,
-        name: &str,
-        mime: String,
-        bytes: &[u8],
-    ) -> ApiResult<()> {
-        let mut file = store.stage_upload().map_err(|e| store_error(&e))?;
-        file.append(bytes)
-            .and_then(|()| file.finish())
-            .map_err(|e| store_error(&e))?;
+    fn add(&mut self, name: &str, mime: String, file: StagedUpload) -> ApiResult<()> {
         self.parts.push(UploadPartMetadata {
             part_name: name.to_owned(),
             artifact_id: ArtifactId::from_uuid(Uuid::now_v7()),

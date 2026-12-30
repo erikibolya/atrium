@@ -1,7 +1,7 @@
 //! Transactional visual capture/proof/intake/comments/notifications/confirm/STOP services
 //! (P5-02 / P5-07).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use atrium_contracts::capture::{
@@ -24,9 +24,9 @@ use atrium_contracts::visual::{
     NotificationView, ProofCompareSummaryView, RoundListQuery, RoundPage, RoundView,
     StopTaskRequest, StopTaskResponse, UpdateCommentRequest, VisualConfirmationView,
 };
+use atrium_core::TaskKind;
 use atrium_core::redaction::{RedactionConfig, bound_text};
 use atrium_core::visual as core_visual;
-use atrium_core::{TaskKind, TaskStatus};
 use axum::http::HeaderValue;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -42,8 +42,6 @@ use crate::api::http::{
     datetime_from_timestamp, decode_cursor, encode_cursor, forbidden_error,
     timestamp_from_datetime, validation_failed_error,
 };
-use crate::artifacts::StagedUpload;
-use crate::artifacts::service::PendingBlob;
 use crate::audit::{AuditActor, AuditRecord};
 use crate::auth::RequestContext;
 use crate::authz::Capability;
@@ -61,6 +59,7 @@ use crate::visual::repo::{
 };
 use crate::visual::{evidence, write::CaptureWrite};
 
+pub(crate) mod attention;
 mod upload;
 
 const MAX_NEEDS_ATTENTION_ITEMS: usize = 200;
@@ -215,16 +214,13 @@ fn validate_metadata_for_config(
     Ok(())
 }
 
-fn upload_request_hash(
-    upload: &ParsedCaptureUpload,
-    media: Option<&StagedUpload>,
-) -> ApiResult<String> {
+fn upload_request_hash(upload: &ParsedCaptureUpload) -> ApiResult<String> {
     let metadata_bytes =
         serde_json::to_vec(&upload.metadata).map_err(|_| ApiError::internal_error())?;
     let mut hasher = Sha256::new();
     hasher.update(metadata_bytes);
     hasher.update(b"\nmedia:");
-    if let Some(media) = media {
+    if let Some(media) = &upload.media {
         hasher.update(media.sha256_hex().as_bytes());
         hasher.update(b":");
         hasher.update(media.size_bytes().to_string().as_bytes());
@@ -470,9 +466,22 @@ pub(super) async fn create_capture_upload(
         now,
     )
     .await?;
-    if let Some(cached) = decode_replay::<CaptureUploadResponse>(begin)? {
+    if let Some(mut cached) = decode_replay::<CaptureUploadResponse>(begin)? {
         let expiry =
             evidence::upload(&mut tx, write, &cached, &prepared.parts, task_id, run_id).await?;
+        // The immutable receipt remains unchanged. Never replay a stale preview
+        // after deletion, expiry or physical storage loss.
+        if !cached.capture.derivation.artifacts.is_empty() {
+            let mut summary = repo::load_derived_summary(
+                tx.as_mut(),
+                Some(cached.capture.capture.id.as_uuid()),
+                None,
+            )
+            .await?;
+            super::derivation::verify(state, tx.as_mut(), &mut summary).await?;
+            cached.capture.derivation = summary.clone();
+            cached.round.derivation = summary;
+        }
         write.check(&mut tx, capability, None, expiry).await?;
         tx.rollback()
             .await
@@ -481,6 +490,12 @@ pub(super) async fn create_capture_upload(
             value: cached,
             replayed: true,
         });
+    }
+
+    // Older receipts predate video header validation. Replays above must still
+    // verify the original receipt, links and bytes, even under stricter limits.
+    if let Some(error) = prepared.video_error.take() {
+        return Err(error);
     }
 
     // A replay adds no inputs. A new human round would change the proof of
@@ -549,35 +564,32 @@ pub(super) async fn create_capture_upload(
         (1, None)
     };
 
-    repo::insert_capture_in_tx(
-        &mut tx,
-        &NewCaptureRow {
-            id: capture_id,
-            project_id,
-            task_id,
-            run_id,
-            round_id,
-            kind: metadata.kind,
-            source: metadata.source,
-            url: sanitized_url,
-            page_title: sanitized_page_title,
-            viewport: metadata.viewport.clone(),
-            media_artifact_id,
-            media_width: metadata.media.width.max(1),
-            media_height: metadata.media.height.max(1),
-            duration_ms: metadata.media.duration_ms,
-            fps: metadata.media.fps,
-            frame_count: metadata.media.frame_count,
-            trace_artifact_id,
-            summary: sanitized_summary.clone(),
-            source_client: sanitized_source_client.clone(),
-            created_by_kind: created_by_kind.clone(),
-            created_by_id: created_by_id.clone(),
-            created_by_account_id,
-            created_at: now,
-        },
-    )
-    .await?;
+    let capture = NewCaptureRow {
+        id: capture_id,
+        project_id,
+        task_id,
+        run_id,
+        round_id,
+        kind: metadata.kind,
+        source: metadata.source,
+        url: sanitized_url,
+        page_title: sanitized_page_title,
+        viewport: metadata.viewport.clone(),
+        media_artifact_id,
+        media_width: metadata.media.width.max(1),
+        media_height: metadata.media.height.max(1),
+        duration_ms: metadata.media.duration_ms,
+        fps: metadata.media.fps,
+        frame_count: metadata.media.frame_count,
+        trace_artifact_id,
+        summary: sanitized_summary.clone(),
+        source_client: sanitized_source_client.clone(),
+        created_by_kind: created_by_kind.clone(),
+        created_by_id: created_by_id.clone(),
+        created_by_account_id,
+        created_at: now,
+    };
+    repo::insert_capture_in_tx(&mut tx, &capture).await?;
 
     repo::insert_round_in_tx(
         &mut tx,
@@ -665,6 +677,14 @@ pub(super) async fn create_capture_upload(
         .await?;
     }
 
+    // Keep a separate savepoint and rollback guard for each optional output.
+    let mut previews = Vec::with_capacity(prepared.previews.len());
+    for preview in prepared.previews {
+        if let Some(files) = preview.publish(&mut tx, write, &capture, expiry).await? {
+            previews.push(files);
+        }
+    }
+
     // Events and audit (ids/metadata only; never raw notes/trace/secrets).
     let capture_event = NewEvent::new(
         "capture.created",
@@ -747,11 +767,12 @@ pub(super) async fn create_capture_upload(
         uploaded_parts: prepared.parts,
     };
     complete_idempotency(&mut tx, actor, route, idempotency_key.as_deref(), &response).await?;
-    write.check(&mut tx, capability, None, expiry).await?;
-    let published = PendingBlob::publish_all(state.artifact_store(), pending)?;
-    write.check(&mut tx, capability, None, expiry).await?;
-    published.before_commit();
-    tx.commit().await.map_err(|error| database_error(&error))?;
+    upload::Publication {
+        files: previews,
+        tx,
+    }
+    .finish(write, capability, expiry, pending)
+    .await?;
     Ok(ServiceOutcome {
         value: response,
         replayed: false,
@@ -772,6 +793,37 @@ async fn copy_round_artifacts_in_tx(
     ).bind(source_round_id).bind(target_round_id).bind(now)
         .execute(tx.as_mut()).await.map_err(|error| database_error(&error))?;
     Ok(())
+}
+
+/// `CaptureWrite::begin` holds the project row FOR UPDATE through commit, so
+/// even callers on different routes see the preceding transaction's link.
+async fn begin_intake(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor<'_>,
+    capture_id: Uuid,
+    route: &str,
+    key: Option<&str>,
+    request_hash: &str,
+    now: OffsetDateTime,
+) -> ApiResult<Option<IdempotencyBegin>> {
+    let extension = route.starts_with("POST /api/v1/captures/")
+        && key.is_some_and(|key| key == format!("extension-task:{capture_id}"));
+    if !extension {
+        return begin_idempotency(tx, actor, route, key, request_hash, now).await;
+    }
+
+    // Keep the receipt account-scoped but bind replay to the original PAT.
+    let hash = json_request_hash(&(actor.principal.token_id, request_hash))?;
+    let begin = begin_idempotency(tx, actor, route, key, &hash, now).await?;
+    if matches!(begin, Some(IdempotencyBegin::New))
+        && repo::has_extension_intake(tx.as_mut(), capture_id, actor.account_id).await?
+    {
+        return Err(ApiError::new(
+            ErrorCode::IdempotencyConflict,
+            "Check the project for an existing task or attachment from this capture.",
+        ));
+    }
+    Ok(begin)
 }
 
 /// Attaches an existing capture to a task by creating a new immutable round.
@@ -804,9 +856,10 @@ pub(super) async fn attach_capture_to_task(
         .await?
         .filter(|row| row.project_id == write.project_id)
         .ok_or_else(ApiError::not_found)?;
-    let begin = begin_idempotency(
+    let begin = begin_intake(
         &mut tx,
         actor,
+        capture_id,
         route,
         idempotency_key.as_deref(),
         &request_hash,
@@ -1121,9 +1174,10 @@ pub(super) async fn create_task_from_capture(
     if let Some(draft) = &request.approved_draft {
         super::conversation::authorize_draft(tx.as_mut(), capture_id, actor, draft).await?;
     }
-    let begin = begin_idempotency(
+    let begin = begin_intake(
         &mut tx,
         actor,
+        capture_id,
         route,
         idempotency_key.as_deref(),
         &request_hash,
@@ -1230,6 +1284,7 @@ pub(super) async fn create_task_from_capture(
         actor: actor.queue_actor(),
         now,
     };
+    crate::api::submission::validate_new_role(&mut tx, &task_input).await?;
     let mut task = create_task_in_tx(&mut tx, &task_input)
         .await
         .map_err(crate::api::access::map_queue_error)?;
@@ -1557,10 +1612,9 @@ pub async fn resolve_comment_target(
                 run_id: row
                     .try_get("run_id")
                     .map_err(|_| ApiError::internal_error())?,
-                capture_id: Some(
-                    row.try_get("capture_id")
-                        .map_err(|_| ApiError::internal_error())?,
-                ),
+                capture_id: row
+                    .try_get("capture_id")
+                    .map_err(|_| ApiError::internal_error())?,
                 round_id: Some(target_id),
             }))
         }
@@ -1676,57 +1730,141 @@ pub async fn create_notification_in_tx(
     Ok(Some(view))
 }
 
+// The account stream is private but still carries a project reference. Protect
+// the recipient's read grant until both the notification and event commit.
+async fn can_receive_comment_reply(
+    conn: &mut sqlx::PgConnection,
+    project: Uuid,
+    account: Uuid,
+) -> ApiResult<bool> {
+    let global: Option<String> = sqlx::query_scalar(
+        "SELECT global_role FROM accounts WHERE id=$1 AND status='active' FOR SHARE NOWAIT",
+    )
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| crate::api::http::lock_error(&e))?;
+    let Some(global) = global
+        .as_deref()
+        .and_then(crate::projects::parse_global_role)
+    else {
+        return Ok(false);
+    };
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM project_memberships WHERE project_id=$1 AND account_id=$2 FOR SHARE NOWAIT",
+    )
+    .bind(project)
+    .bind(account)
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| crate::api::http::lock_error(&e))?;
+    Ok(crate::authz::AccessPolicy::can(
+        global,
+        role.as_deref()
+            .and_then(crate::projects::parse_project_role),
+        Capability::TaskRead,
+    ))
+}
+
+async fn finish_comment(
+    write: &CaptureWrite<'_>,
+    mut tx: Transaction<'_, Postgres>,
+    comment_id: Uuid,
+    moderated: bool,
+) -> ApiResult<CommentView> {
+    let view = repo::load_comment_view(tx.as_mut(), comment_id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    write
+        .check(&mut tx, Capability::CommentWrite, None, None)
+        .await?;
+    // CommentWrite also permits viewers. Recheck moderation under the
+    // membership lock taken by the credential check.
+    if moderated && !crate::authz::AccessPolicy::is_global_admin(write.actor.global_role) {
+        let access = crate::api::access::load_project_access(
+            tx.as_mut(),
+            write.project_id,
+            write.actor.account_id,
+        )
+        .await?;
+        if !matches!(
+            access,
+            Some((_, Some(atrium_contracts::projects::ProjectRole::Manager)))
+        ) {
+            return Err(forbidden_error());
+        }
+    }
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    Ok(view)
+}
+
+async fn lock_comment_parent(
+    conn: &mut sqlx::PgConnection,
+    project_id: Uuid,
+    target_kind: CommentTargetKind,
+    target_id: Uuid,
+    parent_id: Uuid,
+) -> ApiResult<Option<Uuid>> {
+    // A foreign key's KEY SHARE does not conflict with soft deletion.
+    sqlx::query_scalar(
+        "SELECT author_account_id FROM visual_comments
+         WHERE id=$1 AND project_id=$2 AND target_kind=$3 AND target_id=$4
+           AND NOT deleted FOR SHARE",
+    )
+    .bind(parent_id)
+    .bind(project_id)
+    .bind(target_kind.as_str())
+    .bind(target_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| database_error(&e))?
+    .ok_or_else(|| {
+        validation_from_core(vec![core_visual::VisualIssue::new(
+            "/parent_id",
+            "invalid_reference",
+            "Parent comment must belong to the same live thread.",
+        )])
+    })
+}
+
 /// Creates a comment (plain text, redacted, bounded) and optional reply notification.
 ///
 /// # Errors
 ///
 /// Returns validation/conflict/database errors.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) async fn create_comment(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
+pub(super) async fn create_comment(
+    write: &CaptureWrite<'_>,
     target_kind: CommentTargetKind,
     target_id: Uuid,
     target: &ResolvedCommentTarget,
     request: &CreateCommentRequest,
     now: OffsetDateTime,
 ) -> ApiResult<CommentView> {
+    let actor = write.actor;
     request.validate().map_err(body_validation_failed)?;
     let body = sanitize_text(
         request.body.trim(),
         atrium_contracts::visual::MAX_COMMENT_CHARS,
     );
-    let mut tx = state
+    let mut tx = write
+        .state
         .pool()
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
     let parent_id = request.parent_id.map(CommentId::as_uuid);
-    let mut parent_author = None;
-    if let Some(parent_id) = parent_id {
-        let parent = repo::load_comment_row(tx.as_mut(), parent_id)
-            .await?
-            .ok_or_else(|| {
-                validation_from_core(vec![core_visual::VisualIssue::new(
-                    "/parent_id",
-                    "invalid_reference",
-                    "Parent comment does not exist.",
-                )])
-            })?;
-        if parent.project_id != target.project_id
-            || parent.target_kind != target_kind
-            || parent.target_id != target_id
-            || parent.deleted
-        {
-            return Err(validation_from_core(vec![core_visual::VisualIssue::new(
-                "/parent_id",
-                "invalid_reference",
-                "Parent comment must belong to the same live thread.",
-            )]));
-        }
-        parent_author = parent.author_account_id;
-    }
+    let parent_author = if let Some(parent_id) = parent_id {
+        lock_comment_parent(
+            tx.as_mut(),
+            target.project_id,
+            target_kind,
+            target_id,
+            parent_id,
+        )
+        .await?
+    } else {
+        None
+    };
     let comment_id = Uuid::now_v7();
     repo::insert_comment_in_tx(
         &mut tx,
@@ -1767,9 +1905,10 @@ pub(crate) async fn create_comment(
             "parent_id": parent_id.map(|id| id.to_string()),
             "body_chars": body.chars().count(),
         }));
-    record_audit_in_tx(&mut tx, context, audit).await?;
+    record_audit_in_tx(&mut tx, write.context, audit).await?;
     if let Some(parent_author) = parent_author
         && parent_author != actor.account_id
+        && can_receive_comment_reply(tx.as_mut(), target.project_id, parent_author).await?
     {
         let _ = create_notification_in_tx(
             &mut tx,
@@ -1789,15 +1928,7 @@ pub(crate) async fn create_comment(
         )
         .await?;
     }
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    let mut connection = state
-        .pool()
-        .acquire()
-        .await
-        .map_err(|e| database_error(&e))?;
-    repo::load_comment_view(&mut connection, comment_id)
-        .await?
-        .ok_or_else(ApiError::internal_error)
+    finish_comment(write, tx, comment_id, false).await
 }
 
 /// Edits a comment body (authors only; authorization done by handler).
@@ -1805,27 +1936,25 @@ pub(crate) async fn create_comment(
 /// # Errors
 ///
 /// Returns validation/conflict/not-found/database errors.
-pub(crate) async fn edit_comment(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
+pub(super) async fn edit_comment(
+    write: &CaptureWrite<'_>,
     comment_id: Uuid,
     request: &UpdateCommentRequest,
     now: OffsetDateTime,
 ) -> ApiResult<CommentView> {
+    let actor = write.actor;
     request.validate().map_err(body_validation_failed)?;
     let body = sanitize_text(
         request.body.trim(),
         atrium_contracts::visual::MAX_COMMENT_CHARS,
     );
-    let mut tx = state
+    let mut tx = write
+        .state
         .pool()
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let row = repo::load_comment_row(tx.as_mut(), comment_id)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let row = repo::lock_comment(tx.as_mut(), write.project_id, comment_id).await?;
     if row.deleted {
         return Err(conflict_error("Comment is deleted."));
     }
@@ -1833,7 +1962,7 @@ pub(crate) async fn edit_comment(
         return Err(forbidden_error());
     }
     repo::edit_comment_in_tx(&mut tx, comment_id, &body, now).await?;
-    let (task_id, run_id) = comment_links(tx.as_mut(), row.target_kind, row.target_id).await?;
+    let (task_id, run_id) = comment_links(tx.as_mut(), &row).await?;
     let event = NewEvent::new(
         "comment.updated",
         Some(row.project_id),
@@ -1862,67 +1991,19 @@ pub(crate) async fn edit_comment(
             "target_kind": row.target_kind.as_str(),
             "target_id": row.target_id.to_string(),
         }));
-    record_audit_in_tx(&mut tx, context, audit).await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    let mut connection = state
-        .pool()
-        .acquire()
-        .await
-        .map_err(|e| database_error(&e))?;
-    repo::load_comment_view(&mut connection, comment_id)
-        .await?
-        .ok_or_else(ApiError::internal_error)
+    record_audit_in_tx(&mut tx, write.context, audit).await?;
+    finish_comment(write, tx, comment_id, false).await
 }
 
 async fn comment_links(
     connection: &mut sqlx::PgConnection,
-    kind: CommentTargetKind,
-    target_id: Uuid,
+    row: &repo::CommentRow,
 ) -> ApiResult<(Option<Uuid>, Option<Uuid>)> {
-    match kind {
-        CommentTargetKind::Task => Ok((Some(target_id), None)),
-        CommentTargetKind::Run => {
-            let task_id: Option<Uuid> =
-                sqlx::query_scalar("SELECT task_id FROM runs WHERE id = $1")
-                    .bind(target_id)
-                    .fetch_optional(&mut *connection)
-                    .await
-                    .map_err(|error| database_error(&error))?;
-            Ok((task_id, Some(target_id)))
-        }
-        CommentTargetKind::Capture => {
-            let row = sqlx::query("SELECT task_id, run_id FROM visual_captures WHERE id = $1")
-                .bind(target_id)
-                .fetch_optional(&mut *connection)
-                .await
-                .map_err(|error| database_error(&error))?;
-            let Some(row) = row else {
-                return Ok((None, None));
-            };
-            Ok((
-                row.try_get("task_id")
-                    .map_err(|_| ApiError::internal_error())?,
-                row.try_get("run_id")
-                    .map_err(|_| ApiError::internal_error())?,
-            ))
-        }
-        CommentTargetKind::Round => {
-            let row = sqlx::query("SELECT task_id, run_id FROM visual_rounds WHERE id = $1")
-                .bind(target_id)
-                .fetch_optional(&mut *connection)
-                .await
-                .map_err(|error| database_error(&error))?;
-            let Some(row) = row else {
-                return Ok((None, None));
-            };
-            Ok((
-                row.try_get("task_id")
-                    .map_err(|_| ApiError::internal_error())?,
-                row.try_get("run_id")
-                    .map_err(|_| ApiError::internal_error())?,
-            ))
-        }
-    }
+    let target = resolve_comment_target(connection, row.target_kind, row.target_id)
+        .await?
+        .filter(|target| target.project_id == row.project_id)
+        .ok_or_else(ApiError::not_found)?;
+    Ok((target.task_id, target.run_id))
 }
 
 /// Soft-deletes a comment (author or manager moderation; authorization done by handler).
@@ -1930,36 +2011,25 @@ async fn comment_links(
 /// # Errors
 ///
 /// Returns not-found/conflict/database errors.
-pub(crate) async fn delete_comment(
-    state: &AppState,
-    actor: &Actor<'_>,
-    context: &RequestContext,
+pub(super) async fn delete_comment(
+    write: &CaptureWrite<'_>,
     comment_id: Uuid,
     now: OffsetDateTime,
 ) -> ApiResult<CommentView> {
-    let mut tx = state
+    let actor = write.actor;
+    let mut tx = write
+        .state
         .pool()
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let row = repo::load_comment_row(tx.as_mut(), comment_id)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let row = repo::lock_comment(tx.as_mut(), write.project_id, comment_id).await?;
+    let moderated = row.author_account_id != Some(actor.account_id);
     if row.deleted {
-        tx.rollback()
-            .await
-            .map_err(|error| database_error(&error))?;
-        let mut connection = state
-            .pool()
-            .acquire()
-            .await
-            .map_err(|e| database_error(&e))?;
-        return repo::load_comment_view(&mut connection, comment_id)
-            .await?
-            .ok_or_else(ApiError::not_found);
+        return finish_comment(write, tx, comment_id, moderated).await;
     }
     repo::soft_delete_comment_in_tx(&mut tx, comment_id, actor.account_id, now).await?;
-    let (task_id, run_id) = comment_links(tx.as_mut(), row.target_kind, row.target_id).await?;
+    let (task_id, run_id) = comment_links(tx.as_mut(), &row).await?;
     let event = NewEvent::new(
         "comment.deleted",
         Some(row.project_id),
@@ -1987,18 +2057,10 @@ pub(crate) async fn delete_comment(
             "comment_id": comment_id.to_string(),
             "target_kind": row.target_kind.as_str(),
             "target_id": row.target_id.to_string(),
-            "moderated": row.author_account_id != Some(actor.account_id),
+            "moderated": moderated,
         }));
-    record_audit_in_tx(&mut tx, context, audit).await?;
-    tx.commit().await.map_err(|error| database_error(&error))?;
-    let mut connection = state
-        .pool()
-        .acquire()
-        .await
-        .map_err(|e| database_error(&e))?;
-    repo::load_comment_view(&mut connection, comment_id)
-        .await?
-        .ok_or_else(ApiError::internal_error)
+    record_audit_in_tx(&mut tx, write.context, audit).await?;
+    finish_comment(write, tx, comment_id, moderated).await
 }
 
 /// Confirms the latest proof round as visually acceptable (acknowledgement only).
@@ -2579,6 +2641,18 @@ pub async fn create_proof_round_in_tx(
         }));
     let context = request_context_default();
     record_audit_in_tx(tx, &context, audit).await?;
+    super::notifications::notify_in_tx(
+        tx,
+        input.project_id,
+        input.task_id,
+        super::notifications::TaskNotice::Proof {
+            run: input.run_id,
+            round: round_id,
+            capture: input.capture_id,
+        },
+        now,
+    )
+    .await?;
     repo::load_round_view(tx.as_mut(), round_id)
         .await?
         .ok_or_else(ApiError::internal_error)
@@ -2625,7 +2699,6 @@ pub async fn load_visual_prompt_context(
 /// # Errors
 ///
 /// Returns database/internal errors.
-#[allow(clippy::too_many_lines)]
 pub async fn load_needs_attention(
     state: &AppState,
     project_id: Uuid,
@@ -2641,160 +2714,47 @@ pub async fn load_needs_attention(
         .await
         .map_err(|error| database_error(&error))?;
     let task_sql = format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND deleted_at IS NULL AND kind <> 'design_study' \
-         ORDER BY priority DESC, created_at ASC, id ASC"
+        "SELECT {TASK_COLUMNS}, {} FROM tasks {} \
+         WHERE project_id = $1 AND deleted_at IS NULL AND kind <> 'design_study' \
+         ORDER BY priority DESC, created_at ASC, id ASC",
+        attention::COLUMNS,
+        attention::joins("NULL")
     );
-    let task_rows = sqlx::query(sqlx::AssertSqlSafe(task_sql))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(task_sql))
         .bind(project_id)
         .fetch_all(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
-    let mut tasks = Vec::with_capacity(task_rows.len());
-    for row in &task_rows {
-        tasks.push(map_task_row(row).map_err(crate::api::access::map_queue_error)?);
-    }
-    let run_rows = sqlx::query(
-        "SELECT r.id, r.task_id, r.status, r.failure_reason FROM runs r \
-         JOIN tasks t ON t.id = r.task_id WHERE t.project_id = $1 \
-         ORDER BY r.task_id ASC, r.attempt_number ASC, r.created_at ASC",
-    )
-    .bind(project_id)
-    .fetch_all(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    let mut latest_run: HashMap<Uuid, (String, Option<String>)> = HashMap::new();
-    for row in &run_rows {
-        let task_id: Uuid = row
-            .try_get("task_id")
-            .map_err(|_| ApiError::internal_error())?;
-        let status: String = row
-            .try_get("status")
-            .map_err(|_| ApiError::internal_error())?;
-        let failure_reason: Option<String> = row
-            .try_get("failure_reason")
-            .map_err(|_| ApiError::internal_error())?;
-        latest_run.insert(task_id, (status, failure_reason));
-    }
-    let round_rows = sqlx::query(
-        "SELECT DISTINCT ON (task_id) task_id, id, kind, round_number FROM visual_rounds \
-         WHERE project_id = $1 AND task_id IS NOT NULL \
-         ORDER BY task_id ASC, round_number DESC",
-    )
-    .bind(project_id)
-    .fetch_all(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    let mut latest_round: HashMap<Uuid, (Uuid, String)> = HashMap::new();
-    for row in &round_rows {
-        let task_id: Uuid = row
-            .try_get("task_id")
-            .map_err(|_| ApiError::internal_error())?;
-        let round_id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
-        let kind: String = row
-            .try_get("kind")
-            .map_err(|_| ApiError::internal_error())?;
-        latest_round.insert(task_id, (round_id, kind));
-    }
     let mut items = Vec::new();
+    let mut total = 0_u32;
     let mut counts: BTreeMap<NeedsAttentionReason, u32> = BTreeMap::new();
     let redaction = RedactionConfig::default();
-    for task in &tasks {
-        // Finished work is immutable history and must never surface as an active
-        // needs-attention item, even when its attempt or feedback counters are at their limits.
-        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+    for row in &rows {
+        let task = map_task_row(row).map_err(crate::api::access::map_queue_error)?;
+        let attention::Attention { reasons, detail } = attention::project(&task, row, &redaction)?;
+        // A free-text reason has no dedicated enum variant. Keep the redacted
+        // detail without assigning an unrelated category to the task.
+        if reasons.is_empty() && detail.is_none() {
             continue;
         }
-        let mut reasons = Vec::new();
-        let mut detail_parts = Vec::new();
-        if task.status == TaskStatus::Blocked {
-            reasons.push(NeedsAttentionReason::Blocked);
-            if let Some(reason) = task.needs_attention_reason.as_deref() {
-                detail_parts.push(core_visual::sanitize_plain_text(reason, 500, &redaction));
-            }
-        }
-        if task.status == TaskStatus::Review {
-            if task.kind == TaskKind::DesignStudy {
-                reasons.push(NeedsAttentionReason::DesignDecisionPending);
-            } else {
-                reasons.push(NeedsAttentionReason::AwaitingHumanReview);
-            }
-        }
-        if task.last_feedback_signature.is_some() && task.same_signature_streak >= 2 {
-            reasons.push(NeedsAttentionReason::RepeatedFailureSignature);
-        }
-        if matches!(
-            task.status,
-            TaskStatus::Backlog | TaskStatus::Ready | TaskStatus::Blocked
-        ) && task.attempts_used >= task.max_attempts
-        {
-            reasons.push(NeedsAttentionReason::AttemptsExhausted);
-        }
-        if let Some((_, failure_reason)) = latest_run.get(&task.id) {
-            match failure_reason.as_deref() {
-                Some(
-                    "configuration_failed" | "reviewer_config_failed" | "audit_report_invalid",
-                ) => {
-                    reasons.push(NeedsAttentionReason::ConfigurationFailure);
-                }
-                Some("sandbox_unavailable" | "renderer_environment_failed") => {
-                    reasons.push(NeedsAttentionReason::IntegrationRenderAttention);
-                }
-                _ => {}
-            }
-        }
-        if task
-            .needs_attention_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("merge_conflict"))
-        {
-            reasons.push(NeedsAttentionReason::MergeConflict);
-        }
-        if let Some((round_id, kind)) = latest_round.get(&task.id)
-            && kind == "proof"
-        {
-            let confirmed: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM visual_confirmations WHERE round_id = $1)",
-            )
-            .bind(round_id)
-            .fetch_one(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
-            if !confirmed {
-                reasons.push(NeedsAttentionReason::ProofReady);
-            }
-        }
-        reasons.sort_unstable();
-        reasons.dedup();
-        if reasons.is_empty() {
-            continue;
-        }
+        total = total.saturating_add(1);
         for reason in &reasons {
-            *counts.entry(*reason).or_insert(0) += 1;
+            let count = counts.entry(*reason).or_default();
+            *count = count.saturating_add(1);
         }
-        let detail = if detail_parts.is_empty() {
-            None
-        } else {
-            Some(bound_text(&detail_parts.join("; "), 500))
-        };
-        items.push(NeedsAttentionItemView {
-            task_id: TaskId::from_uuid(task.id),
-            title: task.title.clone(),
-            kind: WireTaskKind::from(task.kind),
-            status: WireTaskStatus::from(task.status),
-            priority: task.priority,
-            reasons,
-            detail,
-        });
+        if items.len() < MAX_NEEDS_ATTENTION_ITEMS {
+            items.push(NeedsAttentionItemView {
+                task_id: TaskId::from_uuid(task.id),
+                title: task.title,
+                kind: WireTaskKind::from(task.kind),
+                status: WireTaskStatus::from(task.status),
+                priority: task.priority,
+                reasons,
+                detail,
+            });
+        }
     }
-    items.sort_by(|left, right| {
-        right
-            .priority
-            .cmp(&left.priority)
-            .then_with(|| left.task_id.as_uuid().cmp(&right.task_id.as_uuid()))
-    });
-    let total = u32::try_from(items.len()).unwrap_or(u32::MAX);
-    let truncated = items.len() > MAX_NEEDS_ATTENTION_ITEMS;
-    items.truncate(MAX_NEEDS_ATTENTION_ITEMS);
+    let truncated = total as usize > items.len();
     let counts: Vec<NeedsAttentionCountView> = counts
         .into_iter()
         .map(|(reason, count)| NeedsAttentionCountView { reason, count })
@@ -2887,7 +2847,19 @@ pub async fn list_captures(
         limit,
     )
     .await?;
-    finish_page(&scope, page)
+    let mut result = finish_page(&scope, page)?;
+    super::derivation::check(
+        state,
+        &mut connection,
+        result
+            .items
+            .iter_mut()
+            .map(|view| &mut view.derivation)
+            .collect(),
+        false,
+    )
+    .await?;
+    Ok(result)
 }
 
 /// Lists rounds for a task with cursor pagination and optional kind filter.
@@ -2923,7 +2895,19 @@ pub async fn list_rounds_for_task(
         .map_err(|error| database_error(&error))?;
     let page = repo::list_round_views_for_task(&mut connection, task_id, query.kind, before, limit)
         .await?;
-    finish_page(&scope, page)
+    let mut result = finish_page(&scope, page)?;
+    super::derivation::check(
+        state,
+        &mut connection,
+        result
+            .items
+            .iter_mut()
+            .map(|view| &mut view.derivation)
+            .collect(),
+        false,
+    )
+    .await?;
+    Ok(result)
 }
 
 trait RoundListQueryExt {

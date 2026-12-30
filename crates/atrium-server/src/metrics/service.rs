@@ -44,6 +44,7 @@ use atrium_core::{RunStatus, TaskStatus};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use time::{Duration, OffsetDateTime};
+use tokio_stream::StreamExt;
 use uuid::Uuid;
 
 use crate::api::http::{
@@ -61,23 +62,19 @@ use crate::queue::{
     ProjectLoopStopReason, WorkerStatus, parse_failure_class, parse_failure_reason,
     parse_run_status, parse_task_status,
 };
+use crate::visual::service::attention;
 
-/// Per-role capacity, utilization, queue/run breakdown and hiring projection row.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct RoleMetricsView {
-    /// Role key (or `unassigned`).
-    pub role_key: String,
-    /// Capacity/utilization metrics.
-    pub capacity: RoleCapacityMetricsView,
-    /// Task queue status breakdown.
-    pub queue: RoleQueueMetricsView,
-    /// Windowed run status breakdown.
-    pub runs: RoleRunMetricsView,
-    /// Deterministic evidence-based hiring projection.
-    pub hiring_projection: HiringProjectionView,
+pub use atrium_contracts::metrics::{
+    HiringProjectionEvidence, HiringProjectionView, RoleCapacityMetricsView, RoleMetricsView,
+    RoleQueueMetricsView, RoleRunMetricsView,
+};
+
+trait RoleAggregation {
+    fn new(role_key: &str) -> Self;
+    fn finalize_derived(&mut self);
 }
 
-impl RoleMetricsView {
+impl RoleAggregation for RoleMetricsView {
     fn new(role_key: &str) -> Self {
         Self {
             role_key: role_key.to_owned(),
@@ -174,91 +171,6 @@ impl RoleMetricsView {
     }
 }
 
-/// Per-role capacity and utilization snapshot.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct RoleCapacityMetricsView {
-    /// Enabled agents assigned to the role.
-    pub active_agents: u64,
-    /// Disabled agents assigned to the role.
-    pub disabled_agents: u64,
-    /// Active runs (starting/running/waiting_for_approval) for the role.
-    pub active_runs: u64,
-    /// Active runs divided by active agents (null when no active agents).
-    pub utilization_ratio: Option<f64>,
-    /// Utilization percentage (null when no active agents).
-    pub utilization_percent: Option<f64>,
-}
-
-/// Per-role task queue breakdown.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct RoleQueueMetricsView {
-    /// Total non-deleted tasks.
-    pub total: u64,
-    /// Backlog tasks.
-    pub backlog: u64,
-    /// Ready tasks.
-    pub ready: u64,
-    /// Running tasks.
-    pub running: u64,
-    /// Review tasks.
-    pub review: u64,
-    /// Done tasks.
-    pub done: u64,
-    /// Blocked tasks.
-    pub blocked: u64,
-    /// Cancelled tasks.
-    pub cancelled: u64,
-    /// Ready tasks that still have attempts remaining.
-    pub queue_depth: u64,
-}
-
-/// Per-role run breakdown in the resolved window.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct RoleRunMetricsView {
-    /// Runs created in the window.
-    pub total: u64,
-    /// Runs active in the window.
-    pub active_in_window: u64,
-    /// Succeeded runs in the window.
-    pub succeeded: u64,
-    /// Failed runs in the window.
-    pub failed: u64,
-    /// Cancelled runs in the window.
-    pub cancelled: u64,
-}
-
-/// Deterministic hiring projection derived only from persisted counts.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct HiringProjectionView {
-    /// `hire` or `no_hire`.
-    pub recommendation: String,
-    /// Human-readable deterministic rationale.
-    pub rationale: String,
-    /// Suggested extra agents for the role (0 when no hire is recommended).
-    pub suggested_extra_agents: u32,
-    /// Deterministic confidence label (`low`, `medium`, `high`).
-    pub confidence: String,
-    /// Raw persisted counts backing the recommendation.
-    pub evidence: HiringProjectionEvidence,
-}
-
-/// Raw persisted evidence for a hiring projection.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct HiringProjectionEvidence {
-    /// Ready tasks with attempts remaining.
-    pub queue_depth: u64,
-    /// Ready tasks for the role.
-    pub ready_tasks: u64,
-    /// Enabled agents assigned to the role.
-    pub active_agents: u64,
-    /// Active runs for the role.
-    pub active_runs: u64,
-    /// Succeeded runs in the window.
-    pub runs_succeeded: u64,
-    /// Failed runs in the window.
-    pub runs_failed: u64,
-}
-
 const RUN_AGGREGATE_SQL: &str = "SELECT \
     COUNT(*)::bigint AS total_runs, \
     COUNT(DISTINCT r.task_id)::bigint AS tasks_with_runs, \
@@ -306,9 +218,6 @@ const RUN_FAILURE_SQL: &str = "SELECT r.failure_class, r.failure_reason, COUNT(*
 
 const TASK_AGGREGATE_SQL: &str = "SELECT \
     COUNT(*)::bigint AS total_tasks, \
-    COUNT(*) FILTER (WHERE status = 'blocked' OR \
-        (needs_attention_reason IS NOT NULL AND btrim(needs_attention_reason) <> ''))::bigint \
-        AS needs_attention_tasks, \
     COUNT(*) FILTER (WHERE same_signature_streak > 1)::bigint AS repeated_failure_tasks, \
     COUNT(*) FILTER (WHERE last_feedback_signature IS NOT NULL)::bigint \
         AS tasks_with_feedback_signature, \
@@ -491,7 +400,7 @@ impl MetricsService {
             &resolved.buckets,
         )
         .await?;
-        let tasks = load_task_metrics_in_tx(tx.as_mut(), Some(project_id), team_id).await?;
+        let (tasks, _) = load_task_metrics_in_tx(tx.as_mut(), Some(project_id), team).await?;
         let failures =
             load_failures_in_tx(tx.as_mut(), Some(project_id), team, from_dt, to_dt).await?;
         let reviews =
@@ -548,19 +457,12 @@ impl MetricsService {
             .load_project_role_metrics_in_tx(&mut tx, project_id, query, role_key, now)
             .await?;
         tx.commit().await.map_err(|error| database_error(&error))?;
-        let mut value = serde_json::to_value(&view).map_err(|_| ApiError::internal_error())?;
-        if let Some(object) = value.as_object_mut() {
-            object.insert(
-                "role_metrics".to_owned(),
-                serde_json::to_value(&role_metrics).map_err(|_| ApiError::internal_error())?,
-            );
-            if let Some(role_key) = role_key {
-                object.insert(
-                    "role_filter".to_owned(),
-                    serde_json::Value::String(role_key.to_owned()),
-                );
-            }
-        }
+        let value = serde_json::to_value(atrium_contracts::metrics::ProjectMetricsResponse {
+            snapshot: view,
+            role_metrics,
+            role_filter: role_key.map(str::to_owned),
+        })
+        .map_err(|_| ApiError::internal_error())?;
         Ok(value)
     }
 
@@ -790,7 +692,8 @@ impl MetricsService {
             &resolved.buckets,
         )
         .await?;
-        let tasks = load_task_metrics_in_tx(tx.as_mut(), None, None).await?;
+        let (tasks, attention) =
+            load_task_metrics_in_tx(tx.as_mut(), None, TeamFilter::default()).await?;
         let failures =
             load_failures_in_tx(tx.as_mut(), None, TeamFilter::default(), from_dt, to_dt).await?;
         let reviews =
@@ -807,7 +710,7 @@ impl MetricsService {
         .await?;
         let (_, workers, _) = self.load_workers_in_tx(tx.as_mut(), now).await?;
         let queue = load_queue_health_in_tx(tx.as_mut(), now_ms, now, &tasks.by_status).await?;
-        let projects = load_project_summaries_in_tx(tx.as_mut()).await?;
+        let projects = load_project_summaries_in_tx(tx.as_mut(), &attention).await?;
         Ok(OpsMetricsView {
             server_time,
             as_of: server_time,
@@ -886,9 +789,10 @@ impl MetricsService {
         let now_ms = clock_millis(now);
         let server_time = timestamp_from_millis(now_ms)?;
         let as_of_seq = global_seq_in_tx(tx.as_mut()).await?;
-        let tasks = load_task_metrics_in_tx(tx.as_mut(), None, None).await?;
+        let (tasks, attention) =
+            load_task_metrics_in_tx(tx.as_mut(), None, TeamFilter::default()).await?;
         let health = load_queue_health_in_tx(tx.as_mut(), now_ms, now, &tasks.by_status).await?;
-        let projects = load_project_summaries_in_tx(tx.as_mut()).await?;
+        let projects = load_project_summaries_in_tx(tx.as_mut(), &attention).await?;
         Ok(OpsQueueView {
             server_time,
             as_of: server_time,
@@ -1297,12 +1201,48 @@ async fn load_throughput_in_tx(
     Ok(finalize_throughput_buckets(bounds, &started, &finished))
 }
 
+// One streamed scan for the whole scope, including global Ops. Keep per-project
+// totals so the queue summaries never re-query tasks or count reasons twice.
+async fn load_attention_counts_in_tx(
+    conn: &mut PgConnection,
+    project_id: Option<Uuid>,
+    team: TeamFilter<'_>,
+) -> ApiResult<BTreeMap<Uuid, u64>> {
+    let sql = format!(
+        "SELECT project_id, {}, {} FROM tasks {}
+         WHERE deleted_at IS NULL AND kind <> 'design_study'
+           AND status NOT IN ('done','cancelled')
+           AND ($1::uuid IS NULL OR project_id=$1)
+           AND ($2::uuid IS NULL OR team_id=$2)
+           AND ($3::uuid[] IS NULL OR team_id=ANY($3))",
+        attention::TASK_FACT_COLUMNS,
+        attention::COLUMNS,
+        attention::joins("$3")
+    );
+    let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(team.selected)
+        .bind(team.grants)
+        .fetch(conn);
+    let mut counts = BTreeMap::new();
+    let redaction = RedactionConfig::default();
+    while let Some(row) = rows.try_next().await.map_err(|e| database_error(&e))? {
+        if attention::needs_attention(&row, &redaction)? {
+            let id: Uuid = row.try_get("project_id").map_err(|e| database_error(&e))?;
+            *counts.entry(id).or_default() += 1;
+        }
+    }
+    Ok(counts)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn load_task_metrics_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
-    team_id: Option<Uuid>,
-) -> ApiResult<TaskMetricsView> {
+    team: TeamFilter<'_>,
+) -> ApiResult<(TaskMetricsView, BTreeMap<Uuid, u64>)> {
+    let team_id = team.selected;
+    let attention = load_attention_counts_in_tx(conn, project_id, team).await?;
     let row = sqlx::query(TASK_AGGREGATE_SQL)
         .bind(project_id)
         .bind(team_id)
@@ -1310,7 +1250,7 @@ async fn load_task_metrics_in_tx(
         .await
         .map_err(|error| database_error(&error))?;
     let total_tasks = row_u64(&row, "total_tasks")?;
-    let needs_attention_tasks = row_u64(&row, "needs_attention_tasks")?;
+    let needs_attention_tasks = attention.values().sum();
     let repeated_failure_tasks = row_u64(&row, "repeated_failure_tasks")?;
     let tasks_with_feedback_signature = row_u64(&row, "tasks_with_feedback_signature")?;
     let tasks_with_agent_attempts = row_u64(&row, "tasks_with_agent_attempts")?;
@@ -1341,7 +1281,7 @@ async fn load_task_metrics_in_tx(
         }
     }
     by_status.total = total_tasks;
-    Ok(TaskMetricsView {
+    let tasks = TaskMetricsView {
         total_tasks,
         by_status,
         blocked_tasks: by_status.blocked,
@@ -1352,7 +1292,8 @@ async fn load_task_metrics_in_tx(
         tasks_with_infra_attempts,
         agent_attempts_total,
         infra_attempts_total,
-    })
+    };
+    Ok((tasks, attention))
 }
 
 async fn load_failures_in_tx(
@@ -1825,17 +1766,14 @@ async fn load_queue_health_in_tx(
 #[allow(clippy::too_many_lines)]
 async fn load_project_summaries_in_tx(
     conn: &mut PgConnection,
+    attention: &BTreeMap<Uuid, u64>,
 ) -> ApiResult<Vec<ProjectQueueSummaryView>> {
     let rows = sqlx::query(
         "WITH task_counts AS ( \
             SELECT project_id, \
                 COUNT(*) FILTER (WHERE status = 'ready')::bigint AS ready_tasks, \
                 COUNT(*) FILTER (WHERE status = 'running')::bigint AS running_tasks, \
-                COUNT(*) FILTER (WHERE status = 'blocked')::bigint AS blocked_tasks, \
-                COUNT(*) FILTER (WHERE status = 'blocked' OR \
-                    (needs_attention_reason IS NOT NULL \
-                        AND btrim(needs_attention_reason) <> ''))::bigint \
-                    AS needs_attention_tasks \
+                COUNT(*) FILTER (WHERE status = 'blocked')::bigint AS blocked_tasks \
             FROM tasks WHERE deleted_at IS NULL GROUP BY project_id \
         ), command_counts AS ( \
             SELECT project_id, \
@@ -1856,7 +1794,6 @@ async fn load_project_summaries_in_tx(
             COALESCE(tc.ready_tasks, 0)::bigint AS ready_tasks, \
             COALESCE(tc.running_tasks, 0)::bigint AS running_tasks, \
             COALESCE(tc.blocked_tasks, 0)::bigint AS blocked_tasks, \
-            COALESCE(tc.needs_attention_tasks, 0)::bigint AS needs_attention_tasks, \
             COALESCE(cc.queued_commands, 0)::bigint AS queued_commands, \
             COALESCE(cc.active_commands, 0)::bigint AS active_commands, \
             COALESCE(rc.active_runs, 0)::bigint AS active_runs \
@@ -1918,7 +1855,7 @@ async fn load_project_summaries_in_tx(
             ready_tasks: row_u64(row, "ready_tasks")?,
             running_tasks: row_u64(row, "running_tasks")?,
             blocked_tasks: row_u64(row, "blocked_tasks")?,
-            needs_attention_tasks: row_u64(row, "needs_attention_tasks")?,
+            needs_attention_tasks: attention.get(&id).copied().unwrap_or_default(),
             queued_commands: row_u64(row, "queued_commands")?,
             active_commands: row_u64(row, "active_commands")?,
             active_runs: row_u64(row, "active_runs")?,

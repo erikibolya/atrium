@@ -6,7 +6,12 @@ mod p2_07_support;
 mod p5_02_support;
 mod support;
 
-use std::{env, fs, io, path::Path, process::Stdio, time::Duration};
+use std::{
+    env, fs, io,
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 use p2_07_support::{TestApp, add_membership, create_pat, seed_account, seed_project};
 use serde_json::{Value, json};
@@ -21,6 +26,23 @@ const DRIVER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../apps/extension/tests/limits/transfer"
 );
+
+// This binary runs only this test. The loopback server and PG client are in
+// this process; the Node uploader, ffmpeg and the database are separate.
+#[cfg(target_os = "linux")]
+fn server_peak_kib() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let peak = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .unwrap();
+    peak.trim()
+        .strip_suffix(" kB")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
 
 fn node() -> Command {
     let mut command = Command::new("node");
@@ -53,6 +75,27 @@ async fn upload(input: Value) -> Value {
         .unwrap();
     assert!(output.status.success(), "extension upload failed");
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+// Axum services the requests on this test's one runtime thread. The final
+// hash and rename must allow other work (e.g. lease renewal) to run too.
+async fn responsive_upload(input: Value) -> (Value, Duration) {
+    let request = upload(input);
+    tokio::pin!(request);
+    let mut last = Instant::now();
+    let mut worst = Duration::ZERO;
+    loop {
+        let response = tokio::select! {
+            receipt = &mut request => Some(receipt),
+            () = tokio::time::sleep(Duration::from_millis(20)) => None,
+        };
+        let tick = Instant::now();
+        worst = worst.max(tick.duration_since(last));
+        if let Some(receipt) = response {
+            return (receipt, worst);
+        }
+        last = tick;
+    }
 }
 
 fn file_count(root: &Path) -> usize {
@@ -184,7 +227,9 @@ async fn extension_video_at_limit() {
     });
     let root = app.artifact_root.clone();
     fs::create_dir_all(&root).unwrap();
-    let receipt = upload(json!({
+    #[cfg(target_os = "linux")]
+    let baseline = server_peak_kib();
+    let (receipt, worst) = responsive_upload(json!({
         "serverUrl": url, "projectId": project, "token": token, "directory": root,
     }))
     .await;
@@ -198,6 +243,23 @@ async fn extension_video_at_limit() {
     drop(app);
     assert!(!root.try_exists().unwrap());
     db.cleanup().await.unwrap();
+    eprintln!("Longest gap between 20 ms runtime probes: {worst:?}");
+    assert!(
+        worst < Duration::from_secs(2),
+        "upload stalled the Axum runtime"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let peak = server_peak_kib();
+        let growth = peak.saturating_sub(baseline);
+        eprintln!("Axum process peak RSS {baseline} -> {peak} KiB (+{growth} KiB)");
+        // Allow substantial allocator and runtime overhead, but never a
+        // complete copy of the media, even during rejection of the last byte.
+        assert!(
+            growth < 128 * 1024,
+            "server buffered a large part of the video"
+        );
+    }
     eprintln!(
         "PostgreSQL {version}: one capture, round, receipt and {SIZE}-byte artifact; decoded, hashed and cleaned up"
     );

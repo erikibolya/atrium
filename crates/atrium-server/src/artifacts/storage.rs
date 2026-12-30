@@ -14,7 +14,7 @@
 use std::fmt;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -537,7 +537,14 @@ impl ArtifactStore {
         let root = self.canonical_root()?;
         let temp_dir = self.temp_dir()?;
         let path = temp_dir.join(format!("upload-{}", Uuid::now_v7()));
-        let file = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&path)?;
@@ -1264,11 +1271,27 @@ impl StagedUpload {
     ///
     /// Returns [`ArtifactStoreError`] on IO failure.
     pub fn finish(&mut self) -> Result<(), ArtifactStoreError> {
-        if let Some(mut file) = self.file.take() {
+        self.finish_file().map(drop)
+    }
+
+    fn finish_file(&mut self) -> Result<Option<File>, ArtifactStoreError> {
+        let mut handle = self.file.take();
+        if let Some(file) = &mut handle {
             file.flush()?;
             file.sync_all()?;
         }
-        Ok(())
+        Ok(handle)
+    }
+
+    /// Seal the upload and inspect the same file descriptor that received
+    /// the request. Promotion still verifies the path, size and digest.
+    pub(crate) fn finish_reader(&mut self) -> Result<impl Read + Seek + use<>, ArtifactStoreError> {
+        let mut file = self.finish_file()?.ok_or(ArtifactStoreError::InvalidKey)?;
+        if file.metadata()?.len() != self.size {
+            return Err(ArtifactStoreError::HashMismatch);
+        }
+        file.rewind()?;
+        Ok(file)
     }
 
     /// Reads up to `max_bytes` from the beginning of the temporary file.
@@ -1318,6 +1341,7 @@ impl StagedUpload {
 impl Drop for StagedUpload {
     fn drop(&mut self) {
         if !self.promoted {
+            drop(self.file.take());
             let _ = fs::remove_file(&self.path);
         }
     }

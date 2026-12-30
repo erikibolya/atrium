@@ -7,6 +7,8 @@ use axum::http::StatusCode;
 
 #[path = "delivery.rs"]
 mod delivery;
+#[path = "../support/studio_browser.rs"]
+mod studio_browser;
 
 fn concepts(revision: u32) -> FakeScript {
     let mut script =
@@ -447,12 +449,7 @@ async fn check_capture_result(pool: &PgPool, project: Uuid, owner: Uuid, fake: &
     assert!(!prompt.contains("iVBORw0KGgo"));
 }
 
-// Only this test binary has the fixture routes, on a dedicated loopback address so local
-// development sessions on localhost or 127.0.0.1 are never replaced.
 async fn browser_scenario(scenario: Scenario) {
-    use axum::http::{HeaderMap, header};
-    use axum::response::Html;
-    use axum::routing::{get, post};
     let db = migrated_test_db_or_skip("studio_browser")
         .await
         .expect("PostgreSQL required");
@@ -471,37 +468,7 @@ async fn browser_scenario(scenario: Scenario) {
     } else {
         login(&app, email).await
     };
-    let mut headers = HeaderMap::new();
-    for pair in session.cookie.split("; ") {
-        headers.append(
-            header::SET_COOKIE,
-            format!("{pair}; Path=/api; HttpOnly; SameSite=Strict; Max-Age=600")
-                .parse()
-                .unwrap(),
-        );
-    }
-    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/target/studio-test");
-    let js = fs::read(dir.join("studio.js")).expect("build:studio-test");
-    let css = fs::read(dir.join("studio.css")).expect("build:studio-test");
-    let done = Arc::new(tokio::sync::Notify::new());
-    let notify = Arc::clone(&done);
-    let router = app.router.clone()
-        .route("/", get(async move || (headers, Html(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Atrium Studio test</title>\
-             <link rel=\"stylesheet\" href=\"/studio.css\"></head><body><div id=\"root\"></div>\
-             <script type=\"module\" src=\"/studio.js\"></script></body></html>"
-        ))))
-        .route("/studio.js", get(async move || ([(header::CONTENT_TYPE, "text/javascript")], js)))
-        .route("/studio.css", get(async move || ([(header::CONTENT_TYPE, "text/css")], css)))
-        .route("/finish", post(async move |headers: HeaderMap| {
-            if !headers.contains_key("x-studio-fixture") {
-                return StatusCode::FORBIDDEN;
-            }
-            notify.notify_one();
-            StatusCode::NO_CONTENT
-        }));
-    let listener = TcpListener::bind("127.0.0.87:0").await.unwrap();
+    let (listener, router, done) = studio_browser::bind(app.router.clone(), &session.cookie).await;
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = LiveServer {
         url,
