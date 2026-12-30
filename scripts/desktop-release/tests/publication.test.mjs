@@ -32,7 +32,10 @@ test("notice checks consume each generated report and propagate either CLI failu
   const commands = ["scripts/notices/assets.mjs", "scripts/notices/rust.mjs desktop windows", "scripts/notices/web.mjs"];
   const run = fail => spawnSync("/bin/bash", ["-c", `
     npm() { echo "npm $*"; }
-    cargo() { echo "cargo $*"; }
+    cargo() {
+      echo "cargo $*" >&2
+      [[ "$1" != "$FAIL" ]]
+    }
     node() {
       local args="$*"
       echo "node $args" >&2
@@ -50,7 +53,13 @@ test("notice checks consume each generated report and propagate either CLI failu
   for (const dir of ["packages/tokens", "packages/annotations", "packages/ui", "apps/desktop", "apps/ops"]) {
     assert.ok(ok.stdout.includes(`npm ci --prefix ${dir}`), dir);
   }
-  assert.ok(ok.stdout.includes("cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc"));
+  assert.ok(ok.stderr.includes("cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc"));
+  assert.ok(ok.stderr.includes("cargo tree --locked --workspace --target x86_64-pc-windows-msvc --edges normal,build --features tauri/custom-protocol"));
+  for (const phase of ["fetch", "tree"]) {
+    const failed = run(phase);
+    assert.notEqual(failed.status, 0);
+    assert.doesNotMatch(failed.stderr, /node scripts\/notices/);
+  }
   for (const cmd of commands) {
     for (const args of [cmd, `${cmd} --check`]) {
       assert.ok(ok.stderr.split("\n").includes(`node ${args}`));

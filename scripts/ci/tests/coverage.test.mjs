@@ -108,6 +108,16 @@ test("MV3 recordings run serially after installing headed Chromium and private d
   }
 });
 
+test("provision the desktop feature graph before offline Rust notice checks on both platforms", () => {
+  const rust = job("rust");
+  assert.match(rust, /for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do/);
+  const provision = rust.indexOf('bash scripts/ci/desktop-graph.sh "$target"');
+  assert.ok(provision > rust.indexOf("for target in ") && provision < rust.indexOf("node --test scripts/notices/rust"));
+  const script = read("scripts/ci/desktop-graph.sh");
+  assert.match(script, /cargo tree --locked --workspace --target "\$1" --edges normal,build --features tauri\/custom-protocol/);
+  assert.match(read("scripts/notices/rust.mjs"), /"tree", "--locked", "--offline", "--workspace"/);
+});
+
 test("sandbox jobs use the Ubuntu release with a packaged Bubblewrap profile and matching PGDG libraries", () => {
   for (const name of ["rust", "extension"]) {
     const section = job(name);

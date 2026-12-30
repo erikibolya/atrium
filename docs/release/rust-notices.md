@@ -38,7 +38,10 @@ node --test scripts/notices/rust.test.mjs
 (cd apps/desktop/src-tauri && node --test ../../../scripts/notices/rust.test.mjs)
 ```
 
-CI provisions both target graphs. For an offline Windows inventory, use a private copy
+CI provisions both target graphs. The [desktop provisioning step](../../scripts/ci/desktop-graph.sh)
+resolves the locked `tauri/custom-protocol` graph before switching to offline
+verification. A target-only `cargo fetch` can leave `schannel` missing on Linux.
+For an offline Windows inventory, use a private copy
 of each sparse index and archive cache, with no links back to the original
 home. Start with an empty `registry/src` and no Cargo configuration or
 credentials. Run the following in the workspace root and separately in

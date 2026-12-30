@@ -9,7 +9,7 @@ use windows_sys::Win32::Security::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         SDDL_REVISION_1,
     },
-    ACCESS_ALLOWED_ACE,
+    ACCESS_ALLOWED_ACE, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ,
 };
 
 struct Scratch(PathBuf);
@@ -53,6 +53,10 @@ fn create_inheriting(path: &Path, directory: bool) {
     unsafe {
         assert_ne!(InitializeSecurityDescriptor(sd, 1), 0);
         assert_ne!(SetSecurityDescriptorOwner(sd, user.sid(), 0), 0);
+        assert_ne!(
+            SetSecurityDescriptorControl(sd, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERIT_REQ),
+            0
+        );
         if directory {
             assert_ne!(CreateDirectoryW(name.as_ptr(), &attrs), 0);
         } else {
@@ -222,32 +226,69 @@ fn ancestor_allows_writers_but_blocks_rename_until_released() {
 }
 
 #[test]
+fn explicit_full_access_for_the_same_trustees_is_not_inheritance() {
+    let root = Scratch::new();
+    let path = root.0.join("explicit.json");
+    drop(create_file(&path).unwrap());
+    set_acl(
+        &path,
+        &format!("D:ARAI(A;;FA;;;{})(A;;FA;;;SY)(A;;FA;;;BA)", user_sid()),
+    );
+    assert_eq!(read_file(&path).unwrap_err(), InsecureStorage);
+    let security = Security::query(&inspect(&path), &User::current().unwrap()).unwrap();
+    assert_eq!(security.control().unwrap() & SE_DACL_PROTECTED, 0);
+    assert!(!security.acl.is_null());
+    assert_eq!(unsafe { (*security.acl).AceCount }, 3);
+}
+
+#[test]
 fn trusted_inheritance_is_hardened_individually_and_exclusively() {
     let root = Scratch::new();
+    // SetKernelObjectSecurity needs both AR and AI to persist auto-inheritance.
+    // Without it, an inherited grant can appear as an explicit ACE downstream.
     set_acl(
         &root.0,
         &format!(
-            "D:AI(A;OICI;FA;;;{})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            "D:ARAI(A;OICI;FA;;;{})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
             user_sid()
         ),
     );
+    let user = User::current().unwrap();
+    let parent = Security::query(&inspect(&root.0), &user).unwrap();
+    assert_ne!(parent.control().unwrap() & SE_DACL_AUTO_INHERITED, 0);
+    let assert_inherited = |path: &Path, directory| {
+        let file = inspect(path);
+        check_object(&file, directory).unwrap();
+        let security = Security::query(&file, &user).unwrap();
+        assert!(!security.acl.is_null());
+        assert_eq!(unsafe { (*security.acl).AceCount }, 3);
+        for index in 0..3 {
+            let ace = unsafe { ace_bytes(security.acl, index) }.unwrap();
+            assert_ne!(u32::from(ace[1]) & INHERITED_ACE, 0, "{path:?} ACE {index}");
+        }
+        security
+            .require_trusted_inheritance(&user, directory)
+            .unwrap();
+    };
     let dir = root.0.join("drafts");
     create_inheriting(&dir, true);
+    assert_inherited(&dir, true);
     let path = dir.join("draft.json");
     create_inheriting(&path, false);
+    assert_inherited(&path, false);
     protect_directory(&dir).unwrap();
     assert_private(&inspect(&dir));
+    assert_inherited(&path, false);
     let alias = dir.join("alias");
     fs::hard_link(&path, &alias).unwrap();
     assert_eq!(read_file(&path).unwrap_err(), InsecureStorage);
     assert_eq!(read_file(&alias).unwrap_err(), InsecureStorage);
     fs::remove_file(alias).unwrap();
+    assert_inherited(&path, false);
     let busy = File::open(&path).unwrap();
     assert_eq!(read_file(&path).unwrap_err(), InsecureStorage);
     drop(busy);
-    let inherited = Security::query(&inspect(&path), &User::current().unwrap()).unwrap();
-    assert!(!inherited.acl.is_null());
-    assert_eq!(unsafe { (*inherited.acl).AceCount }, 3);
+    assert_inherited(&path, false);
     assert_private(&read_file(&path).unwrap());
     assert_private(&inspect(&path));
 }
@@ -263,12 +304,16 @@ fn profile_guard_and_cleanup_leave_legacy_acls_alone() {
     assert_legacy(&root.0);
     check_cleanup_file(&path).unwrap();
     assert_legacy(&path);
+    // CreateHardLinkW needs write access to the destination directory.
+    // Reacquire the read-sharing guard before exercising cleanup.
+    drop(profile);
     let link = root.0.join("other");
     fs::hard_link(&path, &link).unwrap();
+    let profile = directory_guard(&root.0, true, false).unwrap();
     assert_eq!(remove_file(&path), Err(InsecureStorage));
     assert_legacy(&path);
-    fs::remove_file(link).unwrap();
     drop(profile);
+    fs::remove_file(link).unwrap();
     assert!(directory_guard(&root.0, true, true).is_err());
     assert_legacy(&root.0);
     let guard = directory_guard(&root.0, true, false).unwrap();

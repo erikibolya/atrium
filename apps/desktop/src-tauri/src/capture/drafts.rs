@@ -1371,7 +1371,9 @@ mod tests {
             "media":{"mime":"image/png", "size_bytes":8, "width":1, "height":1}
         });
         let revision = store.save_draft(draft.clone()).unwrap().revision;
-        let (_root, dir, _) = store.draft_dir(&id).unwrap();
+        // Create the external link outside any store operation. Holding the
+        // root guard here would block CreateHardLinkW at the destination.
+        let dir = root.join(&id);
         for name in [DRAFT_FILE, MEDIA_FILE] {
             let shared = root.join("other");
             let original = fs::read(dir.join(name)).unwrap();
@@ -1391,7 +1393,6 @@ mod tests {
             );
         }
         store.delete_draft("hub", &id, Some(&revision)).unwrap();
-        drop(_root);
         fs::remove_dir(root).unwrap();
     }
 

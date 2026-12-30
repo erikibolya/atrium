@@ -7,8 +7,8 @@ use windows::{
         Foundation::{FreeLibrary, E_FAIL, HMODULE},
         Media::MediaFoundation::{
             IMFAttributes, IMFByteStream, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
-            MFTranscodeContainerType_MPEG4, MFSTARTUP_NOSOCKET, MF_TRANSCODE_CONTAINERTYPE,
-            MF_VERSION,
+            MFTranscodeContainerType_MPEG4, MFSTARTUP_NOSOCKET, MF_LOW_LATENCY,
+            MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
         },
         System::{
             Com::IStream,
@@ -111,8 +111,10 @@ impl Runtime {
                 "MFCreateMFByteStreamOnStream",
                 create(|out| (self.stream)(stream.as_raw(), out))
             )?;
-            let attrs: IMFAttributes = create(|out| (self.attributes)(out, 1))?;
+            let attrs: IMFAttributes = create(|out| (self.attributes)(out, 2))?;
             attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+            // Request minimal encoder lookahead even for very short recordings.
+            mf!("MF_LOW_LATENCY", attrs.SetUINT32(&MF_LOW_LATENCY, 1))?;
             mf!(
                 "MFCreateSinkWriterFromURL",
                 create(|out| (self.writer)(PCWSTR::null(), bytes.as_raw(), attrs.as_raw(), out))

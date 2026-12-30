@@ -63,7 +63,6 @@ fn synthetic_nv12_produces_one_avc_track_in_memory() {
     // SAFETY: initialize the test thread before creating any MF object.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
     let _apartment = Apartment;
-    assert!(Encoder::supported());
     drop(Encoder::new((320, 240), 25).unwrap()); // cancellation
     let mut encoder = Encoder::new((320, 240), 25).unwrap();
     let mut frame = vec![128; 320 * 240 * 3 / 2];
@@ -86,14 +85,56 @@ fn synthetic_nv12_produces_one_avc_track_in_memory() {
         Err(Error::InvalidSettings)
     );
     let data = encoder.finish().unwrap();
+    assert_avc(&data, 10, 400);
+    assert!(Encoder::supported());
+}
+
+#[test]
+fn lone_nv12_frame_keeps_its_duration_in_one_avc_track() {
+    // SAFETY: initialize the test thread before creating any MF object.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
+    let _apartment = Apartment;
+    let mut encoder = Encoder::new((320, 240), 25).unwrap();
+    let frame = vec![128; 320 * 240 * 3 / 2];
+    encoder.write(&frame, 0, 400_000).unwrap();
+    assert_eq!(
+        encoder.write(&frame, 399_999, 1),
+        Err(Error::InvalidSettings)
+    );
+    assert_avc(&encoder.finish().unwrap(), 1, 40);
+}
+
+fn assert_avc(data: &[u8], samples: u32, duration_ms: u64) {
     assert!(data.len() <= crate::MAX_BYTES);
-    assert!(one(&data, b"ftyp").len() >= 8);
-    assert!(!one(&data, b"mdat").is_empty());
-    let track = one(one(&data, b"moov"), b"trak");
+    assert_eq!(&data[4..8], b"ftyp");
+    assert!(one(data, b"ftyp").len() >= 8);
+    assert!(!one(data, b"mdat").is_empty());
+    let track = one(one(data, b"moov"), b"trak");
     let media = one(track, b"mdia");
     assert_eq!(&one(media, b"hdlr")[8..12], b"vide");
     let table = one(one(media, b"minf"), b"stbl");
-    assert_eq!(number(&one(table, b"stsz")[8..]), 10);
+    assert_eq!(number(&one(table, b"stsz")[8..]), samples);
+    let mdhd = one(media, b"mdhd");
+    let offset = match mdhd[0] {
+        0 => 12,
+        1 => 20,
+        version => panic!("unexpected mdhd version {version}"),
+    };
+    let scale = u64::from(number(&mdhd[offset..]));
+    assert!(scale > 0);
+    let times = one(table, b"stts");
+    assert_eq!(times.len(), 8 + 8 * number(&times[4..]) as usize);
+    let mut count = 0;
+    let mut ticks = 0;
+    for entry in times[8..].chunks_exact(8) {
+        let n = number(entry);
+        let delta = number(&entry[4..]);
+        assert!(n > 0 && delta > 0);
+        count += n;
+        ticks += u64::from(n) * u64::from(delta);
+    }
+    assert_eq!(count, samples);
+    assert_eq!(ticks * 1000, duration_ms * scale);
     let description = one(table, b"stsd");
     assert_eq!(number(&description[4..]), 1);
     let avc = one(&description[8..], b"avc1");

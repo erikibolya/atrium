@@ -137,9 +137,13 @@ impl Encoder {
         if self.end == 0 || self.output.is_none() {
             return Err(Error::Failed);
         }
-        // SAFETY: BeginWriting succeeded; no callback was registered, so
-        // Finalize drains synchronously. Consuming self prevents a retry.
-        let result = mf!("Finalize", unsafe { self.writer.Finalize() });
+        // SAFETY: this writer owns one live stream. Explicitly signal the
+        // end even for a single frame, without adding a sample or padding.
+        // No callback was registered, so Finalize drains synchronously.
+        let result = unsafe {
+            mf!("end of segment", self.writer.NotifyEndOfSegment(self.index))
+                .and_then(|()| mf!("Finalize", self.writer.Finalize()))
+        };
         drop(self.writer);
         if result.is_err() {
             return Err(failure(self.output));
