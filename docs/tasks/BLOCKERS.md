@@ -4,12 +4,8 @@ Update 2026-12-19 (second pass after technical follow-ups on `dev`; production s
 `64ac753`). These items are not fabricated: each entry separates what is shipped/tested from
 what remains open.
 
-1. **P0-03 Docker Compose smoke** — `compose.yaml`/`.env.example` exist and
-   `docker compose config -q` validates (re-checked 2026-12-19). The workstation Docker Desktop
-   daemon is not running (and WSL Docker here has no Compose plugin), so
-   `docker compose up -d --wait postgres` has still not been run locally; Postgres 17 in WSL
-   and production is used for all DB tests. Owner action: run the compose smoke when Docker
-   Desktop is available.
+1. **P0-03 Docker Compose smoke — resolved 2026-12-30** on a local Linux engine.
+   Verified [health, fixture creation and volume reuse](P0.md#p0-03-dev-infrastructure).
 2. **P2-05/P2-08 live real-OpenCode WSL smoke** — runtime is active in production: the local WSL
    worker `local-pc-worker` (image commit `64ac753`, `ATRIUM_WORKER_RUNTIME=opencode`) has
    executed real OpenCode runs since 2026-12-16 (26 succeeded runs on the Atrium project; loop

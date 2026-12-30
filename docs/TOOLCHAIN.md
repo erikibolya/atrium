@@ -280,33 +280,25 @@ For a Developer Command Prompt instead, run `call <VSINSTALL>\Common7\Tools\VsDe
 
 ## 8. Docker compose Postgres for development
 
-`compose.yaml` defines `postgres:17-alpine` (container `atrium-postgres`, volume
-`atrium-postgres-data`, healthcheck `pg_isready`, timezone UTC, port `${ATRIUM_DB_PORT:-5432}`).
-`.env.example` documents credentials/`DATABASE_URL`; copy to `.env` (gitignored) if overriding
-defaults. No secrets are committed.
+`compose.yaml` defines `postgres:17-alpine` (service `postgres`, project-scoped volume
+`atrium-postgres-data`, TCP healthcheck `pg_isready`, timezone UTC). Only loopback is
+published at `127.0.0.1:${ATRIUM_DB_PORT:-5432}`. Compose assigns the container name so
+independent projects can coexist. `.env.example` lists public development defaults.
 
 ```bash
-cp .env.example .env          # optional; defaults work
+cp -n .env.example .env       # optional, preserve any existing local settings
 docker compose up -d --wait postgres
 docker compose ps
 docker compose logs -f postgres
 docker compose down           # keeps volume; add -v only when intentionally wiping dev data
 ```
 
-Current local state: Docker Desktop daemon is **not running**, so `docker compose up` on Windows
-fails with the named-pipe error. The WSL Docker engine is running, but it lacks the `docker
-compose` plugin and cannot see the repo. Options (all require owner approval before changing host
-services/containers):
-
-1. Start Docker Desktop and run the compose command from Windows (preferred; matches docs/CI).
-2. Use the WSL Docker engine with `wsl.exe -d Ubuntu-24.04 -- docker run ...` for a Postgres 17
-   container on port 5432 (keep `agentatrium-db` on 5433 untouched), or approve installing the
-   compose plugin in WSL and stage a checkout there.
-3. Until then, rely on the CI Postgres 17 service for DB-touching tests; do not fake or mock
-   Postgres transactions.
-
-Port collisions: override `ATRIUM_DB_PORT` in `.env` and update `DATABASE_URL` if 5432 is taken.
-CI uses `atrium_test` on `localhost:5432` with database name `atrium_test` (see `ci.yml`).
+Export `DATABASE_URL` and `TEST_DATABASE_URL` in the shell that runs Cargo (see the
+[local setup](../README.md#database)). Use the same port for both URLs and
+`ATRIUM_DB_PORT`. The application uses `atrium_dev`; the tests connect to `postgres`
+with permission to create their own databases. CI supplies a separate `atrium_test` service.
+Never point the fixture at a shared deployment. On Linux, `bash scripts/check-dev-postgres.sh`
+verifies both fresh start and volume reuse under a unique project name and random host ports.
 
 ## 9. CI as authoritative & dev scripts follow-up
 

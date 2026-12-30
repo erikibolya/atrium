@@ -92,17 +92,20 @@ workstation used for the overnight build:
 ```bash
 export PATH="/c/Users/eriki/.cargo/bin:$PATH"                  # Rust (1.100+)
 export PATH="/d/dev/Atrium/.tools/win-x64/node:$PATH"         # Node 24.24.0 (project-local)
-export TEST_DATABASE_URL='postgres://atrium:atrium@localhost:55432/atrium_test'
-export DATABASE_URL="$TEST_DATABASE_URL"
 ```
 
 ### Database
 
 ```bash
 docker compose up -d --wait postgres     # Postgres 17 (see .env.example; port via ATRIUM_DB_PORT)
+export DATABASE_URL='postgres://atrium:atrium@127.0.0.1:5432/atrium_dev'
+export TEST_DATABASE_URL='postgres://atrium:atrium@127.0.0.1:5432/postgres'
 ```
 
-The test fixture creates/drops an isolated database per server test.
+The development database persists in a Compose volume. The test fixture uses the maintenance
+database to create and drop an isolated database per server test. When changing the local port,
+update both URLs. Run `bash scripts/check-dev-postgres.sh` to verify health and persistence
+with a disposable Compose project on a local Docker socket.
 
 ### Rust workspace
 

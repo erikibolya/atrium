@@ -138,8 +138,8 @@ Tasks:
   `atrium-cli`), `apps/desktop`, `apps/extension` placeholders, `.editorconfig`, license/readme.
 - [x] **P0-02 Tooling policy**: project-local/shared Rust toolchain setup (do not write host
   registry/global config), cargo cache layout, dev scripts, WSL/Linux build notes.
-- [ ] **P0-03 Dev infrastructure**: `compose.yaml` with Postgres 17 + persistent test DB,
-  healthchecks, `.env.example`, test fixture strategy for real Postgres.
+- [x] **P0-03 Dev infrastructure**: loopback PostgreSQL 17 with persistent volume, TCP
+  health check, `.env.example` and isolated databases per test. See [P0-03](tasks/P0.md).
 - [x] **P0-04 CI**: lint/format/clippy/tests matrix (Rust, extension Node tests, desktop check),
   Postgres service, caching, required checks documented.
 - [x] **P0-05 Contracts conventions**: OpenAPI/JSON Schema generation, versioning/compat rules,

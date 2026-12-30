@@ -270,14 +270,21 @@ with known color boundaries and a moving marker. Never share a personal desktop.
 2. Run the clean-DB vertical smoke for the phase.
 3. Update `docs/TESTING.md` / task evidence with new test names and any known limitations.
 
-## Current automated suite inventory (final overnight snapshot)
+## Development database
+
+`bash scripts/check-dev-postgres.sh` uses the Docker default Unix socket, a fresh Compose
+project, the checked-in development defaults and an ephemeral loopback port. It checks TCP
+health, the server version, UTC, creating and dropping a fixture DB, and a sentinel row after
+replacing the container. Its exit trap removes the disposable project's volume.
+
+## Current automated suite inventory
 
 Run locally with the project-local toolchain and a disposable PostgreSQL 17 test server:
 
 ```bash
 export PATH="/c/Users/eriki/.cargo/bin:$PATH"        # Windows Git Bash, project/user toolchain
-export TEST_DATABASE_URL='postgres://atrium:atrium@localhost:55432/atrium_test'
-export DATABASE_URL="$TEST_DATABASE_URL"
+export TEST_DATABASE_URL='postgres://atrium:atrium@127.0.0.1:5432/postgres'
+export DATABASE_URL='postgres://atrium:atrium@127.0.0.1:5432/atrium_dev'
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
