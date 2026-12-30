@@ -19,6 +19,8 @@ import {
   computeBackoffMs,
   nextRetryAt,
   queueItemForDraft,
+  replayHold,
+  REPLAY_WINDOW_MS,
   type QueueItem,
   type QueueStore,
   type UploadReceipt,
@@ -283,28 +285,27 @@ export function queueSummaryModel(
   nowMs: number,
   language: Language = getLanguage(),
 ): { count: number; text: string; retryEnabled: boolean; nextRetryAt: number | null } {
-  const count = store.items.length;
+  const items = store.items.filter(item => !replayHold(item, nowMs));
+  const count = items.length;
+  const paused = store.items.length - count;
+  const heldText = paused ? t("settings.queueHeld", { count: paused }, language) : "";
   if (count === 0) {
     return {
       count: 0,
-      text: t("settings.queueEmpty", undefined, language),
+      text: heldText || t("settings.queueEmpty", undefined, language),
       retryEnabled: false,
       nextRetryAt: null,
     };
   }
-  const next = nextRetryAt(store);
-  if (next === null || next <= nowMs) {
-    return {
-      count,
-      text: t("settings.queueSummaryReady", { count }, language),
-      retryEnabled: true,
-      nextRetryAt: next,
-    };
-  }
-  const seconds = Math.max(1, Math.ceil((next - nowMs) / 1000));
+  // A backoff extending past expiry leaves only the manual retry option.
+  const next = nextRetryAt({ ...store, items: items.filter(item =>
+    item.next_retry_at !== null && item.next_retry_at < Date.parse(item.created_at) + REPLAY_WINDOW_MS) });
+  const text = next === null || next <= nowMs
+    ? t("settings.queueSummaryReady", { count }, language)
+    : t("settings.queueSummary", { count, seconds: Math.ceil((next - nowMs) / 1000) }, language);
   return {
     count,
-    text: t("settings.queueSummary", { count, seconds }, language),
+    text: heldText ? `${text} · ${heldText}` : text,
     retryEnabled: true,
     nextRetryAt: next,
   };
@@ -344,8 +345,12 @@ export function suggestedTaskTitle(draft: CaptureDraft | null, language: Languag
   return t("receipt.taskTitlePlaceholder", undefined, language);
 }
 
-export function queueItemFor(store: QueueStore, draftId: string): QueueItem | null {
-  return queueItemForDraft(store, draftId);
+/** Display the same hold the worker would apply, without changing the saved queue. */
+export function queueItemFor(store: QueueStore, draftId: string, nowMs = Date.now()): QueueItem | null {
+  const item = queueItemForDraft(store, draftId);
+  if (!item) return null;
+  const hold = replayHold(item, nowMs);
+  return hold ? { ...item, hold, status: "failed", next_retry_at: null } : item;
 }
 
 export function isQueueRetryable(status: number | undefined, code: string | undefined): boolean {

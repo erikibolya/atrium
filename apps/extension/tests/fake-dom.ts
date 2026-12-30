@@ -264,6 +264,47 @@ export class FakeElement {
   }
 }
 
+/** Tests advance currentTime explicitly; no wall clock or implicit decoding. */
+export class FakeVideo extends FakeElement {
+  videoWidth = 1280;
+  videoHeight = 720;
+  readyState = 2;
+  seekable = { length: 1, start: () => 0, end: () => 2 };
+  currentTime = 0;
+  paused = true;
+  ended = false;
+  duration = Infinity;
+  get src(): string { return this.getAttribute("src") ?? ""; }
+  set src(value: string) { this.setAttribute("src", value); }
+  load(): void {
+    this.currentTime = 0;
+    this.ended = false;
+  }
+  async play(): Promise<void> {
+    if (!this.src) throw new Error("Missing source");
+    this.paused = false;
+    this.dispatchEvent(new FakeEvent("play"));
+  }
+  pause(): void {
+    if (this.paused) return;
+    this.paused = true;
+    this.dispatchEvent(new FakeEvent("pause"));
+  }
+}
+
+export class FakeCanvas extends FakeElement {
+  width = 0;
+  height = 0;
+  draws: Array<{ source: FakeVideo; seconds: number; width: number; height: number }> = [];
+  getContext() {
+    return {
+      drawImage: (source: FakeVideo, _x: number, _y: number, width: number, height: number) => {
+        this.draws.push({ source, seconds: source.currentTime, width, height });
+      },
+    };
+  }
+}
+
 export class FakeText {
   parentNode: FakeElement | null = null;
   textContent: string;
@@ -311,7 +352,7 @@ export class FakeDocument {
   }
 
   createElement(tag: string): FakeElement {
-    const element = new FakeElement(tag);
+    const element = tag === "video" ? new FakeVideo(tag) : tag === "canvas" ? new FakeCanvas(tag) : new FakeElement(tag);
     this.register(element);
     return element;
   }
@@ -347,7 +388,7 @@ export function parseHtmlIntoDocument(html: string, doc: FakeDocument): void {
   for (const match of html.matchAll(tagPattern)) {
     const tag = match[1]!;
     const attrs = match[2] ?? "";
-    const element = new FakeElement(tag);
+    const element = tag === "video" ? new FakeVideo(tag) : new FakeElement(tag);
     const attrPattern = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
     for (const attr of attrs.matchAll(attrPattern)) {
       const name = attr[1]!;

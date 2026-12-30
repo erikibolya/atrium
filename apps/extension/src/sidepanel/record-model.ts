@@ -10,7 +10,6 @@ import type {
   RecordingDraftLike,
   RecordingStatus,
   RecordingState,
-  TraceDraft,
 } from "../lib/recording-drafts.ts";
 import { pillClass, type Tone } from "../lib/sidepanel-model.ts";
 import { redactSecrets } from "../lib/redaction.ts";
@@ -226,16 +225,27 @@ export function annotationTimeLabel(annotation: Annotation, language: Language =
   );
 }
 
-export function tracePreviewLines(draft: TraceDraft, maxLines = 8): string[] {
+/** Render just the requested entries, including when a page spans two sections.
+ * Escape line breaks and directional overrides so one message cannot impersonate
+ * another entry. This changes presentation only, never the saved trace. */
+export function tracePreviewLines(draft: RecordingDraftLike, maxLines = 8, offset = 0): string[] {
+  const trace = draft.trace;
+  if (!trace) return [];
   const lines: string[] = [];
-  for (const entry of draft.trace.network.slice(0, maxLines)) {
-    lines.push(`${entry.method} ${entry.url}${entry.status !== undefined ? ` (${entry.status})` : ""}`);
+  const text = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g,
+    char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  for (const entry of trace.network.slice(offset, offset + maxLines)) {
+    const status = entry.status !== undefined ? ` (${entry.status})` : "";
+    const timing = entry.duration_ms !== undefined ? ` · ${entry.duration_ms} ms` : "";
+    lines.push(`${entry.method} ${text(entry.url)}${status}${timing}`);
   }
-  for (const entry of draft.trace.console.slice(0, Math.max(0, maxLines - lines.length))) {
-    lines.push(`[${entry.level}] ${entry.message}`);
+  offset = Math.max(0, offset - trace.network.length);
+  for (const entry of trace.console.slice(offset, offset + maxLines - lines.length)) {
+    lines.push(`[${entry.level}] ${text(entry.message)} · ${entry.timestamp_ms} ms`);
   }
-  for (const entry of draft.trace.actions.slice(0, Math.max(0, maxLines - lines.length))) {
-    lines.push(`${entry.kind}${entry.target ? ` ${entry.target}` : ""}`);
+  offset = Math.max(0, offset - trace.console.length);
+  for (const entry of trace.actions.slice(offset, offset + maxLines - lines.length)) {
+    lines.push(`${entry.kind}${entry.target ? ` ${text(entry.target)}` : ""} · ${entry.timestamp_ms} ms`);
   }
   return lines;
 }

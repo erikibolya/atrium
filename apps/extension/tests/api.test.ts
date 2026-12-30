@@ -1,4 +1,5 @@
 import test from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { ApiError, AtriumApi, isRetryableApiError } from "../src/lib/api.ts";
 import { draftToUploadMetadata } from "../src/lib/annotation-bridge.ts";
@@ -67,7 +68,6 @@ test("testConnection probes /health/live, /api/v1/auth/me and projects with a Be
       return jsonResponse({
         items: [
           { id: IDS.project, name: "Atrium", slug: "atrium", status: "active" },
-          { name: "missing id" },
         ],
         next_cursor: null,
         has_more: false,
@@ -307,7 +307,7 @@ test("submitCapture sends P5-02 multipart metadata + media with idempotency head
   const imageBytes = makePngBytes(1440, 900);
   const imageBlob = new Blob([toArrayBuffer(imageBytes)], { type: "image/png" });
   const result = await api.submitCapture({
-    projectId: "proj/1",
+    projectId: IDS.project,
     submission: metadata,
     imageBlob,
   });
@@ -316,7 +316,7 @@ test("submitCapture sends P5-02 multipart metadata + media with idempotency head
   assert.equal(result.uploaded_parts.length, 1);
   assert.equal(calls.length, 1);
   const call = calls[0]!;
-  assert.equal(call.url, "https://atrium.test/api/v1/projects/proj%2F1/captures");
+  assert.equal(call.url, `https://atrium.test/api/v1/projects/${IDS.project}/captures`);
   assert.equal(call.url.includes(VALID_PAT), false);
   assert.equal(call.init.method, "POST");
   const headers = call.init.headers as Record<string, string>;
@@ -472,6 +472,8 @@ test("task intake client methods use P5-02/P5-07 routes and never put tokens in 
     assert.equal(call.url.includes(VALID_PAT), false);
     assert.equal(String(call.init.body ?? "").includes(VALID_PAT), false);
     assert.equal(call.init.credentials, "omit");
+    assert.equal(call.init.cache, "no-store");
+    assert.equal(call.init.redirect, "error");
   }
   await assert.rejects(
     () => api.request("https://evil.test/steal"),
@@ -481,6 +483,181 @@ test("task intake client methods use P5-02/P5-07 routes and never put tokens in 
     () => api.createTaskFromCapture(IDS.capture, { title: "   " }),
     (error: unknown) => error instanceof ApiError && error.code === "validation_failed",
   );
+});
+
+const serverUrl = "https://atrium.test/sub";
+function client(response: unknown) {
+  return new AtriumApi({ serverUrl, token: VALID_PAT, fetchImpl: async () => jsonResponse(response) });
+}
+const invalid = (error: unknown) => error instanceof ApiError && error.code === "invalid_response";
+
+test("all requests stay under the configured prefix and refuse redirects", async () => {
+  const { impl, calls } = mockFetch(() => jsonResponse({}));
+  const api = new AtriumApi({ serverUrl, token: VALID_PAT, fetchImpl: impl });
+  for (const path of ["/../x", "/%2e%2e/x", "/api/v1/../../x", "/\\other.test", "/api/v1/%252e%252e%252fx", "/api/v1/a#b", "/api/v1/a\nb"]) {
+    await assert.rejects(api.request(path), { code: "malformed_request" });
+  }
+  assert.equal(calls.length, 0);
+  await api.healthLive();
+  assert.equal(calls[0]!.url, `${serverUrl}/health/live`);
+  assert.equal(calls[0]!.init.redirect, "error");
+  assert.equal(calls[0]!.init.cache, "no-store");
+  for (const props of [{ redirected: true }, { url: "https://other.test/sub/health/live" }, { url: "https://atrium.test/health/live" }]) {
+    const response = jsonResponse({});
+    for (const [key, value] of Object.entries(props)) Object.defineProperty(response, key, { value });
+    await assert.rejects(new AtriumApi({ serverUrl, fetchImpl: async () => response }).healthLive(), invalid);
+  }
+});
+
+test("deadline aborts a stalled body and reports retryable transport errors", async () => {
+  let cancelled = false;
+  const options = { serverUrl, timeoutMs: 15, fetchImpl: async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array([123])); },
+    cancel() { cancelled = true; },
+  })) };
+  const api = new AtriumApi(options);
+  await assert.rejects(Promise.race([api.healthLive(), new Promise(resolve => setTimeout(resolve, 150))]), isRetryableApiError);
+  assert.ok(cancelled);
+});
+
+test("reject non-JSON success and bound decoded response bytes despite incorrect content-length", async () => {
+  for (const body of ["ok", JSON.stringify("é".repeat(4 * 1024 * 1024))]) {
+    const api = new AtriumApi({ serverUrl, fetchImpl: async () => new Response(body, { headers: { "content-length": "2" } }) });
+    await assert.rejects(api.healthLive(), invalid);
+  }
+});
+
+test("Retry-After dates and zero delays survive malformed details; diagnostics omit PAT echoes", async () => {
+  const date = new Date(Date.now() + 60_000).toUTCString();
+  for (const header of [date, "0", "1.5", "-1"]) {
+    const api = new AtriumApi({ serverUrl, token: VALID_PAT, fetchImpl: async () =>
+      envelopeError(429, VALID_PAT, VALID_PAT, { request_id: VALID_PAT, details: { retry_after_ms: "bad", [VALID_PAT]: [VALID_PAT] } }, { "retry-after": header }) });
+    await assert.rejects(api.healthLive(), (error: unknown) => {
+      assert.ok(error instanceof ApiError);
+      assert.ok(!JSON.stringify(error).includes(VALID_PAT));
+      if (header === date) assert.ok(Math.abs(error.retryAfterMs! - (Date.parse(date) - Date.now())) < 500);
+      else assert.equal(error.retryAfterMs, header === "0" ? 0 : null);
+      return true;
+    });
+  }
+});
+
+test("reject malformed PAT principal and project records instead of dropping invalid scopes or ids", async () => {
+  await assert.rejects(client(validAuthMe({ available_projects: [{ id: IDS.task, name: "Outside grant" }] })).getMe(), invalid);
+  for (const principal of [{}, ...[{ account_id: IDS.task }, { kind: "session" }, { scopes: [1] }, { read_only: "false" }, { project_ids: ["x"] }].map(change => ({ ...validAuthMe().principal, ...change }))]) {
+    await assert.rejects(client(validAuthMe({ principal })).getMe(), invalid);
+  }
+  for (const item of [{ name: "missing id" }, { id: "../x" }, { id: IDS.project, name: 7 }]) {
+    await assert.rejects(client({ items: [item] }).listProjects(), invalid);
+  }
+});
+
+test("only coherent nested UUIDv7 capture/round receipts acknowledge an upload", async () => {
+  const submission = draftToUploadMetadata(makeDraft(), { task_id: IDS.task });
+  const input = { projectId: IDS.project, submission, mediaBlob: new Blob(["png"], { type: "image/png" }) };
+  const part = { part_name: "media", artifact_id: IDS.draft, mime: "image/png", size_bytes: 3,
+    sha256: "sha256:8f8cbb7dcf46e0bc7d53265749a6c17d116093a6ba95e442764060c76fd4a86c" };
+  const capture = { id: IDS.capture, project_id: IDS.project, task_id: IDS.task, round_id: IDS.round, source: "extension", kind: "screenshot",
+    media: { ...part, ...submission.media, duration_ms: null, frame_count: null, fps: null }, trace_artifact_id: null };
+  const round = { id: IDS.round, capture_id: IDS.capture, task_id: IDS.task, project_id: IDS.project, kind: "intake", artifacts: [{ kind: "screenshot", artifact_id: part.artifact_id, sha256: part.sha256 }] };
+  const receipt = { capture, round, uploaded_parts: [part] };
+  await assert.rejects(client(receipt).submitCapture({ ...input, mediaBlob: new Blob(["abc"], { type: "image/png" }) }), invalid);
+  const annotations = Array.from({ length: 500 }, (_, i) => ({
+    id: `${IDS.draft.slice(0, -4)}${i.toString(16).padStart(4, "0")}`, type: "rectangle" as const,
+    x: 0, y: 0, width: 0.1, height: 0.1, style: { color: "#123456", stroke_width: 0.01, opacity: 1 },
+    note: "a".repeat(3950), author: { kind: "user" as const, id: IDS.user }, created_at: BASE_TIME,
+  }));
+  const annotated = { ...input, submission: { ...submission, annotations: annotations.map(({ author, created_at, ...shape }) => shape) } };
+  assert.equal((await client({ ...receipt, capture: { ...capture, annotations } }).submitCapture(annotated)).round_id, IDS.round);
+  await assert.rejects(client({ ...receipt, capture: { ...capture, annotations: [] } }).submitCapture(annotated), invalid);
+  for (const change of [
+    { capture: null, capture_id: IDS.capture }, { round: null, round_id: IDS.round },
+    { capture_id: IDS.task }, { round_id: IDS.task }, { project_id: IDS.task }, { server_origin: "https://other.test" },
+    { link: { task_id: IDS.user } }, { round: undefined }, { capture: undefined },
+    { uploaded_parts: {} }, { uploaded_parts: [{ ...part, artifact_id: IDS.task }] },
+    ...[{ id: "x" }, { id: IDS.capture.replace("-7", "-4") }, { source: "desktop" }, { kind: "video" }, { task_id: null },
+      { project_id: IDS.task }, { round_id: IDS.project }, { media: null }, { media: { width: 1 } }, { media: { size_bytes: 4 } },
+      { media: { mime: "image/jpeg" } }, { url: "https://other.test/" }].map(change => ({ capture: { ...capture, ...change } })),
+    ...[{ id: "x" }, { capture_id: IDS.project }, { project_id: IDS.task }, { task_id: IDS.project }, { kind: "revision" },
+      { artifacts: [{ kind: "screenshot", artifact_id: IDS.task }] }].map(change => ({ round: { ...round, ...change } })),
+  ]) await assert.rejects(client({ ...receipt, ...change }).submitCapture(input), invalid, JSON.stringify(change));
+  await assert.rejects(client(receipt).submitCapture({ ...input, submission: draftToUploadMetadata(makeDraft()) }), invalid);
+  await assert.rejects(client(receipt).submitCapture({ ...input, projectId: "proj/1" }), { code: "validation_failed" });
+});
+
+test("video receipt verifies all three SHA-256 references in one bounded pass after checking trace metadata", async () => {
+  const bytes = new Uint8Array(4 * 1024 * 1024 + 1);
+  bytes[bytes.length - 1] = 123;
+  const sha256 = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+  const mediaBlob = new Blob([bytes], { type: "video/webm;codecs=vp9" });
+  let bytesRead = 0;
+  mediaBlob.arrayBuffer = async () => { throw new Error("whole video read"); };
+  mediaBlob.slice = (start, end) => {
+    const slice = Blob.prototype.slice.call(mediaBlob, start, end);
+    assert.ok(slice.size <= 4 * 1024 * 1024);
+    bytesRead += slice.size;
+    return slice;
+  };
+  const media = { width: 1440, height: 900, duration_ms: 5000 };
+  const input = {
+    projectId: IDS.project, submission: { ...draftToUploadMetadata(makeDraft()), kind: "video" as const, media },
+    mediaBlob, traceBlob: new Blob(["{}"]),
+  };
+  const primary = { artifact_id: IDS.draft, sha256 };
+  const trace = { artifact_id: IDS.draft2, sha256: `sha256:${"a".repeat(64)}` };
+  const stored = { ...primary, mime: "video/webm", size_bytes: bytes.length };
+  const shared = {
+    schema_version: 1, project_id: IDS.project, task_id: null, run_id: null,
+    status: "submitted", source_client: "extension", round_number: 1,
+  };
+  const receipt = {
+    capture: { ...shared, id: IDS.capture, round_id: IDS.round, round_kind: "intake", source: "extension",
+      kind: "video", viewport: input.submission.viewport, annotations: [],
+      media: { ...media, ...stored, fps: null, frame_count: null }, trace_artifact_id: trace.artifact_id },
+    round: { ...shared, id: IDS.round, capture_id: IDS.capture, kind: "intake",
+      artifacts: [{ kind: "video", ...primary }, { kind: "trace", ...trace }] },
+    uploaded_parts: [{ part_name: "media", ...stored },
+      { part_name: "trace", mime: "application/json", size_bytes: 51, ...trace }],
+  };
+  assert.equal((await client(receipt).submitCapture(input)).capture_id, IDS.capture);
+  assert.equal(bytesRead, bytes.length);
+  await assert.rejects(client({ ...receipt, capture: { ...receipt.capture, trace_artifact_id: IDS.user } })
+    .submitCapture(input), invalid);
+  for (const ref of [receipt.capture.media, ...receipt.round.artifacts, ...receipt.uploaded_parts]) {
+    const original = ref.sha256;
+    ref.sha256 = `sha256:${"b".repeat(64)}`;
+    await assert.rejects(client(receipt).submitCapture(input), invalid);
+    ref.sha256 = original;
+  }
+  assert.equal(bytesRead, bytes.length);
+  bytes[bytes.length - 1] = 122;
+  await assert.rejects(client(receipt).submitCapture({ ...input, mediaBlob: new Blob([bytes], { type: mediaBlob.type }) }), invalid);
+});
+
+test("video with trace checks timing and links primary media and canonical trace separately", async () => {
+  const media = { width: 1440, height: 900, duration_ms: 5000, fps: 30, frame_count: 150 };
+  const input = {
+    projectId: IDS.project, submission: { ...draftToUploadMetadata(makeDraft()), kind: "video" as const, media },
+    mediaBlob: new Blob(["webm"], { type: "video/webm;codecs=vp9" }), traceBlob: new Blob(["{}"]),
+  };
+  const primary = { part_name: "media", mime: "video/webm", size_bytes: 4, artifact_id: IDS.draft };
+  const trace = { part_name: "trace", mime: "application/json", size_bytes: 51, artifact_id: IDS.draft2 };
+  const capture = { id: IDS.capture, task_id: null, media: { ...media, ...primary }, trace_artifact_id: IDS.draft2 };
+  const receipt = { capture, round: { id: IDS.round, task_id: null }, uploaded_parts: [primary, trace] };
+  assert.equal((await client(receipt).submitCapture(input)).capture_id, IDS.capture);
+  for (const change of [{ trace_artifact_id: IDS.draft }, { media: { ...media, duration_ms: 5 } }, { task_id: IDS.task }]) {
+    await assert.rejects(client({ ...receipt, capture: { ...capture, ...change } }).submitCapture(input), invalid);
+  }
+});
+
+test("trace-only uploads use canonical scrubbed JSON as media and require the trace part", async () => {
+  const submission = { ...draftToUploadMetadata(makeDraft()), kind: "trace" as const };
+  const part = { part_name: "trace", artifact_id: IDS.draft, mime: "application/json", size_bytes: 123 };
+  const api = client({ capture: { id: IDS.capture, media: { ...part, ...submission.media }, trace_artifact_id: IDS.draft },
+    round: { id: IDS.round }, uploaded_parts: [part] });
+  const input = { projectId: IDS.project, submission };
+  assert.equal((await api.submitCapture({ ...input, traceBlob: new Blob(["{}"]) })).capture_id, IDS.capture);
+  await assert.rejects(api.submitCapture({ ...input, mediaBlob: new Blob(["png"]) }), { code: "validation_failed" });
 });
 
 test("submitCapture supports P5-04 additive media/trace parts (video and trace metadata)", async () => {

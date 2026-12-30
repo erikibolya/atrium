@@ -14,6 +14,9 @@ import {
   type RecordingMime,
 } from "../lib/recording-drafts.ts";
 
+export const RECORDING_PROBE = "atrium.offscreen.recording.probe";
+export const TRANSFER_BYTES = 1024 * 1024;
+
 export interface RecordingConfig {
   /** Hard client-side recording duration cap (default 120 s). */
   maxDurationMs: number;
@@ -104,6 +107,7 @@ export interface RecorderDeps {
   nowMs?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+  streamOnly?: boolean;
   onChunk?: (chunk: Blob, cumulativeBytes: number) => void;
   onWarning?: (warning: RecordingWarning) => void;
   onState?: (state: RecorderState) => void;
@@ -193,7 +197,6 @@ export class OffscreenRecorder {
   #stream: MediaStreamLike | null = null;
   #recorder: MediaRecorderLike | null = null;
   #startedAt = 0;
-  #chunks: Uint8Array[] | Blob[] = [];
   #blobParts: Blob[] = [];
   #bytes = 0;
   #chunkCount = 0;
@@ -371,7 +374,7 @@ export class OffscreenRecorder {
       this.#stopReason = this.#stopReason === "user" ? "size_cap" : this.#stopReason;
       if (remaining > 0) {
         // A Blob slice keeps the partial prefix within the configured cap.
-        const part = data.slice(0, remaining);
+        const part = data.slice(0, remaining, data.type);
         this.#appendPart(part);
       }
       if (!this.#warnings.some((warning) => warning.code === "cap_reached")) {
@@ -388,10 +391,10 @@ export class OffscreenRecorder {
   }
 
   #appendPart(part: Blob): void {
-    this.#blobParts.push(part);
+    if (!this.#deps.streamOnly) this.#blobParts.push(part);
     this.#bytes += part.size;
     this.#chunkCount += 1;
-    this.#deps.onChunk?.(part, this.#bytes);
+    this.#deps.onChunk?.(part.type ? part : part.slice(0, part.size, this.#recorderMime), this.#bytes);
   }
 
   #fail(code: string, message: string): { ok: false; code: string; message: string } {

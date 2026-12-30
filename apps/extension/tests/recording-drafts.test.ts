@@ -6,6 +6,7 @@ import {
   RECORDINGS_STORAGE_KEY,
   RECORDING_STATE_STORAGE_KEY,
   MAX_RECORDING_DRAFTS,
+  MAX_TRACE_DRAFTS,
   clearRecordingStore,
   emptyRecordingStore,
   loadRecordingItem,
@@ -67,7 +68,7 @@ function videoDraft(overrides: Partial<RecordingDraft> = {}): RecordingDraft {
     viewport: validViewport(),
     media: {
       mime: "video/webm",
-      size_bytes: 12,
+      size_bytes: 11,
       width: 1280,
       height: 720,
       duration_ms: 4_000,
@@ -318,6 +319,7 @@ test("offline bundle includes redacted recordings.json/traces.json, round-trips 
   });
   const inlineRecording: RecordingDraft = {
     ...draft,
+    media: { ...draft.media, size_bytes: 3 },
     media_data_url: await blobToDataUrl(new Blob(["abc"], { type: "video/webm" })),
   };
   const options = {
@@ -386,4 +388,39 @@ test("offline bundle includes redacted recordings.json/traces.json, round-trips 
   assert.equal(JSON.stringify(redactRecordingDraftForUpload(redactRecordingDraftForUpload(inlineRecording))).includes(TOKEN), false);
   assert.equal(JSON.stringify(redactTraceDraftForUpload(trace)).includes(VALID_PAT), false);
   assert.equal(validateRecordingDraft(inlineRecording).draft_id, inlineRecording.draft_id);
+});
+
+test("saving at either draft limit preserves existing items and still permits edits", async () => {
+  for (const [factory, limit] of [[videoDraft, MAX_RECORDING_DRAFTS], [traceDraft, MAX_TRACE_DRAFTS]] as const) {
+    const storage = createMemoryStorage();
+    const draft = factory();
+    await saveRecordingItem(draft, {}, storage);
+    for (let i = 1; i < limit; i++) await saveRecordingItem({ ...draft, draft_id: newUuidV7() }, {}, storage);
+    const before = await loadRecordingStore(storage);
+    const next = { ...draft, draft_id: newUuidV7() };
+    await assert.rejects(saveRecordingItem(next, {}, storage), /limit/);
+    assert.deepEqual(await loadRecordingStore(storage), before);
+    assert.equal(upsertRecordingItem(before, next).active_id, next.draft_id);
+    await saveRecordingItem({ ...draft, summary: "edited" }, {}, storage);
+    assert.equal((await loadRecordingItem(draft.draft_id, storage))?.summary, "edited");
+  }
+});
+
+test("omitted, missing or mismatched media cannot become upload or export bytes", async () => {
+  const draft = videoDraft();
+  const store = new MemoryRecordingMediaStore();
+  const omitted = { ...draft, media_omitted: true };
+  await store.put(draft.draft_id, new Blob(["video-bytes"], { type: "video/webm" }));
+  assert.equal(await recordingItemBlob(omitted, store), null);
+  assert.deepEqual(await attachExportMedia(omitted, store), omitted);
+  assert.equal(await recordingItemBlob({ ...omitted, media_data_url: "data:video/webm;base64,YQ==" }, store), null);
+  for (const [text, type] of [["video-bytes", "video/mp4"], ["x", "video/webm"], ["video-bytes", ""]] as const) {
+    const blob = new Blob([text], { type });
+    await store.put(draft.draft_id, blob);
+    assert.equal(await recordingItemBlob(draft, store), null);
+    assert.deepEqual(await attachExportMedia(draft, store), omitted);
+    if (type) assert.equal(await recordingItemBlob({ ...draft, media_data_url: await blobToDataUrl(blob) }, store), null);
+  }
+  await store.delete(draft.draft_id);
+  assert.equal(await recordingItemBlob(draft, store), null);
 });

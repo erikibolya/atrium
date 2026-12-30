@@ -3,9 +3,12 @@ import assert from "node:assert/strict";
 import { newUuidV7 } from "@atrium/annotations";
 import { createRouter } from "../src/lib/router.ts";
 import { MSG } from "../src/lib/messages.ts";
-import { saveConfig } from "../src/lib/config.ts";
+import { recoverMedia } from "../src/lib/media-cleanup.ts";
+import { loadConfig, saveConfig } from "../src/lib/config.ts";
 import {
   MemoryRecordingMediaStore,
+  RECORDINGS_STORAGE_KEY,
+  RECORDING_SESSION_STORAGE_KEY,
   loadRecordingStore,
   persistRecordingStore,
   upsertRecordingItem,
@@ -41,7 +44,7 @@ interface FetchCall {
   form?: FormData;
 }
 
-function createHarness() {
+function createHarness(intercept?: (call: FetchCall) => Promise<Response> | undefined) {
   const storage = createMemoryStorage();
   const sessionStorage = createMemoryStorage();
   const mediaStore = new MemoryRecordingMediaStore();
@@ -51,6 +54,7 @@ function createHarness() {
     debuggerAttach: [] as Array<{ tabId: number }>,
     debuggerDetach: [] as Array<{ tabId: number }>,
     permissionsRequest: [] as Array<{ permissions?: string[] }>,
+    permissionsRemoved: [] as Array<{ permissions?: string[] }>,
   };
   let nowMs = BASE_DATE.getTime();
   let idCounter = 0;
@@ -79,7 +83,7 @@ function createHarness() {
   const successResponse = (_url: string, _init: RequestInit, _form?: FormData): Response =>
     jsonResponse(
       {
-        capture: { id: IDS.capture, kind: "video" },
+        capture: { id: IDS.capture, kind: JSON.parse(String(_form?.get("metadata"))).kind },
         round: { id: IDS.round, round_number: 1 },
         uploaded_parts: [],
       },
@@ -95,6 +99,8 @@ function createHarness() {
       lastForm = form;
     }
     calls.fetch.push({ url, init: requestInit, ...(form ? { form } : {}) });
+    const intercepted = intercept?.(calls.fetch.at(-1)!);
+    if (intercepted) return intercepted;
     if (url.endsWith("/health/live")) return jsonResponse({ status: "ok", server_time: BASE_TIME });
     if (url.endsWith("/api/v1/auth/me")) return jsonResponse(validAuthMe());
     if (url.endsWith("/api/v1/projects?limit=50")) {
@@ -128,7 +134,10 @@ function createHarness() {
         calls.permissionsRequest.push(query);
         return true;
       },
-      remove: async () => true,
+      remove: async query => {
+        calls.permissionsRemoved.push(query);
+        return true;
+      },
     },
     offscreen: {
       ensureDocument: async () => {},
@@ -158,7 +167,7 @@ function createHarness() {
     injectActionTrace: async () => {},
     stopActionTrace: async () => {},
   });
-  const router = createRouter({
+  const restart = () => createRouter({
     storage,
     sessionStorage,
     now: () => new Date(nowMs),
@@ -171,7 +180,9 @@ function createHarness() {
     sendToTab: async () => {},
     recording: manager,
   });
+  const router = restart();
   return {
+    restart,
     router,
     manager,
     storage,
@@ -210,6 +221,7 @@ function createHarness() {
           connected: true,
           connected_at: BASE_TIME,
           project_id: IDS.project,
+          profile: { account_id: IDS.user, display_name: "Operator", email: null, scopes: ["capture:write"], read_only: false },
           projects: [{ id: IDS.project, name: "Atrium", role: "member" }],
         },
         storage,
@@ -219,11 +231,159 @@ function createHarness() {
 }
 
 type Harness = ReturnType<typeof createHarness>;
+const cleanupKey = "atrium.media.cleanup.v1";
+
+for (const type of [MSG.apiSubmitRecording, MSG.draftClearAll, MSG.recordingDelete]) {
+  test(`${type}: failed media deletion leaves durable work in the metadata commit`, async () => {
+    const h = createHarness();
+    await h.connect();
+    const recordingId = await startVideo(h);
+    await completeVideo(h, recordingId);
+    const remove = h.mediaStore.delete.bind(h.mediaStore);
+    const set = h.storage.set;
+    let atomic = false;
+    h.storage.set = async values => {
+      if (RECORDINGS_STORAGE_KEY in values && cleanupKey in values) atomic = true;
+      await set(values);
+    };
+    h.mediaStore.delete = async () => { throw new Error("IDB unavailable"); };
+    const reply = await call(h.router, { type, recordingId });
+    assert.equal(reply.ok, type === MSG.apiSubmitRecording);
+    assert.equal((await loadRecordingStore(h.storage)).recordings.length, 0);
+    assert.equal((await loadQueueStore(h.storage)).items.length, 0);
+    assert.equal((await loadReceiptStore(h.storage)).receipts.length, Number(type === MSG.apiSubmitRecording));
+    assert.ok(JSON.stringify(await h.storage.get(cleanupKey)).includes(recordingId));
+    assert.ok(atomic);
+    await recoverMedia(h.storage, h.mediaStore, h.sessionStorage);
+    assert.ok(await h.mediaStore.get(recordingId));
+    h.mediaStore.delete = remove;
+    await recoverMedia(h.storage, h.mediaStore, h.sessionStorage);
+    await recoverMedia(h.storage, h.mediaStore, h.sessionStorage);
+    assert.equal(await h.mediaStore.get(recordingId), null);
+    assert.deepEqual((await h.storage.get(cleanupKey))[cleanupKey], []);
+    expectOk(await call(h.restart(), { type: MSG.apiProcessQueue, retryAll: true }));
+    assert.equal(h.calls.fetch.filter(c => c.form).length, Number(type === MSG.apiSubmitRecording));
+  });
+}
+
+test("single delete leaves imported IDs alone and keeps the draft on a failed metadata commit", async () => {
+  const h = createHarness();
+  const recordingId = await startVideo(h);
+  await completeVideo(h, recordingId);
+  const saved = await loadRecordingStore(h.storage);
+  const set = h.storage.set;
+  h.storage.set = async values => {
+    if (RECORDINGS_STORAGE_KEY in values) throw new Error("Quota exceeded");
+    await set(values);
+  };
+  const request = { type: MSG.recordingDelete, recordingId };
+  assert.equal((await call(h.router, request)).ok, false);
+  h.storage.set = set;
+  await recoverMedia(h.storage, h.mediaStore, h.sessionStorage);
+  assert.deepEqual(await loadRecordingStore(h.storage), saved);
+  assert.deepEqual(await h.storage.get(cleanupKey), {});
+  assert.ok(await h.mediaStore.get(recordingId));
+  for (const fields of [{ media_omitted: true }, { media_data_url: `data:video/webm;base64,${b64("abcdefghij")}` }]) {
+    const imported = { ...saved.recordings[0]!, ...fields };
+    await persistRecordingStore(upsertRecordingItem(emptyRecordingStore(), imported), h.storage);
+    expectOk(await call(h.router, request));
+    await recoverMedia(h.storage, h.mediaStore, h.sessionStorage);
+    assert.equal(await (await h.mediaStore.get(recordingId))?.text(), "0123456789");
+    assert.deepEqual(await h.storage.get(cleanupKey), {});
+  }
+});
+
+test("recovery defers while the recording index or session is unsafe, and respects reused keys", async () => {
+  const h = createHarness();
+  await h.connect();
+  const recordingId = await startVideo(h);
+  await completeVideo(h, recordingId);
+  const saved = await loadRecordingStore(h.storage);
+  const remove = h.mediaStore.delete.bind(h.mediaStore);
+  h.mediaStore.delete = async () => { throw new Error("IDB unavailable"); };
+  expectOk(await call(h.router, { type: MSG.apiSubmitRecording, recordingId }));
+  h.mediaStore.delete = remove;
+  const recover = () => recoverMedia(h.storage, h.mediaStore, h.sessionStorage);
+  for (const index of [saved, { ...saved, recordings: [{ draft_id: recordingId }] }, { schema_version: 2 }]) {
+    await h.storage.set({ [RECORDINGS_STORAGE_KEY]: index });
+    await recover();
+    assert.ok(await h.mediaStore.get(recordingId));
+  }
+  await persistRecordingStore(emptyRecordingStore(), h.storage);
+  await h.sessionStorage.set({ [RECORDING_SESSION_STORAGE_KEY]: { media_key: recordingId } });
+  await recover();
+  assert.ok(await h.mediaStore.get(recordingId));
+  await h.sessionStorage.remove!(RECORDING_SESSION_STORAGE_KEY);
+  const replacement = new Blob(["abcdefghij"], { type: "video/webm" });
+  await h.mediaStore.put(recordingId, replacement);
+  await h.mediaStore.appendChunk(IDS.draft, replacement);
+  await recover();
+  assert.equal(await (await h.mediaStore.get(recordingId))?.text(), "abcdefghij");
+  assert.equal(await (await h.mediaStore.get(IDS.draft))?.text(), "abcdefghij");
+  assert.deepEqual((await h.storage.get(cleanupKey))[cleanupKey], []);
+});
+
+test("Clear all skips imported video IDs and still cleans later entries after a failed delete", async () => {
+  const h = createHarness();
+  const first = await startVideo(h);
+  await completeVideo(h, first);
+  const second = await startVideo(h);
+  await completeVideo(h, second);
+  const store = await loadRecordingStore(h.storage);
+  const imported = { ...store.recordings[0]!, draft_id: IDS.draft, media_omitted: true };
+  await persistRecordingStore(upsertRecordingItem(store, imported), h.storage);
+  const chunk = new Blob(["0123456789"], { type: "video/webm" });
+  await h.mediaStore.appendChunk(IDS.draft, chunk);
+  const remove = h.mediaStore.delete.bind(h.mediaStore);
+  h.mediaStore.delete = async (id, revision) => {
+    if (id === second) throw new Error("IDB unavailable");
+    await remove(id, revision);
+  };
+  assert.equal((await call(h.router, { type: MSG.draftClearAll })).ok, false);
+  assert.equal(await h.mediaStore.get(first), null);
+  assert.ok(await h.mediaStore.get(second));
+  assert.ok(await h.mediaStore.get(IDS.draft));
+  h.mediaStore.delete = remove;
+  await h.mediaStore.appendChunk(second, chunk);
+  await recoverMedia(h.storage, h.mediaStore, h.sessionStorage);
+  assert.equal(h.mediaStore.size(second), 20);
+  assert.equal(h.mediaStore.size(IDS.draft), 10);
+});
+const target = { id: 7, windowId: 3, origin: "https://example.test" };
+
+test("an abandoned confirmation releases offscreen without interrupting another panel's video", async () => {
+  const h = createHarness();
+  await h.manager.handlePanelClosed();
+  assert.deepEqual(h.calls.permissionsRemoved, [{ permissions: ["offscreen"] }]);
+  const id = await startVideo(h);
+  expectOk(await call(h.router, { type: MSG.recordingReleaseUnused }));
+  assert.equal(h.calls.permissionsRemoved.length, 1);
+  assert.equal((await h.manager.activeSession())?.recording_id, id);
+  await h.manager.handlePanelClosed();
+  assert.equal(h.calls.permissionsRemoved.length, 2);
+  assert.equal(await h.manager.activeSession(), null);
+});
+
+test("video and debugger consent cannot cross tabs, windows or origins", async () => {
+  for (const type of [MSG.recordingStart, MSG.traceStart]) {
+    for (const selected of [undefined, { ...target, id: 9 }, { ...target, windowId: 5 },
+      { ...target, origin: "https://other.example.test" }]) {
+      const h = createHarness();
+      const result = await call(h.router, { type, userInitiated: true, target: selected, attachTrace: true });
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.equal(result.error.code, "consent_required");
+      assert.equal(h.calls.debuggerAttach.length, 0);
+      assert.equal(h.calls.offscreenSends.length, 0);
+      assert.equal(await h.manager.activeSession(), null);
+    }
+  }
+});
 
 async function startVideo(h: Harness, options: { attachTrace?: boolean } = {}): Promise<string> {
   const started = expectOk(
     await call<{ status: { recording_id: string } }>(h.router, {
       type: MSG.recordingStart,
+      target,
       userInitiated: true,
       attachTrace: options.attachTrace === true,
     }),
@@ -398,6 +558,30 @@ test("router recording control requires explicit click/consent and manages persi
   assert.equal(await h.mediaStore.get(recordingId), null);
 });
 
+test("queued videos stay private when a second panel connects a different installation", async () => {
+  const h = createHarness();
+  await h.connect();
+  const recordingId = await startVideo(h);
+  await completeVideo(h, recordingId);
+  h.setFetchMode("offline");
+  const response = await call(h.router, { type: MSG.apiSubmitRecording, recordingId });
+  assert.equal(response.ok, false);
+  const saved = await loadRecordingStore(h.storage);
+  const queue = await loadQueueStore(h.storage);
+  assert.equal(queue.items.length, 1);
+  await saveConfig({ ...await loadConfig(h.storage), server_url: "https://atrium.test/other" }, h.storage);
+  const { store } = expectOk(await call<{ store: typeof saved }>(h.router, { type: MSG.recordingList }));
+  assert.equal(store.recordings.length, 0);
+  assert.equal(store.active_id, null);
+  for (const type of [MSG.recordingGet, MSG.recordingSetActive, MSG.recordingSetSummary, MSG.recordingDelete]) {
+    const reply = await call(h.router, { type, recordingId, summary: "Not mine" });
+    assert.equal(reply.ok, false, `blocked ${type}`);
+  }
+  assert.deepEqual(await loadQueueStore(h.storage), queue);
+  assert.deepEqual(await loadRecordingStore(h.storage), saved);
+  assert.ok(await h.mediaStore.get(recordingId));
+});
+
 test("video upload sends P5-02 multipart metadata+media+optional trace and records receipt", async () => {
   const h = createHarness();
   await h.connect();
@@ -508,6 +692,7 @@ test("trace-only capture uploads metadata+trace part with scrubbed JSON and type
   const started = expectOk(
     await call<{ status: { kind: string; recording_id: string } }>(h.router, {
       type: MSG.traceStart,
+      target,
       userInitiated: true,
     }),
   );
@@ -581,6 +766,66 @@ test("trace-only capture uploads metadata+trace part with scrubbed JSON and type
   assert.equal(traceDoc.actions.some((action) => action.kind === "key" && action.target !== undefined), false);
   assert.equal((await loadRecordingStore(h.storage)).traces.length, 0);
   assert.equal((await loadQueueStore(h.storage)).items.length, 0);
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(complete => { resolve = complete; });
+  return { promise, resolve };
+}
+
+test("cancel aborts stalled init, multipart or receipt; restart keeps media and requires explicit same-key retry", async () => {
+  for (const phase of ["preparing", "sending", "confirming"]) {
+    const entered = deferred<RequestInit>();
+    const delayed = deferred<Response>();
+    let block = true;
+    const h = createHarness(({ url, init }) => {
+      if (!block || !url.endsWith(phase === "preparing" ? "/captures/uploads" : "/captures")) return;
+      if (phase === "confirming") {
+        return Promise.resolve(new Response(new ReadableStream({ pull() { entered.resolve(init); } })));
+      }
+      entered.resolve(init);
+      return delayed.promise;
+    });
+    await h.connect();
+    const id = await startVideo(h);
+    await completeVideo(h, id);
+    const pending = call(h.router, { type: MSG.apiSubmitRecording, recordingId: id });
+    const request = await entered.promise;
+    try {
+      const current = (await loadQueueStore(h.storage)).items[0]!;
+      const inspect = { type: MSG.apiProcessQueue, inspect: true };
+      const { uploads } = expectOk(await call<{ uploads: { draftId: string; phase: string; attemptId: string }[] }>(h.router, inspect));
+      assert.equal(uploads[0]?.phase, phase);
+      assert.equal(uploads[0]?.draftId, id);
+      assert.ok(!JSON.stringify(uploads).includes(current.idempotency_key));
+      const stop = { type: MSG.cancelUpload, draftId: id, attemptId: uploads[0]!.attemptId };
+      assert.equal((await call(h.router, { ...stop, attemptId: IDS.task })).ok, false);
+      const restarted = h.restart();
+      assert.equal(expectOk(await call<{ processed: number }>(restarted, { type: MSG.apiProcessQueue })).processed, 0);
+      expectOk(await call(h.router, stop));
+      assert.equal(request.signal?.aborted, true);
+      const response = await pending;
+      assert.ok(!response.ok && response.error.code === "upload_cancelled");
+      const cancelled = (await loadQueueStore(h.storage)).items[0]!;
+      assert.equal(cancelled.hold, "cancelled");
+      assert.equal(cancelled.idempotency_key, current.idempotency_key);
+      assert.equal((await h.mediaStore.get(id))?.size, 10);
+      assert.equal((await loadRecordingStore(h.storage)).recordings.length, 1);
+      assert.equal((await loadReceiptStore(h.storage)).receipts.length, 0);
+      for (const retryAll of [false, true]) {
+        assert.equal(expectOk(await call<{ processed: number }>(restarted, { type: MSG.apiProcessQueue, retryAll })).processed, 0);
+      }
+      block = false;
+      expectOk(await call(restarted, { type: MSG.apiProcessQueue, retryId: id, key: current.idempotency_key,
+        attemptId: stop.attemptId }));
+      assert.equal(new Headers(h.calls.fetch.at(-1)!.init.headers).get("Idempotency-Key"), current.idempotency_key);
+      assert.equal((await loadReceiptStore(h.storage)).receipts.length, 1);
+      assert.equal((await loadQueueStore(h.storage)).items.length, 0);
+    } finally {
+      delayed.resolve(jsonResponse({}));
+    }
+  }
 });
 
 test("offline video/trace queue retries with stable idempotency key and offline export includes redacted files", async () => {
@@ -822,6 +1067,7 @@ test("offline trace draft queues, exports and retries with the same idempotency 
   const started = expectOk(
     await call<{ status: { recording_id: string } }>(h.router, {
       type: MSG.traceStart,
+      target,
       userInitiated: true,
     }),
   );

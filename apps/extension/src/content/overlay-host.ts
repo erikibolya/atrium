@@ -4,16 +4,17 @@
  * page world. The host only mounts/removes the iframe and routes open/close messages from the
  * background service worker.
  */
-import { MSG } from "../lib/messages.ts";
+import { isUuidV7 } from "@atrium/annotations";
+import { MSG, isRuntimeMessage } from "../lib/messages.ts";
 
 const HOST_ID = "atrium-capture-overlay-host";
 
 interface HostState {
-  draftId: string | null;
-  host: HTMLDivElement | null;
-  iframe: HTMLIFrameElement | null;
-  previousHtmlOverflow: string;
-  previousBodyOverflow: string;
+  draftId: string;
+  grant: string;
+  host: HTMLDivElement;
+  iframe: HTMLIFrameElement;
+  restore: () => void;
 }
 
 (() => {
@@ -21,52 +22,25 @@ interface HostState {
   if (marker.__atriumOverlayHostInstalled) return;
   marker.__atriumOverlayHostInstalled = true;
 
-  const state: HostState = {
-    draftId: null,
-    host: null,
-    iframe: null,
-    previousHtmlOverflow: "",
-    previousBodyOverflow: "",
-  };
-
-  function restoreScroll(): void {
-    document.documentElement.style.overflow = state.previousHtmlOverflow;
-    document.body.style.overflow = state.previousBodyOverflow;
-  }
-
-  function onKey(event: KeyboardEvent): void {
-    if (!state.host) return;
-    if (event.key === "Tab") return;
-    event.stopPropagation();
-    event.preventDefault();
-  }
+  let state: HostState | null = null;
 
   function remove(): void {
-    if (state.host) state.host.remove();
-    state.host = null;
-    state.iframe = null;
-    state.draftId = null;
-    document.removeEventListener("keydown", onKey, true);
-    restoreScroll();
+    const previous = state;
+    state = null;
+    previous?.restore();
   }
 
-  function open(draftId: string): void {
-    if (!draftId) return;
-    if (state.host && state.draftId === draftId) {
-      state.iframe?.focus();
+  function open(draftId: string, grant: string): void {
+    if (state?.host.isConnected && state.draftId === draftId && state.grant === grant) {
+      state.iframe.focus({ preventScroll: true });
       return;
     }
     remove();
-    state.draftId = draftId;
-    state.previousHtmlOverflow = document.documentElement.style.overflow;
-    state.previousBodyOverflow = document.body.style.overflow;
-    document.documentElement.style.overflow = "hidden";
-    document.body.style.overflow = "hidden";
-
+    const previousFocus = document.activeElement;
     const host = document.createElement("div");
     host.id = HOST_ID;
-    host.dataset.atriumDraftId = draftId;
     host.style.cssText = [
+      "all:initial",
       "position:fixed",
       "inset:0",
       "z-index:2147483647",
@@ -75,12 +49,13 @@ interface HostState {
       "padding:0",
       "border:0",
       "background:transparent",
-    ].join(";");
+    ].join(" !important;") + " !important";
 
     // Shadow root keeps the host element out of the page's CSS cascade as far as possible.
-    const shadow = host.attachShadow({ mode: "open" });
+    const shadow = host.attachShadow({ mode: "closed" });
     const iframe = document.createElement("iframe");
-    iframe.src = chrome.runtime.getURL(`overlay.html#draft=${encodeURIComponent(draftId)}`);
+    iframe.referrerPolicy = "no-referrer";
+    iframe.src = `${chrome.runtime.getURL("overlay.html")}#draft=${draftId}&grant=${grant}`;
     iframe.title = "Atrium Capture annotation overlay";
     iframe.setAttribute("allowtransparency", "false");
     iframe.style.cssText = [
@@ -90,26 +65,54 @@ interface HostState {
       "display:block",
       "background:transparent",
     ].join(";");
-    iframe.addEventListener("load", () => iframe.focus());
+    const focus = () => {
+      if (state?.iframe === iframe && host.isConnected) iframe.focus({ preventScroll: true });
+    };
+    iframe.addEventListener("load", focus);
     shadow.append(iframe);
+    // Capture both longhands, including !important, before the first change.
+    const overflow = [document.documentElement, document.body].filter(Boolean).flatMap(({ style }) =>
+      ["overflow-x", "overflow-y"].map(name => ({
+        style, name, value: style.getPropertyValue(name), priority: style.getPropertyPriority(name),
+      })),
+    );
+    const observer = new MutationObserver(() => {
+      if (state?.host === host && !host.isConnected) remove();
+    });
+    const onFocus = (event: FocusEvent) => {
+      if (event.target !== host) focus();
+    };
     document.documentElement.append(host);
-    state.host = host;
-    state.iframe = iframe;
-    document.addEventListener("keydown", onKey, true);
+    state = {
+      draftId, grant, host, iframe,
+      restore() {
+        observer.disconnect();
+        document.removeEventListener("focusin", onFocus, true);
+        window.removeEventListener("pagehide", remove);
+        host.remove();
+        for (const { style, name, value, priority } of overflow) {
+          if (style.getPropertyValue(name) === "hidden") style.setProperty(name, value, priority);
+        }
+        if (previousFocus && "focus" in previousFocus) (previousFocus as HTMLElement).focus({ preventScroll: true });
+      },
+    };
+    observer.observe(document.documentElement, { childList: true });
+    for (const { style, name } of overflow) style.setProperty(name, "hidden", "important");
+    document.addEventListener("focusin", onFocus, true);
+    window.addEventListener("pagehide", remove);
+    focus();
   }
 
-  chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
-    if (!message || typeof message !== "object") return false;
-    const typed = message as { type?: string; draftId?: string };
-    if (typed.type === MSG.hostOpen) {
-      open(typeof typed.draftId === "string" ? typed.draftId : "");
-      sendResponse({ ok: true, open: Boolean(state.host), draftId: state.draftId });
-    } else if (typed.type === MSG.hostClose) {
-      if (!typed.draftId || typed.draftId === state.draftId) remove();
-      sendResponse({ ok: true, open: Boolean(state.host) });
-    } else if (typed.type === MSG.hostStatus) {
-      sendResponse({ ok: true, open: Boolean(state.host), draftId: state.draftId });
-    }
+  chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id || sender.tab || !isRuntimeMessage(message)) return false;
+    if (message.type === MSG.hostOpen) {
+      if (!isUuidV7(message.draftId) || !isUuidV7(message.grant)) return false;
+      open(message.draftId, message.grant);
+    } else if (message.type === MSG.hostClose) {
+      if ((message.draftId === undefined || message.draftId === state?.draftId) &&
+          (message.grant === undefined || message.grant === state?.grant)) remove();
+    } else if (message.type !== MSG.hostStatus) return false;
+    sendResponse({ ok: true, open: Boolean(state?.host.isConnected) });
     return false;
   });
 })();

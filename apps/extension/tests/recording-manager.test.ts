@@ -216,7 +216,7 @@ test("recording start requires explicit user click and granted optional permissi
     () => h.startVideo(),
     (error: unknown) => error instanceof RecordingError && error.code === "permission_denied" && error.status === 403,
   );
-  assert.deepEqual(h.calls.permissionsRequest[0], { permissions: ["tabCapture", "offscreen"] });
+  assert.deepEqual(h.calls.permissionsRequest[0], { permissions: ["offscreen"] });
   assert.equal(h.calls.offscreenEnsure, 0);
   assert.equal(h.calls.streamIds.length, 0);
 
@@ -284,7 +284,7 @@ test("video recording stores bounded chunks, finalizes a redacted ready draft an
   assert.equal((await h.mediaStore.get(draft.draft_id))?.size, 10);
   assert.equal(await loadRecordingSession(h.sessionStorage), null);
   assert.equal(h.calls.offscreenClose >= 1, true);
-  assert.equal(h.calls.permissionsRemove.length >= 1, true);
+  assert.deepEqual(h.calls.permissionsRemove, [{ permissions: ["offscreen"] }]);
   assert.equal(h.calls.debuggerAttach.length, 0);
 });
 

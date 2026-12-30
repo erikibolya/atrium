@@ -6,14 +6,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { resolveObjectURL } from "node:buffer";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CaptureDraft } from "@atrium/annotations";
 import { createAnnotationForDraft } from "../src/lib/annotation-bridge.ts";
-import { CONFIG_STORAGE_KEY, loadConfig } from "../src/lib/config.ts";
-import { loadDraftStore } from "../src/lib/drafts.ts";
+import { CONFIG_STORAGE_KEY, loadConfig, saveConfig } from "../src/lib/config.ts";
+import { DRAFTS_STORAGE_KEY, loadDraftStore } from "../src/lib/drafts.ts";
 import { MSG } from "../src/lib/messages.ts";
-import { appendReceipt, loadQueueStore, loadReceiptStore } from "../src/lib/offline.ts";
+import { appendReceipt, loadQueueStore, loadReceiptStore, MAX_BUNDLE_BYTES, persistQueueStore, persistReceiptStore, REPLAY_WINDOW_MS } from "../src/lib/offline.ts";
 import { createRouter } from "../src/lib/router.ts";
 import { createMemoryStorage, type StorageAreaLike } from "../src/lib/storage.ts";
 import {
@@ -25,8 +26,8 @@ import {
 import {
   BASE_TIME,
   IDS,
+  OTHER_PAT,
   VALID_PAT,
-  makePngDataUrl,
   validAuthMe,
   validViewport,
 } from "./helpers.ts";
@@ -62,12 +63,19 @@ async function waitFor(
 
 test("side panel component flow: connect, capture, annotate, offline queue/retry, task intake, settings, disconnect", async () => {
   const baseStorage = createMemoryStorage();
+  let delayNextConfigRead: Promise<void> | undefined;
   const changeListeners: Array<
     (changes: Record<string, { newValue?: unknown; oldValue?: unknown }>, area: string) => void
   > = [];
   const storage: StorageAreaLike = {
     async get(keys) {
-      return baseStorage.get(keys);
+      const values = await baseStorage.get(keys);
+      if (keys === CONFIG_STORAGE_KEY && delayNextConfigRead) {
+        const delay = delayNextConfigRead;
+        delayNextConfigRead = undefined;
+        await delay;
+      }
+      return values;
     },
     async set(values) {
       await baseStorage.set(values);
@@ -169,10 +177,11 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
     return jsonResponse({ error: { code: "not_found", message: "no route" } }, 404);
   }) as typeof fetch;
 
+  const png = readFileSync(path.join(extensionRoot, "icons/128.png"));
   const router = createRouter({
     storage,
     sessionStorage: createMemoryStorage(),
-    now: () => new Date(BASE_TIME),
+    now: () => new Date(),
     fetchImpl: (input, init) => fetchImpl(input, init),
     getActiveTab: async () => ({
       id: 7,
@@ -180,7 +189,7 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
       url: "https://example.test/checkout",
       title: "Checkout",
     }),
-    captureVisibleTab: async () => makePngDataUrl(1440, 900),
+    captureVisibleTab: async () => `data:image/png;base64,${png.toString("base64")}`,
     readViewport: async () => validViewport(),
     injectOverlayHost: async () => {},
     sendToTab: async () => {},
@@ -209,10 +218,11 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
     addEventListener: () => {},
   };
   globalObject.CustomEvent = FakeEvent;
+  let intercept: ((message: { type: string }) => Promise<unknown> | undefined) | undefined;
   globalObject.chrome = {
     runtime: {
       getManifest: () => ({ version: "0.1.0" }),
-      sendMessage: (message: unknown) => router.handleMessage(message),
+      sendMessage: (message: { type: string }) => intercept?.(message) ?? router.handleMessage(message),
     },
     storage: {
       local: storage,
@@ -288,15 +298,31 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   assert.equal(serverInput.value, "http://127.0.0.1:8080");
   assert.equal(draftCard.hidden, true);
   assert.equal(connectionPill.className, "pill pill--neutral");
+  assert.equal(captureButton.disabled, false);
+  assert.equal(byId("record-start").disabled, false);
+  assert.equal(byId("record-stop").hidden, true);
+  assert.equal(byId("record-cancel").hidden, true);
+  assert.equal(byId("destination-card").hidden, true);
+  assert.ok(doc.allElements.indexOf(captureButton) < doc.allElements.indexOf(connectionForm));
+  assert.ok(doc.allElements.indexOf(byId("record-start")) < doc.allElements.indexOf(byId("pairing-card")));
   assert.equal(disconnectButton.hidden, true);
   assert.match(projectRole.textContent, /No projects/i);
 
   // ---------------------------------------------------------------- connect
   serverInput.value = "https://atrium.test/";
   patInput.value = VALID_PAT;
+  // The token is intended for the address the operator just entered. A
+  // background save while typing it must not redirect this connection.
+  patInput.focus();
+  await persistQueueStore({ schema_version: 1, items: [] }, storage);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(serverInput.value, "https://atrium.test/");
+  assert.ok(patInput.value === VALID_PAT);
   submit(connectionForm);
   await waitFor(() => connectionPill.textContent === "Connected", "connected pill");
   assert.equal(connectionPill.className, "pill pill--ok");
+  assert.equal(byId("destination-card").hidden, false);
+  assert.equal(byId("connection-details").open, false);
   assert.equal(patInput.value, "");
   assert.equal(serverInput.value, "https://atrium.test");
   assert.equal(profileSummary.hidden, false);
@@ -310,6 +336,7 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   await waitFor(() => taskSelect.textContent.includes("Fix overlap"), "tasks loaded");
   assert.match(tasksStatus.textContent, /1 task/);
   const storedConfig = await loadConfig(storage);
+  const otherAccount = { ...storedConfig, token: OTHER_PAT, profile: { ...storedConfig.profile!, account_id: IDS.draft2, display_name: "New operator" } };
   assert.equal(storedConfig.connected, true);
   assert.equal(storedConfig.project_id, IDS.project);
   assert.equal(storedConfig.profile?.email, "erik@atrium.test");
@@ -390,6 +417,81 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
     if (!taskLinked) await new Promise((resolve) => setTimeout(resolve, 5));
   }
   assert.equal(taskLinked, true);
+  const fileInput = byId("import-file");
+  let readCount = 0;
+  const oversized = { size: MAX_BUNDLE_BYTES + 1, async text() { readCount++; return "{}"; } };
+  fileInput.files = [oversized];
+  change(fileInput);
+  await waitFor(() => byId("settings-status").textContent.includes("48 MiB"), "oversized JSON rejected");
+  assert.equal(readCount, 0);
+
+  const downloaded = (suffix: string) => doc.allElements.find(el => el.tagName === "A" && el.download.endsWith(suffix));
+  for (const id of ["export-review", "export-bundle"]) {
+    let resume!: () => void;
+    delayNextConfigRead = new Promise<void>(resolve => { resume = resolve; });
+    byId(id).click();
+    await waitFor(() => !delayNextConfigRead, "export reading original account");
+    await saveConfig(otherAccount, storage);
+    if (id === "export-bundle") await saveConfig(storedConfig, storage);
+    resume();
+    await waitFor(() => !byId(id).disabled, "export interrupted");
+    assert.equal(Boolean(downloaded("." + (id === "export-review" ? "zip" : "json"))), false, id);
+    assert.equal(byId("settings-status").textContent, "");
+    await saveConfig(storedConfig, storage);
+    await waitFor(() => taskSelect.textContent.includes("Fix overlap"), "tasks restored");
+  }
+  intercept = message => message.type === MSG.draftSetSummary
+    ? Promise.resolve({ ok: false, error: { code: "extension_error", message: "Save failed" } }) : undefined;
+  change(draftSummary, "Keep on failure");
+  byId("export-review").click();
+  await waitFor(() => !byId("export-review").disabled, "failed screenshot edit");
+  assert.equal(Boolean(downloaded(".zip")), false);
+  assert.equal(draftSummary.value, "Keep on failure");
+  intercept = undefined;
+  change(draftSummary, "Fix <b>overlap</b>");
+  await waitFor(() => draftStatus.textContent === "Saved locally.", "save retry");
+  let releaseNote!: () => void;
+  const pendingNote = new Promise<void>(resolve => { releaseNote = resolve; });
+  intercept = message => message.type === MSG.draftUpdateNote ? pendingNote.then(() => router.handleMessage(message)) : undefined;
+  change(annotationList.querySelector("textarea")!, `Latest note ${xssPayload}`);
+  byId("export-review").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(Boolean(downloaded(".zip")), false);
+  releaseNote();
+  await waitFor(() => !byId("export-review").disabled, "ZIP complete");
+  const link = downloaded(".zip");
+  assert.ok(link, byId("settings-status").textContent);
+  const zip = resolveObjectURL(link.href)!;
+  assert.equal(zip.type, "application/zip");
+  const bytes = Buffer.from(await zip.arrayBuffer());
+  assert.equal(bytes.readUInt32LE(0), 0x04034b50);
+  assert.ok(bytes.includes(png));
+  assert.ok(bytes.includes("Latest note"));
+  assert.ok(bytes.includes("review.md") && bytes.includes("annotations.json") && bytes.includes("AI-PROMPT.md"));
+  assert.ok(!bytes.includes(VALID_PAT) && !bytes.includes(IDS.task));
+  let releaseSummary!: () => void;
+  const pendingSummary = new Promise<void>(resolve => { releaseSummary = resolve; });
+  intercept = message => message.type === MSG.draftSetSummary ? pendingSummary.then(() => router.handleMessage(message)) : undefined;
+  change(draftSummary, "Latest summary");
+  byId("export-bundle").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(Boolean(downloaded(".json")), false);
+  releaseSummary();
+  await waitFor(() => !byId("export-bundle").disabled, "JSON complete");
+  const bundle = resolveObjectURL(downloaded(".json")!.href)!;
+  assert.equal(bundle.type, "application/json");
+  assert.ok(!(await bundle.text()).includes(VALID_PAT));
+  assert.ok((await bundle.text()).includes("Latest summary"));
+  intercept = undefined;
+  change(draftSummary, "Fix <b>overlap</b>");
+  await waitFor(() => draftStatus.textContent === "Saved locally.", "summary restored");
+  fileInput.files = [bundle];
+  change(fileInput);
+  await waitFor(() => byId("settings-status").textContent.includes("would replace"), "import conflict");
+  assert.deepEqual((await loadDraftStore(storage)).drafts.map(item => item.draft_id), [draft.draft_id]);
+  assert.equal((await loadDraftStore(storage)).drafts[0]?.task_id, IDS.task);
+  URL.revokeObjectURL(link.href);
+  URL.revokeObjectURL(downloaded(".json")!.href);
   change(taskSelect, "");
   await flush();
   change(projectSelect, IDS.project);
@@ -403,7 +505,10 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
 
   // ---------------------------------------------------------------- offline submit + queue + retry
   fetchMode = "offline";
+  assert.equal(submitButton.disabled, false);
   submitButton.click();
+  await waitFor(() => !submitButton.disabled, "offline attempt completed");
+  assert.equal(draftStatusBadge.textContent, "Retry queued", draftStatus.textContent);
   await waitFor(
     () => draftStatusBadge.textContent === "Retry queued",
     "retry queued badge",
@@ -418,6 +523,58 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   assert.equal((await loadQueueStore(storage)).items.length, 1);
   const uploadsBeforeOffline = await loadDraftStore(storage);
   assert.equal(uploadsBeforeOffline.drafts.length, 1);
+  const pending = await loadQueueStore(storage);
+  const firstItem = pending.items[0]!;
+  // A read from before pairing changed finishes after the new account is selected.
+  let releaseRead!: () => void;
+  delayNextConfigRead = new Promise<void>(resolve => { releaseRead = resolve; });
+  await persistQueueStore(pending, storage);
+  await waitFor(() => !delayNextConfigRead, "started old read");
+  await saveConfig(otherAccount, storage);
+  await new Promise(resolve => setImmediate(resolve));
+  releaseRead();
+  await new Promise(resolve => setImmediate(resolve));
+  await waitFor(() => profileLine.textContent.includes("New operator"), "different account");
+  assert.match(queueSummary.textContent, /queue is empty/i);
+  assert.equal(retryQueueButton.disabled, true);
+  assert.equal(byId("queue-items").textContent, "");
+  assert.equal(draftCard.hidden, true);
+  assert.equal(draftList.textContent, "");
+  assert.equal(taskTitleInput.value, "");
+  assert.equal(taskSelect.value, "");
+  assert.equal(byId("export-review").disabled, true);
+  assert.equal(byId("clear-drafts").disabled, true);
+  assert.equal(byId("queue-other").hidden, false);
+  assert.deepEqual(await loadQueueStore(storage), pending);
+  await saveConfig(storedConfig, storage);
+  await waitFor(() => !draftCard.hidden && !retryQueueButton.disabled, "original account");
+  assert.match(byId("queue-items").textContent, /Checkout/);
+  assert.equal(byId("queue-items").textContent.includes(firstItem.idempotency_key), false);
+  // No later change to storage or background alarm is required to expire a
+  // retry, including when its next retry time is outside the replay window.
+  const expiring = { ...firstItem, created_at: new Date(Date.now() - REPLAY_WINDOW_MS + 250).toISOString() };
+  await persistQueueStore({ ...pending, items: [expiring] }, storage);
+  await waitFor(() => draftQueueNote.textContent.includes("already"), "automatic expiry in an open panel");
+  assert.match(byId("queue-items").textContent, /already/);
+  assert.match(queueSummary.textContent, /1 paused/);
+  assert.doesNotMatch(draftList.textContent, /Retry queued/);
+  assert.equal(retryQueueButton.disabled, true);
+  assert.equal(submitButton.disabled, true);
+  assert.deepEqual((await loadQueueStore(storage)).items, [expiring]);
+  await persistQueueStore({ ...pending, items: [{ ...firstItem, hold: "expired", status: "failed", next_retry_at: null }] }, storage);
+  await waitFor(() => byId("queue-items").textContent.includes("already"), "expired key warning");
+  assert.equal(retryQueueButton.disabled, true);
+  assert.equal(submitButton.disabled, true);
+  const cancel = byId("queue-items").querySelector("button")!;
+  cancel.click();
+  assert.match(cancel.textContent, /Confirm/);
+  assert.equal((await loadQueueStore(storage)).items.length, 1);
+  cancel.click();
+  await waitFor(() => !submitButton.disabled && draftQueueNote.hidden, "returned to local");
+  assert.equal((await loadQueueStore(storage)).items.length, 0);
+  assert.deepEqual(await loadDraftStore(storage), uploadsBeforeOffline);
+  await persistQueueStore(pending, storage);
+  await waitFor(() => !retryQueueButton.disabled, "pending retry after restore");
 
   fetchMode = "normal";
   retryQueueButton.click();
@@ -483,8 +640,38 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   assert.equal(saved[0]?.capture_id, secondCapture);
   assert.equal(saved[0]?.task_id, fallbackTask);
   assert.ok(!saved[1]?.task_id);
+  const history = byId("receipt-history");
+  assert.equal(history.children.length, 2);
+  assert.match(byId("receipt-count").textContent, /project: 2/);
+  assert.match(byId("receipt-capacity").textContent, /10/);
+  assert.equal(history.value, "0");
+  assert.match(history.textContent, /Checkout/);
+  assert.ok(!history.textContent.includes(IDS.capture));
+  change(history, "1");
+  assert.match(byId("receipt-line").textContent, /Checkout/);
+  assert.equal(byId("receipt-create-task").disabled, true);
+  assert.equal(byId("receipt-attach-task").disabled, true);
+  assert.equal(byId("receipt-task-title").value, "");
+  assert.equal(byId("receipt-status").textContent, "");
+  assert.equal(byId("chat-open").hidden, true);
+  assert.deepEqual((await loadReceiptStore(storage)).receipts, saved);
   await appendReceipt(first, storage);
   await waitFor(() => byId("receipt-card").dataset.captureId === IDS.capture, "first receipt selected");
+  assert.equal(history.value, "0");
+  let finishChat!: (result: unknown) => void;
+  intercept = message => message.type === MSG.apiConversation
+    ? new Promise(resolve => { finishChat = resolve; }) : undefined;
+  byId("chat-open").click();
+  await waitFor(() => Boolean(finishChat), "chat request in flight");
+  byId("chat-question").value = "Private question";
+  change(history, "1");
+  assert.equal(byId("chat-question").value, "");
+  assert.equal(byId("chat-panel").hidden, true);
+  change(history, "0");
+  finishChat({ ok: true, view: { turns: [{ question: "Stale question", answer: "Stale answer" }] } });
+  await flush();
+  assert.equal(byId("chat-log").textContent, "");
+  intercept = undefined;
   byId("chat-open").click();
   await waitFor(() => byId("chat-documentation").value === "Original", "first draft restored");
   assert.equal(byId("chat-approve").checked, false);
@@ -503,7 +690,101 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   const receipts = await loadReceiptStore(storage);
   assert.equal(receipts.receipts.length, 2);
   assert.equal(receipts.receipts[0]!.task_id, IDS.task);
+  let finishHistory!: (result: unknown) => void;
+  intercept = message => message.type === MSG.apiCreateTaskFromCapture
+    ? new Promise(resolve => { finishHistory = resolve; }) : undefined;
+  byId("receipt-create-task").click();
+  await waitFor(() => Boolean(finishHistory), "request for latest capture");
+  change(history, "1");
+  assert.match(byId("receipt-line").textContent, /Without AI/);
+  change(history, "0");
+  finishHistory({ ok: true, result: { task_title: "Stale result" } });
+  await waitFor(() => !byId("receipt-create-task").disabled, "latest request settled");
+  assert.equal(byId("receipt-status").textContent, "");
+  intercept = undefined;
+  const video = { ...saved[0]!, kind: "video" as const, page_title: `Video ${VALID_PAT}`,
+    media: { artifact_id: IDS.draft, mime: "video/webm" as const, sha256: `sha256:${"a".repeat(64)}`,
+      size_bytes: 4096, duration_ms: 5000, width: 640, height: 360 } };
+  await persistReceiptStore({ ...receipts, receipts: [receipts.receipts[0]!, video,
+    ...[{ account_id: IDS.draft }, { project_id: IDS.draft }, { server_path: "/other" },
+      { server_origin: "https://other.test" }].map(fields => ({ ...video, ...fields, page_title: "Foreign" }))] }, storage);
+  await waitFor(() => history.textContent.includes("Video"), "video available");
+  assert.equal(history.children.length, 2);
+  assert.doesNotMatch(history.textContent, /Foreign|atr_pat_|sha256/);
+  const sheet = byId("receipt-contact-sheet");
+  const previewReply = { ok: true, sheet: { state: "available", times: [0, 1, 2, 3],
+    png: "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAADElEQVR4nGNgIB0AAAA0AAF2Xq7DAAAAAElFTkSuQmCC" } };
+  const previews: unknown[] = [];
+  intercept = message => {
+    if (message.type !== MSG.contactSheet) return;
+    previews.push(message);
+    return Promise.resolve(previewReply);
+  };
+  change(history, "1");
+  assert.match(byId("receipt-video").textContent, /640 × 360/);
+  assert.equal(sheet.hidden, false);
+  assert.equal(previews.length, 0);
+  assert.equal(byId("receipt-create-task").disabled, true);
+  (sheet.children[0] as FakeElement).click();
+  await waitFor(() => Boolean(sheet.querySelector("img")), "older video frames shown after click");
+  assert.equal(previews.length, 1);
+  assert.match(JSON.stringify(previews[0]), new RegExp(secondCapture));
+  assert.equal(byId("receipt-actions").hidden, true);
+  change(byId("language-select"), "cs");
+  await waitFor(() => byId("receipt-line").textContent.includes("Úkol:"), "Czech history");
+  assert.equal(history.value, "1");
+  assert.equal(sheet.querySelector("img"), null);
+  assert.match(sheet.textContent, /Zobrazit snímky videa/);
+  assert.equal(previews.length, 1);
+  change(byId("language-select"), "en");
+  await waitFor(() => byId("receipt-line").textContent.includes("Task:"), "English history");
+  await persistReceiptStore({ ...receipts, receipts: [video, receipts.receipts[0]!] }, storage);
+  await waitFor(() => !sheet.hidden && history.value === "0", "latest video with preview");
+  let finishSheet!: (result: unknown) => void;
+  intercept = message => message.type === MSG.contactSheet
+    ? new Promise(resolve => { finishSheet = resolve; }) : undefined;
+  (sheet.children[0] as FakeElement).click();
+  await waitFor(() => Boolean(finishSheet), "preview requested");
+  change(history, "1");
+  finishSheet(previewReply);
+  await flush();
+  assert.equal(sheet.hidden, true);
+  assert.equal(sheet.children.length, 0);
+  assert.equal(byId("receipt-video").textContent, "");
+  intercept = undefined;
+  await persistReceiptStore(receipts, storage);
+  await waitFor(() => history.value === "0", "removed video selection reset");
+  assert.equal(byId("receipt-video").textContent, "");
+  for (const create of [true, false]) {
+    for (const success of [true, false]) {
+      await waitFor(() => !byId("receipt-create-task").disabled && byId("task-select").textContent.includes("Fix overlap"), "tasks ready");
+      change(byId("task-select"), IDS.task);
+      let finish!: (result: unknown) => void;
+      intercept = message => message.type === (create ? MSG.apiCreateTaskFromCapture : MSG.apiAttachCapture)
+        ? new Promise(resolve => { finish = resolve; }) : undefined;
+      byId(create ? "receipt-create-task" : "receipt-attach-task").click();
+      await waitFor(() => Boolean(finish), "task request started");
+      await saveConfig(otherAccount, storage);
+      await waitFor(() => byId("receipt-card").hidden, "new account hides receipt");
+      finish(success ? { ok: true, result: { task_title: "Private title" } }
+        : { ok: false, error: { code: "extension_error", message: "Private error" } });
+      await waitFor(() => !byId("capture-button").disabled, "task settled");
+      assert.equal(byId("receipt-status").textContent, "");
+      assert.equal(byId("receipt-line").textContent, "");
+      intercept = undefined;
+      await saveConfig(storedConfig, storage);
+    }
+  }
   assert.match(byId("queue-summary").textContent, /queue is empty/i);
+  await saveConfig({ ...storedConfig, server_url: "https://atrium.test/another" }, storage);
+  await waitFor(() => byId("server-url").value.endsWith("/another"), "different installation");
+  assert.equal(history.children.length, 0);
+  assert.equal(byId("receipt-card").hidden, true);
+  assert.equal(byId("receipt-line").textContent, "");
+  assert.equal(byId("receipt-task-title").value, "");
+  assert.equal(byId("chat-documentation").value, "");
+  await saveConfig(storedConfig, storage);
+  await waitFor(() => !byId("receipt-card").hidden, "receipt restored for installation");
 
   // ---------------------------------------------------------------- language + theme settings
   change(byId("language-select"), "cs");
@@ -535,6 +816,20 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   assert.equal(cleared, true);
   assert.equal(byId("settings-status").textContent, "Místní koncepty vymazány.");
 
+  // An unreadable PNG is not equivalent to an empty store.
+  await storage.set({ [DRAFTS_STORAGE_KEY]: { schema_version: 1, drafts: [{ image_sha256: "lost" }] } });
+  await waitFor(() => !byId("storage-warning").hidden, "missing media warning");
+  assert.match(byId("storage-warning").textContent, /snímk/i);
+  assert.equal(byId("capture-button").disabled, true);
+  assert.equal(byId("export-bundle").disabled, true);
+  assert.equal(byId("export-review").disabled, true);
+  assert.equal(byId("import-file").disabled, true);
+  assert.equal(byId("clear-drafts").disabled, false);
+  byId("clear-drafts").click();
+  byId("clear-drafts").click();
+  await waitFor(() => byId("storage-warning").hidden && !byId("capture-button").disabled, "unreadable index cleared explicitly");
+  assert.equal((await loadDraftStore(storage)).unavailable_count, undefined);
+
   // ---------------------------------------------------------------- disconnect clears token
   byId("disconnect-button").click();
   await waitFor(() => byId("connection-pill").textContent === "Offline", "disconnected pill");
@@ -546,5 +841,9 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   assert.equal(storedJson.includes(VALID_PAT), false);
   assert.equal(JSON.stringify(await storage.get(CONFIG_STORAGE_KEY)).includes(VALID_PAT), false);
   assert.equal(byId("settings-status").textContent.length > 0, true);
-  assert.equal(byId("receipt-card").hidden, false);
+  assert.equal(byId("receipt-card").hidden, true);
+  assert.equal(byId("receipt-line").textContent, "");
+  assert.equal(byId("receipt-task-title").value, "");
+  assert.equal(byId("chat-question").value, "");
+  assert.equal((await loadReceiptStore(storage)).receipts.length, 2);
 });

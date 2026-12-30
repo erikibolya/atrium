@@ -154,7 +154,7 @@ test("recording badges/meta/time labels/trace preview/timeline render model are 
     ),
     "Range 00:01.000–00:01.500",
   );
-  assert.deepEqual(tracePreviewLines(trace), ["GET https://example.test/api?page=1 (200)", "[error] boom", "key"]);
+  assert.deepEqual(tracePreviewLines(trace), ["GET https://example.test/api?page=1 (200)", "[error] boom · 5 ms", "key · 7 ms"]);
   const timeline = timelineRenderModel(video, resetTimelineView());
   assert.equal(timeline.markers.length, 1);
   assert.match(timeline.markers[0]!.className, /timeline-marker--marker/);
@@ -162,4 +162,22 @@ test("recording badges/meta/time labels/trace preview/timeline render model are 
   assert.equal(timeline.markers[0]!.visible, true);
   assert.match(timeline.markers[0]!.title, /marker note/);
   assert.equal(timeline.window.durationMs, 2_000);
+});
+
+test("trace pages cover all sections, timings and escaped text on an attached trace", () => {
+  const draft: RecordingDraft = { ...video, trace: {
+    version: 1,
+    network: [{ method: "POST", url: "https://example.test", status: 201, duration_ms: 0 }],
+    console: [{ level: "info", timestamp_ms: 6, message: "one\n[error] two\u202e" }],
+    actions: [{ kind: "key", timestamp_ms: 7 }, { kind: "click", timestamp_ms: 42, target: "#review" }],
+  } };
+  assert.deepEqual(tracePreviewLines(draft, 2), [
+    "POST https://example.test (201) · 0 ms", "[info] one\\u000a[error] two\\u202e · 6 ms",
+  ]);
+  assert.deepEqual(tracePreviewLines(draft, 2, 1), ["[info] one\\u000a[error] two\\u202e · 6 ms", "key · 7 ms"]);
+  assert.deepEqual(tracePreviewLines(draft, 2, 2), ["key · 7 ms", "click #review · 42 ms"]);
+  assert.deepEqual(tracePreviewLines(draft, 2, 3), ["click #review · 42 ms"]);
+  assert.deepEqual(tracePreviewLines(draft, 2, 4), []);
+  assert.deepEqual(tracePreviewLines(video), []);
+  assert.equal(draft.trace!.console[0]!.message, "one\n[error] two\u202e");
 });

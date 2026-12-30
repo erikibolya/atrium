@@ -1,4 +1,9 @@
 import { bindDiscussion } from "./discussion.ts";
+import { ReceiptHistory, receiptLabel, videoOverview } from "./receipt-history.ts";
+import { bindRecordingPreview } from "./record-preview.ts";
+import { bindFilmstrip } from "./record-filmstrip.ts";
+import { renderQueueItems } from "./queue-view.ts";
+import { reviewArchive } from "../lib/archive.ts";
 /**
  * Atrium Capture side panel control deck: connection (server URL + scoped PAT), bounded
  * project/role/task destination selection, screenshot capture trigger, local draft list with
@@ -15,10 +20,12 @@ import {
 import type { ConnectionTestResult, TaskSummary } from "../lib/api.ts";
 import {
   ConfigError,
+  CONFIG_STORAGE_KEY,
   configForDisplay,
+  connectionReference,
   disconnectConfig,
   loadConfig,
-  removeOriginPermission,
+  sameConnection,
   setSelectedProject,
   type ConnectionConfig,
 } from "../lib/config.ts";
@@ -38,28 +45,37 @@ import {
   type Language,
   type MessageKey,
 } from "../lib/i18n.ts";
-import { MSG, type MessageResponse, type RuntimeMessage } from "../lib/messages.ts";
+import { MSG, type MessageResponse, type RuntimeMessage, type UploadProgress } from "../lib/messages.ts";
+import { sheetKey, type ContactSheet } from "../lib/contact-sheet.ts";
+import { mountContactSheet } from "./contact-sheet.ts";
 import {
   QUEUE_STORAGE_KEY,
   RECEIPTS_STORAGE_KEY,
+  MAX_BUNDLE_BYTES,
+  MAX_RECEIPTS,
+  buildOfflineBundle,
+  matchesConnection,
+  offlineBundleFilename,
+  interruptedUpload,
   loadQueueStore,
   loadReceiptStore,
-  queueItemForDraft,
+  receiptsForConnection,
+  visibleDrafts,
+  type QueueItem,
   type QueueStore,
   type ReceiptStore,
   type UploadReceipt,
 } from "../lib/offline.ts";
-import { CONFIG_STORAGE_KEY } from "../lib/config.ts";
 import { redactSecrets } from "../lib/redaction.ts";
 import {
   connectionStatusModel,
   connectErrorMessage,
   draftBadgeModel,
   draftCountLabel,
-  draftListItemLabel,
   draftMetaLabel,
   projectRoleLabel,
   projectSelectOptions,
+  queueItemFor,
   queueSummaryModel,
   receiptSummaryLines,
   shapeBadge,
@@ -71,6 +87,7 @@ import {
 import {
   RECORDINGS_STORAGE_KEY,
   RECORDING_STATE_STORAGE_KEY,
+  IndexedDbRecordingMediaStore,
   allRecordingItems,
   emptyRecordingStore,
   idleRecordingStatus,
@@ -85,7 +102,6 @@ import { acceptPairingConfig } from "./pairing/pairing.ts";
 import { renderPairingScreen } from "./pairing/pairing-screen.ts";
 import {
   annotationTimeLabel,
-  formatRecordingDuration,
   recordingBadgeModel,
   recordingDetailTitle,
   recordingListLabel,
@@ -97,7 +113,7 @@ import {
 import {
   createVideoMarkerAnnotation,
   createVideoRangeAnnotation,
-  playbackAdvance,
+  timelineWindow,
   resetTimelineView,
   stepFrameTime,
   timelineKeyStep,
@@ -110,7 +126,9 @@ import {
 const THEME_STORAGE_KEY = "atrium:theme";
 const THEMES = ["atrium-dark", "atrium-light", "atrium-brand", "atrium-high-contrast"] as const;
 type ThemeId = (typeof THEMES)[number];
-let sidepanelPort: unknown;
+let sidepanelPort: chrome.runtime.Port | undefined;
+let uploadRead = 0;
+const activeUploads = new Map<string, UploadProgress>();
 
 function normalizeTheme(value: unknown): ThemeId {
   if (value === "light") return "atrium-light";
@@ -135,6 +153,7 @@ const pairingStatus = byId<HTMLParagraphElement>("pairing-status");
 const serverInput = byId<HTMLInputElement>("server-url");
 const patInput = byId<HTMLInputElement>("pat-token");
 const connectionForm = byId<HTMLFormElement>("connection-form");
+const connectionDetails = byId<HTMLDetailsElement>("connection-details");
 const connectButton = byId<HTMLButtonElement>("connect-button");
 const disconnectButton = byId<HTMLButtonElement>("disconnect-button");
 const connectionStatus = byId<HTMLParagraphElement>("connection-status");
@@ -172,7 +191,12 @@ const discardButton = byId<HTMLButtonElement>("discard-draft");
 const draftStatus = byId<HTMLParagraphElement>("draft-status");
 
 const receiptCard = byId<HTMLElement>("receipt-card");
+const receiptSelect = byId<HTMLSelectElement>("receipt-history");
+const receiptHistory = new ReceiptHistory();
+let editableReceipt: UploadReceipt | undefined;
+let historyOptions = "";
 const receiptLine = byId<HTMLParagraphElement>("receipt-line");
+const sheetRoot = byId<HTMLDivElement>("receipt-contact-sheet");
 const receiptTaskTitle = byId<HTMLInputElement>("receipt-task-title");
 const receiptCreateTask = byId<HTMLButtonElement>("receipt-create-task");
 const receiptAttachTask = byId<HTMLButtonElement>("receipt-attach-task");
@@ -181,10 +205,14 @@ const receiptStatus = byId<HTMLParagraphElement>("receipt-status");
 const languageSelect = byId<HTMLSelectElement>("language-select");
 const themeSelect = byId<HTMLSelectElement>("theme-select");
 const exportBundleButton = byId<HTMLButtonElement>("export-bundle");
+const exportReviewButton = byId<HTMLButtonElement>("export-review");
+const storageWarning = byId<HTMLParagraphElement>("storage-warning");
 const importFileInput = byId<HTMLInputElement>("import-file");
 const importLabel = byId<HTMLLabelElement>("import-label");
 const clearDraftsButton = byId<HTMLButtonElement>("clear-drafts");
 const queueSummary = byId<HTMLParagraphElement>("queue-summary");
+const queueItems = byId<HTMLDivElement>("queue-items");
+const otherQueue = byId<HTMLParagraphElement>("queue-other");
 const retryQueueButton = byId<HTMLButtonElement>("retry-queue");
 const settingsStatus = byId<HTMLParagraphElement>("settings-status");
 
@@ -197,6 +225,9 @@ const recordIndicator = byId<HTMLDivElement>("record-indicator");
 const recordIndicatorText = byId<HTMLSpanElement>("record-indicator-text");
 const recordTraceConsent = byId<HTMLInputElement>("record-trace-consent");
 const recordStartButton = byId<HTMLButtonElement>("record-start");
+const recordConfirmation = byId<HTMLElement>("record-confirmation");
+const recordConfirmButton = byId<HTMLButtonElement>("record-confirm");
+const recordBackButton = byId<HTMLButtonElement>("record-back");
 const recordStopButton = byId<HTMLButtonElement>("record-stop");
 const recordCancelButton = byId<HTMLButtonElement>("record-cancel");
 const traceStartButton = byId<HTMLButtonElement>("trace-start");
@@ -210,6 +241,7 @@ const recordDetailBadge = byId<HTMLSpanElement>("record-detail-badge");
 const recordDetailMeta = byId<HTMLParagraphElement>("record-detail-meta");
 const recordTraceSummary = byId<HTMLParagraphElement>("record-trace-summary");
 const recordVideo = byId<HTMLVideoElement>("record-video");
+const mediaStatus = byId<HTMLParagraphElement>("record-media-status");
 const recordTimeline = byId<HTMLDivElement>("record-timeline");
 const timelinePlay = byId<HTMLButtonElement>("timeline-play");
 const timelinePrevFrame = byId<HTMLButtonElement>("timeline-prev-frame");
@@ -229,6 +261,12 @@ const timelineRedo = byId<HTMLButtonElement>("timeline-redo");
 const timelineStatus = byId<HTMLParagraphElement>("timeline-status");
 const recordTracePreview = byId<HTMLDivElement>("record-trace-preview");
 const recordTraceLines = byId<HTMLParagraphElement>("record-trace-lines");
+const tracePrev = byId<HTMLButtonElement>("record-trace-prev");
+const traceNext = byId<HTMLButtonElement>("record-trace-next");
+const tracePage = byId("record-trace-page");
+const tracePaging = byId("record-trace-paging");
+const tracePageSize = 8;
+let traceOffset = 0;
 const recordContactSheet = byId<HTMLDivElement>("record-contact-sheet");
 const recordAnnotationList = byId<HTMLDivElement>("record-annotation-list");
 const recordAnnotationEmpty = byId<HTMLParagraphElement>("record-annotation-empty");
@@ -249,6 +287,8 @@ interface State {
   config: ConnectionConfig;
   store: DraftStore;
   queue: QueueStore;
+  hasHidden: boolean;
+  selectedTaskId: string | null;
   receipts: ReceiptStore;
   tasks: TaskSummary[];
   tasksProjectId: string | null;
@@ -273,12 +313,10 @@ interface State {
 interface TimelineUiState {
   draftId: string | null;
   currentMs: number;
-  playing: boolean;
   view: TimelineView;
   undoStack: Annotation[][];
   redoStack: Annotation[][];
   selectedAnnotationId: string | null;
-  timer: number | undefined;
 }
 
 const state: State = {
@@ -294,6 +332,8 @@ const state: State = {
   },
   store: { schema_version: 1, active_draft_id: null, drafts: [] },
   queue: { schema_version: 1, items: [] },
+  hasHidden: false,
+  selectedTaskId: null,
   receipts: { schema_version: 1, receipts: [] },
   tasks: [],
   tasksProjectId: null,
@@ -315,18 +355,24 @@ const state: State = {
   timeline: {
     draftId: null,
     currentMs: 0,
-    playing: false,
     view: resetTimelineView(),
     undoStack: [],
     redoStack: [],
     selectedAnnotationId: null,
-    timer: undefined,
   },
 };
 
 async function send<T extends object>(message: RuntimeMessage): Promise<MessageResponse<T>> {
   try {
-    return (await chrome.runtime.sendMessage(message)) as MessageResponse<T>;
+    const config = state.config;
+    const result = await chrome.runtime.sendMessage({
+      ...message, expected: connectionReference(config),
+    }) as MessageResponse<T>;
+    // Verification itself changes connected_at, project and profile.
+    if (message.type !== MSG.apiTestConnection && !sameConnection(config, state.config)) {
+      return { ok: false, error: { code: "connection_changed", message: "" } };
+    }
+    return result;
   } catch (error) {
     return {
       ok: false,
@@ -392,6 +438,11 @@ function applyTheme(theme: unknown): void {
 // ------------------------------------------------------------------ connection
 
 function renderConnection(): void {
+  if (connectionDetails.dataset.connected !== String(state.config.connected)) {
+    connectionDetails.open = !state.config.connected && !activeRecordingItem() && !activeDraft(state.store);
+    connectionDetails.dataset.connected = String(state.config.connected);
+  }
+  byId("destination-card").hidden = !state.config.connected;
   const model = connectionStatusModel(state.config, state.language);
   connectionPill.textContent = model.text;
   connectionPill.className = model.className;
@@ -448,9 +499,9 @@ function renderProjectSelect(): void {
 }
 
 function renderTaskSelect(): void {
-  const draft = activeDraft(state.store);
-  const selectedTaskId = draft?.task_id ?? null;
   const tasks = state.tasksProjectId === state.config.project_id ? state.tasks : [];
+  const selectedTaskId = state.selectedTaskId && tasks.some(task => task.id === state.selectedTaskId)
+    ? state.selectedTaskId : null;
   const fragment = document.createDocumentFragment();
   const none = document.createElement("option");
   none.value = "";
@@ -462,12 +513,6 @@ function renderTaskSelect(): void {
     element.value = option.id;
     element.textContent = option.label;
     fragment.append(element);
-  }
-  if (selectedTaskId && !tasks.some((task) => task.id === selectedTaskId)) {
-    const fallback = document.createElement("option");
-    fallback.value = selectedTaskId;
-    fallback.textContent = selectedTaskId;
-    fragment.append(fallback);
   }
   taskSelect.replaceChildren(fragment);
   taskSelect.value = selectedTaskId ?? "";
@@ -528,36 +573,73 @@ function buildAnnotationRow(draftId: string, annotation: Annotation): HTMLElemen
   textarea.rows = 2;
   textarea.maxLength = 4000;
   textarea.placeholder = t("draft.notePlaceholder", undefined, language);
-  textarea.value = annotation.note ?? "";
+  textarea.value = edits.dirty.get(`${draftId}:${annotation.id}`) ?? annotation.note ?? "";
   textarea.setAttribute("aria-label", t("draft.noteAria", { shape: shapeLabel(annotation, language) }, language));
   textarea.addEventListener("change", () => {
-    void saveNote(draftId, annotation.id, textarea.value);
+    queueTextEdit(draftId, annotation.id, textarea.value, false);
   });
 
   row.append(head, textarea);
   return row;
 }
 
-async function saveNote(draftId: string, annotationId: string, note: string): Promise<void> {
-  setStatus(draftStatus, t("draft.savingNote", undefined, state.language));
-  const response = await send<{ draft: CaptureDraft }>({
-    type: MSG.draftUpdateNote,
-    draftId,
-    annotationId,
-    note,
+// Scope the local edit chain to the pairing that received the input. A new
+// pairing must neither run queued edits nor wait for a previous account.
+function newEditScope() {
+  return { tail: Promise.resolve(), dirty: new Map<string, string>() };
+}
+let edits = newEditScope();
+
+function hasUnsaved(id: string): boolean {
+  return [...edits.dirty.keys()].some(key => key.startsWith(`${id}:`));
+}
+
+function queueTextEdit(id: string, annotationId: string | null, value: string, recording: boolean): void {
+  const scope = edits;
+  const key = `${id}:${annotationId ?? "summary"}`;
+  scope.dirty.set(key, value);
+  const status = recording ? recordDetailStatus : draftStatus;
+  const active = () => scope === edits && (recording ? activeRecordingItem() : activeDraft(state.store))?.draft_id === id;
+  setStatus(status, t(annotationId ? "draft.savingNote" : "draft.savingSummary", undefined, state.language));
+  scope.tail = scope.tail.then(async () => {
+    if (scope !== edits || scope.dirty.get(key) !== value) return;
+    const response = await send(recording
+      ? annotationId
+        ? { type: MSG.recordingUpdateNote, recordingId: id, annotationId, note: value }
+        : { type: MSG.recordingSetSummary, recordingId: id, summary: value }
+      : annotationId
+        ? { type: MSG.draftUpdateNote, draftId: id, annotationId, note: value }
+        : { type: MSG.draftSetSummary, draftId: id, summary: value });
+    if (scope !== edits || scope.dirty.get(key) !== value) return;
+    if (!response.ok) {
+      if (active()) setStatus(status, redactSecrets(describeError(response.error, state.language), [state.config.token]), "error");
+      return;
+    }
+    await reloadState();
+    if (scope !== edits || scope.dirty.get(key) !== value) return;
+    scope.dirty.delete(key);
+    if (!active()) return;
+    if (recording) renderRecording();
+    else renderDraft();
+    if (!hasUnsaved(id)) setStatus(status, t(annotationId ? "draft.noteSaved" : "draft.savedLocally", undefined, state.language), "ok");
+  }).catch(() => {
+    if (active()) setStatus(status, t("error.unknown", undefined, state.language), "error");
   });
-  if (!response.ok) {
-    setStatus(draftStatus, describeError(response.error, state.language), "error");
-    return;
+}
+
+function transferBadge(id: string, item: QueueItem | null, badge: { label: string; className: string }) {
+  const active = activeUploads.has(id);
+  if (!active && item?.hold !== "cancelled" && !interruptedUpload(item)) {
+    return badge;
   }
-  setStatus(draftStatus, t("draft.noteSaved", undefined, state.language), "ok");
+  return { label: t(active ? "upload.uploading" : "upload.paused", undefined, state.language), className: "pill pill--warn" };
 }
 
 function renderDraftList(): void {
   const active = activeDraft(state.store);
   const fragment = document.createDocumentFragment();
   for (const draft of state.store.drafts) {
-    const queueItem = queueItemForDraft(state.queue, draft.draft_id);
+    const queueItem = queueItemFor(state.queue, draft.draft_id);
     const button = document.createElement("button");
     button.type = "button";
     button.className = "draft-list__item";
@@ -566,8 +648,9 @@ function renderDraftList(): void {
     button.classList.toggle("is-active", isActive);
     button.setAttribute("aria-pressed", isActive ? "true" : "false");
     button.dataset.draftId = draft.draft_id;
+    const badge = transferBadge(draft.draft_id, queueItem, draftBadgeModel(draft, queueItem, state.language));
     button.textContent =
-      draftListItemLabel(draft, queueItem, state.language) +
+      t("draft.listItem", { title: draft.page_title || t("draft.untitled", undefined, state.language), badge: badge.label }, state.language) +
       (isActive ? ` · ${t("draft.selected", undefined, state.language)}` : "");
     button.addEventListener("click", () => {
       void selectDraft(draft.draft_id);
@@ -579,8 +662,17 @@ function renderDraftList(): void {
 
 function renderDraft(): void {
   const language = state.language;
+  storageWarning.hidden = !state.store.unavailable_count;
+  storageWarning.textContent = state.store.unavailable_count
+    ? t("settings.storagePartial", { count: state.store.unavailable_count }, language) : "";
   renderDraftList();
   const draft = activeDraft(state.store);
+  if (draftCard.dataset.draftId !== (draft?.draft_id ?? "")) {
+    draftCard.dataset.draftId = draft?.draft_id ?? "";
+    draftSummary.value = draft?.summary ?? "";
+    draftContext.textContent = draftContext.title = draftQueueNote.textContent = draftStatus.textContent = "";
+    resetDiscardArm();
+  }
   if (!draft) {
     draftCard.hidden = true;
     annotationList.replaceChildren();
@@ -590,8 +682,8 @@ function renderDraft(): void {
     return;
   }
   draftCard.hidden = false;
-  const queueItem = queueItemForDraft(state.queue, draft.draft_id);
-  const badge = draftBadgeModel(draft, queueItem, language);
+  const queueItem = queueItemFor(state.queue, draft.draft_id);
+  const badge = transferBadge(draft.draft_id, queueItem, draftBadgeModel(draft, queueItem, language));
   draftStatusBadge.textContent = badge.label;
   draftStatusBadge.className = badge.className;
   draftMeta.textContent = draftMetaLabel(draft, language);
@@ -608,9 +700,10 @@ function renderDraft(): void {
     draftOfflineNote.classList.remove("is-connected");
     draftOfflineNote.textContent = t("draft.offlineNote", undefined, language);
   }
-  if (queueItem) {
+  if (queueItem && !activeUploads.has(draft.draft_id) && queueItem.hold !== "cancelled" &&
+      !interruptedUpload(queueItem)) {
     draftQueueNote.hidden = false;
-    draftQueueNote.textContent =
+    draftQueueNote.textContent = queueItem.hold ? t(`settings.hold.${queueItem.hold}`, undefined, language) :
       t("draft.queueNote", { status: uploadStatusLabel(queueItem.status, language) }, language) +
       (queueItem.last_error ? ` — ${queueItem.last_error}` : "");
   } else {
@@ -631,14 +724,14 @@ function renderDraft(): void {
     draft.annotations.forEach((annotation, index) => {
       const row = rows[index];
       const textarea = row?.querySelector<HTMLTextAreaElement>("textarea");
-      if (textarea && document.activeElement !== textarea && textarea.value !== (annotation.note ?? "")) {
-        textarea.value = annotation.note ?? "";
+      if (textarea && document.activeElement !== textarea) {
+        textarea.value = edits.dirty.get(`${draft.draft_id}:${annotation.id}`) ?? annotation.note ?? "";
       }
     });
   }
   annotationEmpty.hidden = draft.annotations.length > 0;
-  if (document.activeElement !== draftSummary && draftSummary.value !== draft.summary) {
-    draftSummary.value = draft.summary;
+  if (document.activeElement !== draftSummary) {
+    draftSummary.value = edits.dirty.get(`${draft.draft_id}:summary`) ?? draft.summary;
   }
   statusBarText.textContent = draftCountLabel(state.store.drafts.length, MAX_LOCAL_DRAFTS, language);
   if (draft.upload_state === "failed" && draft.last_error && !draftStatus.textContent) {
@@ -655,68 +748,272 @@ function renderDraft(): void {
 }
 
 const discussion = bindDiscussion(send);
-function renderReceipt(): void {
-  const latest = state.receipts.receipts[0];
-  const sameProject = latest && state.config.project_id === latest.project_id;
-  discussion.render(state.config.connected && sameProject ? latest : undefined, state.config.profile?.account_id ?? null, state.language);
-  const previousCapture = receiptCard.dataset.captureId;
-  if (previousCapture && previousCapture !== latest?.capture_id) {
+let mountedSheet: { key: string; language: Language; dispose: () => void } | undefined;
+
+function clearSheet(): void {
+  mountedSheet?.dispose();
+  mountedSheet = undefined;
+  sheetRoot.hidden = true;
+}
+
+function renderSheet(selected?: UploadReceipt): void {
+  const key = sheetKey(state.config, selected);
+  const language = state.language;
+  if (key && mountedSheet?.key === key && mountedSheet.language === language) return;
+  clearSheet();
+  if (!key) return;
+  sheetRoot.hidden = false;
+  const dispose = mountContactSheet(sheetRoot, async () => {
+    const response = await send<{ sheet: ContactSheet }>({
+      type: MSG.contactSheet, receiptKey: key,
+    });
+    return response.ok ? response.sheet : { state: "unavailable" };
+  }, {
+    show: t("receipt.showSheet", undefined, language),
+    hide: t("receipt.hideSheet", undefined, language),
+    loading: t("receipt.loadingSheet", undefined, language),
+    unavailable: t("receipt.sheetUnavailable", undefined, language),
+    alt: t("receipt.sheetAlt", undefined, language),
+  });
+  mountedSheet = { key, language, dispose };
+}
+
+function renderReceipt(choice?: string): void {
+  const { config, language } = state;
+  const items = state.receipts.receipts;
+  const { item, index, changed } = receiptHistory.resolve(items, choice);
+  if (changed) {
+    clearSheet();
+    discussion.render(undefined, null, language);
     receiptTaskTitle.value = "";
-    receiptStatus.textContent = "";
+    setStatus(receiptStatus, "");
     delete receiptCard.dataset.captureId;
   }
-  if (!latest) {
-    receiptCard.hidden = true;
+  const unique = item?.capture_id && !items.some(other => other !== item &&
+    other.capture_id.toLowerCase() === item.capture_id.toLowerCase()) ? item : undefined;
+  editableReceipt = index === 0 ? unique : undefined;
+  renderSheet(unique);
+  discussion.render(editableReceipt, config.profile?.account_id ?? null, language);
+  byId("receipt-title-field").hidden = byId("receipt-actions").hidden = !editableReceipt;
+  byId("receipt-read-only").hidden = !item || Boolean(editableReceipt);
+  receiptCard.hidden = !item;
+  byId("receipt-count").textContent = t("receipt.history", { count: items.length }, language);
+  byId("receipt-capacity").textContent = t("receipt.capacity", { limit: MAX_RECEIPTS }, language);
+  const labels = items.map(entry => receiptLabel(entry, language, config.token));
+  const signature = JSON.stringify([language, labels]);
+  if (signature !== historyOptions) {
+    historyOptions = signature;
+    receiptSelect.replaceChildren(...labels.map((label, position) => {
+      const option = document.createElement("option");
+      option.value = String(position);
+      option.textContent = `${position ? position + 1 : t("receipt.latest", undefined, language)} · ${label}`;
+      return option;
+    }));
+  }
+  receiptSelect.value = item ? String(index) : "";
+  const video = byId("receipt-video");
+  video.textContent = item ? videoOverview(item) : "";
+  video.hidden = !video.textContent;
+  if (!item) {
     receiptLine.textContent = "";
     return;
   }
-  receiptCard.hidden = false;
-  const lines = receiptSummaryLines(latest, state.language);
-  receiptLine.textContent = [lines.capture, lines.round, lines.task].filter(Boolean).join(" · ");
-  receiptCard.dataset.captureId = latest.capture_id;
-  if (previousCapture !== latest.capture_id || (document.activeElement !== receiptTaskTitle && !receiptTaskTitle.value.trim())) {
-    receiptTaskTitle.value = latest.page_title || t("receipt.taskTitlePlaceholder", undefined, state.language);
+  const task = item.task_title || state.tasks.find(task => task.id === item.task_id)?.title || item.task_id;
+  const link = task ? t("receipt.link", { title: task }, language) : t("receipt.noLink", undefined, language);
+  const lines = receiptSummaryLines(item, language);
+  // Keep the existing latest-upload references; history needs no internal IDs.
+  const details = editableReceipt ? [lines.capture, lines.round] : [];
+  receiptLine.textContent = redactSecrets([labels[index], link, ...details].filter(Boolean).join(" · "), [config.token]);
+  if (editableReceipt) {
+    receiptCard.dataset.captureId = redactSecrets(item.capture_id, [config.token]);
+    if (changed || (document.activeElement !== receiptTaskTitle && !receiptTaskTitle.value.trim())) {
+      receiptTaskTitle.value = redactSecrets(item.page_title, [config.token]) || t("receipt.taskTitlePlaceholder", undefined, language);
+    }
+  } else {
+    receiptTaskTitle.value = "";
+    delete receiptCard.dataset.captureId;
   }
 }
+
+async function refreshUploads(): Promise<void> {
+  const generation = ++uploadRead;
+  if (!state.config.connected) return;
+  connectPanel();
+  const scope = edits;
+  const response = await send<{ uploads: UploadProgress[] }>({ type: MSG.apiProcessQueue, inspect: true });
+  if (generation !== uploadRead || scope !== edits) return;
+  activeUploads.clear();
+  if (response?.ok) {
+    for (const progress of response.uploads ?? []) activeUploads.set(progress.draftId, progress);
+  }
+  renderAll();
+}
+
+function connectPanel(): void {
+  if (sidepanelPort || !chrome.runtime.connect) return;
+  const port = chrome.runtime.connect({ name: "atrium-sidepanel" });
+  sidepanelPort = port;
+  port.onMessage?.addListener(message => {
+    if (message?.type === MSG.uploadsChanged && sidepanelPort === port) void refreshUploads();
+  });
+  port.onDisconnect?.addListener(() => {
+    if (sidepanelPort !== port) return;
+    sidepanelPort = undefined;
+    uploadRead++;
+    activeUploads.clear();
+    renderAll();
+  });
+}
+
+async function stopTransfer(progress: UploadProgress): Promise<void> {
+  if (activeUploads.get(progress.draftId)?.attemptId !== progress.attemptId) return;
+  const scope = edits;
+  const reply = await send({ type: MSG.cancelUpload, draftId: progress.draftId, attemptId: progress.attemptId });
+  if (scope !== edits) return;
+  if (!reply.ok) setStatus(settingsStatus, describeError(reply.error, state.language), "error");
+  await refreshUploads();
+}
+
+async function retryTransfer(item: QueueItem): Promise<void> {
+  if (state.busy || !matchesConnection(item, state.config) || activeUploads.has(item.draft_id)) return;
+  const scope = edits;
+  const status = activeRecordingItem()?.draft_id === item.draft_id ? recordDetailStatus
+    : activeDraft(state.store)?.draft_id === item.draft_id ? draftStatus : settingsStatus;
+  setBusy(true);
+  status.textContent = "";
+  try {
+    await scope.tail;
+    if (scope !== edits) return;
+    if (hasUnsaved(item.draft_id)) {
+      setStatus(status, t("error.uploadReview", undefined, state.language), "warn");
+      return;
+    }
+    connectPanel();
+    const reply = await send({ type: MSG.apiProcessQueue, retryId: item.draft_id,
+      key: item.idempotency_key, attemptId: item.attempt_id });
+    await reloadState();
+    if (scope !== edits) return;
+    if (reply.ok) setStatus(settingsStatus, t("settings.queueSent", { count: 1 }, state.language), "ok");
+    else if (reply.error.code !== "upload_cancelled") setStatus(status, describeError(reply.error, state.language), "error");
+  } finally {
+    setBusy(false);
+    renderAll();
+  }
+}
+
+function uploadControls(prefix: "draft" | "record", current: () => string | undefined) {
+  const status = byId(`${prefix}-upload-status`);
+  const cancel = byId<HTMLButtonElement>(`${prefix}-upload-cancel`);
+  const retry = byId<HTMLButtonElement>(`${prefix}-upload-retry`);
+  cancel.addEventListener("click", () => {
+    const progress = activeUploads.get(current() ?? "");
+    if (progress) void stopTransfer(progress);
+  });
+  retry.addEventListener("click", () => {
+    const item = queueItemFor(state.queue, current() ?? "");
+    if (item) void retryTransfer(item);
+  });
+  return () => {
+    const id = current() ?? "";
+    const progress = activeUploads.get(id);
+    const item = queueItemFor(state.queue, id);
+    cancel.hidden = !progress;
+    retry.hidden = Boolean(progress || !item || (item.hold && item.hold !== "cancelled"));
+    retry.disabled = state.busy;
+    if (progress) status.dataset.phase = progress.phase;
+    else delete status.dataset.phase;
+    let text = "";
+    if (progress) text = t(`upload.${progress.phase}`, undefined, state.language);
+    else if (item?.hold && (prefix === "record" || item.hold === "cancelled")) {
+      text = t(`settings.hold.${item.hold}`, undefined, state.language);
+    } else if (interruptedUpload(item)) text = t("upload.interrupted", undefined, state.language);
+    if (status.textContent !== text) status.textContent = text;
+  };
+}
+
+const renderRecordUpload = uploadControls("record", () => activeRecordingItem()?.draft_id);
+const renderDraftUpload = uploadControls("draft", () => activeDraft(state.store)?.draft_id);
 
 function renderQueue(): void {
   const model = queueSummaryModel(state.queue, Date.now(), state.language);
   queueSummary.textContent = model.text;
   retryQueueButton.disabled = state.busy || !state.config.connected || !model.retryEnabled;
+  otherQueue.hidden = !state.hasHidden;
+  const all = [...state.store.drafts, ...allRecordingItems(state.recordingStore)];
+  renderQueueItems(queueItems, state.queue.items, new Map(all.map(item => [item.draft_id, item.page_title])),
+    state.language, state.busy, item => void cancelUpload(item), renderAll,
+    { active: activeUploads, stop: stopTransfer, retry: retryTransfer });
+}
+
+async function cancelUpload(item: QueueItem): Promise<void> {
+  if (state.busy || !matchesConnection(item, state.config)) return;
+  setBusy(true);
+  try {
+    const response = await send({ type: MSG.cancelUpload, draftId: item.draft_id, key: item.idempotency_key,
+      removeAttempt: item.attempt_id });
+    await reloadState();
+    renderAll();
+    setStatus(settingsStatus, response.ok ? t("settings.queueRemoved", undefined, state.language)
+      : describeError(response.error, state.language), response.ok ? "ok" : "error");
+  } finally {
+    setBusy(false);
+  }
+}
+
+function canSubmit(id: string): boolean {
+  const item = queueItemFor(state.queue, id);
+  return Boolean(state.config.connected && state.config.profile?.account_id && state.config.project_id &&
+    !activeUploads.has(id) && (!item?.hold || item.hold === "edited"));
+}
+
+function hasLocalData(): boolean {
+  return Boolean(state.store.drafts.length || state.store.unavailable_count || state.queue.items.length ||
+    state.recordingStore.recordings.length || state.recordingStore.traces.length);
 }
 
 function updateControls(): void {
+  renderRecordUpload();
+  renderDraftUpload();
   const draft = activeDraft(state.store);
   connectButton.disabled = state.busy;
   disconnectButton.disabled = state.busy;
-  captureButton.disabled = state.busy;
-  reopenButton.disabled = state.busy || !draft;
-  discardButton.disabled = state.busy || !draft;
-  submitButton.disabled = state.busy || !draft || !state.config.connected;
+  const partial = Boolean(state.store.unavailable_count);
+  captureButton.disabled = state.busy || partial || state.store.drafts.length >= MAX_LOCAL_DRAFTS;
+  reopenButton.disabled = state.busy || !draft || partial;
+  discardButton.disabled = state.busy || !draft || partial;
+  draftSummary.disabled = partial;
+  submitButton.disabled = state.busy || !draft || partial || !canSubmit(draft.draft_id);
   submitButton.title = state.config.connected ? "" : t("error.notConnected", undefined, state.language);
   createTaskCheckbox.disabled = state.busy;
   taskTitleInput.disabled = state.busy;
-  exportBundleButton.disabled = state.busy;
-  importLabel.setAttribute("aria-disabled", state.busy ? "true" : "false");
-  importFileInput.disabled = state.busy;
-  const hasAnyDraft =
-    state.store.drafts.length > 0 ||
-    state.recordingStore.recordings.length > 0 ||
-    state.recordingStore.traces.length > 0;
-  clearDraftsButton.disabled = state.busy || !hasAnyDraft;
-  receiptCreateTask.disabled = state.busy || !state.config.connected || state.receipts.receipts.length === 0;
-  receiptAttachTask.disabled = state.busy || !state.config.connected || state.receipts.receipts.length === 0;
+  exportReviewButton.disabled = exportBundleButton.disabled = state.busy || partial || !hasLocalData();
+  importLabel.setAttribute("aria-disabled", state.busy || partial ? "true" : "false");
+  importFileInput.disabled = state.busy || partial;
+  clearDraftsButton.disabled = state.busy || state.hasHidden || !hasLocalData();
+  receiptCreateTask.disabled = receiptAttachTask.disabled = state.busy || !editableReceipt;
   const statusModel = recordingStatusModel(state.recordingStatus, state.language);
-  recordStartButton.disabled = state.busy || !statusModel.canStart;
+  if (!statusModel.canStart) {
+    recordingConsent = null;
+    recordTraceConsent.checked = false;
+  }
+  renderConsent();
+  recordConfirmation.hidden = !recordingConsent;
+  recordStartButton.hidden = !statusModel.canStart || Boolean(recordingConsent);
+  byId("record-options").hidden = statusModel.indicatorVisible || Boolean(recordingConsent);
+  recordConfirmButton.disabled = recordBackButton.disabled = state.busy || !recordingConsent;
+  recordStopButton.hidden = !statusModel.canStop;
+  recordCancelButton.hidden = !statusModel.canCancel;
+  recordStartButton.disabled = state.busy || recordStartButton.hidden;
   recordStopButton.disabled = state.busy || !statusModel.canStop;
   recordCancelButton.disabled = state.busy || !statusModel.canCancel;
-  traceStartButton.disabled = state.busy || !statusModel.canTraceStart;
-  recordTraceConsent.disabled = state.busy || !statusModel.canStart;
+  traceStartButton.disabled = state.busy || Boolean(recordingConsent) || !statusModel.canTraceStart;
+  recordTraceConsent.disabled = state.busy || Boolean(recordingConsent) || !statusModel.canStart;
   const activeRecording = activeRecordingItem();
-  recordSubmitButton.disabled = state.busy || !activeRecording || !state.config.connected;
+  recordSubmitButton.disabled = state.busy || !activeRecording || !canSubmit(activeRecording.draft_id) ||
+    (activeRecording.kind === "video" && !preview.hasMedia);
   recordSubmitButton.title = state.config.connected ? "" : t("error.notConnected", undefined, state.language);
   recordDiscardButton.disabled = state.busy || !activeRecording;
-  timelinePlay.disabled = state.busy || !activeRecording || activeRecording.kind !== "video";
+  updateTimelineControls();
   if (!state.busy) {
     renderProjectSelect();
     renderTaskSelect();
@@ -735,6 +1032,7 @@ function renderAll(): void {
 
 function setBusy(value: boolean): void {
   state.busy = value;
+  renderQueue();
   updateControls();
 }
 
@@ -763,49 +1061,46 @@ function readAnnotationTokenColor(): string {
   return "";
 }
 
-function stopTimelineTimer(): void {
-  if (state.timeline.timer !== undefined) {
-    const timer = state.timeline.timer;
-    state.timeline.timer = undefined;
-    try {
-      if (typeof window !== "undefined" && typeof window.clearInterval === "function") {
-        window.clearInterval(timer);
-      } else {
-        clearInterval(timer);
-      }
-    } catch {
-      // ignore timer cleanup
-    }
-  }
-}
+const filmstrip = bindFilmstrip({
+  player: recordVideo,
+  panel: recordContactSheet,
+  toggle: byId<HTMLButtonElement>("record-frames-toggle"),
+  status: byId("record-contact-sheet-text"),
+  frames: byId("record-frames"),
+}, seekTimeline);
 
-function setTimelinePlaying(playing: boolean): void {
-  if (!playing) {
-    stopTimelineTimer();
-    state.timeline.playing = false;
-    timelinePlay.textContent = t("record.play", undefined, state.language);
+const preview = bindRecordingPreview(recordVideo, () => {
+  const draft = activeVideoDraft();
+  if (!draft || draft.draft_id !== state.timeline.draftId) return;
+  if (preview.ready()) state.timeline.currentMs = preview.position();
+  renderPlayhead(draft);
+  if (mediaStatus.dataset.state !== preview.state) {
+    renderMediaStatus();
+    updateControls();
+  }
+}, filmstrip.clear);
+
+function renderMediaStatus(): void {
+  const draft = activeVideoDraft();
+  if (draft && preview.ready()) filmstrip.show(draft.media, state.language);
+  const status = preview.state;
+  mediaStatus.dataset.state = status;
+  if (status === "ready" || status === "empty") {
+    setStatus(mediaStatus, "");
     return;
   }
+  setStatus(mediaStatus, t(`record.media.${status}`, undefined, state.language),
+    status === "loading" ? undefined : status === "failed" ? "error" : "warn");
+}
+
+function seekTimeline(ms: number): void {
   const draft = activeVideoDraft();
-  if (!draft || state.timeline.playing) return;
-  state.timeline.playing = true;
-  timelinePlay.textContent = t("record.pause", undefined, state.language);
-  const tick = (): void => {
-    const current = activeVideoDraft();
-    if (!current || !state.timeline.playing) return;
-    state.timeline.currentMs = playbackAdvance(state.timeline.currentMs, 100, current.media.duration_ms);
-    renderTimeline(current);
-    if (state.timeline.currentMs >= current.media.duration_ms) {
-      setTimelinePlaying(false);
-      renderTimeline(current);
-    }
-  };
-  try {
-    if (typeof window !== "undefined" && typeof window.setInterval === "function") {
-      state.timeline.timer = window.setInterval(tick, 100) as unknown as number;
-    }
-  } catch {
-    state.timeline.playing = false;
+  if (!draft) return;
+  if (preview.ready()) preview.seek(ms);
+  else {
+    // Metadata-only bundles can still be annotated at an explicit time.
+    state.timeline.currentMs = clampTimecode(ms, draft.media.duration_ms);
+    renderPlayhead(draft);
   }
 }
 
@@ -814,10 +1109,8 @@ function ensureTimelineFor(draft: RecordingDraft): void {
     state.timeline.currentMs = clampTimecode(state.timeline.currentMs, draft.media.duration_ms);
     return;
   }
-  stopTimelineTimer();
   state.timeline.draftId = draft.draft_id;
   state.timeline.currentMs = 0;
-  state.timeline.playing = false;
   state.timeline.view = resetTimelineView();
   state.timeline.undoStack = [];
   state.timeline.redoStack = [];
@@ -827,12 +1120,19 @@ function ensureTimelineFor(draft: RecordingDraft): void {
   timelineRangeEnd.value = String(Math.min(1000, draft.media.duration_ms));
 }
 
-function renderTimeline(draft: RecordingDraft): void {
-  const duration = draft.media.duration_ms;
-  const current = clampTimecode(state.timeline.currentMs, duration);
-  state.timeline.currentMs = current;
-  const { window: timelineWindow, markers } = timelineRenderModel(draft, state.timeline.view);
-  void timelineWindow;
+function jumpToAnnotation(annotation: Annotation): void {
+  if (!annotation.time) return;
+  state.timeline.selectedAnnotationId = annotation.id;
+  seekTimeline("at_ms" in annotation.time ? annotation.time.at_ms : annotation.time.start_ms);
+  setStatus(timelineStatus, annotationTimeLabel(annotation, state.language));
+  for (const button of timelineTrack.querySelectorAll<HTMLElement>(".timeline-marker")) {
+    button.classList.toggle("is-selected", button.dataset.annotationId === annotation.id);
+  }
+}
+
+function renderMarkers(draft: RecordingDraft): void {
+  const focused = document.activeElement as HTMLElement | null;
+  const { markers } = timelineRenderModel(draft, state.timeline.view);
   const markerNodes = document.createDocumentFragment();
   for (const marker of markers) {
     const button = document.createElement("button");
@@ -847,38 +1147,49 @@ function renderTimeline(draft: RecordingDraft): void {
     button.textContent = marker.label;
     button.title = marker.title;
     button.setAttribute("aria-label", `${annotationTimeLabel(marker.annotation, state.language)} ${shapeLabel(marker.annotation, state.language)}`);
-    button.addEventListener("click", () => {
-      state.timeline.selectedAnnotationId = marker.annotation.id;
-      setStatus(timelineStatus, annotationTimeLabel(marker.annotation, state.language));
-      renderTimeline(draft);
-    });
+    button.addEventListener("click", () => jumpToAnnotation(marker.annotation));
     markerNodes.append(button);
   }
   timelineTrack.replaceChildren(markerNodes);
-  timelineTrack.setAttribute("aria-valuemin", "0");
-  timelineTrack.setAttribute("aria-valuemax", String(duration));
-  timelineTrack.setAttribute("aria-valuenow", String(current));
-  timelineScrub.min = "0";
-  timelineScrub.max = String(duration);
+  if (focused?.classList.contains("timeline-marker")) {
+    Array.from(timelineTrack.querySelectorAll<HTMLElement>(".timeline-marker"))
+      .find(button => button.dataset.annotationId === focused.dataset.annotationId)?.focus();
+  }
+}
+
+function renderPlayhead(draft: RecordingDraft): void {
+  const duration = draft.media.duration_ms;
+  const current = state.timeline.currentMs;
+  let visible = timelineWindow(duration, state.timeline.view);
+  if (current < visible.startMs || current > visible.endMs) {
+    state.timeline.view = panTimeline(state.timeline.view, current - visible.startMs - visible.spanMs / 2, duration);
+    visible = timelineWindow(duration, state.timeline.view);
+    renderMarkers(draft);
+  }
+  timelineScrub.min = String(visible.startMs);
+  timelineScrub.max = String(visible.endMs);
   timelineScrub.value = String(current);
+  timelineScrub.setAttribute("aria-valuetext", formatTimecode(current));
   timelineTimecode.textContent = formatTimecode(current);
+  timelinePlay.textContent = t(preview.playing() ? "record.pause" : "record.play", undefined, state.language);
+}
+
+function updateTimelineControls(): void {
   timelineUndo.disabled = state.busy || state.timeline.undoStack.length === 0;
   timelineRedo.disabled = state.busy || state.timeline.redoStack.length === 0;
-  timelinePlay.disabled = state.busy;
-  timelinePrevFrame.disabled = state.busy;
-  timelineNextFrame.disabled = state.busy;
-  timelineAddMarker.disabled = state.busy;
+  timelinePlay.disabled = !preview.ready();
+  timelinePrevFrame.disabled = !preview.ready();
+  timelineNextFrame.disabled = !preview.ready();
+  timelineAddMarker.disabled = state.busy || preview.state === "loading";
   timelineAddRange.disabled = state.busy;
-  timelineScrub.disabled = state.busy;
-  timelinePlay.textContent = t(state.timeline.playing ? "record.pause" : "record.play", undefined, state.language);
-  try {
-    const media = recordVideo as unknown as { currentTime?: number };
-    if (!recordVideo.hidden && typeof media.currentTime === "number") {
-      media.currentTime = current / 1000;
-    }
-  } catch {
-    // video element may be unavailable in unit harnesses
-  }
+  timelineScrub.disabled = state.busy || preview.state === "loading";
+}
+
+function renderTimeline(draft: RecordingDraft): void {
+  timelineZoomReset.textContent = `${Number(state.timeline.view.zoom.toFixed(2)).toLocaleString(state.language)}×`;
+  renderMarkers(draft);
+  renderPlayhead(draft);
+  updateTimelineControls();
 }
 
 async function handleRecordingSelect(recordingId: string): Promise<void> {
@@ -891,7 +1202,7 @@ async function handleRecordingSelect(recordingId: string): Promise<void> {
     setStatus(recordStatus, describeError(response.error, state.language), "error");
     return;
   }
-  state.recordingStore = response.store;
+  await reloadState();
   state.recordListSignature = "";
   resetRecordDiscardArm();
   renderRecording();
@@ -915,9 +1226,12 @@ function buildRecordingAnnotationRow(draft: RecordingDraftLike, annotation: Anno
   kind.className = "annotation-kind";
   kind.textContent = shapeLabel(annotation, language);
 
-  const time = document.createElement("span");
-  time.className = "record-annotation-time";
+  const time = document.createElement("button");
+  time.type = "button";
+  time.hidden = !annotation.time;
+  time.className = "button button--compact record-annotation-time";
   time.textContent = annotationTimeLabel(annotation, language);
+  time.addEventListener("click", () => jumpToAnnotation(annotation));
 
   const swatch = document.createElement("span");
   swatch.className = "annotation-swatch";
@@ -930,7 +1244,10 @@ function buildRecordingAnnotationRow(draft: RecordingDraftLike, annotation: Anno
   remove.textContent = t("overlay.delete", undefined, language);
   remove.setAttribute("aria-label", t("record.deleteAnnotation", undefined, language));
   remove.addEventListener("click", () => {
-    void deleteRecordingAnnotation(draft, annotation.id);
+    queueRecordingEdit(draft.draft_id, () => {
+      const current = activeVideoDraft();
+      if (current) return applyRecordingAnnotations(current.annotations.filter(item => item.id !== annotation.id));
+    });
   });
 
   head.append(badge, kind, time, swatch, remove);
@@ -940,14 +1257,35 @@ function buildRecordingAnnotationRow(draft: RecordingDraftLike, annotation: Anno
   textarea.rows = 2;
   textarea.maxLength = 4000;
   textarea.placeholder = t("draft.notePlaceholder", undefined, language);
-  textarea.value = annotation.note ?? "";
+  textarea.value = edits.dirty.get(`${draft.draft_id}:${annotation.id}`) ?? annotation.note ?? "";
   textarea.setAttribute("aria-label", t("record.annotationNoteAria", { shape: shapeLabel(annotation, language) }, language));
   textarea.addEventListener("change", () => {
-    void saveRecordingNote(draft.draft_id, annotation.id, textarea.value);
+    queueTextEdit(draft.draft_id, annotation.id, textarea.value, true);
   });
 
   row.append(head, textarea);
   return row;
+}
+
+function renderTrace(active: RecordingDraftLike | null, move = 0): void {
+  const trace = active?.trace;
+  const total = trace ? trace.network.length + trace.console.length + trace.actions.length : 0;
+  const last = Math.max(0, Math.ceil(total / tracePageSize) - 1);
+  traceOffset = Math.min(last * tracePageSize, Math.max(0, traceOffset + move * tracePageSize));
+  recordTracePreview.hidden = !trace;
+  tracePaging.hidden = total <= tracePageSize;
+  tracePrev.disabled = traceOffset === 0;
+  traceNext.disabled = traceOffset + tracePageSize >= total;
+  const entries = trace && active ? tracePreviewLines(active, tracePageSize, traceOffset) : [];
+  tracePage.textContent = total ? t("record.tracePage", {
+    start: traceOffset + 1, end: traceOffset + entries.length, total,
+  }, state.language) : "";
+  const contents = trace ? entries.join("\n") || t("record.traceEmpty", undefined, state.language) : "";
+  if (contents !== recordTraceLines.textContent || move) {
+    recordTraceLines.textContent = contents;
+    recordTraceLines.scrollTop = 0;
+  }
+  if (move && (move < 0 ? tracePrev : traceNext).disabled) recordTraceLines.focus();
 }
 
 function renderRecording(): void {
@@ -972,16 +1310,16 @@ function renderRecording(): void {
   );
 
   const items = allRecordingItems(state.recordingStore);
-  recordListEmpty.hidden = items.length > 0;
+  byId("record-library").hidden = items.length === 0;
+  recordListEmpty.hidden = items.length > 0 || statusModel.indicatorVisible;
   const fragment = document.createDocumentFragment();
   const active = activeRecordingItem();
   for (const item of items) {
-    const queueItem = queueItemForDraft(state.queue, item.draft_id);
-    const badge = recordingBadgeModel(item, queueItem, language);
+    const queueItem = queueItemFor(state.queue, item.draft_id);
+    const badge = transferBadge(item.draft_id, queueItem, recordingBadgeModel(item, queueItem, language));
     const button = document.createElement("button");
     button.type = "button";
     button.className = "draft-list__item";
-    button.setAttribute("role", "listitem");
     const isActive = active?.draft_id === item.draft_id;
     button.classList.toggle("is-active", isActive);
     button.setAttribute("aria-pressed", isActive ? "true" : "false");
@@ -990,23 +1328,48 @@ function renderRecording(): void {
       recordingListLabel(item, badge.label, language) +
       (isActive ? ` · ${t("draft.selected", undefined, language)}` : "");
     button.addEventListener("click", () => {
+      if (isActive && item.kind === "video" && ["missing", "failed"].includes(preview.state)) {
+        preview.select(null);
+        renderRecording();
+        return;
+      }
       void handleRecordingSelect(item.draft_id);
     });
     fragment.append(button);
   }
   recordDraftList.replaceChildren(fragment);
 
+  if (recordDetail.dataset.draftId !== (active?.draft_id ?? "")) {
+    traceOffset = 0;
+    recordTraceLines.scrollTop = 0;
+    recordDetail.dataset.draftId = active?.draft_id ?? "";
+    recordSummary.value = active?.summary ?? "";
+    setStatus(recordDetailStatus, "");
+    resetRecordDiscardArm();
+  }
+  preview.select(active?.kind === "video" ? active : null);
+  renderTrace(active);
+  renderMediaStatus();
+  if (active?.kind !== "video") {
+    state.timeline.draftId = null;
+    state.recordListSignature = "";
+    recordAnnotationList.replaceChildren();
+    timelineTrack.replaceChildren();
+    recordTimeline.hidden = true;
+    recordContactSheet.hidden = true;
+  }
   if (!active) {
     recordDetail.hidden = true;
-    stopTimelineTimer();
+    recordDetailTitle.textContent = recordDetailMeta.textContent = "";
+    recordTraceSummary.textContent = "";
     timelineStatus.textContent = "";
     updateControls();
     return;
   }
   recordDetail.hidden = false;
   recordDetailTitle.textContent = recordingDetailTitle(active, language);
-  const activeQueue = queueItemForDraft(state.queue, active.draft_id);
-  const activeBadge = recordingBadgeModel(active, activeQueue, language);
+  const activeQueue = queueItemFor(state.queue, active.draft_id);
+  const activeBadge = transferBadge(active.draft_id, activeQueue, recordingBadgeModel(active, activeQueue, language));
   recordDetailBadge.textContent = activeBadge.label;
   recordDetailBadge.className = activeBadge.className;
   recordDetailMeta.textContent = recordingMetaLabel(active, language);
@@ -1029,41 +1392,25 @@ function renderRecording(): void {
   if (active.kind === "video") {
     ensureTimelineFor(active);
     recordTimeline.hidden = false;
-    recordContactSheet.hidden = false;
-    recordTracePreview.hidden = true;
-    recordTraceLines.textContent = "";
-    if (typeof active.media_data_url === "string" && active.media_data_url) {
-      recordVideo.hidden = false;
-      (recordVideo as unknown as { src: string }).src = active.media_data_url;
-    } else {
-      recordVideo.hidden = true;
-    }
-    const signature = `${active.draft_id}:${language}:${active.annotations
-      .map((annotation) => `${annotation.id}:${annotation.type}:${annotation.type === "pin" ? annotation.number : ""}:${annotation.note ?? ""}`)
-      .join("|")}`;
+    const signature = JSON.stringify([active.draft_id, language, active.annotations.map(({ note, ...rest }) => rest)]);
     if (signature !== state.recordListSignature) {
       state.recordListSignature = signature;
       recordAnnotationList.replaceChildren(
         ...active.annotations.map((annotation) => buildRecordingAnnotationRow(active, annotation)),
       );
+    } else {
+      recordAnnotationList.querySelectorAll<HTMLTextAreaElement>("textarea").forEach((textarea, index) => {
+        const annotation = active.annotations[index];
+        if (document.activeElement !== textarea) textarea.value = edits.dirty.get(`${active.draft_id}:${annotation?.id}`) ?? annotation?.note ?? "";
+      });
     }
     recordAnnotationEmpty.hidden = active.annotations.length > 0;
     renderTimeline(active);
   } else {
-    stopTimelineTimer();
-    state.timeline.playing = false;
-    recordTimeline.hidden = true;
-    recordContactSheet.hidden = true;
-    recordVideo.hidden = true;
-    recordTracePreview.hidden = false;
-    const lines = tracePreviewLines(active);
-    recordTraceLines.textContent = lines.length > 0 ? lines.join("\n") : "—";
-    recordAnnotationList.replaceChildren();
     recordAnnotationEmpty.hidden = true;
-    state.recordListSignature = "";
   }
-  if (document.activeElement !== recordSummary && recordSummary.value !== active.summary) {
-    recordSummary.value = active.summary;
+  if (document.activeElement !== recordSummary) {
+    recordSummary.value = edits.dirty.get(`${active.draft_id}:summary`) ?? active.summary;
   }
   updateControls();
 }
@@ -1078,59 +1425,56 @@ function resetRecordDiscardArm(): void {
   recordDiscardButton.textContent = t("record.discard", undefined, state.language);
 }
 
-async function saveRecordingNote(recordingId: string, annotationId: string, note: string): Promise<void> {
-  setStatus(recordDetailStatus, t("draft.savingNote", undefined, state.language));
-  const response = await send<{ draft: RecordingDraftLike }>({
-    type: MSG.recordingUpdateNote,
-    recordingId,
-    annotationId,
-    note,
+// A change on blur may immediately precede another edit or Submit. Serialize those
+// actions so the next annotation snapshot includes the redacted, persisted note.
+function queueRecordingEdit(id: string, edit: () => void | Promise<void>): void {
+  const scope = edits;
+  scope.tail = scope.tail.then(async () => {
+    if (scope === edits && activeRecordingItem()?.draft_id === id) await edit();
+  }).catch(() => {
+    if (scope === edits && activeRecordingItem()?.draft_id === id) {
+      scope.dirty.set(`${id}:annotations`, "");
+      setStatus(recordDetailStatus, t("error.unknown", undefined, state.language), "error");
+    }
   });
-  if (!response.ok) {
-    setStatus(recordDetailStatus, describeError(response.error, state.language), "error");
-    return;
-  }
-  await reloadState();
-  state.recordListSignature = "";
-  renderRecording();
-  setStatus(recordDetailStatus, t("draft.noteSaved", undefined, state.language), "ok");
 }
 
 async function applyRecordingAnnotations(
   nextAnnotations: Annotation[],
-  options: { pushUndo: boolean },
+  operation: "add" | "undo" | "redo" = "add",
 ): Promise<void> {
-  const draft = activeRecordingItem();
+  const draft = activeVideoDraft();
   if (!draft) return;
-  const previous = draft.annotations.map((annotation) => ({ ...annotation }));
-  if (options.pushUndo) {
-    state.timeline.undoStack.push(previous);
-    if (state.timeline.undoStack.length > 50) state.timeline.undoStack.shift();
-    state.timeline.redoStack = [];
-  }
+  // Undo changes membership, keeping edits to annotations that still exist.
+  const latest = new Map(draft.annotations.map(item => [item.id, item]));
+  const scope = edits;
   const response = await send<{ draft: RecordingDraftLike }>({
     type: MSG.recordingSetAnnotations,
     recordingId: draft.draft_id,
-    annotations: nextAnnotations,
+    annotations: nextAnnotations.map(item => latest.get(item.id) ?? item),
   });
+  if (scope !== edits || activeVideoDraft()?.draft_id !== draft.draft_id) return;
   if (!response.ok) {
-    if (options.pushUndo) state.timeline.undoStack.pop();
+    scope.dirty.set(`${draft.draft_id}:annotations`, "");
     setStatus(timelineStatus, describeError(response.error, state.language), "error");
-    renderRecording();
     return;
   }
+  scope.dirty.delete(`${draft.draft_id}:annotations`);
+  const { undoStack, redoStack } = state.timeline;
+  if (operation === "undo") undoStack.pop();
+  if (operation === "redo") redoStack.pop();
+  if (operation === "add") redoStack.length = 0;
+  const stack = operation === "undo" ? redoStack : undoStack;
+  stack.push(draft.annotations);
+  if (stack.length > 50) stack.shift();
   await reloadState();
-  state.recordListSignature = "";
+  if (scope !== edits) return;
   renderRecording();
+  if (activeVideoDraft()?.draft_id !== draft.draft_id) return;
   setStatus(timelineStatus, t("record.timelineStatus", undefined, state.language), "ok");
 }
 
-async function deleteRecordingAnnotation(draft: RecordingDraftLike, annotationId: string): Promise<void> {
-  const next = draft.annotations.filter((annotation) => annotation.id !== annotationId);
-  await applyRecordingAnnotations(next, { pushUndo: true });
-}
-
-function addMarkerAtPlayhead(): void {
+function addMarkerAtPlayhead(position: number): Promise<void> | void {
   const draft = activeVideoDraft();
   if (!draft) return;
   const color = readAnnotationTokenColor();
@@ -1139,21 +1483,23 @@ function addMarkerAtPlayhead(): void {
     return;
   }
   try {
-    const marker = createVideoMarkerAnnotation(draft, state.timeline.currentMs, draft.media.duration_ms, { color });
-    void applyRecordingAnnotations([...draft.annotations, marker], { pushUndo: true });
+    const marker = createVideoMarkerAnnotation(draft, position, draft.media.duration_ms, { color });
+    return applyRecordingAnnotations([...draft.annotations, marker]);
   } catch (error) {
     setStatus(timelineStatus, redactSecrets(errorMessage(error)), "error");
   }
 }
 
-function addRangeFromInputs(): void {
+function addRangeFromInputs(): Promise<void> | void {
   const draft = activeVideoDraft();
   if (!draft) return;
-  const startMs = Number(timelineRangeStart.value);
-  const endMs = Number(timelineRangeEnd.value);
+  const startMs = Number(timelineRangeStart.value || NaN);
+  const endMs = Number(timelineRangeEnd.value || NaN);
   const checked = validateRangeInputs(startMs, endMs, draft.media.duration_ms);
   if (!checked.ok) {
-    setStatus(timelineStatus, checked.message, "error");
+    const key = !Number.isInteger(startMs) || !Number.isInteger(endMs) ? "record.rangeInteger"
+      : startMs < 0 || endMs > draft.media.duration_ms ? "record.rangeBounds" : "record.rangeOrder";
+    setStatus(timelineStatus, t(key, undefined, state.language), "error");
     return;
   }
   const color = readAnnotationTokenColor();
@@ -1164,28 +1510,77 @@ function addRangeFromInputs(): void {
       startMs: checked.start_ms,
       endMs: checked.end_ms,
     });
-    void applyRecordingAnnotations([...draft.annotations, range], { pushUndo: true });
+    return applyRecordingAnnotations([...draft.annotations, range]);
   } catch (error) {
     setStatus(timelineStatus, redactSecrets(errorMessage(error)), "error");
   }
 }
 
-function undoRecordingAnnotation(): void {
+function restoreRecordingAnnotations(operation: "undo" | "redo"): void {
   const draft = activeVideoDraft();
   if (!draft) return;
-  const previous = state.timeline.undoStack.pop();
-  if (!previous) return;
-  state.timeline.redoStack.push(draft.annotations.map((annotation) => ({ ...annotation })));
-  void applyRecordingAnnotations(previous, { pushUndo: false });
+  queueRecordingEdit(draft.draft_id, () => {
+    const snapshot = (operation === "undo" ? state.timeline.undoStack : state.timeline.redoStack).at(-1);
+    if (snapshot) return applyRecordingAnnotations(snapshot, operation);
+  });
 }
 
-function redoRecordingAnnotation(): void {
-  const draft = activeVideoDraft();
-  if (!draft) return;
-  const next = state.timeline.redoStack.pop();
-  if (!next) return;
-  state.timeline.undoStack.push(draft.annotations.map((annotation) => ({ ...annotation })));
-  void applyRecordingAnnotations(next, { pushUndo: false });
+interface RecordingConsent {
+  target: { id: number; windowId: number; origin: string };
+  video: boolean;
+  attachTrace: boolean;
+}
+
+let recordingConsent: RecordingConsent | null = null;
+let consentRevision = 0;
+
+function renderConsent(): void {
+  const target = byId("record-target");
+  if (!recordingConsent) {
+    target.textContent = "";
+    return;
+  }
+  const { video, attachTrace, target: { origin } } = recordingConsent;
+  const prompt = t(video ? "record.reviewVideo" : "record.reviewTrace", { origin }, state.language);
+  const privacy = !video || attachTrace ? ` ${t("record.traceOnlyHint", undefined, state.language)}` : "";
+  target.textContent = prompt + privacy;
+  recordConfirmButton.textContent = t(video ? "record.confirmVideo" : "record.confirmTrace", undefined, state.language);
+}
+
+function resetConsent(restoreFocus = false): void {
+  ++consentRevision;
+  recordTraceConsent.checked = false;
+  if (!recordingConsent) return;
+  const previous = recordingConsent.video ? recordStartButton : traceStartButton;
+  recordingConsent = null;
+  updateControls();
+  if (restoreFocus) previous.focus();
+}
+
+async function reviewRecording(video: boolean): Promise<void> {
+  if (state.busy || recordingConsent) return;
+  const revision = ++consentRevision;
+  const attachTrace = video && recordTraceConsent.checked;
+  recordTraceConsent.checked = false;
+  const language = state.language;
+  setBusy(true);
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (revision !== consentRevision) return;
+    if (!tab || typeof tab.id !== "number" || !/^https?:\/\//i.test(tab.url ?? "")) {
+      setStatus(recordStatus, t("capture.unsupportedPage", undefined, language), "error");
+      return;
+    }
+    const origin = new URL(tab.url!).origin;
+    recordingConsent = { video, attachTrace, target: { id: tab.id, windowId: tab.windowId, origin } };
+    setStatus(recordStatus, "");
+  } catch {
+    setStatus(recordStatus, t("capture.tabUnavailable", undefined, language), "error");
+  } finally {
+    setBusy(false);
+    // Holding Enter when opening the review cannot also start recording.
+    if (recordingConsent) recordBackButton.focus();
+  }
 }
 
 async function requestRecordingPermissionsFromGesture(): Promise<boolean> {
@@ -1201,26 +1596,32 @@ async function requestRecordingPermissionsFromGesture(): Promise<boolean> {
     ).chrome?.permissions;
     if (typeof permissions?.request !== "function") return false;
     // Must be the first await in the click handler so the user gesture remains valid.
-    return await permissions.request({ permissions: ["tabCapture", "offscreen"] });
+    return await permissions.request({ permissions: ["offscreen"] });
   } catch {
     return false;
   }
 }
 
-async function handleRecordingStart(): Promise<void> {
-  if (state.busy) return;
-  const granted = await requestRecordingPermissionsFromGesture();
-  if (!granted) {
-    setStatus(recordStatus, t("record.permissionNeeded", undefined, state.language), "error");
-    return;
-  }
+async function confirmRecording(): Promise<void> {
+  const consent = recordingConsent;
+  if (state.busy || !consent) return;
+  let release = false;
   setBusy(true);
   try {
+    if (consent.video && !await requestRecordingPermissionsFromGesture()) {
+      setStatus(recordStatus, t("record.permissionNeeded", undefined, state.language), "error");
+      return;
+    }
+    release = consent.video;
+    if (recordingConsent !== consent) return;
+    resetConsent();
     const response = await send<{ status: RecordingStatus }>({
-      type: MSG.recordingStart,
+      type: consent.video ? MSG.recordingStart : MSG.traceStart,
       userInitiated: true,
-      attachTrace: recordTraceConsent.checked,
+      target: consent.target,
+      attachTrace: consent.attachTrace,
     });
+    if (response.ok) release = false;
     await reloadState();
     state.recordListSignature = "";
     renderAll();
@@ -1228,34 +1629,17 @@ async function handleRecordingStart(): Promise<void> {
       setStatus(recordStatus, describeError(response.error, state.language), "error");
       return;
     }
-    setStatus(recordStatus, t("record.recordingStarted", undefined, state.language), "ok");
-  } catch (error) {
-    setStatus(recordStatus, redactSecrets(errorMessage(error)), "error");
-  } finally {
-    setBusy(false);
-  }
-}
-
-async function handleTraceStart(): Promise<void> {
-  if (state.busy) return;
-  setBusy(true);
-  try {
-    const response = await send<{ status: RecordingStatus }>({
-      type: MSG.traceStart,
-      userInitiated: true,
-    });
-    await reloadState();
-    state.recordListSignature = "";
-    renderAll();
-    if (!response.ok) {
-      setStatus(recordStatus, describeError(response.error, state.language), "error");
-      return;
+    if (state.recordingStatus.state === "recording") {
+      setStatus(recordStatus, t(consent.video ? "record.recordingStarted" : "record.traceStarted", undefined, state.language), "ok");
     }
-    setStatus(recordStatus, t("record.traceStarted", undefined, state.language), "ok");
   } catch (error) {
     setStatus(recordStatus, redactSecrets(errorMessage(error)), "error");
   } finally {
+    if (release) await send({ type: MSG.recordingReleaseUnused });
+    if (recordingConsent === consent) resetConsent();
     setBusy(false);
+    if (!recordStopButton.hidden) recordStopButton.focus();
+    else (consent.video ? recordStartButton : traceStartButton).focus();
   }
 }
 
@@ -1297,7 +1681,6 @@ async function handleRecordingCancel(): Promise<void> {
   setBusy(true);
   try {
     const response = await send<{ status: RecordingStatus }>({ type: MSG.recordingCancel });
-    stopTimelineTimer();
     await reloadState();
     state.recordListSignature = "";
     renderAll();
@@ -1313,7 +1696,8 @@ async function handleRecordingCancel(): Promise<void> {
 
 async function handleRecordingSubmit(): Promise<void> {
   const item = activeRecordingItem();
-  if (!item || state.busy) return;
+  if (!item || state.busy || (item.kind === "video" && !preview.hasMedia)) return;
+  const scope = edits;
   const language = state.language;
   if (!state.config.connected) {
     setStatus(recordDetailStatus, t("error.notConnected", undefined, language), "warn");
@@ -1327,8 +1711,22 @@ async function handleRecordingSubmit(): Promise<void> {
     return;
   }
   setBusy(true);
-  setStatus(recordDetailStatus, t("record.sending", undefined, language));
+  recordDetailStatus.textContent = "";
   try {
+    const pending = scope.tail;
+    await pending;
+    if (scope !== edits || activeRecordingItem()?.draft_id !== item.draft_id) return;
+    if (pending !== scope.tail || hasUnsaved(item.draft_id)) {
+      setStatus(recordDetailStatus, t("error.unknown", undefined, language), "error");
+      return;
+    }
+    if (!canSubmit(item.draft_id)) {
+      renderAll();
+      setStatus(recordDetailStatus, t("error.uploadReview", undefined, language), "warn");
+      return;
+    }
+    const description = activeRecordingItem()?.summary;
+    connectPanel();
     const response = await send<{
       result: { capture_id: string; round_id: string | null };
       recording_id: string;
@@ -1337,11 +1735,16 @@ async function handleRecordingSubmit(): Promise<void> {
       type: MSG.apiSubmitRecording,
       recordingId: item.draft_id,
       ...(state.config.project_id ? { projectId: state.config.project_id } : {}),
-      taskId: createTask ? null : taskSelect.value || item.task_id || null,
+      taskId: createTask ? null : taskSelect.value || null,
     });
     await reloadState();
     state.recordListSignature = "";
     renderAll();
+    if (scope !== edits) return;
+    if (!response.ok && response.error.code === "upload_cancelled") {
+      if (!queueItemFor(state.queue, item.draft_id)) setStatus(recordDetailStatus, t("upload.stopped", undefined, language));
+      return;
+    }
     if (!response.ok) {
       setStatus(
         recordDetailStatus,
@@ -1350,32 +1753,17 @@ async function handleRecordingSubmit(): Promise<void> {
       );
       return;
     }
-    const description = item.summary || undefined;
-    setStatus(recordStatus, t("capture.sent", undefined, language), "ok");
+    setStatus(recordStatus, t("record.sent", undefined, language), "ok");
     if (createTask) {
-      const taskResponse = await send<{ result: { task_id: string; task_title: string } }>({
+      await runReceiptTask({
         type: MSG.apiCreateTaskFromCapture,
         captureId: response.result.capture_id,
         title,
         ...(description ? { description } : {}),
       });
-      state.receipts = await loadReceiptStore();
-      if (taskResponse.ok) {
-        setStatus(
-          recordDetailStatus,
-          t("receipt.taskCreated", { title: taskResponse.result.task_title }, language),
-          "ok",
-        );
-        await refreshTasks();
-      } else {
-        setStatus(receiptStatus, describeError(taskResponse.error, language), "error");
-      }
-      renderReceipt();
-    } else {
-      setStatus(recordDetailStatus, t("record.sent", undefined, language), "ok");
     }
   } catch (error) {
-    setStatus(recordDetailStatus, redactSecrets(errorMessage(error)), "error");
+    if (scope === edits) setStatus(recordDetailStatus, redactSecrets(errorMessage(error)), "error");
   } finally {
     setBusy(false);
   }
@@ -1402,8 +1790,6 @@ async function handleRecordingDiscard(): Promise<void> {
       setStatus(recordDetailStatus, describeError(response.error, state.language), "error");
       return;
     }
-    state.recordingStore = response.store;
-    stopTimelineTimer();
     await reloadState();
     state.recordListSignature = "";
     state.timeline.draftId = null;
@@ -1414,28 +1800,49 @@ async function handleRecordingDiscard(): Promise<void> {
   }
 }
 
-async function handleRecordingSummaryChange(): Promise<void> {
-  const item = activeRecordingItem();
-  if (!item) return;
-  setStatus(recordDetailStatus, t("draft.savingSummary", undefined, state.language));
-  const response = await send<{ draft: RecordingDraftLike }>({
-    type: MSG.recordingSetSummary,
-    recordingId: item.draft_id,
-    summary: recordSummary.value,
-  });
-  if (!response.ok) {
-    setStatus(recordDetailStatus, describeError(response.error, state.language), "error");
-    return;
-  }
-  await reloadState();
-  state.recordListSignature = "";
-  renderRecording();
-  setStatus(recordDetailStatus, t("draft.savedLocally", undefined, state.language), "ok");
-}
-
 // ------------------------------------------------------------------ connection actions
 
+let taskGeneration = 0;
+function invalidateEdits(): void {
+  uploadRead++;
+  activeUploads.clear();
+  edits = newEditScope();
+  state.listSignature = state.recordListSignature = "";
+  delete draftCard.dataset.draftId;
+  delete recordDetail.dataset.draftId;
+  renderTrace(null);
+  state.timeline.draftId = null;
+  timelineStatus.textContent = "";
+}
+
+function applyConnection(config: ConnectionConfig): void {
+  const previous = state.config;
+  state.config = config;
+  if (sameConnection(previous, config)) return;
+  clearSheet();
+  resetConsent();
+  invalidateEdits();
+  taskGeneration++;
+  state.tasks = [];
+  state.tasksProjectId = state.tasksError = state.selectedTaskId = null;
+  state.tasksLoading = false;
+  state.receipts = { schema_version: 1, receipts: [] };
+  renderReceipt();
+  state.queue = { schema_version: 1, items: [] };
+  taskTitleInput.value = receiptTaskTitle.value = "";
+  // Change the destination and clear its token together. Unrelated draft
+  // writes must never redirect credentials being entered in the form.
+  patInput.value = "";
+  serverInput.value = config.server_url;
+  connectionStatus.textContent = "";
+  receiptStatus.textContent = draftStatus.textContent = recordDetailStatus.textContent = "";
+  createTaskCheckbox.checked = false;
+  discussion.render(undefined, null, state.language);
+  resetClearArm();
+}
+
 async function refreshTasks(): Promise<void> {
+  const generation = ++taskGeneration;
   if (!state.config.connected || !state.config.project_id) {
     state.tasks = [];
     state.tasksProjectId = null;
@@ -1452,6 +1859,7 @@ async function refreshTasks(): Promise<void> {
     type: MSG.apiListTasks,
     projectId,
   });
+  if (taskGeneration !== generation) return;
   state.tasksLoading = false;
   if (!response.ok) {
     state.tasks = [];
@@ -1465,14 +1873,23 @@ async function refreshTasks(): Promise<void> {
     state.tasks = response.tasks;
     state.tasksProjectId = projectId;
     state.tasksError = null;
+    if (state.selectedTaskId && !response.tasks.some(task => task.id === state.selectedTaskId)) {
+      state.selectedTaskId = null;
+    }
   }
   renderDestination();
+  renderReceipt();
   updateControls();
 }
 
 async function processQueue(retryAll: boolean, announce = false): Promise<boolean> {
   if (!state.config.connected || state.busy) return false;
-  if (!retryAll && state.queue.items.length === 0) return false;
+  if (!queueSummaryModel(state.queue, Date.now(), state.language).retryEnabled) {
+    renderAll();
+    return false;
+  }
+  connectPanel();
+  const scope = edits;
   if (announce) setStatus(settingsStatus, t("settings.processingQueue", undefined, state.language));
   const response = await send<{
     processed: number;
@@ -1481,9 +1898,8 @@ async function processQueue(retryAll: boolean, announce = false): Promise<boolea
     remaining: number;
     next_retry_at: number | null;
   }>({ type: MSG.apiProcessQueue, retryAll });
-  state.store = await loadDraftStore();
-  state.queue = await loadQueueStore();
-  state.receipts = await loadReceiptStore();
+  await reloadState();
+  if (scope !== edits) return false;
   state.listSignature = "";
   renderAll();
   if (!response.ok) {
@@ -1494,7 +1910,7 @@ async function processQueue(retryAll: boolean, announce = false): Promise<boolea
     setStatus(
       settingsStatus,
       response.sent.length > 0
-        ? t("settings.queueSummaryReady", { count: state.queue.items.length }, state.language)
+        ? t("settings.queueSent", { count: response.sent.length }, state.language)
         : queueSummaryModel(state.queue, Date.now(), state.language).text,
       response.sent.length > 0 ? "ok" : undefined,
     );
@@ -1515,6 +1931,7 @@ async function handleConnect(): Promise<void> {
       token: patInput.value.trim(),
       savedToken: state.config.token,
       savedServerUrl: state.config.server_url,
+      expected: state.config,
     });
   } catch (error) {
     if (
@@ -1539,7 +1956,7 @@ async function handleConnect(): Promise<void> {
     return;
   }
   try {
-    state.config = accepted.config;
+    applyConnection(accepted.config);
     serverInput.value = state.config.server_url;
     patInput.value = "";
     renderConnection();
@@ -1548,19 +1965,25 @@ async function handleConnect(): Promise<void> {
     const response = await send<{ result: ConnectionTestResult }>({
       type: MSG.apiTestConnection,
     });
-    state.config = await loadConfig();
+    await reloadState();
+    if (state.config.server_url !== accepted.config.server_url ||
+        (state.config.token && state.config.token !== accepted.config.token)) return;
     if (!response.ok) {
-      renderConnection();
+      renderAll();
+      const message = describeError(response.error, language);
       setStatus(
         connectionStatus,
-        t("conn.savedUnverified", { message: describeError(response.error, language) }, language),
+        state.config.token ? t("conn.savedUnverified", { message }, language) : message,
         "error",
       );
       return;
     }
+    if (!state.config.connected || state.config.profile?.account_id !== response.result.auth.account_id) return;
+    const verified = state.config;
     state.listSignature = "";
     renderAll();
     await refreshTasks();
+    if (!sameConnection(verified, state.config)) return;
     void processQueue(false);
     const projects = response.result.projects;
     const selected = state.config.projects.find((project) => project.id === state.config.project_id);
@@ -1583,18 +2006,10 @@ async function handleConnect(): Promise<void> {
 async function handleDisconnect(): Promise<void> {
   if (state.busy) return;
   setBusy(true);
-  const previousUrl = state.config.server_url;
   try {
-    state.config = await disconnectConfig();
-    state.tasks = [];
-    state.tasksProjectId = null;
-    state.tasksError = null;
+    await disconnectConfig(undefined, state.config);
+    await reloadState();
     patInput.value = "";
-    try {
-      await removeOriginPermission(previousUrl);
-    } catch {
-      // permission may already be gone
-    }
     renderAll();
     setStatus(connectionStatus, t("conn.disconnectedStatus", undefined, state.language), "ok");
   } catch (error) {
@@ -1609,26 +2024,14 @@ async function handleDisconnect(): Promise<void> {
 async function handleProjectChange(): Promise<void> {
   if (state.busy) return;
   const projectId = projectSelect.value || null;
+  if (projectId === state.config.project_id) return;
   try {
-    state.config = await setSelectedProject(projectId);
+    await setSelectedProject(projectId, undefined, state.config);
+    await reloadState();
   } catch (error) {
     setStatus(connectionStatus, connectErrorMessage(error, state.language), "error");
     renderAll();
     return;
-  }
-  state.tasks = [];
-  state.tasksProjectId = null;
-  state.tasksError = null;
-  const draft = activeDraft(state.store);
-  if (draft) {
-    const response = await send<{ draft: CaptureDraft }>({
-      type: MSG.draftSetDestination,
-      draftId: draft.draft_id,
-      projectId,
-    });
-    if (response.ok) {
-      state.store = await loadDraftStore();
-    }
   }
   renderAll();
   await refreshTasks();
@@ -1636,21 +2039,28 @@ async function handleProjectChange(): Promise<void> {
 
 async function handleTaskChange(): Promise<void> {
   if (state.busy) return;
-  const draft = activeDraft(state.store);
-  if (!draft) return;
-  const response = await send<{ draft: CaptureDraft }>({
-    type: MSG.draftSetDestination,
-    draftId: draft.draft_id,
-    taskId: taskSelect.value || null,
+  const taskId = taskSelect.value || null;
+  if (taskId && !state.tasks.some(task => task.id === taskId)) return;
+  state.selectedTaskId = taskId;
+  const draft = activeDraft(state.store) ?? activeRecordingItem();
+  if (!draft || !state.config.project_id) return;
+  const generation = taskGeneration;
+  const response = await send({
+    ...(draft.kind === "screenshot"
+      ? { type: MSG.draftSetDestination, draftId: draft.draft_id }
+      : { type: MSG.recordingSetDestination, recordingId: draft.draft_id }),
+    projectId: state.config.project_id,
+    taskId,
   });
+  if (generation !== taskGeneration || taskId !== state.selectedTaskId) return;
   if (!response.ok) {
-    setStatus(draftStatus, describeError(response.error, state.language), "error");
+    state.selectedTaskId = null;
+    renderTaskSelect();
+    setStatus(tasksStatus, describeError(response.error, state.language), "error");
     return;
   }
-  state.store = await loadDraftStore();
-  state.listSignature = "";
-  renderDraft();
-  renderTaskSelect();
+  await reloadState();
+  renderAll();
 }
 
 // ------------------------------------------------------------------ capture + draft actions
@@ -1677,22 +2087,37 @@ async function refreshTabContext(): Promise<void> {
   }
 }
 
-async function reloadState(): Promise<void> {
-  const [config, store, queue, receipts, recordingStore, recordingStatus] = await Promise.all([
-    loadConfig(),
-    loadDraftStore(),
-    loadQueueStore(),
-    loadReceiptStore(),
-    loadRecordingStore(),
-    loadRecordingStatus(),
-  ]);
-  state.config = config;
-  state.store = store;
-  state.queue = queue;
-  state.receipts = receipts;
-  state.recordingStore = recordingStore;
-  state.recordingStatus = recordingStatus;
-  serverInput.value = config.server_url;
+let currentRead: Promise<void> | undefined;
+let requestedRead = 0;
+function reloadState(): Promise<void> {
+  // Only one set of large screenshots needs to be hydrated at a time.
+  requestedRead++;
+  return currentRead ??= readLatestState();
+}
+
+async function readLatestState(): Promise<void> {
+  try {
+    for (;;) {
+      const request = requestedRead;
+      const [config, store, queue, receipts, recordingStore, recordingStatus] = await Promise.all([
+        loadConfig(), loadDraftStore(), loadQueueStore(), loadReceiptStore(), loadRecordingStore(), loadRecordingStatus(),
+      ]);
+      if (request !== requestedRead) continue;
+      applyConnection(config);
+      const before = activeDraft(state.store) ?? activeRecordingItem();
+      Object.assign(state, visibleDrafts(store, recordingStore, queue, config));
+      state.receipts = receiptsForConnection(receipts, config);
+      renderReceipt();
+      const active = activeDraft(state.store) ?? activeRecordingItem();
+      if (before?.draft_id !== active?.draft_id) {
+        state.selectedTaskId = active?.project_id === config.project_id ? active.task_id : null;
+      }
+      state.recordingStatus = recordingStatus;
+      return;
+    }
+  } finally {
+    currentRead = undefined;
+  }
 }
 
 async function handleCapture(): Promise<void> {
@@ -1708,7 +2133,6 @@ async function handleCapture(): Promise<void> {
       return;
     }
     await reloadState();
-    state.listSignature = "";
     draftStatus.textContent = "";
     state.listSignature = "";
     renderAll();
@@ -1734,7 +2158,7 @@ async function selectDraft(draftId: string): Promise<void> {
     setStatus(draftStatus, describeError(response.error, state.language), "error");
     return;
   }
-  state.store = response.store;
+  await reloadState();
   state.listSignature = "";
   draftStatus.textContent = "";
   renderDraft();
@@ -1764,6 +2188,7 @@ async function handleReopen(): Promise<void> {
 async function handleSubmit(): Promise<void> {
   const draft = activeDraft(state.store);
   if (!draft || state.busy) return;
+  const scope = edits;
   const language = state.language;
   const createTask = createTaskCheckbox.checked;
   const title = taskTitleInput.value.trim();
@@ -1772,11 +2197,24 @@ async function handleSubmit(): Promise<void> {
     taskTitleInput.focus();
     return;
   }
-  const selectedTaskId = taskSelect.value || draft.task_id || null;
-  const description = draft.summary || undefined;
+  const selectedTaskId = taskSelect.value || null;
   setBusy(true);
-  setStatus(draftStatus, t("draft.sending", undefined, language));
+  draftStatus.textContent = "";
   try {
+    const pending = scope.tail;
+    await pending;
+    if (scope !== edits || activeDraft(state.store)?.draft_id !== draft.draft_id) return;
+    if (pending !== scope.tail || hasUnsaved(draft.draft_id)) {
+      setStatus(draftStatus, t("error.unknown", undefined, language), "error");
+      return;
+    }
+    if (!canSubmit(draft.draft_id)) {
+      renderAll();
+      setStatus(draftStatus, t("error.uploadReview", undefined, language), "warn");
+      return;
+    }
+    const description = activeDraft(state.store)?.summary;
+    connectPanel();
     const response = await send<{
       result: { capture_id: string; round_id: string | null };
       draft_id: string;
@@ -1788,38 +2226,31 @@ async function handleSubmit(): Promise<void> {
       taskId: createTask ? null : selectedTaskId,
     });
     await reloadState();
+    if (scope !== edits) return;
     state.listSignature = "";
     draftStatus.textContent = "";
     renderAll();
+    if (!response.ok && response.error.code === "upload_cancelled") {
+      if (!queueItemFor(state.queue, draft.draft_id)) setStatus(draftStatus, t("upload.stopped", undefined, language));
+      return;
+    }
     if (!response.ok) {
       setStatus(draftStatus, describeError(response.error, language), "error");
       return;
     }
     setStatus(captureStatus, t("capture.sent", undefined, language), "ok");
     if (createTask) {
-      const taskResponse = await send<{ result: { task_id: string; task_title: string } }>({
+      await runReceiptTask({
         type: MSG.apiCreateTaskFromCapture,
         captureId: response.result.capture_id,
         title,
         ...(description ? { description } : {}),
       });
-      state.receipts = await loadReceiptStore();
-      if (taskResponse.ok) {
-        setStatus(
-          draftStatus,
-          t("receipt.taskCreated", { title: taskResponse.result.task_title }, language),
-          "ok",
-        );
-        await refreshTasks();
-      } else {
-        setStatus(receiptStatus, describeError(taskResponse.error, language), "error");
-      }
-      renderReceipt();
     } else {
       setStatus(draftStatus, t("capture.sent", undefined, language), "ok");
     }
   } catch (error) {
-    setStatus(draftStatus, redactSecrets(errorMessage(error)), "error");
+    if (scope === edits) setStatus(draftStatus, redactSecrets(errorMessage(error)), "error");
   } finally {
     setBusy(false);
     renderAll();
@@ -1879,7 +2310,7 @@ function resetClearArm(): void {
 }
 
 async function handleClearDrafts(): Promise<void> {
-  if (state.busy || state.store.drafts.length === 0) return;
+  if (state.busy || state.hasHidden || !hasLocalData()) return;
   if (!state.clearArmed) {
     state.clearArmed = true;
     clearDraftsButton.classList.add("is-armed");
@@ -1906,9 +2337,35 @@ async function handleClearDrafts(): Promise<void> {
 
 // ------------------------------------------------------------------ receipts + task intake
 
+async function runReceiptTask(message: RuntimeMessage & { captureId: string }): Promise<void> {
+  const scope = edits;
+  const generation = receiptHistory.generation;
+  const current = () => scope === edits && generation === receiptHistory.generation &&
+    editableReceipt?.capture_id === message.captureId;
+  try {
+    const response = await send<{ result: { task_title: string } }>(message);
+    if (scope !== edits) return;
+    // Storage notifications may lag the network response, including failures.
+    await reloadState();
+    renderAll();
+    if (!current()) return;
+    if (!response.ok) {
+      setStatus(receiptStatus, redactSecrets(describeError(response.error, state.language), [state.config.token]), "error");
+      return;
+    }
+    const text = message.type === MSG.apiAttachCapture
+      ? t("receipt.taskAttached", undefined, state.language)
+      : t("receipt.taskCreated", { title: redactSecrets(response.result.task_title, [state.config.token]) }, state.language);
+    setStatus(receiptStatus, text, "ok");
+    await refreshTasks();
+  } catch {
+    if (current()) setStatus(receiptStatus, t("error.unknown", undefined, state.language), "error");
+  }
+}
+
 async function handleReceiptCreateTask(): Promise<void> {
   if (state.busy) return;
-  const latest = state.receipts.receipts[0];
+  const latest = editableReceipt;
   if (!latest) return;
   const title = receiptTaskTitle.value.trim();
   if (!title) {
@@ -1917,24 +2374,12 @@ async function handleReceiptCreateTask(): Promise<void> {
   }
   setBusy(true);
   try {
-    const response = await send<{ result: { task_id: string; task_title: string } }>({
+    await runReceiptTask({
       type: MSG.apiCreateTaskFromCapture,
       captureId: latest.capture_id,
       ...discussion.approval(latest),
       title,
     });
-    if (!response.ok) {
-      setStatus(receiptStatus, describeError(response.error, state.language), "error");
-      return;
-    }
-    state.receipts = await loadReceiptStore();
-    renderReceipt();
-    setStatus(
-      receiptStatus,
-      t("receipt.taskCreated", { title: response.result.task_title }, state.language),
-      "ok",
-    );
-    await refreshTasks();
   } finally {
     setBusy(false);
   }
@@ -1942,7 +2387,7 @@ async function handleReceiptCreateTask(): Promise<void> {
 
 async function handleReceiptAttachTask(): Promise<void> {
   if (state.busy) return;
-  const latest = state.receipts.receipts[0];
+  const latest = editableReceipt;
   if (!latest) return;
   const taskId = taskSelect.value;
   if (!taskId) {
@@ -1952,21 +2397,13 @@ async function handleReceiptAttachTask(): Promise<void> {
   const selectedTask = state.tasks.find((task) => task.id === taskId);
   setBusy(true);
   try {
-    const response = await send<Record<string, unknown>>({
+    await runReceiptTask({
       type: MSG.apiAttachCapture,
       captureId: latest.capture_id,
       taskId,
       ...(selectedTask ? { taskTitle: selectedTask.title } : {}),
       ...(latest.page_title ? { summary: latest.page_title } : {}),
     });
-    if (!response.ok) {
-      setStatus(receiptStatus, describeError(response.error, state.language), "error");
-      return;
-    }
-    state.receipts = await loadReceiptStore();
-    renderReceipt();
-    setStatus(receiptStatus, t("receipt.taskAttached", undefined, state.language), "ok");
-    await refreshTasks();
   } finally {
     setBusy(false);
   }
@@ -1974,52 +2411,108 @@ async function handleReceiptAttachTask(): Promise<void> {
 
 // ------------------------------------------------------------------ offline export/import
 
-function downloadTextFile(filename: string, contents: string, mime: string): void {
-  const blob = new Blob([contents], { type: mime });
+function downloadFile(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.rel = "noopener";
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  try {
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.rel = "noopener";
+    document.body.append(anchor);
+    anchor.click();
+  } finally {
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
 }
 
-async function handleExportBundle(): Promise<void> {
-  if (state.busy) return;
+async function handleExportBundle(review = false): Promise<void> {
+  if (state.busy || state.store.unavailable_count) return;
+  const config = state.config;
+  const scope = edits;
+  const pending = scope.tail;
+  const check = () => {
+    if (scope !== edits || pending !== scope.tail || state.store.unavailable_count ||
+        state.store.drafts.some(draft => hasUnsaved(draft.draft_id)) ||
+        allRecordingItems(state.recordingStore).some(item => hasUnsaved(item.draft_id))) throw new Error();
+  };
+  // Share the pairing writer's lock only for the last local check and click.
+  // Media reads, archive generation and runtime messages happen outside it.
+  const publish = async (action: () => void) => {
+    const commit = async () => {
+      if (!sameConnection(config, await loadConfig())) throw new Error();
+      check();
+      action();
+    };
+    if (globalThis.navigator?.locks) await navigator.locks.request(CONFIG_STORAGE_KEY, commit);
+    else await commit();
+  };
   const language = state.language;
-  const response = await send<{ filename: string; json: string; count: number }>({
-    type: MSG.draftExportBundle,
-  });
-  if (!response.ok) {
-    setStatus(settingsStatus, describeError(response.error, language), "error");
-    return;
+  setBusy(true);
+  setStatus(settingsStatus, t("settings.preparing", undefined, language));
+  try {
+    await pending;
+    check();
+    await reloadState();
+    check();
+    const version = chrome.runtime.getManifest().version;
+    const recordings = allRecordingItems(state.recordingStore);
+    const count = recordings.length + state.store.drafts.length;
+    if (!count) {
+      setStatus(settingsStatus, t("settings.exportEmpty", undefined, language), "warn");
+      return;
+    }
+    if (review) {
+      // Build alongside the download link. Large blobs must never cross
+      // chrome.runtime's JSON message channel or be converted to data URLs.
+      const bundle = buildOfflineBundle(state.store.drafts, { version, recordings });
+      const zip = await reviewArchive(bundle, new IndexedDbRecordingMediaStore());
+      const name = offlineBundleFilename(bundle.exported_at).replace("offline-", "review-").replace(/\.json$/, ".zip");
+      await publish(() => {
+        downloadFile(name, zip);
+        setStatus(settingsStatus, t("settings.reviewReady", { count }, language), "ok");
+      });
+      return;
+    }
+    const response = await send<{ filename: string; json: string; count: number; omitted: number }>({
+      type: MSG.draftExportBundle,
+    });
+    const blob = response.ok ? new Blob([response.json], { type: "application/json" }) : null;
+    await publish(() => {
+      if (!response.ok) {
+        setStatus(settingsStatus, redactSecrets(describeError(response.error, language), [config.token]), "error");
+        return;
+      }
+      downloadFile(response.filename, blob!);
+      const key = response.omitted ? "settings.omitted" : response.count === 1 ? "settings.exported" : "settings.exportedMany";
+      setStatus(settingsStatus, t(key, { count: response.omitted || response.count }, language), response.omitted ? "warn" : "ok");
+    });
+  } catch {
+    if (scope === edits) setStatus(settingsStatus, t(review ? "settings.reviewFailed" : "error.unknown", undefined, language), "error");
+  } finally {
+    if (scope !== edits) settingsStatus.textContent = "";
+    setBusy(false);
   }
-  if (response.count === 0) {
-    setStatus(settingsStatus, t("settings.exportEmpty", undefined, language), "warn");
-    return;
-  }
-  downloadTextFile(response.filename, response.json, "application/json");
-  const key = response.count === 1 ? "settings.exported" : "settings.exportedMany";
-  setStatus(settingsStatus, t(key, { count: response.count }, language), "ok");
 }
 
 async function handleImportFile(): Promise<void> {
   const file = importFileInput.files?.[0];
-  if (!file) return;
+  if (!file || state.busy || state.store.unavailable_count) return;
   const language = state.language;
   setBusy(true);
   try {
+    if (file.size > MAX_BUNDLE_BYTES) {
+      setStatus(settingsStatus, t("settings.tooLarge", undefined, language), "error");
+      return;
+    }
     const json = await file.text();
     const response = await send<{
-      store: DraftStore;
       imported_count: number;
       imported_recordings_count?: number;
     }>({
       type: MSG.draftImportBundle,
       json,
+      countOnly: true,
     });
     if (!response.ok) {
       setStatus(
@@ -2069,10 +2562,20 @@ function onStorageChanged(
     RECORDINGS_STORAGE_KEY in changes ||
     RECORDING_STATE_STORAGE_KEY in changes;
   if (!relevant) return;
+  if (CONFIG_STORAGE_KEY in changes || RECEIPTS_STORAGE_KEY in changes) clearSheet();
+  // Coalesced reads can skip an intermediate account entirely (A → B → A).
+  // Invalidate queued work as soon as the change is observed.
+  const change = changes[CONFIG_STORAGE_KEY];
+  if (change && (!change.newValue || !sameConnection(state.config, change.newValue as ConnectionConfig))) {
+    invalidateEdits();
+    state.receipts = { schema_version: 1, receipts: [] };
+    renderReceipt();
+  }
   void reloadState().then(() => {
-    state.listSignature = "";
     renderAll();
-  });
+    if (CONFIG_STORAGE_KEY in changes && !state.busy && state.config.connected) void refreshTasks();
+    if (CONFIG_STORAGE_KEY in changes || QUEUE_STORAGE_KEY in changes) void refreshUploads();
+  }).catch(() => setStatus(settingsStatus, t("error.unknown", undefined, state.language), "error"));
 }
 
 function wire(): void {
@@ -2119,19 +2622,11 @@ function wire(): void {
   draftSummary.addEventListener("change", () => {
     const draft = activeDraft(state.store);
     if (!draft) return;
-    void (async () => {
-      setStatus(draftStatus, t("draft.savingSummary", undefined, state.language));
-      const response = await send<{ draft: CaptureDraft }>({
-        type: MSG.draftSetSummary,
-        draftId: draft.draft_id,
-        summary: draftSummary.value,
-      });
-      if (!response.ok) {
-        setStatus(draftStatus, describeError(response.error, state.language), "error");
-        return;
-      }
-      setStatus(draftStatus, t("draft.savedLocally", undefined, state.language), "ok");
-    })();
+    queueTextEdit(draft.draft_id, null, draftSummary.value, false);
+  });
+  receiptSelect.addEventListener("change", () => {
+    renderReceipt(receiptSelect.value);
+    updateControls();
   });
   receiptCreateTask.addEventListener("click", () => {
     void handleReceiptCreateTask();
@@ -2141,6 +2636,9 @@ function wire(): void {
   });
   exportBundleButton.addEventListener("click", () => {
     void handleExportBundle();
+  });
+  exportReviewButton.addEventListener("click", () => {
+    void handleExportBundle(true);
   });
   importFileInput.addEventListener("change", () => {
     void handleImportFile();
@@ -2158,7 +2656,19 @@ function wire(): void {
     void processQueue(true, true);
   });
   recordStartButton.addEventListener("click", () => {
-    void handleRecordingStart();
+    void reviewRecording(true);
+  });
+  recordConfirmButton.addEventListener("click", () => {
+    void confirmRecording();
+  });
+  recordBackButton.addEventListener("click", () => resetConsent(true));
+  tracePrev.addEventListener("click", () => renderTrace(activeRecordingItem(), -1));
+  traceNext.addEventListener("click", () => renderTrace(activeRecordingItem(), 1));
+  recordConfirmation.addEventListener("keydown", event => {
+    if (event.key === "Escape" && !state.busy) {
+      event.preventDefault();
+      resetConsent(true);
+    }
   });
   recordStopButton.addEventListener("click", () => {
     void handleRecordingStop();
@@ -2167,7 +2677,7 @@ function wire(): void {
     void handleRecordingCancel();
   });
   traceStartButton.addEventListener("click", () => {
-    void handleTraceStart();
+    void reviewRecording(false);
   });
   recordSubmitButton.addEventListener("click", () => {
     void handleRecordingSubmit();
@@ -2176,39 +2686,20 @@ function wire(): void {
     void handleRecordingDiscard();
   });
   recordSummary.addEventListener("change", () => {
-    void handleRecordingSummaryChange();
+    const item = activeRecordingItem();
+    const summary = recordSummary.value;
+    if (item) queueTextEdit(item.draft_id, null, summary, true);
   });
-  timelinePlay.addEventListener("click", () => {
-    if (state.timeline.playing) {
-      setTimelinePlaying(false);
-    } else {
-      setTimelinePlaying(true);
-    }
+  window.addEventListener("pagehide", preview.close);
+  window.addEventListener("pagehide", clearSheet);
+  timelinePlay.addEventListener("click", () => void preview.toggle());
+  function step(direction: -1 | 1): void {
     const draft = activeVideoDraft();
-    if (draft) renderTimeline(draft);
-  });
-  timelinePrevFrame.addEventListener("click", () => {
-    const draft = activeVideoDraft();
-    if (!draft) return;
-    state.timeline.currentMs = stepFrameTime(
-      state.timeline.currentMs,
-      -1,
-      draft.media.fps,
-      draft.media.duration_ms,
-    );
-    renderTimeline(draft);
-  });
-  timelineNextFrame.addEventListener("click", () => {
-    const draft = activeVideoDraft();
-    if (!draft) return;
-    state.timeline.currentMs = stepFrameTime(
-      state.timeline.currentMs,
-      1,
-      draft.media.fps,
-      draft.media.duration_ms,
-    );
-    renderTimeline(draft);
-  });
+    if (!draft || !preview.ready()) return;
+    seekTimeline(stepFrameTime(preview.position(), direction, draft.media.fps, draft.media.duration_ms));
+  }
+  timelinePrevFrame.addEventListener("click", () => step(-1));
+  timelineNextFrame.addEventListener("click", () => step(1));
   timelineZoomIn.addEventListener("click", () => {
     const draft = activeVideoDraft();
     if (!draft) return;
@@ -2237,52 +2728,46 @@ function wire(): void {
     state.timeline.view = resetTimelineView();
     renderTimeline(draft);
   });
-  timelineScrub.addEventListener("input", () => {
-    const draft = activeVideoDraft();
-    if (!draft) return;
-    setTimelinePlaying(false);
-    state.timeline.currentMs = clampTimecode(Number(timelineScrub.value), draft.media.duration_ms);
-    renderTimeline(draft);
-  });
-  timelineScrub.addEventListener("change", () => {
-    const draft = activeVideoDraft();
-    if (!draft) return;
-    setTimelinePlaying(false);
-    state.timeline.currentMs = clampTimecode(Number(timelineScrub.value), draft.media.duration_ms);
-    renderTimeline(draft);
-  });
+  const scrub = () => seekTimeline(Number(timelineScrub.value));
+  timelineScrub.addEventListener("input", scrub);
+  timelineScrub.addEventListener("change", scrub);
   timelineTrack.addEventListener("keydown", (event) => {
     const draft = activeVideoDraft();
     if (!draft) return;
     const key = typeof event.key === "string" ? event.key : "";
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
     event.preventDefault();
-    state.timeline.currentMs = timelineKeyStep(
-      state.timeline.currentMs,
+    seekTimeline(timelineKeyStep(
+      preview.ready() ? preview.position() : state.timeline.currentMs,
       key,
       draft.media.fps,
       draft.media.duration_ms,
       event.shiftKey === true,
-    );
-    renderTimeline(draft);
+    ));
   });
   timelineAddMarker.addEventListener("click", () => {
-    addMarkerAtPlayhead();
+    const draft = activeVideoDraft();
+    const position = preview.ready() ? preview.position() : state.timeline.currentMs;
+    if (draft) queueRecordingEdit(draft.draft_id, () => addMarkerAtPlayhead(position));
   });
   timelineAddRange.addEventListener("click", () => {
-    addRangeFromInputs();
+    const draft = activeVideoDraft();
+    if (draft) queueRecordingEdit(draft.draft_id, addRangeFromInputs);
   });
   timelineUndo.addEventListener("click", () => {
-    undoRecordingAnnotation();
+    restoreRecordingAnnotations("undo");
   });
   timelineRedo.addEventListener("click", () => {
-    redoRecordingAnnotation();
+    restoreRecordingAnnotations("redo");
   });
   chrome.storage.onChanged.addListener(onStorageChanged);
   chrome.tabs.onActivated.addListener(() => {
+    resetConsent();
     void refreshTabContext();
   });
-  chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if ((changeInfo.status === "loading" || changeInfo.url !== undefined) &&
+        (!recordingConsent || recordingConsent.target.id === tabId)) resetConsent();
     if (changeInfo.status === "complete" || typeof changeInfo.title === "string") {
       void refreshTabContext();
     }
@@ -2315,18 +2800,13 @@ async function init(): Promise<void> {
   themeSelect.value = state.theme;
   serverInput.value = state.config.server_url;
   try {
-    const runtimeApi = chrome.runtime as unknown as {
-      connect?: (info: { name: string }) => unknown;
-    };
-    if (typeof runtimeApi.connect === "function") {
-      // Keepalive port: background cancels any active recording when the side panel closes.
-      sidepanelPort = runtimeApi.connect({ name: "atrium-sidepanel" });
-    }
+    connectPanel();
   } catch {
     // runtime.connect unavailable in minimal harnesses
   }
   wire();
   renderAll();
+  void refreshUploads();
   await refreshTabContext();
   if (state.config.connected) {
     await refreshTasks();

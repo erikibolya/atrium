@@ -29,6 +29,17 @@ function draftWithId(draftId: string, overrides: Record<string, unknown> = {}) {
 const ID_3 = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e52";
 const ID_4 = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e53";
 
+test("saveDraft refuses a fourth capture without evicting drafts and still permits edits", async () => {
+  const storage = createMemoryStorage();
+  for (const id of [IDS.draft, IDS.draft2, ID_3]) await saveDraft(draftWithId(id), {}, storage);
+  const before = await loadDraftStore(storage);
+  await assert.rejects(saveDraft(draftWithId(ID_4), {}, storage), /limit/i);
+  assert.deepEqual(await loadDraftStore(storage), before);
+  await saveDraft(draftWithId(IDS.draft, { summary: "edited" }), {}, storage);
+  assert.equal((await loadDraft(IDS.draft, storage))?.summary, "edited");
+  assert.equal((await loadDraftStore(storage)).drafts.length, MAX_LOCAL_DRAFTS);
+});
+
 test("empty and normalizeDraftStore sanitize corrupt stores and cap drafts", () => {
   assert.deepEqual(emptyDraftStore(), {
     schema_version: DRAFTS_SCHEMA_VERSION,

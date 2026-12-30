@@ -298,9 +298,12 @@ test("offscreen message handler starts via tab getUserMedia, forwards chunks and
     },
   };
   const stream: FakeStream = new FakeStream();
-  const holder: { recorder: FakeRecorder | null } = { recorder: null };
+  const holder: { recorder: FakeRecorder | null; constraints?: MediaStreamConstraints } = { recorder: null };
   const handler = createOffscreenHandler(runtime, {
-    getUserMedia: async () => stream,
+    getUserMedia: async constraints => {
+      holder.constraints = constraints;
+      return stream;
+    },
     createRecorder: (_s, opts) => {
       const recorder = new FakeRecorder(_s, opts);
       holder.recorder = recorder;
@@ -329,6 +332,14 @@ test("offscreen message handler starts via tab getUserMedia, forwards chunks and
   );
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.ok(holder.recorder);
+  // Chromium rejects a mix of standard constraints and mandatory chromeMediaSource.
+  assert.deepEqual(holder.constraints, {
+    audio: false,
+    video: { mandatory: {
+      chromeMediaSource: "tab", chromeMediaSourceId: "stream-id",
+      maxWidth: 1920, maxHeight: 1080, maxFrameRate: 30,
+    } },
+  });
   holder.recorder!.emit(new Blob(["abc"], { type: "video/webm" }));
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(

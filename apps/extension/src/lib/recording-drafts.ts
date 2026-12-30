@@ -18,6 +18,7 @@ import {
   MAX_SUMMARY_LENGTH,
   MAX_URL_LENGTH,
   isUuidV7,
+  newUuidV7,
   validateAnnotation,
   type Annotation,
   type CaptureKind,
@@ -608,12 +609,21 @@ export function upsertRecordingItem(
   };
 }
 
+export function recordingStoreFull(store: RecordingStore, kind: RecordingDraftLike["kind"]): boolean {
+  return kind === "video" ? store.recordings.length >= MAX_RECORDING_DRAFTS : store.traces.length >= MAX_TRACE_DRAFTS;
+}
+
 export async function saveRecordingItem(
   item: RecordingDraftLike,
   options: { activate?: boolean } = {},
   storage: StorageAreaLike = defaultLocalStorage(),
 ): Promise<RecordingStore> {
   const store = await loadRecordingStore(storage);
+  const existing = getRecordingItem(store, item.draft_id);
+  if (existing && existing.kind !== item.kind) throw new Error("Draft ID belongs to another capture.");
+  if (!existing && recordingStoreFull(store, item.kind)) {
+    throw new Error(`Local ${item.kind} draft limit reached. Upload or delete a draft first.`);
+  }
   return persistRecordingStore(upsertRecordingItem(store, item, options), storage);
 }
 
@@ -960,11 +970,16 @@ export async function persistRecordingSession(
   storage: StorageAreaLike = defaultLocalStorage(),
 ): Promise<void> {
   if (session === null) {
-    if (storage.remove) await storage.remove(RECORDING_SESSION_STORAGE_KEY);
-    else await storage.set({ [RECORDING_SESSION_STORAGE_KEY]: null });
+    if (storage.remove) {
+      try {
+        await storage.remove(RECORDING_SESSION_STORAGE_KEY);
+        return;
+      } catch { /* fall back to a tombstone */ }
+    }
+    await storage.set({ [RECORDING_SESSION_STORAGE_KEY]: null });
     return;
   }
-  await storage.set({ [RECORDING_SESSION_STORAGE_KEY]: session });
+  await storage.set({ [RECORDING_SESSION_STORAGE_KEY]: normalizeRecordingSession(session) });
 }
 
 // ------------------------------------------------------------------ media blob store
@@ -973,19 +988,29 @@ export interface RecordingMediaStore {
   put(key: string, blob: Blob): Promise<void>;
   appendChunk(key: string, chunk: Blob): Promise<number>;
   get(key: string): Promise<Blob | null>;
-  delete(key: string): Promise<void>;
+  revision(key: string): Promise<string | null>;
+  delete(key: string, expectedRevision?: string | null): Promise<void>;
+}
+
+function joinRecordingParts(parts: Blob[]): Blob | null {
+  const type = parts[0]?.type;
+  if (!parts.every(part => part instanceof Blob && part.size > 0 && part.type === type)) return null;
+  return new Blob(parts, { type });
 }
 
 export class MemoryRecordingMediaStore implements RecordingMediaStore {
+  readonly #revisions = new Map<string, string>();
   readonly #items = new Map<string, Blob[]>();
   readonly #sizes = new Map<string, number>();
 
   async put(key: string, blob: Blob): Promise<void> {
+    this.#revisions.set(key, newUuidV7());
     this.#items.set(key, [blob]);
     this.#sizes.set(key, blob.size);
   }
 
   async appendChunk(key: string, chunk: Blob): Promise<number> {
+    this.#revisions.set(key, newUuidV7());
     const parts = this.#items.get(key) ?? [];
     parts.push(chunk);
     this.#items.set(key, parts);
@@ -997,11 +1022,16 @@ export class MemoryRecordingMediaStore implements RecordingMediaStore {
   async get(key: string): Promise<Blob | null> {
     const parts = this.#items.get(key);
     if (!parts || parts.length === 0) return null;
-    const type = parts[0]?.type ?? "";
-    return new Blob(parts, { type });
+    return joinRecordingParts(parts);
   }
 
-  async delete(key: string): Promise<void> {
+  async revision(key: string) {
+    return this.#revisions.get(key) ?? null;
+  }
+
+  async delete(key: string, expectedRevision?: string | null): Promise<void> {
+    if (expectedRevision !== undefined && (this.#revisions.get(key) ?? null) !== expectedRevision) return;
+    this.#revisions.delete(key);
     this.#items.delete(key);
     this.#sizes.delete(key);
   }
@@ -1040,12 +1070,13 @@ async function idbTransaction<T>(
   const db = await openMediaDb();
   try {
     return await new Promise<T | undefined>((resolve, reject) => {
-      const tx = db.transaction(MEDIA_STORE_NAME, mode);
+      const tx = db.transaction(MEDIA_STORE_NAME, mode, { durability: "strict" });
       const store = tx.objectStore(MEDIA_STORE_NAME);
       let request: IDBRequest<T> | void;
       try {
         request = action(store);
       } catch (error) {
+        tx.abort();
         reject(error);
         return;
       }
@@ -1063,6 +1094,7 @@ export class IndexedDbRecordingMediaStore implements RecordingMediaStore {
   async put(key: string, blob: Blob): Promise<void> {
     await idbTransaction("readwrite", (store) => {
       store.put([blob], key);
+      store.put(newUuidV7(), ["revision", key]);
     });
   }
 
@@ -1079,6 +1111,7 @@ export class IndexedDbRecordingMediaStore implements RecordingMediaStore {
           const parts = [...existing, chunk];
           total = parts.reduce((sum, part) => sum + part.size, 0);
           store.put(parts, key);
+          store.put(newUuidV7(), ["revision", key]);
         };
         tx.oncomplete = () => resolve(total);
         tx.onerror = () => reject(tx.error ?? new Error("IndexedDB append failed."));
@@ -1092,12 +1125,25 @@ export class IndexedDbRecordingMediaStore implements RecordingMediaStore {
   async get(key: string): Promise<Blob | null> {
     const parts = await idbTransaction<Blob[]>("readonly", (store) => store.get(key));
     if (!Array.isArray(parts) || parts.length === 0) return null;
-    return new Blob(parts, { type: parts[0]?.type ?? "" });
+    return joinRecordingParts(parts);
   }
 
-  async delete(key: string): Promise<void> {
+  // Array keys cannot collide with the legacy string keys for Blob[].
+  // Checking in the delete transaction also protects chunks written outside
+  // the service worker's serialized metadata updates.
+  async revision(key: string): Promise<string | null> {
+    return await idbTransaction<string>("readonly", store => store.get(["revision", key])) ?? null;
+  }
+
+  async delete(key: string, expectedRevision?: string | null): Promise<void> {
     await idbTransaction("readwrite", (store) => {
-      store.delete(key);
+      const revisionKey = ["revision", key];
+      const current = store.get(revisionKey);
+      current.onsuccess = () => {
+        if (expectedRevision !== undefined && (current.result ?? null) !== expectedRevision) return;
+        store.delete(key);
+        store.delete(revisionKey);
+      };
     });
   }
 }
@@ -1138,10 +1184,13 @@ export async function recordingItemBlob(
   item: RecordingDraftLike,
   mediaStore?: RecordingMediaStore | null,
 ): Promise<Blob | null> {
-  if (item.kind !== "video") return null;
-  if (typeof item.media_data_url === "string") return dataUrlToBlob(item.media_data_url);
-  if (!mediaStore) return null;
-  return mediaStore.get(item.draft_id);
+  if (item.kind !== "video" || item.media_omitted) return null;
+  const blob = typeof item.media_data_url === "string"
+    ? dataUrlToBlob(item.media_data_url)
+    : await mediaStore?.get(item.draft_id);
+  if (!(blob instanceof Blob) || !blob.size || blob.size !== item.media.size_bytes ||
+      blob.type.split(";")[0] !== item.media.mime) return null;
+  return blob;
 }
 
 export async function attachExportMedia(
@@ -1149,10 +1198,13 @@ export async function attachExportMedia(
   mediaStore: RecordingMediaStore | null | undefined,
   maxInlineBytes: number = MAX_INLINE_MEDIA_BYTES,
 ): Promise<RecordingDraftLike> {
-  if (item.kind !== "video" || typeof item.media_data_url === "string") return item;
+  if (item.kind !== "video") return item;
   const blob = await recordingItemBlob(item, mediaStore);
-  if (!blob) return { ...item, media_omitted: true };
-  if (blob.size > maxInlineBytes) return { ...item, media_omitted: true };
+  if (!blob || blob.size > maxInlineBytes) {
+    const { media_data_url: _removed, ...metadata } = item;
+    return { ...metadata, media_omitted: true };
+  }
+  if (item.media_data_url) return item;
   return { ...item, media_data_url: await blobToDataUrl(blob) };
 }
 

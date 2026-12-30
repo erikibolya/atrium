@@ -2,7 +2,7 @@
  * Background recording/video/trace orchestrator (P5-04).
  *
  * Chrome APIs are injected so the whole explicit-consent lifecycle is testable under Node:
- * start requires `userInitiated === true`, requests optional `tabCapture`/`offscreen` permissions,
+ * start requires `userInitiated === true`, checks the optional `offscreen` permission,
  * obtains a tab stream id, drives the offscreen document/MediaRecorder and optionally attaches the
  * `debugger` trace collector. It enforces bounded chunk/size/duration metadata, persists scrubbed
  * recording/trace drafts in injectable storage, recovers/reconciles MV3 service-worker restarts
@@ -20,6 +20,11 @@ import {
   base64ToBytes,
   deleteRecordingItem,
   loadRecordingSession,
+  loadRecordingStore,
+  getRecordingItem,
+  recordingStoreFull,
+  recordingItemBlob,
+  idleRecordingStatus,
   loadRecordingStatus,
   normalizeRecordingStatus,
   persistRecordingSession,
@@ -35,9 +40,12 @@ import {
   validateTraceDraft,
 } from "../lib/recording-drafts.ts";
 import { redactSecrets } from "../lib/redaction.ts";
+import { serializedStorageWrite } from "../lib/storage-writer.ts";
 import type { StorageAreaLike } from "../lib/storage.ts";
 import {
   DEFAULT_RECORDING_CONFIG,
+  RECORDING_PROBE,
+  TRANSFER_BYTES,
   normalizeContainerMime,
   resolveRecordingConfig,
   type RecordingConfig,
@@ -118,12 +126,8 @@ export interface RecordingDeps {
   traceLimits?: Partial<TraceLimits>;
 }
 
-export interface StartRecordingInput {
-  tab?: RecordingTab;
-  tabId?: number;
-  viewport?: Viewport;
+export interface StartRecordingInput extends StartTraceInput {
   attachTrace?: boolean;
-  userInitiated?: boolean;
 }
 
 export interface StartTraceInput {
@@ -131,6 +135,7 @@ export interface StartTraceInput {
   tabId?: number;
   viewport?: Viewport;
   userInitiated?: boolean;
+  verifyTarget?(): Promise<void>;
 }
 
 interface ActiveTrace {
@@ -140,7 +145,7 @@ interface ActiveTrace {
   attached: boolean;
 }
 
-const OPTIONAL_RECORDING_PERMISSIONS = ["tabCapture", "offscreen"] as const;
+const OPTIONAL_RECORDING_PERMISSIONS = ["offscreen"] as const;
 const DEFAULT_VIEWPORT: Viewport = {
   width: 1280,
   height: 720,
@@ -198,7 +203,37 @@ export class RecordingManager {
   #pendingVideoTrace: TraceDocument | null = null;
   #stopInFlight = false;
   #suppressDetach = false;
-  #traceDraftId: string | null = null;
+  #tail = Promise.resolve();
+  #liveId: string | null = null;
+  #retiredId: string | null = null;
+
+  // Order lifecycle transitions, including recovery and the final dataavailable event. Never
+  // await a start/stop response inside this queue: the bridge may call back into the manager.
+  #transition<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.#tail.then(action);
+    this.#tail = result.then(() => {}, () => {});
+    return result;
+  }
+
+  async #checkCapacity(kind: "video" | "trace"): Promise<void> {
+    if (recordingStoreFull(await loadRecordingStore(this.#deps.storage), kind)) {
+      throw new RecordingError("draft_limit_reached", `Local ${kind} draft limit reached. Upload or delete a draft first.`, { status: 409 });
+    }
+  }
+
+  async #command(session: RecordingSession, message: Record<string, unknown>, code: string): Promise<RecordingStatus> {
+    try {
+      const response = await this.#deps.offscreen?.send(message);
+      if (!isRecord(response) || response.ok !== true) throw new Error("Offscreen command failed.");
+    } catch (error) {
+      return this.#transition(async () => {
+        if ((await this.#activeSession())?.recording_id !== session.recording_id) return this.getStatus();
+        await this.#abortActive(session, code, errorMessage(error));
+        throw new RecordingError(code, errorMessage(error), { status: 500 });
+      });
+    }
+    return this.getStatus();
+  }
 
   constructor(deps: RecordingDeps) {
     this.#deps = deps;
@@ -208,7 +243,7 @@ export class RecordingManager {
       this.handleDebuggerEvent(source, method, params);
     });
     deps.debugger?.onDetach((source, reason) => {
-      void this.handleDebuggerDetach(source, reason);
+      void this.handleDebuggerDetach(source, reason).catch(() => {});
     });
   }
 
@@ -238,14 +273,22 @@ export class RecordingManager {
   }
 
   async getStatus(): Promise<RecordingStatus> {
-    return { ...(await this.#loadStatus()), warnings: [...(await this.#loadStatus()).warnings] };
+    const status = await this.#loadStatus();
+    const active = this.#activeTrace;
+    // Snapshot on demand instead of serializing and persisting the trace on every CDP event.
+    if (active && status.state === "recording" && active.recordingId === status.recording_id) {
+      status.trace_entries = this.#traceCounts(active.collector);
+      status.elapsed_ms = active.collector.elapsedMs();
+    }
+    return { ...status, warnings: [...status.warnings], trace_entries: { ...status.trace_entries } };
   }
 
   async #setStatus(patch: Partial<RecordingStatus>): Promise<RecordingStatus> {
     const current = await this.#loadStatus();
     const next = normalizeRecordingStatus({ ...current, ...patch });
-    this.#status = await persistRecordingStatus(next, this.#deps.storage);
+    this.#status = next;
     this.#statusReady = true;
+    await persistRecordingStatus(next, this.#deps.storage);
     return this.#status;
   }
 
@@ -256,21 +299,12 @@ export class RecordingManager {
       kind: kind ?? current.kind,
       recording_id: null,
       draft_id: null,
+      tab_id: null,
+      started_at: null,
       debugger_active: false,
       error: { code, message: redactSecrets(message) },
       warnings: current.warnings,
     });
-  }
-
-  #clearTraceState(): void {
-    if (this.#activeTrace?.attached && this.#deps.debugger) {
-      const target = { tabId: this.#activeTrace.tabId };
-      this.#suppressDetach = true;
-      void this.#deps.debugger.detach(target).catch(() => {}).finally(() => {
-        this.#suppressDetach = false;
-      });
-    }
-    this.#activeTrace = null;
   }
 
   async #detachDebugger(fallbackTabId?: number): Promise<void> {
@@ -311,7 +345,7 @@ export class RecordingManager {
     if (!granted) {
       throw new RecordingError(
         "permission_denied",
-        "Recording permission (tabCapture/offscreen) was not granted.",
+        "Recording permission was not granted.",
         { status: 403 },
       );
     }
@@ -398,10 +432,17 @@ export class RecordingManager {
   }
 
   async #activeSession(): Promise<RecordingSession | null> {
-    return loadRecordingSession(this.#sessionStore());
+    const session = await loadRecordingSession(this.#sessionStore());
+    // Failed removal must never let a late cancel/error delete an already committed video.
+    return session?.recording_id === this.#retiredId ? null : session;
   }
 
   async startRecording(input: StartRecordingInput): Promise<RecordingStatus> {
+    const { reply } = await this.#transition(() => this.#startRecording(input));
+    return reply;
+  }
+
+  async #startRecording(input: StartRecordingInput) {
     if (input.userInitiated !== true) {
       throw new RecordingError(
         "consent_required",
@@ -432,6 +473,7 @@ export class RecordingManager {
     if (!this.#deps.offscreen || !this.#deps.tabCapture) {
       throw new RecordingError("recording_unavailable", "Tab recording is unavailable.", { status: 422 });
     }
+    await this.#checkCapacity("video");
     await this.#requestRecordingPermissions();
     const config = this.#config();
     const recordingId = this.#newId();
@@ -439,6 +481,7 @@ export class RecordingManager {
     let streamId: string;
     try {
       await this.#deps.offscreen.ensureDocument();
+      await input.verifyTarget?.();
       streamId = await this.#deps.tabCapture.getMediaStreamId(tab.id);
       if (typeof streamId !== "string" || !streamId) throw new Error("No stream id returned.");
     } catch (error) {
@@ -448,6 +491,7 @@ export class RecordingManager {
         // ignore
       }
       await this.#releasePermissions();
+      if (error instanceof RecordingError) throw error;
       throw new RecordingError(
         "tab_capture_unavailable",
         `Could not start tab capture: ${errorMessage(error)}`,
@@ -456,6 +500,7 @@ export class RecordingManager {
     }
     if (input.attachTrace === true) {
       try {
+        await input.verifyTarget?.();
         await this.#attachDebuggerAndActions(recordingId, tab.id);
       } catch (error) {
         try {
@@ -484,51 +529,37 @@ export class RecordingManager {
     };
     try {
       await persistRecordingSession(session, this.#sessionStore());
-      const response = await this.#deps.offscreen.send({
-        type: MSG.offscreenRecordingStart,
-        recordingId,
-        tabId: tab.id,
-        streamId,
-        config,
+      this.#stopInFlight = false;
+      this.#pendingVideoTrace = null;
+      await this.#setStatus({
+        state: "recording",
+        kind: "video",
+        recording_id: recordingId,
+        tab_id: tab.id,
+        started_at: session.started_at,
+        elapsed_ms: 0,
+        warnings: [],
+        error: null,
+        draft_id: null,
+        debugger_active: this.#activeTrace !== null,
+        max_duration_ms: config.maxDurationMs,
+        trace_entries: { console: 0, network: 0, actions: 0 },
       });
-      if (isRecord(response) && response.ok === false) {
-        throw new Error(typeof response.error === "string" ? response.error : "offscreen_rejected");
-      }
     } catch (error) {
-      await this.#detachDebugger();
-      await this.#stopActionTrace(tab.id);
-      try {
-        await this.#deps.offscreen.closeDocument();
-      } catch {
-        // ignore
-      }
-      await this.#releasePermissions();
-      await persistRecordingSession(null, this.#sessionStore());
-      throw new RecordingError(
-        "recording_unavailable",
-        `Recording could not start: ${errorMessage(error)}`,
-        { status: 422 },
-      );
+      await this.#abortActive(session, "recording_unavailable", errorMessage(error));
+      throw new RecordingError("recording_unavailable", "Recording could not start.", { status: 422 });
     }
-    this.#stopInFlight = false;
-    this.#pendingVideoTrace = null;
-    return this.#setStatus({
-      state: "recording",
-      kind: "video",
-      recording_id: recordingId,
-      tab_id: tab.id,
-      started_at: session.started_at,
-      elapsed_ms: 0,
-      warnings: [],
-      error: null,
-      draft_id: null,
-      debugger_active: this.#activeTrace !== null,
-      max_duration_ms: config.maxDurationMs,
-      trace_entries: { console: 0, network: 0, actions: 0 },
-    });
+    this.#liveId = recordingId;
+    return { reply: this.#command(session, {
+      type: MSG.offscreenRecordingStart, recordingId, tabId: tab.id, streamId, config,
+    }, "recording_unavailable") };
   }
 
-  async startTrace(input: StartTraceInput): Promise<RecordingStatus> {
+  startTrace(input: StartTraceInput): Promise<RecordingStatus> {
+    return this.#transition(() => this.#startTrace(input));
+  }
+
+  async #startTrace(input: StartTraceInput): Promise<RecordingStatus> {
     if (input.userInitiated !== true) {
       throw new RecordingError(
         "consent_required",
@@ -556,8 +587,10 @@ export class RecordingManager {
         { status: 422 },
       );
     }
+    await this.#checkCapacity("trace");
     const viewport = await this.#viewportFor(tab.id, input.viewport);
     const recordingId = this.#newId();
+    await input.verifyTarget?.();
     await this.#attachDebuggerAndActions(recordingId, tab.id);
     const session: RecordingSession = {
       schema_version: 1,
@@ -574,22 +607,28 @@ export class RecordingManager {
       bytes_received: 0,
       chunks: 0,
     };
-    await persistRecordingSession(session, this.#sessionStore());
-    this.#pendingVideoTrace = null;
-    return this.#setStatus({
-      state: "recording",
-      kind: "trace",
-      recording_id: recordingId,
-      tab_id: tab.id,
-      started_at: session.started_at,
-      elapsed_ms: 0,
-      warnings: [],
-      error: null,
-      draft_id: null,
-      debugger_active: true,
-      max_duration_ms: null,
-      trace_entries: { console: 0, network: 0, actions: 0 },
-    });
+    try {
+      this.#liveId = recordingId;
+      await persistRecordingSession(session, this.#sessionStore());
+      this.#pendingVideoTrace = null;
+      return await this.#setStatus({
+        state: "recording",
+        kind: "trace",
+        recording_id: recordingId,
+        tab_id: tab.id,
+        started_at: session.started_at,
+        elapsed_ms: 0,
+        warnings: [],
+        error: null,
+        draft_id: null,
+        debugger_active: true,
+        max_duration_ms: null,
+        trace_entries: { console: 0, network: 0, actions: 0 },
+      });
+    } catch (error) {
+      await this.#abortActive(session, "trace_unavailable", errorMessage(error));
+      throw new RecordingError("trace_unavailable", "Trace could not start.", { status: 422 });
+    }
   }
 
   #traceCounts(collector: TraceCollector): { console: number; network: number; actions: number } {
@@ -601,31 +640,16 @@ export class RecordingManager {
     };
   }
 
-  async #refreshTraceStatus(collector: TraceCollector): Promise<void> {
-    const current = await this.#loadStatus();
-    const counts = this.#traceCounts(collector);
-    const elapsed = collector.elapsedMs();
-    await this.#setStatus({
-      elapsed_ms: elapsed,
-      trace_entries: counts,
-      ...(current.state === "recording" ? {} : {}),
-    });
-  }
-
   handleDebuggerEvent(source: { tabId?: number }, method: string, params?: unknown): void {
     const active = this.#activeTrace;
     if (!active || source?.tabId !== active.tabId) return;
     active.collector.ingestDebuggerEvent(method, params, active.collector.elapsedMs());
-    const counts = this.#traceCounts(active.collector);
-    this.#status.trace_entries = counts;
-    this.#status.elapsed_ms = active.collector.elapsedMs();
-    void this.#setStatus({ trace_entries: counts, elapsed_ms: active.collector.elapsedMs() });
   }
 
   handleActionMessage(raw: unknown, tabId?: number): void {
     const active = this.#activeTrace;
     if (!active) return;
-    if (typeof tabId === "number" && tabId !== active.tabId) return;
+    if (tabId !== active.tabId) return;
     const sanitized = sanitizeActionMessage(raw);
     if (!sanitized) return;
     active.collector.addAction(
@@ -633,12 +657,14 @@ export class RecordingManager {
       sanitized.kind === "key" ? undefined : sanitized.target,
       active.collector.elapsedMs(),
     );
-    const counts = this.#traceCounts(active.collector);
-    void this.#setStatus({ trace_entries: counts, elapsed_ms: active.collector.elapsedMs() });
   }
 
   async handleDebuggerDetach(source: { tabId?: number }, reason: string): Promise<void> {
     if (this.#suppressDetach) return;
+    return this.#transition(() => this.#debuggerDetached(source, reason));
+  }
+
+  async #debuggerDetached(source: { tabId?: number }, reason: string): Promise<void> {
     const active = this.#activeTrace;
     if (!active || source?.tabId !== active.tabId) return;
     active.attached = false;
@@ -655,18 +681,24 @@ export class RecordingManager {
     const snapshot = active.collector.snapshot();
     this.#pendingVideoTrace = snapshot.document;
     this.#activeTrace = null;
+    await this.#stopActionTrace(session.tab_id);
     const current = await this.#loadStatus();
     const warnings = [...current.warnings, `debugger_detached:${reason}`].slice(0, 10);
     await this.#setStatus({ debugger_active: false, warnings });
   }
 
   async stopRecording(): Promise<RecordingStatus> {
+    const { reply } = await this.#transition(() => this.#stopRecording());
+    return reply;
+  }
+
+  async #stopRecording() {
     const session = await this.#activeSession();
     if (!session) {
       throw new RecordingError("not_recording", "No recording is active.", { status: 409 });
     }
-    if (session.kind === "trace") return this.stopTrace();
-    if (this.#stopInFlight) return this.getStatus();
+    if (session.kind === "trace") return { reply: await this.#stopTrace() };
+    if (this.#stopInFlight) return { reply: await this.getStatus() };
     const current = await this.#loadStatus();
     if (current.state !== "recording" && current.state !== "processing") {
       throw new RecordingError("not_recording", "No recording is active.", { status: 409 });
@@ -679,31 +711,25 @@ export class RecordingManager {
     }
     await this.#detachDebugger();
     await this.#stopActionTrace(session.tab_id);
-    await this.#setStatus({
-      state: "processing",
-      kind: "video",
-      recording_id: session.recording_id,
-      elapsed_ms: Math.max(0, this.#now() - session.started_at),
-      debugger_active: false,
-    });
     try {
-      const response = await this.#deps.offscreen?.send({
-        type: MSG.offscreenRecordingStop,
-        recordingId: session.recording_id,
+      await this.#setStatus({
+        state: "processing", kind: "video", recording_id: session.recording_id,
+        elapsed_ms: Math.max(0, this.#now() - session.started_at), debugger_active: false,
       });
-      if (isRecord(response) && response.ok === false) {
-        throw new Error(typeof response.error === "string" ? response.error : "offscreen_stop_failed");
-      }
     } catch (error) {
-      await this.#abortActive(session, "recording_stop_failed", `Recording could not stop cleanly: ${errorMessage(error)}`);
-      throw new RecordingError("recording_stop_failed", `Recording could not stop cleanly: ${errorMessage(error)}`, {
-        status: 500,
-      });
+      await this.#abortActive(session, "recording_stop_failed", errorMessage(error));
+      return { reply: await this.getStatus() };
     }
-    return this.getStatus();
+    return { reply: this.#command(session, {
+      type: MSG.offscreenRecordingStop, recordingId: session.recording_id,
+    }, "recording_stop_failed") };
   }
 
-  async stopTrace(): Promise<RecordingStatus> {
+  stopTrace(): Promise<RecordingStatus> {
+    return this.#transition(() => this.#stopTrace());
+  }
+
+  async #stopTrace(): Promise<RecordingStatus> {
     const session = await this.#activeSession();
     if (!session || session.kind !== "trace") {
       throw new RecordingError("not_recording", "No trace capture is active.", { status: 409 });
@@ -713,15 +739,7 @@ export class RecordingManager {
       await this.#abortActive(session, "trace_unavailable", "The active trace collector is unavailable.");
       throw new RecordingError("trace_unavailable", "The active trace collector is unavailable.", { status: 409 });
     }
-    await this.#setStatus({
-      state: "processing",
-      kind: "trace",
-      recording_id: session.recording_id,
-      elapsed_ms: active.collector.elapsedMs(),
-      debugger_active: true,
-    });
-    await this.#finalizeTraceFromCollector(active.collector, []);
-    return this.getStatus();
+    return this.#finalizeTraceFromCollector(active.collector, []);
   }
 
   async #finalizeTraceFromCollector(collector: TraceCollector, warnings: string[]): Promise<RecordingStatus> {
@@ -752,18 +770,13 @@ export class RecordingManager {
     };
     try {
       const valid = validateTraceDraft(draft);
-      await saveRecordingItem(valid, { activate: true }, this.#deps.storage);
+      await serializedStorageWrite(this.#deps.storage, () =>
+        saveRecordingItem(valid, { activate: true }, this.#deps.storage));
     } catch (error) {
-      await this.#detachDebugger();
-      await this.#stopActionTrace(session.tab_id);
-      await persistRecordingSession(null, this.#sessionStore());
-      return this.#setError("trace_finalize_failed", errorMessage(error), "trace");
+      await this.#abortActive(session, "trace_finalize_failed", errorMessage(error));
+      return this.getStatus();
     }
-    await this.#detachDebugger();
-    await this.#stopActionTrace(session.tab_id);
-    await persistRecordingSession(null, this.#sessionStore());
-    this.#activeTrace = null;
-    this.#pendingVideoTrace = null;
+    await this.#release(session, false);
     const current = await this.#loadStatus();
     const combinedWarnings = [...current.warnings, ...warnings].slice(0, 10);
     return this.#setStatus({
@@ -784,7 +797,11 @@ export class RecordingManager {
     });
   }
 
-  async handleOffscreenMessage(raw: unknown): Promise<RecordingStatus> {
+  handleOffscreenMessage(raw: unknown): Promise<RecordingStatus> {
+    return this.#transition(() => this.#offscreenMessage(raw));
+  }
+
+  async #offscreenMessage(raw: unknown): Promise<RecordingStatus> {
     if (!isRecord(raw) || typeof raw.type !== "string") {
       throw new RecordingError("malformed_request", "Malformed recording event.", { status: 400 });
     }
@@ -794,10 +811,16 @@ export class RecordingManager {
       throw new RecordingError("not_recording", "No matching recording is active.", { status: 409 });
     }
     if (raw.type === MSG.recordingChunk) {
-      return this.#handleChunk(session, raw);
+      try {
+        return await this.#handleChunk(session, raw);
+      } catch (error) {
+        await this.#abortActive(session, "recording_chunk_failed", errorMessage(error));
+        return this.getStatus();
+      }
     }
     if (raw.type === MSG.recordingWarningEvent) {
       const current = await this.#loadStatus();
+      if (current.warnings.length >= 10) return this.getStatus();
       const detail = redactSecrets(typeof raw.detail === "string" ? raw.detail : "Recording warning.").slice(0, 200);
       const code = typeof raw.code === "string" ? raw.code.slice(0, 64) : "warning";
       const warnings = [...current.warnings, `${code}:${detail}`].slice(0, 10);
@@ -821,25 +844,29 @@ export class RecordingManager {
 
   async #handleChunk(session: RecordingSession, raw: Record<string, unknown>): Promise<RecordingStatus> {
     const data = typeof raw.data_base64 === "string" ? raw.data_base64 : "";
-    if (!data) return this.getStatus();
-    let bytes: Uint8Array;
-    try {
-      bytes = base64ToBytes(data);
-    } catch {
-      throw new RecordingError("malformed_request", "Recording chunk is not valid base64.", { status: 400 });
-    }
     const config = this.#config();
-    if (session.bytes_received + bytes.length > config.maxSizeBytes) {
+    const remaining = config.maxSizeBytes - session.bytes_received;
+    if (data.length > 4 * Math.ceil(Math.min(remaining, TRANSFER_BYTES) / 3)) {
       await this.#abortActive(session, "recording_too_large", "Recording exceeded the size cap.");
       return this.getStatus();
     }
-    const mime = raw.mime === "video/mp4" || (typeof raw.mime === "string" && raw.mime.startsWith("video/mp4"))
-      ? "video/mp4"
-      : "video/webm";
-    const key = session.media_key ?? session.recording_id;
-    const copy = new Uint8Array(bytes.length);
-    copy.set(bytes);
-    await this.mediaStore.appendChunk(key, new Blob([copy.buffer], { type: mime }));
+    if (!data || (raw.seq !== undefined && raw.seq !== session.chunks + 1) ||
+        session.chunks >= Math.ceil(config.maxDurationMs / config.timesliceMs) + Math.ceil(config.maxSizeBytes / TRANSFER_BYTES) + 2 ||
+        (raw.mime !== undefined && (typeof raw.mime !== "string" || !/^video\/(webm|mp4)(;|$)/i.test(raw.mime)))) {
+      throw new Error("Invalid or out-of-order recording chunk.");
+    }
+    const bytes = base64ToBytes(data);
+    if (bytes.length > remaining || bytes.length > TRANSFER_BYTES) {
+      await this.#abortActive(session, "recording_too_large", "Recording exceeded the size cap.");
+      return this.getStatus();
+    }
+    if (!bytes.length || (raw.size_bytes !== undefined && raw.size_bytes !== bytes.length)) {
+      throw new Error("Invalid recording chunk size.");
+    }
+    const mime = normalizeContainerMime(typeof raw.mime === "string" ? raw.mime : "video/webm");
+    const key = session.recording_id;
+    const total = await this.mediaStore.appendChunk(key, new Blob([bytes.slice()], { type: mime }));
+    if (total !== session.bytes_received + bytes.length) throw new Error("Incomplete recording data.");
     const updated: RecordingSession = {
       ...session,
       media_key: key,
@@ -865,7 +892,10 @@ export class RecordingManager {
     const fps = typeof raw.fps === "number" ? raw.fps : NaN;
     const frameCount = typeof raw.frame_count === "number" ? Math.round(raw.frame_count) : NaN;
     if (
-      (mime !== "video/webm" && mime !== "video/mp4") ||
+      typeof raw.mime !== "string" || !/^video\/(webm|mp4)(;|$)/i.test(raw.mime) ||
+      (raw.recording_id !== undefined && raw.recording_id !== session.recording_id) ||
+      (raw.chunks !== undefined && raw.chunks !== session.chunks) ||
+      (raw.size_bytes !== undefined && raw.size_bytes !== session.bytes_received) ||
       !Number.isInteger(width) ||
       !Number.isInteger(height) ||
       width <= 0 ||
@@ -885,7 +915,7 @@ export class RecordingManager {
       await this.#abortActive(session, "recording_invalid_metadata", "The recorder returned invalid video metadata.");
       return this.getStatus();
     }
-    const mediaKey = session.media_key ?? session.recording_id;
+    const mediaKey = session.recording_id;
     let blob: Blob | null = null;
     try {
       blob = await this.mediaStore.get(mediaKey);
@@ -900,10 +930,12 @@ export class RecordingManager {
       await this.#abortActive(session, "recording_too_large", "Recording exceeded the size cap.");
       return this.getStatus();
     }
+    if (blob.size !== session.bytes_received || blob.type.split(";")[0] !== mime) {
+      await this.#abortActive(session, "recording_invalid_metadata", "Recording size or type does not match.");
+      return this.getStatus();
+    }
     const traceSnapshot =
       this.#pendingVideoTrace ?? (this.#activeTrace?.collector.snapshot().document ?? null);
-    await this.#detachDebugger();
-    await this.#stopActionTrace(session.tab_id);
     const draft: RecordingDraft = {
       schema_version: 1,
       draft_id: session.recording_id,
@@ -932,28 +964,20 @@ export class RecordingManager {
     };
     try {
       const valid = validateRecordingDraft(draft);
-      await saveRecordingItem(valid, { activate: true }, this.#deps.storage);
+      await serializedStorageWrite(this.#deps.storage, () =>
+        saveRecordingItem(valid, { activate: true }, this.#deps.storage));
     } catch (error) {
       await this.#abortActive(session, "recording_finalize_failed", errorMessage(error));
       return this.getStatus();
     }
     const current = await this.#loadStatus();
     const extraWarnings = Array.isArray(raw.warnings)
-      ? raw.warnings
+      ? raw.warnings.slice(0, 10)
           .filter((entry): entry is Record<string, unknown> => isRecord(entry))
           .map((entry) => `${String(entry.code ?? "warning")}:${String(entry.detail ?? "")}`)
       : [];
+    await this.#release(session, false);
     const warnings = [...new Set([...current.warnings, ...extraWarnings])].slice(0, 10);
-    await persistRecordingSession(null, this.#sessionStore());
-    try {
-      await this.#deps.offscreen?.closeDocument();
-    } catch {
-      // ignore
-    }
-    await this.#releasePermissions();
-    this.#activeTrace = null;
-    this.#pendingVideoTrace = null;
-    this.#stopInFlight = false;
     return this.#setStatus({
       state: "ready",
       kind: "video",
@@ -968,126 +992,81 @@ export class RecordingManager {
     });
   }
 
-  async #abortActive(session: RecordingSession, code: string, message: string): Promise<void> {
-    try {
-      if (session.kind === "video") {
-        await this.#deps.offscreen?.send({
-          type: MSG.offscreenRecordingCancel,
-          recordingId: session.recording_id,
-        });
-        await this.#deps.offscreen?.closeDocument();
-      }
-    } catch {
-      // ignore
-    }
-    await this.#detachDebugger(session.attach_trace ? session.tab_id : undefined);
-    await this.#stopActionTrace(session.tab_id);
-    try {
-      await this.mediaStore.delete(session.media_key ?? session.recording_id);
-    } catch {
-      // ignore
-    }
-    await persistRecordingSession(null, this.#sessionStore());
-    await this.#releasePermissions();
-    this.#activeTrace = null;
+  async #release(session: RecordingSession, discard: boolean): Promise<void> {
+    this.#liveId = null;
+    this.#retiredId = session.recording_id;
     this.#pendingVideoTrace = null;
     this.#stopInFlight = false;
-    await this.#setError(
-      code,
-      redactSecrets(message).slice(0, 500),
-      session.kind,
-    );
+    if (session.kind === "video") {
+      if (discard) {
+        try {
+          void this.#deps.offscreen?.send({ type: MSG.offscreenRecordingCancel,
+            recordingId: session.recording_id }).catch(() => {});
+        } catch { /* still close the document */ }
+      }
+      await this.#deps.offscreen?.closeDocument().catch(() => {});
+      await this.#releasePermissions();
+      if (discard) await this.mediaStore.delete(session.recording_id).catch(() => {});
+    }
+    await this.#detachDebugger(session.attach_trace && (discard || this.#status.debugger_active) ? session.tab_id : undefined);
+    await this.#stopActionTrace(session.tab_id);
+    try {
+      await persistRecordingSession(null, this.#sessionStore());
+    } catch {
+      // A stale session is reconciled against committed drafts on the next worker startup.
+      this.#status.warnings = ["session_cleanup_failed", ...this.#status.warnings].slice(0, 10);
+    }
   }
 
-  async cancelRecording(): Promise<RecordingStatus> {
-    const session = await this.#activeSession();
-    if (!session) {
-      const current = await this.#loadStatus();
-      if (current.state === "error" || current.state === "ready") {
-        return current;
-      }
-      return this.#setStatus({
-        state: "idle",
-        kind: null,
-        recording_id: null,
-        tab_id: null,
-        started_at: null,
-        elapsed_ms: 0,
-        warnings: [],
-        error: null,
-        draft_id: null,
-        debugger_active: false,
-        max_duration_ms: null,
-        trace_entries: { console: 0, network: 0, actions: 0 },
-      });
-    }
+  async #abortActive(session: RecordingSession, code: string, message: string): Promise<void> {
     try {
-      if (session.kind === "video") {
-        await this.#deps.offscreen?.send({
-          type: MSG.offscreenRecordingCancel,
-          recordingId: session.recording_id,
-        });
-      }
-    } catch {
-      // ignore
+      await this.#release(session, true);
+    } finally {
+      await this.#setError(code, redactSecrets(message).slice(0, 500), session.kind);
     }
-    try {
-      if (session.kind === "video") await this.#deps.offscreen?.closeDocument();
-    } catch {
-      // ignore
-    }
-    await this.#detachDebugger(session.attach_trace ? session.tab_id : undefined);
-    await this.#stopActionTrace(session.tab_id);
-    try {
-      await this.mediaStore.delete(session.media_key ?? session.recording_id);
-    } catch {
-      // ignore
-    }
-    await persistRecordingSession(null, this.#sessionStore());
-    await this.#releasePermissions();
-    this.#activeTrace = null;
-    this.#pendingVideoTrace = null;
-    this.#stopInFlight = false;
-    return this.#setStatus({
-      state: "idle",
-      kind: null,
-      recording_id: null,
-      tab_id: null,
-      started_at: null,
-      elapsed_ms: 0,
-      warnings: [],
-      error: null,
-      draft_id: null,
-      debugger_active: false,
-      max_duration_ms: null,
-      trace_entries: { console: 0, network: 0, actions: 0 },
+  }
+
+  cancelRecording(): Promise<RecordingStatus> {
+    return this.#transition(async () => {
+      const session = await this.#activeSession();
+      if (!session) return this.getStatus();
+      return this.#cancel(session);
     });
   }
 
-  async handleTabClosed(tabId: number): Promise<RecordingStatus> {
-    const session = await this.#activeSession();
-    if (session && session.tab_id === tabId) {
-      return this.cancelRecording();
-    }
-    const active = this.#activeTrace;
-    if (active && active.tabId === tabId) {
-      return this.cancelRecording();
-    }
-    return this.getStatus();
+  async #cancel(session: RecordingSession): Promise<RecordingStatus> {
+    await this.#release(session, true);
+    return this.#setStatus(idleRecordingStatus());
   }
 
-  async handleTabNavigation(tabId: number, url?: string): Promise<RecordingStatus> {
-    const session = await this.#activeSession();
-    if (!session || session.tab_id !== tabId) return this.getStatus();
-    // Same-document/hash changes do not cancel; top-level navigations do.
-    if (typeof url === "string" && url === session.url) return this.getStatus();
-    return this.cancelRecording();
+  handleTabClosed(tabId: number): Promise<RecordingStatus> {
+    return this.handleTabNavigation(tabId);
   }
 
-  async handlePanelClosed(): Promise<RecordingStatus> {
-    const session = await this.#activeSession();
-    if (!session) return this.getStatus();
-    return this.cancelRecording();
+  handleTabNavigation(tabId: number, url?: string): Promise<RecordingStatus> {
+    return this.#transition(async () => {
+      const session = await this.#activeSession();
+      if (!session || session.tab_id !== tabId) return this.getStatus();
+      // A reload can have the identical URL. Only a fragment-only change is exempt.
+      if (url && url !== session.url && url.split("#")[0] === session.url.split("#")[0]) return this.getStatus();
+      return this.#cancel(session);
+    });
+  }
+
+  handlePanelClosed(): Promise<RecordingStatus> {
+    return this.#transition(async () => {
+      const session = await this.#activeSession();
+      if (session?.kind !== "video") await this.#releasePermissions();
+      return session ? this.#cancel(session) : this.getStatus();
+    });
+  }
+
+  // The permission belongs to the whole extension. A cancelled review in a
+  // second panel must not remove it underneath another panel's active stream.
+  releaseUnusedPermission(): Promise<void> {
+    return this.#transition(async () => {
+      if ((await this.#activeSession())?.kind !== "video") await this.#releasePermissions();
+    });
   }
 
   async deleteRecordingDraft(id: string): Promise<{ active_id: string | null }> {
@@ -1100,13 +1079,40 @@ export class RecordingManager {
     return { active_id: store.active_id };
   }
 
-  async recover(): Promise<RecordingStatus> {
+  recover(): Promise<RecordingStatus> {
+    return this.#transition(() => this.#recover());
+  }
+
+  async #recover(): Promise<RecordingStatus> {
     const session = await loadRecordingSession(this.#sessionStore());
+    if (session && this.#liveId === session.recording_id) return this.getStatus();
+    const stored = await loadRecordingStatus(this.#deps.storage);
+    this.#status = stored;
+    this.#statusReady = true;
+    // Commit may have succeeded immediately before worker shutdown or session cleanup failed.
+    const id = session?.recording_id ?? stored.recording_id;
+    if (id && (session || stored.state === "processing" || stored.state === "recording")) {
+      const saved = getRecordingItem(await loadRecordingStore(this.#deps.storage), id);
+      if (saved && saved.kind === (session?.kind ?? stored.kind)) {
+        if (session) await this.#release(session, false);
+        if (saved.kind === "video" && !await recordingItemBlob(saved, this.mediaStore).catch(() => null)) {
+          return this.#setError("recording_media_missing", "The saved video is missing or incomplete.", "video");
+        }
+        return this.#setStatus({ ...idleRecordingStatus(), state: "ready", kind: saved.kind,
+          draft_id: id, recording_id: id, elapsed_ms: saved.kind === "video" ? saved.media.duration_ms : stored.elapsed_ms });
+      }
+    }
     if (!session) {
-      const stored = await loadRecordingStatus(this.#deps.storage);
-      this.#status = stored;
-      this.#statusReady = true;
       if (stored.state === "recording" || stored.state === "processing") {
+        if (stored.tab_id !== null) {
+          if (stored.debugger_active) await this.#detachDebugger(stored.tab_id);
+          await this.#stopActionTrace(stored.tab_id);
+        }
+        if (stored.kind === "video") {
+          await this.#deps.offscreen?.closeDocument().catch(() => {});
+          await this.#releasePermissions();
+          if (id) await this.mediaStore.delete(id).catch(() => {});
+        }
         return this.#setError(
           "recording_interrupted",
           "Recording was interrupted before it could be saved.",
@@ -1118,7 +1124,10 @@ export class RecordingManager {
     if (session.kind === "video" && this.#deps.offscreen) {
       let hasDocument = false;
       try {
-        hasDocument = await this.#deps.offscreen.hasDocument();
+        if (await this.#deps.offscreen.hasDocument()) {
+          const response = await this.#deps.offscreen.send({ type: RECORDING_PROBE, recordingId: session.recording_id });
+          hasDocument = isRecord(response) && response.ok === true;
+        }
       } catch {
         hasDocument = false;
       }
@@ -1128,10 +1137,11 @@ export class RecordingManager {
           await this.#detachDebugger(session.tab_id);
           await this.#stopActionTrace(session.tab_id);
         }
-        this.#statusReady = false;
-        const current = await this.#loadStatus();
+        this.#liveId = session.recording_id;
+        const current = stored;
+        this.#stopInFlight = stored.state === "processing" && stored.recording_id === session.recording_id;
         return this.#setStatus({
-          state: "recording",
+          state: this.#stopInFlight ? "processing" : "recording",
           kind: "video",
           recording_id: session.recording_id,
           tab_id: session.tab_id,
