@@ -81,7 +81,7 @@ jobs:
           echo "::warning::Release blocked by unresolved Rust and asset notices. See docs/release/rust-notices.md and docs/release/asset-notices.md."
           for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
             cargo fetch --locked --target "$target"
-            cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target "$target"
+            bash scripts/ci/desktop-graph.sh "$target"
           done
           node --test scripts/notices/rust{,-windows}.test.mjs
           (cd apps/desktop/src-tauri && node --test ../../../scripts/notices/rust{,-windows}.test.mjs)
@@ -206,6 +206,7 @@ jobs:
           TEST_DATABASE_URL: *test-url
           ATRIUM_VISUAL_WEBM_CONTACT_SHEETS: '1'
         run: |
+          bash scripts/ci/decoder.sh --preflight
           source scripts/ci/bubblewrap.sh
           "${scope[@]}" npm run test:browser --prefix apps/extension
 
