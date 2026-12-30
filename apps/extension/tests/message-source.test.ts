@@ -20,6 +20,7 @@ const request = { type: MSG.draftGet, draftId: IDS.draft, grant: IDS.round };
 
 test("privileged requests are confined to the exact extension panel", async () => {
   for (const type of [MSG.captureScreenshot, MSG.draftList, MSG.apiProcessQueue, MSG.recordingStart, MSG.contactSheet,
+    MSG.apiReceiptComments, MSG.apiListTasks, MSG.apiCreateTaskFromCapture, MSG.apiAttachCapture,
     MSG.traceStart, MSG.recordingReleaseUnused, MSG.draftDelete, MSG.apiSubmitRecording, MSG.draftImportBundle]) {
     assert.ok(await authorizeMessage({ type }, panel, session));
     for (const sender of [page, recorder, overlay, { ...panel, tab }, { ...panel, id: "foreign" },

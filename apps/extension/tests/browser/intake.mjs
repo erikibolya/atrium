@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { assertMediaRemoved, assertScrubbed } from "./capture.mjs";
-import { reviewHistory } from "./receipts.mjs";
+import { uploadToExistingTask } from "./existing-task.mjs";
+import { choose, reviewHistory } from "./receipts.mjs";
 import { cancelAndReplayVideo } from "./upload.mjs";
 
 async function showConnection(panel) {
@@ -97,6 +98,14 @@ async function revokeAndReconnect(browser, credentials, { screenshot, video, tra
 
 async function retryScreenshot({ context, panel }, { serverUrl, projectId }, draft) {
   const url = `${serverUrl}/api/v1/projects/${projectId}/captures`;
+  // Examine the suggestions, then explicitly choose project-only intake.
+  await panel.click("#create-task-checkbox");
+  assert.ok(await panel.evaluate(note => document.getElementById("task-details").open &&
+    document.getElementById("task-title-input").value === note &&
+    document.getElementById("task-criteria").value === `#1: ${note}` &&
+    document.getElementById("task-select").disabled, draft.note));
+  await panel.click("#create-task-checkbox");
+  assert.ok(await panel.evaluate(() => !document.getElementById("task-details").checkVisibility()));
   const keys = [];
   // Fail before delivery. Only the retry reaches Postgres; this checks client
   // key reuse and a single receipt, not replay of an already committed POST.
@@ -223,9 +232,60 @@ export async function intake(browser, credentials, { screenshot, video, trace })
   await submit(browser, screenshot, "#submit-capture", credentials);
   const title = "Check the payment button layout";
   await panel.fill("#receipt-task-title", title);
+  const description = "Keep the button under the payment form.";
+  const criteria = "Button stays visible at 360 px and 1280 px.";
+  await panel.click("#receipt-task-details > summary");
+  await panel.fill("#receipt-task-description", description);
+  await panel.fill("#receipt-task-criteria", criteria);
+  await panel.fill("#receipt-task-priority", "1000001");
+  await panel.fill("#receipt-task-role", "designer");
   await panel.click("#receipt-create-task");
-  await panel.waitFor(() => !document.getElementById("receipt-create-task").disabled);
+  await panel.waitFor(() => document.activeElement?.id === "receipt-task-priority" &&
+    document.activeElement.getAttribute("aria-invalid") === "true");
+  assert.match(await panel.text("#receipt-status"), /Priority/);
+  await panel.fill("#receipt-task-priority", "-12");
+  await choose(panel, "#language-select", "next", "cs");
+  assert.match(await panel.text("#receipt-task-details"), /Kritéria přijetí/);
+  assert.ok(await panel.evaluate(() => {
+    const root = document.getElementById("receipt-task-details");
+    const fields = [...root.querySelectorAll("textarea, input")];
+    return root.open && root.scrollWidth <= root.clientWidth && fields.length === 4 &&
+      fields.every(el => el.checkVisibility() && el.labels.length === 1 && el.labels[0].textContent &&
+        el.getBoundingClientRect().width > 60 && el.getBoundingClientRect().right <= innerWidth);
+  }));
+  await choose(panel, "#language-select", "previous", "en");
+  const captureId = await panel.evaluate(() => document.getElementById("receipt-card").dataset.captureId);
+  const [created] = await Promise.all([
+    browser.context.waitForEvent("response", r => r.request().method() === "POST" &&
+      r.url() === `${credentials.serverUrl}/api/v1/captures/${captureId}/task`),
+    panel.click("#receipt-create-task"),
+  ]);
+  const { task, round } = await created.json();
+  assert.equal(task.status, "backlog");
+  assert.equal(task.title, title);
+  assert.equal(task.kind, "visual_task");
+  assert.equal(task.priority, -12);
+  assert.equal(task.role_key, "designer");
+  assert.equal(task.description, description);
+  assert.equal(task.acceptance_criteria, criteria);
+  assert.deepEqual(created.request().postDataJSON(), {
+    title, description, priority: -12, role_key: "designer", acceptance_criteria: criteria,
+  });
+  assert.equal(round.task_id, task.id);
+  assert.equal(round.capture_id, captureId);
+  assert.equal(round.round_number, 1);
+  assert.equal(await created.request().headerValue("idempotency-key"), `extension-task:${captureId}`);
+  await panel.waitFor(() => !document.getElementById("connect-button").disabled &&
+    document.getElementById("receipt-create-task").disabled &&
+    !document.getElementById("receipt-actions").checkVisibility());
   assert.equal(await panel.text("#receipt-status"), `Task created: ${title}`);
+  assert.ok(await panel.evaluate(async fields => {
+    const serialized = JSON.stringify(await chrome.storage.local.get(null));
+    return fields.every(text => !serialized.includes(text)) &&
+      [...document.querySelectorAll("#receipt-task-details input, #receipt-task-details textarea")]
+        .every(field => !field.value && field.disabled);
+  }, [description, criteria]));
+  console.log("Backlog: annotation suggestions, validation, EN/CS fields and project role verified.");
   // Leave the video in history after the last upload. Its original WebM must
   // be gone locally when we ask the server for the derived frames.
   await panel.click(`#record-draft-list [data-recording-id="${video.id}"]`);
@@ -250,12 +310,27 @@ export async function intake(browser, credentials, { screenshot, video, trace })
   assert.deepEqual(counts, { queued: 0, images: 0, videos: 0, traces: 0 });
   assert.deepEqual(receipts.map(r => r.draft_id).sort(), [video.id, trace.id, screenshot.id].sort());
   assert.equal(receipts.find(r => r.draft_id === screenshot.id).task_title, title);
+  assert.equal(receipts.find(r => r.draft_id === screenshot.id).task_round_id, round.id);
   assert.equal(new Set(receipts.map(r => r.capture_id)).size, 3);
   await assertMediaRemoved(panel, screenshot, video);
   await reviewHistory(browser, credentials.serverUrl, receipts, video, title);
+  await uploadToExistingTask(browser, credentials, receipts, task, round);
+  if (credentials.attachReceipt) {
+    const { attachReceipt } = await import("./attach-receipt.mjs");
+    await attachReceipt(browser, credentials, task);
+  }
   await showConnection(panel);
   await panel.click("#disconnect-button");
   await panel.waitFor(async () => (await chrome.permissions.getAll()).origins.length === 0);
   await disconnected(panel);
-  console.log("Intake: three receipts, one task, cleared media and disconnected profile verified.");
+  if (credentials.attachReceipt) {
+    const { verifyTester } = await import("./tester.mjs");
+    const account = await connect(browser, { ...credentials, token: credentials.testerToken }, false);
+    assert.ok(account && account.id !== receipts[0].account_id);
+    await verifyTester(browser, credentials, account.id, task);
+    await showConnection(panel);
+    await panel.click("#disconnect-button");
+    await disconnected(panel);
+  }
+  console.log(`Intake: ${credentials.attachReceipt ? "five member and one tester" : "four"} receipts, one task, cleared media and disconnected profile verified.`);
 }

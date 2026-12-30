@@ -82,10 +82,10 @@ assert.equal(requests, 0);
 const bundle = buildOfflineBundle([], { now: BASE_TIME, recordings: [draft(size)] });
 let gets = 0;
 const noStore = { async get() { gets++; assert.fail("unexpected media lookup"); } };
-await assert.rejects(reviewArchive({ ...bundle, recordings: [draft(size + 1)] }, noStore), /Invalid/);
+await assert.rejects(reviewArchive({ ...bundle, recordings: [draft(size + 1)] }, noStore, []), /Invalid/);
 await assert.rejects(reviewArchive({ ...bundle, recordings: [
   draft(size), draft(140 * MiB + 1, IDS.draft2),
-] }, noStore), /640 MiB/);
+] }, noStore, []), /640 MiB/);
 assert.equal(gets, 0);
 // Single one-byte name: 30+1 local, 46+1 central, 22 end => limit + 1.
 const tooLarge = new Blob([video, video.slice(0, 140 * MiB - 99)]);
@@ -115,7 +115,7 @@ assert.equal(consumed, size);
 
 const store = new MemoryRecordingMediaStore();
 await store.put(IDS.draft, video);
-const archive = await reviewArchive(bundle, store);
+const archive = await reviewArchive(bundle, store, [{ ...draft(size), media_revision: await store.revision(IDS.draft) }]);
 assert.equal(archive.type, "application/zip");
 assert.ok(archive.size > size && archive.size <= MAX_ZIP_BYTES);
 

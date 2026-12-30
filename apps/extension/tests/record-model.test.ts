@@ -99,7 +99,13 @@ test("recording status model localizes states, indicator/banner visibility and c
   assert.equal(active.canStop, true);
   assert.equal(active.canCancel, true);
   assert.equal(active.canTraceStart, false);
-  assert.deepEqual(active.warnings, ["duration_warning:near cap"]);
+  assert.deepEqual(active.warnings, ["Recording will stop soon."]);
+  assert.deepEqual(recordingStatusModel(recording, "cs").warnings, ["Nahrávání se brzy zastaví."]);
+  const capped = { ...recording, state: "ready" as const, warnings: [
+    ...recording.warnings, "cap_reached:Duration cap reached; stopping recording.",
+  ] };
+  assert.deepEqual(recordingStatusModel(capped, "en").warnings, ["Recording stopped at the time limit."]);
+  assert.deepEqual(recordingStatusModel(capped, "cs").warnings, ["Nahrávání skončilo po dosažení časového limitu."]);
 
   const traceActive = recordingStatusModel({ ...recording, kind: "trace", debugger_active: true }, "en");
   assert.match(traceActive.indicatorText, /Trace capture active/);
@@ -117,6 +123,21 @@ test("recording status model localizes states, indicator/banner visibility and c
   );
   assert.equal(error.className, "pill pill--error");
   assert.match(error.detail, /size cap/);
+});
+
+test("the two recording clocks and unmeasurable playback are explained in both languages", () => {
+  const status: RecordingStatus = {
+    ...idleRecordingStatus(), state: "ready", kind: "video", elapsed_ms: 119_900,
+    warnings: ["recording_timeline_difference:118355"],
+  };
+  assert.match(recordingStatusModel(status, "en").warnings[0]!, /01:59\.900.*01:58\.355/);
+  assert.match(recordingStatusModel(status, "cs").warnings[0]!, /Nahrávání.*01:59\.900.*01:58\.355/);
+  status.warnings = ["recording_timeline_estimated"];
+  assert.match(recordingStatusModel(status, "en").warnings[0]!, /estimate/);
+  assert.match(recordingStatusModel(status, "cs").warnings[0]!, /odhad/);
+  const estimated = { ...video, capture_elapsed_ms: 2_000, timeline_estimated: true as const };
+  assert.match(recordingMetaLabel(estimated, "en"), /00:02\.000 \(estimated\)/);
+  assert.match(recordingMetaLabel(estimated, "cs"), /00:02\.000 \(odhad\)/);
 });
 
 test("recording badges/meta/time labels/trace preview/timeline render model are deterministic", () => {

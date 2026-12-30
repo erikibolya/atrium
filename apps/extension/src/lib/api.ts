@@ -7,7 +7,9 @@
  *   GET  /health/live                                     liveness (no auth)
  *   GET  /api/v1/auth/me                                  PAT profile/scopes/project roles (Bearer)
  *   GET  /api/v1/projects?limit=50                        bounded project list (Bearer)
- *   GET  /api/v1/projects/{project_id}/tasks?limit=50     bounded task list (Bearer)
+ *   GET  /api/v1/projects/{project_id}/tasks?limit=50     bounded list or explicit search (Bearer)
+ *   GET  /api/v1/tasks/{id}                               verify a saved destination (Bearer)
+ *   GET/POST /api/v1/{tasks|rounds}/{id}/comments         receipt discussion (Bearer)
  *   POST /api/v1/projects/{project_id}/captures           multipart `metadata` JSON + `media` file
  *   POST /api/v1/projects/{project_id}/captures/uploads   upload caps/limits init (JSON)
  *   POST /api/v1/captures/{capture_id}/task               create task from capture (JSON)
@@ -18,6 +20,7 @@ import { isUuidV7, newUuidV7, SHA256_PATTERN, type Annotation, type Viewport } f
 import { normalizeServerUrl } from "./config.ts";
 import { mediaDigest } from "./media-digest.ts";
 import { isRecord } from "./messages.ts";
+import type { UploadReceipt } from "./offline.ts";
 import { redactSecrets } from "./redaction.ts";
 
 export interface ApiErrorInit {
@@ -88,6 +91,7 @@ export interface ListEnvelope<T> {
 export interface AuthMeResult {
   kind: string | null;
   account_id: string | null;
+  global_role?: "owner" | "admin" | "member";
   display_name: string | null;
   email: string | null;
   scopes: string[];
@@ -182,12 +186,15 @@ export interface CreateTaskFromCaptureInput {
   round_id?: string;
 }
 
-export interface CreateTaskFromCaptureResult {
+type IntakeSource = Pick<UploadReceipt, "project_id" | "capture_id" | "account_id" | "round_id">;
+
+interface IntakeLink {
   task_id: string;
+  round_id: string;
+}
+
+export interface CreateTaskFromCaptureResult extends IntakeLink {
   task_title: string;
-  round_id: string | null;
-  link: Record<string, unknown> | null;
-  raw: Record<string, unknown>;
 }
 
 export interface AttachCaptureInput {
@@ -217,6 +224,8 @@ interface RequestOptions {
   headers?: Record<string, string>;
   body?: BodyInit;
   auth?: boolean;
+  taskSearch?: string;
+  commentCursor?: string;
 }
 
 const PROJECTS_PATH = "/api/v1/projects?limit=50";
@@ -226,6 +235,74 @@ const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 function invalidResponse(): never {
   throw new ApiError({ status: 502, code: "invalid_response", message: "Invalid Atrium response." });
+}
+
+// Query values never become part of a route or an arbitrary query string.
+// The panel sends a search only on explicit submit; reject sensitive text before
+// it can appear in the server's request URL.
+export function validTaskSearch(value: unknown, token: string): value is string {
+  return typeof value === "string" && value.length <= 400 && value.trim() !== "" &&
+    !/[\u0000-\u001f\u007f\uD800-\uDFFF]/u.test(value) && [...value].length <= 200 &&
+    redactSecrets(value, [token]) === value;
+}
+
+function querySuffix(path: string, options: RequestOptions, token: string): string {
+  const { taskSearch, commentCursor } = options;
+  if (taskSearch === undefined && commentCursor === undefined) return "";
+  if (options.auth !== false && (options.method ?? "GET") === "GET" && !options.body) {
+    if (commentCursor === undefined && validTaskSearch(taskSearch, token) &&
+        /^\/api\/v1\/projects\/[a-f0-9-]+\/tasks\?limit=\d+$/i.test(path) && isUuidV7(path.split("/")[4])) {
+      return `&${new URLSearchParams({ q: taskSearch.trim() })}`;
+    }
+    if (taskSearch === undefined && typeof commentCursor === "string" && /^[A-Za-z0-9_-]{1,1024}$/.test(commentCursor) &&
+        redactSecrets(commentCursor, [token]) === commentCursor &&
+        /^\/api\/v1\/(?:tasks|rounds)\/[a-f0-9-]+\/comments\?limit=50$/i.test(path) && isUuidV7(path.split("/")[4])) {
+      return `&cursor=${commentCursor}`;
+    }
+  }
+  throw new ApiError({ status: 422, code: "validation_failed", message: "Invalid search or page request." });
+}
+
+// TaskView also contains private descriptions, guidance, role and run details.
+// Only a validated summary of a non-Studio task can cross into the side panel.
+function taskSummary(value: unknown, projectId: string, token: string): TaskSummary | undefined {
+  if (!isRecord(value) || "error" in value || value.project_id !== projectId) return;
+  const { id, title, kind, status } = value;
+  if (!isUuidV7(id) || typeof title !== "string" || !title.trim() || title.length > 400 ||
+      typeof kind !== "string" || !["implementation", "audit", "visual_task"].includes(kind) ||
+      typeof status !== "string" || !["backlog", "ready", "running", "review", "done", "blocked", "cancelled"].includes(status)) return;
+  return { id, title: redactSecrets(title, [token]), kind, status };
+}
+
+function intakeHeaders(source: IntakeSource, requestId: string) {
+  if (!isUuidV7(source.capture_id) || !isUuidV7(source.project_id) || !isUuidV7(source.account_id) ||
+      !isUuidV7(source.round_id) || source.capture_id === source.round_id) {
+    throw new ApiError({ status: 422, code: "validation_failed", message: "Invalid capture receipt." });
+  }
+  // The key survives worker suspension and a lost response. The server
+  // enforces a single action across both routes even after the replay TTL.
+  return {
+    "Content-Type": "application/json",
+    "Idempotency-Key": `extension-task:${source.capture_id}`,
+    "X-Request-Id": requestId,
+  };
+}
+
+function intakeRound(
+  round: unknown, source: IntakeSource, taskId: string, kind: string, first: boolean,
+): IntakeLink {
+  if (!isRecord(round) || "error" in round || !isUuidV7(round.id) ||
+      [source.capture_id, source.round_id, taskId].includes(round.id) ||
+      round.project_id !== source.project_id || round.capture_id !== source.capture_id ||
+      round.task_id !== taskId || round.schema_version !== 1 || round.run_id !== null ||
+      round.kind !== kind || round.status !== "submitted" ||
+      typeof round.round_number !== "number" || !Number.isSafeInteger(round.round_number) || round.round_number < 1 ||
+      (first && round.round_number !== 1) ||
+      (round.round_number === 1 ? round.previous_round_id !== null :
+        !isUuidV7(round.previous_round_id) || [round.id, source.round_id].includes(round.previous_round_id))) {
+    invalidResponse();
+  }
+  return { task_id: taskId, round_id: round.id };
 }
 
 function retryHeaderMs(value: string | null): number | null {
@@ -277,17 +354,21 @@ function parseAuthMe(data: unknown): AuthMeResult {
     });
   }
   const { account, principal } = data;
-  if (!isRecord(account) || !isUuidV7(account.id) || !isRecord(principal) ||
+  if (!isRecord(account) || !isUuidV7(account.id) || account.status !== "active" || !isRecord(principal) ||
       principal.kind !== "pat" || principal.account_id !== account.id || !isUuidV7(principal.token_id) ||
       typeof principal.read_only !== "boolean" || !Array.isArray(principal.scopes) ||
-      !principal.scopes.every(scope => typeof scope === "string" && scope.trim() !== "") ||
+      !principal.scopes.every(scope => typeof scope === "string" && /^[a-z][a-z0-9_]*:(?:\*|[a-z][a-z0-9_]*)$/.test(scope)) ||
       !Array.isArray(principal.project_ids) || !principal.project_ids.every(isUuidV7)) invalidResponse();
   const available_projects = parseProjectItems({ items: data.available_projects });
   const allowed = new Set(principal.project_ids);
-  if (available_projects.some(project => !allowed.has(project.id))) invalidResponse();
+  if (available_projects.some(project => !allowed.has(project.id) || !project.status)) invalidResponse();
+  const role = account.global_role;
+  if ((role !== "owner" && role !== "admin" && role !== "member") ||
+      (principal.global_role !== undefined && principal.global_role !== role)) invalidResponse();
   return {
     kind: principal.kind,
     account_id: account.id,
+    global_role: role,
     display_name: typeof account.display_name === "string" ? account.display_name : null,
     email: typeof account.email === "string" ? account.email : null,
     scopes: principal.scopes,
@@ -307,9 +388,13 @@ function parseProjectItems(data: unknown): ProjectSummary[] {
       message: "Atrium returned an unexpected projects response.",
     });
   }
+  const seen = new Set<string>();
   return data.items.slice(0, MAX_PAGE_ITEMS).map((item) => {
     if (!isRecord(item) || !isUuidV7(item.id) || typeof item.name !== "string" || !item.name.trim() ||
-        ["slug", "status", "role"].some(key => key in item && typeof item[key] !== "string")) invalidResponse();
+        seen.has(item.id) || ("slug" in item && typeof item.slug !== "string") ||
+        ("status" in item && item.status !== "active" && item.status !== "archived") ||
+        ("role" in item && !["manager", "member", "tester", "viewer"].includes(item.role as string))) invalidResponse();
+    seen.add(item.id);
     return {
       id: item.id,
       name: item.name,
@@ -324,16 +409,15 @@ function mergeProjects(
   listed: ProjectSummary[],
   available: ProjectSummary[],
 ): ProjectSummary[] {
-  const roles = new Map<string, string | null | undefined>();
-  for (const item of available) roles.set(item.id, item.role ?? null);
+  const access = new Map(available.map(item => [item.id, item]));
   const source = listed.length > 0 ? listed : available;
-  const seen = new Set<string>();
   const merged: ProjectSummary[] = [];
   for (const item of source) {
-    if (seen.has(item.id)) continue;
-    seen.add(item.id);
-    const role = roles.has(item.id) ? roles.get(item.id) : item.role;
-    merged.push({ ...item, ...(role !== undefined ? { role: role ?? null } : {}) });
+    const membership = access.get(item.id);
+    // The project catalogue supplies display metadata. Only /auth/me grants a role.
+    const role = membership?.role ?? null;
+    const status = membership?.status === "archived" ? "archived" : item.status ?? membership?.status;
+    merged.push({ ...item, role, ...(status && { status }) });
     if (merged.length >= 100) break;
   }
   return merged;
@@ -349,8 +433,8 @@ function validTiming({ kind, media }: CaptureUploadMetadata): boolean {
   const { duration_ms, fps, frame_count } = media;
   if (kind !== "video") return duration_ms === undefined && fps === undefined && frame_count === undefined;
   return duration_ms !== undefined && Number.isSafeInteger(duration_ms) && duration_ms > 0 &&
-    (fps === undefined || (Number.isFinite(fps) && fps > 0)) &&
-    (frame_count === undefined || (Number.isSafeInteger(frame_count) && frame_count > 0));
+    (!("fps" in media) || (typeof fps === "number" && Number.isFinite(fps) && fps > 0)) &&
+    (!("frame_count" in media) || (typeof frame_count === "number" && Number.isSafeInteger(frame_count) && frame_count > 0));
 }
 
 async function checkArtifacts(
@@ -551,7 +635,7 @@ export class AtriumApi {
         message: "Invalid Atrium API path.",
       });
     }
-    const url = `${this.#base}${path}`;
+    const url = `${this.#base}${path}${querySuffix(path, options, this.#token)}`;
     const headers = this.#headers(options.auth ?? true, options.headers);
     const controller = new AbortController();
     const { signal } = controller;
@@ -639,35 +723,44 @@ export class AtriumApi {
   }
 
   /** GET /api/v1/projects/{project_id}/tasks?limit=50 bounded task list for intake. */
-  async listTasks(projectId: string, limit = 50): Promise<TaskSummary[]> {
+  async listTasks(projectId: string, limit = 50, taskSearch?: string): Promise<TaskSummary[]> {
     const id = String(projectId ?? "").trim();
-    if (!id) {
+    if (!isUuidV7(id)) {
       throw new ApiError({
         status: 422,
         code: "validation_failed",
         message: "A project is required to list tasks.",
       });
     }
-    const capped = Math.min(Math.max(Math.trunc(limit), 1), 200);
+    const capped = Math.min(Math.max(Math.trunc(limit), 1), MAX_PAGE_ITEMS);
     const data = await this.request<unknown>(
       `/api/v1/projects/${encodeURIComponent(id)}/tasks?limit=${capped}`,
+      { taskSearch },
     );
-    if (!isRecord(data) || !Array.isArray(data.items)) {
+    if (!isRecord(data) || "error" in data || !Array.isArray(data.items) || data.items.length > capped) {
       throw new ApiError({
         status: 502,
         code: "invalid_response",
         message: "Atrium returned an unexpected tasks response.",
       });
     }
-    return data.items
-      .filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.id === "string")
-      .slice(0, 100)
-      .map((item) => ({
-        id: item.id as string,
-        title: typeof item.title === "string" ? item.title : (item.id as string),
-        ...(typeof item.kind === "string" ? { kind: item.kind } : {}),
-        ...(typeof item.status === "string" ? { status: item.status } : {}),
-      }));
+    const tasks = new Map<string, TaskSummary>();
+    for (const value of data.items) {
+      const task = taskSummary(value, id, this.#token);
+      if (task && !tasks.has(task.id)) tasks.set(task.id, task);
+      if (tasks.size === 100) break;
+    }
+    return [...tasks.values()];
+  }
+
+  async taskById(projectId: string, taskId: string): Promise<TaskSummary> {
+    if (!isUuidV7(projectId) || !isUuidV7(taskId)) {
+      throw new ApiError({ status: 422, code: "validation_failed", message: "Invalid task destination." });
+    }
+    const data = await this.request<unknown>(`/api/v1/tasks/${taskId}`);
+    const task = taskSummary(data, projectId, this.#token);
+    if (!task || task.id !== taskId) invalidResponse();
+    return task;
   }
 
   /**
@@ -788,13 +881,12 @@ export class AtriumApi {
 
   /** POST /api/v1/captures/{capture_id}/task — create a task from an uploaded capture. */
   async createTaskFromCapture(
-    captureId: string,
+    source: IntakeSource,
     input: CreateTaskFromCaptureInput,
   ): Promise<CreateTaskFromCaptureResult> {
-    const id = String(captureId ?? "").trim();
     const title = String(input.title ?? "").trim();
-    if (!id) {
-      throw new ApiError({ status: 422, code: "validation_failed", message: "A capture is required." });
+    if (input.round_id !== undefined && input.round_id !== source.round_id) {
+      throw new ApiError({ status: 422, code: "validation_failed", message: "Invalid source round." });
     }
     if (!title) {
       throw new ApiError({ status: 422, code: "validation_failed", message: "A task title is required." });
@@ -805,41 +897,34 @@ export class AtriumApi {
       if (value !== undefined && value !== "") body[key] = value;
     }
     const data = await this.request<unknown>(
-      `/api/v1/captures/${encodeURIComponent(id)}/task`,
+      `/api/v1/captures/${source.capture_id}/task`,
       {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": input.approved_draft ? `capture-chat:${input.approved_draft.turn_id}` : this.#newId(),
-          "X-Request-Id": this.#newId(),
-        },
+        headers: intakeHeaders(source, this.#newId()),
         body: JSON.stringify(body),
       },
     );
-    if (!isRecord(data) || !isRecord(data.task) || typeof data.task.id !== "string") {
-      throw new ApiError({
-        status: 502,
-        code: "invalid_response",
-        message: "Atrium returned an unexpected task response.",
-      });
-    }
-    return {
-      task_id: data.task.id,
-      task_title: typeof data.task.title === "string" ? data.task.title : title,
-      round_id: isRecord(data.round) && typeof data.round.id === "string" ? data.round.id : null,
-      link: isRecord(data.link) ? data.link : null,
-      raw: data,
-    };
+    if (!isRecord(data) || "error" in data || !isRecord(data.task) || !isRecord(data.link)) invalidResponse();
+    const task = taskSummary(data.task, source.project_id, this.#token);
+    if (!task || task.kind !== (input.kind ?? "visual_task") || task.status !== "backlog" ||
+        data.task.created_by !== source.account_id ||
+        (input.priority !== undefined && data.task.priority !== input.priority) ||
+        (input.role_key !== undefined && data.task.role_key !== input.role_key)) invalidResponse();
+    const linked = intakeRound(data.round, source, task.id, "intake", true);
+    const link = data.link;
+    if ("error" in link || link.kind !== "created_task" || link.task_id !== task.id ||
+        link.project_id !== source.project_id || link.capture_id !== source.capture_id ||
+        link.round_id !== linked.round_id) invalidResponse();
+    return { ...linked, task_title: task.title };
   }
 
   /** POST /api/v1/captures/{capture_id}/attach — attach an existing capture to a task. */
   async attachCaptureToTask(
-    captureId: string,
+    source: IntakeSource,
     input: AttachCaptureInput,
-  ): Promise<Record<string, unknown>> {
-    const id = String(captureId ?? "").trim();
+  ): Promise<IntakeLink> {
     const taskId = String(input.task_id ?? "").trim();
-    if (!id || !taskId) {
+    if (!isUuidV7(taskId)) {
       throw new ApiError({
         status: 422,
         code: "validation_failed",
@@ -849,16 +934,12 @@ export class AtriumApi {
     const body: Record<string, unknown> = { task_id: taskId };
     if (input.kind) body.kind = input.kind;
     if (input.summary) body.summary = input.summary;
-    const data = await this.request<unknown>(`/api/v1/captures/${encodeURIComponent(id)}/attach`, {
+    const data = await this.request<unknown>(`/api/v1/captures/${source.capture_id}/attach`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Idempotency-Key": this.#newId(),
-        "X-Request-Id": this.#newId(),
-      },
+      headers: intakeHeaders(source, this.#newId()),
       body: JSON.stringify(body),
     });
-    return isRecord(data) ? data : {};
+    return intakeRound(data, source, taskId, input.kind ?? "intake", false);
   }
 
   /** POST /api/v1/tasks/{task_id}/rounds — attach an existing capture as a round metadata. */

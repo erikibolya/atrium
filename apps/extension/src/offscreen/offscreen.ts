@@ -1,9 +1,10 @@
 /**
  * MV3 offscreen document: owns the tab capture MediaStream and MediaRecorder pipeline only while
- * an explicit user-started recording is active. No storage, config, tokens or UI live here; chunks
- * and bounded metadata are sent to the background service worker over runtime messages.
+ * an explicit user-started recording is active. The worker stores chunks. After acknowledgement
+ * this document reads the single local recording for decoding. It has no account or token access.
  */
-import { MSG } from "../lib/messages.ts";
+import { isRecord, MSG } from "../lib/messages.ts";
+import { inspectRecording } from "./inspect.ts";
 import {
   OffscreenRecorder,
   RECORDING_PROBE,
@@ -45,6 +46,7 @@ export interface OffscreenHandlerDeps {
   nowMs?: () => number;
   setTimer?: RecorderDeps["setTimer"];
   clearTimer?: RecorderDeps["clearTimer"];
+  inspectRecording?: typeof inspectRecording;
   send?(message: unknown): Promise<unknown> | void;
 }
 
@@ -59,22 +61,38 @@ export function createOffscreenHandler(
   runtime: OffscreenRuntime,
   deps: OffscreenHandlerDeps = {},
 ): {
-  handleMessage(message: unknown): { ok: boolean; error?: string };
+  handleMessage(message: unknown): { ok: boolean; error?: string; captureStopped?: boolean };
 } {
   const send = deps.send ?? runtime.sendMessage.bind(runtime);
   let activeId: string | null = null;
   let recorder: OffscreenRecorder | null = null;
+  let inspection: AbortController | null = null;
 
   const release = (): void => {
     const current = recorder;
     recorder = null;
     activeId = null;
+    inspection?.abort();
+    inspection = null;
     current?.cancel();
   };
 
-  const buildRecorder = (recordingId: string): OffscreenRecorder => {
+  const buildRecorder = (recordingId: string, config: RecordingConfig): OffscreenRecorder => {
     let seq = 0;
     let delivery = Promise.resolve();
+    let stopping: Promise<void> | undefined;
+    const requireAck = (reply: unknown, phase: "chunk" | "stopping" | "complete"): void => {
+      // The router also returns ok:true when the manager reports a failed operation.
+      const status = isRecord(reply) && reply.ok === true ? reply.status : null;
+      if (!isRecord(status) || status.kind !== "video" || status.recording_id !== recordingId ||
+          status.error != null) throw new Error("Invalid recording acknowledgement.");
+      if (phase === "complete") {
+        if (status.state === "ready" && status.draft_id === recordingId) return;
+      } else if (status.state === "processing" || (phase === "chunk" && status.state === "recording")) {
+        return;
+      }
+      throw new Error("Unexpected recording state.");
+    };
     const fail = (code: string, message: string): void => {
       if (recorder !== current) return;
       release();
@@ -88,6 +106,15 @@ export function createOffscreenHandler(
       setTimer: deps.setTimer,
       clearTimer: deps.clearTimer,
       streamOnly: true,
+      onState: (state) => {
+        if (state !== "stopping") return;
+        // Stop the debugger independently of any outstanding chunk transfer.
+        stopping = Promise.resolve().then(async () => {
+          if (recorder !== current) return;
+          const reply = await send({ type: MSG.recordingStateEvent, recordingId, state, captureStopped: current.captureStopped });
+          requireAck(reply, "stopping");
+        }).catch(() => fail("recording_stop_failed", "Could not confirm recording stop."));
+      },
       onChunk: (blob) => {
         // Chrome messages are JSON. Bound each conversion and wait for durable acknowledgement.
         delivery = delivery.then(async () => {
@@ -98,8 +125,8 @@ export function createOffscreenHandler(
             const reply = await send({
               type: MSG.recordingChunk, recordingId, seq: ++seq, mime: part.type,
               size_bytes: part.size, data_base64: data,
-            }) as { ok?: boolean; status?: { state?: string } } | undefined;
-            if (reply?.ok === false || reply?.status?.state === "error") throw new Error();
+            });
+            requireAck(reply, "chunk");
           }
         }).catch(() => fail("recording_chunk_failed", "Could not transfer a recording chunk."));
       },
@@ -108,10 +135,18 @@ export function createOffscreenHandler(
           send({ type: MSG.recordingWarningEvent, recordingId, ...warning })).catch(() => {});
       },
       onStop: (result) => {
-        void delivery.then(async () => {
+        if (!stopping) return fail("recording_stop_failed", "Could not confirm recording stop.");
+        void Promise.all([delivery, stopping]).then(async () => {
           if (recorder !== current) return;
-          await send({ type: MSG.recordingCompleteEvent, ...result, recordingId, chunks: seq });
-          if (recorder === current) release();
+          inspection = new AbortController();
+          const verified = await (deps.inspectRecording ?? inspectRecording)(result, config, inspection.signal);
+          if (recorder !== current) return;
+          // The worker normally commits the draft and closes this document before replying.
+          // Validate a surviving response only; never retry completion or delete media here.
+          const reply = await send({ type: MSG.recordingCompleteEvent, ...result, ...verified, recordingId, chunks: seq });
+          if (recorder !== current) return;
+          requireAck(reply, "complete");
+          release();
         }).catch(() => fail("recording_finalize_failed", "Could not complete the recording."));
       },
       onError: fail,
@@ -119,7 +154,7 @@ export function createOffscreenHandler(
     return current;
   };
 
-  const handleMessage = (message: unknown): { ok: boolean; error?: string } => {
+  const handleMessage = (message: unknown): { ok: boolean; error?: string; captureStopped?: boolean } => {
     if (!message || typeof message !== "object") return { ok: false, error: "malformed_request" };
     const typed = message as StartMessage;
     if (typed.type === MSG.offscreenRecordingStart) {
@@ -147,7 +182,7 @@ export function createOffscreenHandler(
         },
       } as unknown as MediaStreamConstraints;
       activeId = recordingId;
-      const current = buildRecorder(recordingId);
+      const current = buildRecorder(recordingId, config);
       recorder = current;
       void Promise.resolve().then(() => getUserMedia(constraints))
         .then((stream) => {
@@ -168,14 +203,14 @@ export function createOffscreenHandler(
     if (!recorder || (typed.recordingId !== undefined && typed.recordingId !== activeId)) {
       return { ok: false, error: "not_recording" };
     }
-    if (typed.type === RECORDING_PROBE) return { ok: true };
+    if (typed.type === RECORDING_PROBE) return { ok: true, captureStopped: recorder.captureStopped };
     if (typed.type === MSG.offscreenRecordingStop) {
       if (recorder.state === "idle") {
         release();
         return { ok: false, error: "recording_not_started" };
       }
       recorder.stop("user");
-      return { ok: true };
+      return { ok: true, captureStopped: recorder?.captureStopped === true };
     }
     if (typed.type === MSG.offscreenRecordingCancel) {
       release();
@@ -191,7 +226,7 @@ export function createOffscreenHandler(
         command.type !== MSG.offscreenRecordingCancel && command.type !== RECORDING_PROBE)) return false;
     if ((sender as chrome.runtime.MessageSender | undefined)?.tab || !command.recordingId) return false;
     const response = handleMessage(message);
-    sendResponse({ ok: response.ok, ...(response.error ? { error: response.error } : {}) });
+    sendResponse(response);
     return false;
   });
 

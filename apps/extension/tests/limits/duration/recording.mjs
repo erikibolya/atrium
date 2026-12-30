@@ -32,7 +32,7 @@ async function resources(panel) {
   }, sessionKey);
 }
 
-async function preview(panel, id) {
+async function preview(panel, id, media) {
   await panel.waitFor(id => {
     const v = document.querySelector("#record-video");
     return document.querySelector("#record-detail").dataset.draftId === id &&
@@ -40,7 +40,11 @@ async function preview(panel, id) {
       v.videoWidth > 0 && v.videoHeight > 0 && v.getBoundingClientRect().width > 0;
   }, id);
   assert.equal(await panel.text("#timeline-timecode"), "00:00.000");
-  assert.equal(await panel.evaluate(() => Number(document.querySelector("#timeline-scrub").max)), cap);
+  assert.equal(await panel.evaluate(() => Number(document.querySelector("#timeline-scrub").max)), media.duration_ms);
+  assert.deepEqual(await panel.evaluate(() => {
+    const video = document.querySelector("#record-video");
+    return [video.videoWidth, video.videoHeight];
+  }), [media.width, media.height]);
 }
 
 await withBrowser(async ({ panel, page, context }) => {
@@ -99,16 +103,20 @@ await withBrowser(async ({ panel, page, context }) => {
       await local(panel, stateKey), await resources(panel));
   }
   const ready = await local(panel, stateKey);
-  assert.ok(performance.now() - start >= cap);
+  // The recorder requests stop 100 ms before the cap so normal timer jitter
+  // can be accounted for without shortening the reported elapsed time.
+  assert.ok(performance.now() - start >= cap - 101);
   assert.equal(await panel.text("#record-state-badge"), "Ready");
   assert.equal(ready.state, "ready");
   assert.equal(ready.error, null);
   assert.equal(ready.debugger_active, false);
   assert.deepEqual(ready.trace_entries, { actions: 0, console: 0, network: 0 });
   assert.equal(ready.draft_id, id);
-  assert.equal(ready.elapsed_ms, cap);
+  assert.ok(Number.isInteger(ready.elapsed_ms) && ready.elapsed_ms >= cap - 101 && ready.elapsed_ms <= cap);
   assert.ok(ready.warnings.some(w => w.startsWith("duration_warning:")));
   assert.ok(ready.warnings.some(w => w.startsWith("cap_reached:Duration")));
+  assert.match(await panel.text("#record-status"), /Recording stopped at the time limit/);
+  assert.doesNotMatch(await panel.text("#record-status"), /cap_reached|duration_warning|stop soon/);
   // Chromium retains the terminal status until the captured tab closes.
   const released = { ...baseline, captures: [{ tabId: active.tab_id, status: "stopped" }] };
   await panel.waitFor(async key => !(await chrome.storage.session.get(key))[key] &&
@@ -125,15 +133,23 @@ await withBrowser(async ({ panel, page, context }) => {
   assert.equal(draft.upload_state, "local");
   assert.ok(!draft.trace && !draft.media_data_url && !draft.media_omitted);
   assert.equal(draft.media.mime, "video/webm");
-  assert.equal(draft.media.duration_ms, cap);
+  assert.equal(draft.capture_elapsed_ms, ready.elapsed_ms);
+  assert.equal(draft.timeline_estimated, undefined);
+  assert.ok(Number.isInteger(draft.media.duration_ms) && draft.media.duration_ms > 117000 &&
+    draft.media.duration_ms <= cap);
+  assert.equal(ready.warnings.includes("recording_timeline_estimated"), false);
+  assert.equal(ready.warnings.includes(`recording_timeline_difference:${draft.media.duration_ms}`),
+    Math.abs(draft.media.duration_ms - ready.elapsed_ms) >= 1000);
+  assert.equal("fps" in draft.media, false);
+  assert.equal("frame_count" in draft.media, false);
   assert.ok(draft.media.size_bytes >= bytes && draft.media.size_bytes < 8 * 1024 * 1024);
   const digest = () => mediaDigest(panel, "atrium-capture-media", "recordings", id);
   const saved = await digest();
   assert.equal(saved.size, draft.media.size_bytes);
   console.log("Local WebM", draft.media, saved.sha256);
-  await preview(panel, id);
+  await preview(panel, id, draft.media);
   await panel.reload();
-  await preview(panel, id);
+  await preview(panel, id, draft.media);
   assert.deepEqual(await resources(panel), released);
   assert.deepEqual(await local(panel, draftsKey), drafts);
   assert.deepEqual(await digest(), saved);
@@ -154,5 +170,5 @@ await withBrowser(async ({ panel, page, context }) => {
   const end = await panel.evaluate(() => document.querySelector("#record-video").currentTime);
   console.log("Reloaded WebM ended at", end, "s; timeline", await panel.text("#timeline-timecode"));
   // WebM timestamps reflect delivered frames, not the recorder's wall clock.
-  assert.ok(Math.abs(end * 1000 - cap) < 1000);
+  assert.ok(end * 1000 <= cap && Math.abs(end * 1000 - draft.media.duration_ms) < 1000);
 });

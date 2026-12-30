@@ -8,7 +8,7 @@ const status = `${root} [role="status"]`;
 const sheetEnabled = process.env.ATRIUM_VISUAL_WEBM_CONTACT_SHEETS === "1";
 
 // Use the browser's native select keyboard handling without opening a popup.
-async function choose(panel, selector, direction, expected) {
+export async function choose(panel, selector, direction, expected) {
   const [key, code] = direction === "next" ? ["ArrowDown", 40] : ["ArrowUp", 38];
   assert.ok(await panel.evaluate(sel => {
     const select = document.querySelector(sel);
@@ -85,11 +85,12 @@ async function checkSheet(panel, calls, video) {
   assert.ok(shown.width > 0 && shown.width <= 320 && shown.height > 0 && shown.height <= 180);
   assert.equal(shown.times.length, 4);
   const ms = shown.times.map(label => {
-    assert.match(label, /^00:0\d\.\d{3}$/);
+    assert.match(label, /^00:(?:0\d\.\d{3}|10\.000)$/);
     return Math.round(Number(label.slice(3)) * 1000);
   });
   assert.deepEqual(ms, item.timestamps_ms);
-  assert.ok(ms.every((time, i) => time > (ms[i - 1] ?? -1) && time < video.media.duration_ms));
+  assert.ok(ms.every((time, i) => time > (ms[i - 1] ?? -1)));
+  assert.equal(ms.at(-1), video.media.duration_ms, "Streaming WebM ends at the final decoded PTS");
   return calls[2];
 }
 

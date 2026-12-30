@@ -28,7 +28,8 @@ export async function videoRetirements(items: RecordingDraftLike[], media?: Reco
     // Imported recordings have no ownership of any local blob under their ID.
     if (item.kind !== "video" || item.media_data_url !== undefined || item.media_omitted) continue;
     if (!media) throw new Error("Recording storage unavailable.");
-    const revision = await media.revision(item.draft_id);
+    // Never adopt a replacement as ours. Legacy drafts predate saved revisions.
+    const revision = item.media_revision ?? await media.revision(item.draft_id);
     if (revision !== null && !isUuidV7(revision)) throw new Error("Invalid recording revision.");
     result.push({ id: item.draft_id, revision });
   }

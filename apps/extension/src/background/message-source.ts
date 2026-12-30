@@ -14,7 +14,7 @@ const panelRequests = new Set<string>([
   MSG.draftSetSummary, MSG.draftSetActive, MSG.draftSetDestination, MSG.draftClearAll,
   MSG.draftExportBundle, MSG.draftImportBundle, MSG.receiptList, MSG.contactSheet,
   MSG.apiTestConnection, MSG.apiSubmitCapture, MSG.apiProcessQueue, MSG.cancelUpload, MSG.apiListTasks,
-  MSG.apiConversation, MSG.apiCreateTaskFromCapture, MSG.apiAttachCapture,
+  MSG.apiConversation, MSG.apiReceiptComments, MSG.apiCreateTaskFromCapture, MSG.apiAttachCapture,
   MSG.recordingStart, MSG.recordingStop, MSG.recordingCancel, MSG.recordingReleaseUnused, MSG.recordingStatusGet,
   MSG.recordingList, MSG.recordingGet, MSG.recordingSetActive, MSG.recordingDelete,
   MSG.recordingSetAnnotations, MSG.recordingUpdateNote, MSG.recordingSetSummary,

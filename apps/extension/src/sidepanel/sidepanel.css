@@ -146,6 +146,16 @@ code {
   gap: var(--atrium-space-2);
 }
 
+.task-options {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: var(--atrium-space-2);
+}
+
+.input[aria-invalid="true"] {
+  border-color: var(--atrium-danger);
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -201,6 +211,39 @@ code {
   flex-wrap: wrap;
   gap: var(--atrium-space-2);
   align-items: center;
+}
+
+#task-search {
+  min-width: 0;
+  flex: 1 1 8rem;
+}
+
+#receipt-comments {
+  padding-top: var(--atrium-space-2);
+  border-top: 1px solid var(--atrium-border-subtle);
+}
+
+#receipt-comments-list {
+  margin: 0;
+  padding: 0;
+  max-height: 45vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+#receipt-comments-list .annotation-note {
+  min-height: 0;
+  font-size: var(--atrium-text-sm);
+}
+
+#receipt-comments .comment-reference {
+  border-inline-start: 2px solid var(--atrium-border-default);
+  padding-inline-start: var(--atrium-space-2);
+  overflow-wrap: anywhere;
+}
+
+#receipt-comments-list .comment-reply {
+  align-self: flex-start;
 }
 
 .button,

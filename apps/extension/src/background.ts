@@ -214,6 +214,24 @@ function registerWorker(api: typeof chrome) {
   if (!api.runtime || !api.storage?.local || !api.storage.session) return;
   const storage = defaultLocalStorage();
   const sessionStorage = defaultSessionStorage();
+  const panels = new Set<chrome.runtime.Port>();
+  let panelConnected: (() => void) | undefined;
+  // An MV3 restart drops the old ports. Only a new, validated port can
+  // notify this worker if the last panel closes. A message reply is not proof.
+  async function hasRecordingPanel(): Promise<boolean> {
+    if (panels.size) return true;
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timeout);
+        if (panelConnected === finish) panelConnected = undefined;
+        resolve();
+      };
+      const timeout = setTimeout(finish, 1000);
+      panelConnected = finish;
+      void api.runtime.sendMessage({ type: MSG.recordingReconnect }).catch(finish);
+    });
+    return panels.size > 0;
+  }
   const recording = new RecordingManager({
     storage,
     sessionStorage,
@@ -224,10 +242,10 @@ function registerWorker(api: typeof chrome) {
     debugger: recordingDebugger,
     injectActionTrace,
     stopActionTrace,
+    hasRecordingPanel,
     getTab: async (tabId) => tabInfo(await api.tabs.get(tabId)),
     readViewport,
   });
-  const panels = new Set<chrome.runtime.Port>();
   const deps: RouterDeps = {
     uploadsChanged() {
       // Only invalidate. Each panel asks for its own verified scope.
@@ -307,6 +325,7 @@ function registerWorker(api: typeof chrome) {
         (sender.frameId !== undefined && sender.frameId !== 0) ||
         (sender.documentLifecycle && sender.documentLifecycle !== "active")) return;
     panels.add(port);
+    panelConnected?.();
     port.onDisconnect.addListener(() => {
       if (panels.delete(port) && !panels.size) void recording.handlePanelClosed().catch(() => {});
     });
@@ -316,10 +335,10 @@ function registerWorker(api: typeof chrome) {
     void router.releaseTab(tabId).catch(() => {});
     void recording.handleTabClosed(tabId).catch(() => {});
   });
-  api.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
+  api.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
     if (changeInfo.status === "loading" || typeof changeInfo.url === "string") {
       void router.releaseTab(tabId).catch(() => {});
-      void recording.handleTabNavigation(tabId, changeInfo.url ?? tab.url).catch(() => {});
+      void recording.handleTabNavigation(tabId, changeInfo.url, changeInfo.status === "loading").catch(() => {});
     }
   });
 

@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { CONFIG_STORAGE_KEY, connectionReference, type ConnectionConfig } from "../src/lib/config.ts";
 import { readContactSheet, sheetKey } from "../src/lib/contact-sheet.ts";
+import { mountContactSheet } from "../src/sidepanel/contact-sheet.ts";
+import { FakeDocument, FakeElement } from "./fake-dom.ts";
 import {
   RECEIPTS_STORAGE_KEY, appendReceipt, loadReceiptStore, normalizeReceiptStore, updateReceiptTask,
   withReceipt, type UploadReceipt,
@@ -195,7 +197,44 @@ test("reads only fixed scoped routes, returns only PNG and row-major times", asy
   }
   const alternate = fixture();
   alternate.config.profile!.scopes = ["capture:write", "task:read", "design:read"];
+  assert.deepEqual(await alternate.load(), { state: "unavailable" });
+  assert.equal(alternate.calls.length, 0);
+  Object.assign(alternate.expected, connectionReference(alternate.config));
   assert.deepEqual(await alternate.load(), { state: "available", png, times });
+});
+
+test("the last WebM frame can start at the stored endpoint, including exactly 10 seconds", async () => {
+  for (const duration of [510, 10_000]) {
+    const f = fixture();
+    f.receipt.media!.duration_ms = f.media.duration_ms = duration;
+    f.item.timestamps_ms[3] = duration;
+    assert.deepEqual(await f.load(), { state: "available", png, times: [0, 130, 234, duration] });
+    assert.equal(f.calls.length, 3);
+  }
+});
+
+test("the side panel renders the inclusive decoder limit and clears invalid labels", async ctx => {
+  const doc = new FakeDocument();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", { value: doc, configurable: true });
+  ctx.after(() => {
+    if (original) Object.defineProperty(globalThis, "document", original);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+  for (const end of [10_000, 10_001]) {
+    const root = doc.createElement("div");
+    const unmount = mountContactSheet(root as unknown as HTMLElement,
+      async () => ({ state: "available", png, times: [0, 130, 234, end] }),
+      { show: "Show", hide: "Hide", loading: "Loading", unavailable: "Unavailable", alt: "Four frames" });
+    const button = root.children[0];
+    assert.ok(button instanceof FakeElement);
+    button.click();
+    await Promise.resolve();
+    if (end === 10_000) assert.match(root.textContent, /00:10\.000/);
+    else assert.match(root.textContent, /Unavailable/);
+    unmount();
+    assert.equal(root.textContent, "");
+  }
 });
 
 test("rejects stale connection, unrelated receipt and insufficient read scopes before fetch", async () => {
@@ -226,6 +265,7 @@ test("rejects foreign capture, broken source, dimensions and times before descri
     { item: { artifact_id: id(6) } }, { item: { source_artifact_id: id(8) } }, { item: { width: 6 } },
     { item: { size_bytes: 524289 } }, { item: { height: 3 } }, { item: { kind: "poster" } },
     { item: { status: "pending" } }, { item: { timestamps_ms: [1, 2, 2, 4] } },
+    { item: { timestamps_ms: [0, 130, 234, 511] } },
     { item: { timestamps_ms: [1, 2, 3] } }, { item: { timestamps_ms: [-1, 2, 3, 4] } },
   ]) {
     const f = fixture();

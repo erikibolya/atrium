@@ -4,6 +4,7 @@
  * or rendered back into the UI. Additional non-secret profile/project metadata is cached so the
  * side panel can offer a bounded project/role picker while offline.
  */
+import { isUuidV7 } from "@atrium/annotations";
 import { defaultLocalStorage, type StorageAreaLike } from "./storage.ts";
 
 export const CONFIG_STORAGE_KEY = "atrium.config.v1";
@@ -32,6 +33,9 @@ export const RECOMMENDED_SCOPES = [
 
 export interface ConnectionProfile {
   account_id: string | null;
+  /** Public identifier from /auth/me, omitted in profiles paired before this field existed. */
+  token_id?: string;
+  global_role?: "owner" | "admin" | "member";
   display_name: string | null;
   email: string | null;
   scopes: string[];
@@ -148,6 +152,34 @@ function effectiveScope(scopes: readonly string[], scope: string): boolean {
   return scopes.includes(scope) || scopes.includes(`${resource}:*`);
 }
 
+/** A local preflight based on the last verified pairing. The server rechecks
+ * the current account, project and token for each request. */
+export function intakeAccess(config: ConnectionConfig) {
+  const { profile } = config;
+  const project = config.projects.find(p => p.id === config.project_id);
+  const available = !!(config.connected && config.token && profile?.account_id && project);
+  const scope = (name: string) => available && effectiveScope(profile?.scopes ?? [], name);
+  const archived = project?.status === "archived";
+  const active = project?.status == null || project.status === "active";
+  const capture = active && !profile?.read_only && scope("capture:write");
+  const privileged = profile?.global_role === "owner" || profile?.global_role === "admin";
+  const writer = privileged || project?.role === "manager" || project?.role === "member";
+  const create = capture && writer && scope("task:write");
+  const readTasks = scope("task:read");
+  const attach = create && readTasks;
+  const readComments = ["project:read", "task:read", "capture:read", "run:read"].some(scope);
+  const discuss = create && scope("capture:read");
+  const hint = !available ? null : archived ? "destination.archived" :
+    !capture ? "destination.captureDenied" : !writer ? "destination.roleDenied" :
+      !create ? "destination.writeScope" : !readTasks ? "destination.readScope" : null;
+  return { archived, capture, create, readTasks, attach, readComments, discuss, hint } as const;
+}
+
+export function canUploadTo(config: ConnectionConfig, taskId?: string | null): boolean {
+  const access = intakeAccess(config);
+  return taskId ? access.attach : access.capture;
+}
+
 export interface PatProfileInput {
   kind?: string | null;
   read_only?: boolean | null;
@@ -208,6 +240,9 @@ function sanitizeProfile(raw: unknown): ConnectionProfile | null {
     : [];
   return {
     account_id: typeof record.account_id === "string" && record.account_id.trim() ? record.account_id.trim() : null,
+    ...(isUuidV7(record.token_id) && { token_id: record.token_id }),
+    ...((record.global_role === "admin" || record.global_role === "owner" || record.global_role === "member") &&
+      { global_role: record.global_role }),
     display_name:
       typeof record.display_name === "string" && record.display_name.trim()
         ? record.display_name.trim().slice(0, 200)
@@ -284,6 +319,15 @@ export async function loadConfig(storage?: StorageAreaLike): Promise<ConnectionC
   return sanitizeConfig(stored[CONFIG_STORAGE_KEY]);
 }
 
+// Include grant changes even when two verifications share a timestamp. The
+// opaque bearer credential stays in local storage and out of panel messages.
+function grantReference(config: ConnectionConfig) {
+  const project = config.projects?.find(p => p.id === config.project_id);
+  const { profile } = config;
+  return JSON.stringify([config.connected, profile?.token_id, profile?.global_role, profile?.read_only,
+    profile?.scopes, project?.id, project?.status, project?.role]);
+}
+
 // Passed with panel actions so a delayed click cannot use a new pairing.
 // In particular, two server installations can have identical project IDs.
 export function connectionReference(config: ConnectionConfig) {
@@ -292,6 +336,7 @@ export function connectionReference(config: ConnectionConfig) {
     account: config.profile?.account_id ?? null,
     project: config.project_id,
     verified: config.connected_at,
+    grant: grantReference(config),
   };
 }
 
@@ -304,8 +349,9 @@ export function requireExpectedConnection(config: ConnectionConfig, expected: un
 }
 
 export function sameConnection(a: ConnectionConfig, b: ConnectionConfig): boolean {
-  return a.server_url === b.server_url && a.token === b.token && a.connected === b.connected &&
-    a.connected_at === b.connected_at && a.project_id === b.project_id && a.profile?.account_id === b.profile?.account_id;
+  return a.server_url === b.server_url && a.token === b.token && a.connected_at === b.connected_at &&
+    a.project_id === b.project_id && a.profile?.account_id === b.profile?.account_id &&
+    grantReference(a) === grantReference(b);
 }
 
 async function persist(config: ConnectionConfig, storage?: StorageAreaLike): Promise<ConnectionConfig> {

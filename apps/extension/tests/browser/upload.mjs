@@ -117,6 +117,12 @@ export async function cancelAndReplayVideo(browser, { serverUrl, projectId }, vi
     const { body, base64Encoded } = await send("Fetch.getResponseBody", { requestId: response.id });
     first = JSON.parse(base64Encoded ? Buffer.from(body, "base64").toString("utf8") : body);
     assert.equal(first.capture.kind, "video");
+    const media = first.capture.media;
+    for (const field of ["width", "height", "duration_ms", "size_bytes", "mime"]) {
+      assert.equal(media[field], video.metadata[field], `Unexpected video ${field}`);
+    }
+    assert.equal(media.fps, null);
+    assert.equal(media.frame_count, null);
     assert.ok(first.capture.id && first.round.id && keys.length === 1 && keys[0]);
     await checkControls(panel, "sending", /^Sending to Atrium/);
     await panel.click("#record-upload-cancel");

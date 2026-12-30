@@ -2,10 +2,18 @@ import { clampTimecode } from "@atrium/annotations";
 import {
   IndexedDbRecordingMediaStore,
   dataUrlToBlob,
+  readStoredRecording,
   type RecordingDraft,
 } from "../lib/recording-drafts.ts";
 
-type PreviewState = "empty" | "loading" | "ready" | "omitted" | "missing" | "failed" | "blocked";
+type PreviewState = "empty" | "loading" | "ready" | "omitted" | "missing" | "failed" | "blocked" | "mismatch";
+
+export function matchesVideo(video: HTMLVideoElement, url: string, media: RecordingDraft["media"]): boolean {
+  const { videoWidth, videoHeight } = video;
+  return video.src === url && video.currentSrc === url && !video.srcObject &&
+    Number.isInteger(videoWidth) && videoWidth > 0 && videoWidth === media.width &&
+    Number.isInteger(videoHeight) && videoHeight > 0 && videoHeight === media.height;
+}
 
 /** One local media source per panel. Storage notifications for notes must not restart playback. */
 export function bindRecordingPreview(video: HTMLVideoElement, changed: () => void, beforeRevoke?: () => void) {
@@ -16,9 +24,12 @@ export function bindRecordingPreview(video: HTMLVideoElement, changed: () => voi
   let hasMedia = false;
   let closed = false;
   let playRequest = 0;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let revision: string | null | undefined;
 
   function detach(): void {
     ++playRequest;
+    clearTimeout(deadline);
     video.hidden = true;
     if (!url) return;
     const previous = url;
@@ -26,6 +37,7 @@ export function bindRecordingPreview(video: HTMLVideoElement, changed: () => voi
     try {
       beforeRevoke?.();
       video.pause();
+      if (video.srcObject) video.srcObject = null;
       video.removeAttribute("src");
       video.load();
     } finally {
@@ -33,7 +45,8 @@ export function bindRecordingPreview(video: HTMLVideoElement, changed: () => voi
     }
   }
 
-  function unavailable(reason: "missing" | "failed"): void {
+  function unavailable(reason: "missing" | "failed" | "mismatch"): void {
+    if (reason === "mismatch") hasMedia = false;
     state = reason;
     detach();
     changed();
@@ -43,8 +56,17 @@ export function bindRecordingPreview(video: HTMLVideoElement, changed: () => voi
     try {
       // Only a missing local file is recoverable by restoring the media. A
       // wrong container or size needs a separate integrity error in the UI.
-      const blob = draft.media_data_url !== undefined
-        ? dataUrlToBlob(draft.media_data_url) : await store.get(draft.draft_id);
+      let blob: Blob | null;
+      if (draft.media_data_url !== undefined) {
+        if (draft.media_revision !== undefined) return unavailable("mismatch");
+        blob = dataUrlToBlob(draft.media_data_url);
+      } else {
+        const stored = await readStoredRecording(draft, store);
+        if (source !== draft) return;
+        if (!stored) return unavailable("mismatch");
+        revision = stored.revision;
+        blob = stored.blob;
+      }
       if (source !== draft) return;
       if (!blob) return unavailable("missing");
       if (!blob.size || blob.size !== draft.media.size_bytes || blob.type.split(";")[0] !== draft.media.mime) {
@@ -53,43 +75,110 @@ export function bindRecordingPreview(video: HTMLVideoElement, changed: () => voi
       // Local decoding support is independent of the server's upload checks.
       hasMedia = true;
       url = URL.createObjectURL(blob);
+      deadline = setTimeout(() => {
+        if (source === draft && state === "loading") decodeFailed();
+      }, 12_000);
       video.src = url;
     } catch {
       if (source === draft) unavailable("failed");
     }
   }
 
+  function selected(draft: RecordingDraft): boolean {
+    return source !== null && draft.draft_id === source.draft_id &&
+      draft.media_revision === source.media_revision &&
+      draft.media_data_url === source.media_data_url && draft.media_omitted === source.media_omitted &&
+      draft.media.size_bytes === source.media.size_bytes && draft.media.mime === source.media.mime &&
+      draft.media.width === source.media.width && draft.media.height === source.media.height &&
+      draft.media.fps === source.media.fps && draft.media.frame_count === source.media.frame_count &&
+      draft.media.duration_ms === source.media.duration_ms;
+  }
+
+  // Notes can change without replacing the blob. A replacement can also keep
+  // the exact same ID, dimensions and byte length.
+  async function currentRevision(draft: RecordingDraft): Promise<boolean> {
+    if (revision === undefined) return source === draft;
+    try {
+      const current = await store.revision(draft.draft_id);
+      if (source !== draft) return false;
+      if (current === revision) return true;
+      if (draft.media_revision !== undefined) {
+        revision = undefined;
+        unavailable("mismatch");
+        return false;
+      }
+      select(null);
+      select(draft);
+      changed();
+    } catch {
+      if (source === draft) unavailable("mismatch");
+    }
+    return false;
+  }
+
   function select(draft: RecordingDraft | null): void {
     if (closed) return;
-    if (draft && source && draft.draft_id === source.draft_id &&
-        draft.media_data_url === source.media_data_url && draft.media_omitted === source.media_omitted &&
-        draft.media.size_bytes === source.media.size_bytes && draft.media.mime === source.media.mime &&
-        draft.media.duration_ms === source.media.duration_ms) return;
+    if (draft && selected(draft)) {
+      if (url && wrongSource()) mismatch();
+      else if (source && revision !== undefined) void currentRevision(source);
+      return;
+    }
+    revision = undefined;
     hasMedia = false;
     detach();
     // Unique per load, including an A → B → A switch before the first read finishes.
-    source = draft ? { ...draft } : null;
+    source = draft ? { ...draft, media: { ...draft.media } } : null;
     state = !source ? "empty" : source.media_omitted ? "omitted" : "loading";
     if (source && state === "loading") void load(source);
   }
 
-  const ready = () => state === "ready" || state === "blocked";
+  // Inline media came from an untrusted offline bundle. Chromium may report
+  // Infinity for streaming WebM and publish the finite duration later.
+  function durationMatches(draft: RecordingDraft): boolean {
+    if (draft.media_data_url === undefined || !Number.isFinite(video.duration)) return true;
+    return video.duration > 0 && Math.abs(video.duration * 1000 - draft.media.duration_ms) <= 1;
+  }
+  const ready = () => (state === "ready" || state === "blocked") &&
+    !!source && !!url && matchesVideo(video, url, source.media) && durationMatches(source);
+  const uploadable = () => hasMedia && (state === "failed" || ready());
   const playing = () => ready() && !video.paused && !video.ended;
   function position(): number {
     return source && ready() ? clampTimecode(Math.round(video.currentTime * 1000), source.media.duration_ms) : 0;
   }
 
-  video.addEventListener("loadedmetadata", () => {
-    if (!url || state !== "loading") return;
+  function mismatch(): void {
+    if (url) unavailable("mismatch");
+  }
+
+  function wrongSource(): boolean {
+    return !url || !source || video.src !== url || !!video.srcObject ||
+      (video.readyState >= 1 && (!matchesVideo(video, url, source.media) || !durationMatches(source)));
+  }
+
+  function decodeFailed(): void {
+    if (!url || !source) return;
+    // Lack of decoder support gives no evidence that the file is inconsistent.
+    if (wrongSource()) return mismatch();
+    unavailable("failed");
+  }
+
+  function checkVideo(event: Event): void {
+    if (!url || !source) return;
+    if (wrongSource() || (video.readyState === 0 && state !== "loading")) return mismatch();
+    if (event.type !== "loadeddata" && event.type !== "canplay") return;
+    if (state !== "loading" || video.readyState < 2) return;
+    clearTimeout(deadline);
     state = "ready";
     video.hidden = false;
     changed();
-  });
-  video.addEventListener("error", () => {
-    if (url) unavailable("failed");
-  });
+  }
+  for (const event of ["loadedmetadata", "durationchange", "loadeddata", "canplay", "resize", "emptied", "loadstart"]) {
+    video.addEventListener(event, checkVideo);
+  }
+  video.addEventListener("error", decodeFailed);
   for (const event of ["play", "pause", "ended", "timeupdate", "seeking", "seeked"]) {
-    video.addEventListener(event, () => {
+    video.addEventListener(event, e => {
+      checkVideo(e);
       if (!ready()) return;
       if (event === "play") state = "ready";
       changed();
@@ -132,8 +221,13 @@ export function bindRecordingPreview(video: HTMLVideoElement, changed: () => voi
     closed = true;
   }
   return {
-    select, close, toggle, seek, ready, playing, position,
+    select, close, toggle, seek, ready, playing, position, mismatch,
+    canUpload: (draft: RecordingDraft) => selected(draft) && uploadable(),
+    async verifyUpload(draft: RecordingDraft) {
+      const current = source;
+      return !!current && selected(draft) && await currentRevision(current) && current === source && uploadable();
+    },
     get state() { return state; },
-    get hasMedia() { return hasMedia; },
+    get hasMedia() { return uploadable(); },
   };
 }

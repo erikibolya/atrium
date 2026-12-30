@@ -7,6 +7,8 @@ import {
   BASE_TIME,
   IDS,
   VALID_PAT,
+  intakeResponse,
+  intakeSource,
   makeDraft,
   makePngBytes,
   toArrayBuffer,
@@ -392,26 +394,107 @@ test("submitCapture validates project/idempotency and handles unexpected success
   assert.equal(BASE_TIME.length, 24);
 });
 
+test("task search stays within the project, encodes one query and only returns selectable summaries", async () => {
+  const task = { id: IDS.task, title: "Číslo + číslo", project_id: IDS.project, kind: "visual_task", status: "backlog" };
+  const search = "Číslo + číslo &limit=400?#=%";
+  const { impl, calls } = mockFetch(() => jsonResponse({ items: [
+    { ...task, description: "Internal" },
+    { ...task, id: IDS.user, project_id: IDS.round, title: "Other project" },
+    { ...task, id: IDS.draft, kind: "design_study" },
+    { ...task, id: "local" },
+    { ...task, title: "Duplicate" },
+  ] }));
+  const api = new AtriumApi({ serverUrl: "https://atrium.test/sub", token: VALID_PAT, fetchImpl: impl });
+  assert.deepEqual(await api.listTasks(IDS.project, 50, search),
+    [{ id: IDS.task, title: task.title, kind: task.kind, status: task.status }]);
+  const url = new URL(calls[0]!.url);
+  assert.equal(url.pathname, `/sub/api/v1/projects/${IDS.project}/tasks`);
+  assert.deepEqual([...url.searchParams], [["limit", "50"], ["q", search]]);
+  assert.equal(url.hash, "");
+  for (const q of [VALID_PAT, "a\nb", "abc\0", "x".repeat(201)]) {
+    await assert.rejects(api.listTasks(IDS.project, 50, q), { code: "validation_failed" });
+  }
+  await assert.rejects(api.request("/api/v1/auth/me", { taskSearch: search }));
+  await assert.rejects(api.request("/api/v1/auth/me", { commentCursor: "abc" }));
+  assert.equal(calls.length, 1);
+});
+
+test("checking an older destination requires exactly that task and project, and drops private fields", async () => {
+  const summary = { id: IDS.task, title: "Older issue", kind: "visual_task", status: "backlog" };
+  const detail = { ...summary, project_id: IDS.project, description: VALID_PAT };
+  const { impl, calls } = mockFetch(() => jsonResponse(detail));
+  const api = new AtriumApi({ serverUrl: "https://atrium.test", token: VALID_PAT, fetchImpl: impl });
+  assert.deepEqual(await api.taskById(IDS.project, IDS.task), summary);
+  assert.equal(calls[0]?.url, `https://atrium.test/api/v1/tasks/${IDS.task}`);
+  assert.equal(calls[0]?.init.method, "GET");
+  await assert.rejects(api.taskById(IDS.project, "local"));
+  assert.equal(calls.length, 1);
+  for (const change of [{ id: IDS.user }, { project_id: undefined }, { project_id: IDS.user },
+    { title: " " }, { kind: "design_study" }, { kind: undefined }, { status: undefined }]) {
+    await assert.rejects(client({ ...detail, ...change }).taskById(IDS.project, IDS.task), invalid);
+  }
+});
+
+test("an opaque cursor can only extend an authenticated comment page", async () => {
+  const { impl, calls } = mockFetch(() => jsonResponse({ items: [] }));
+  const api = new AtriumApi({ serverUrl: "https://atrium.test", token: VALID_PAT, fetchImpl: impl });
+  const path = `/api/v1/tasks/${IDS.task}/comments?limit=50`;
+  await api.request(path, { commentCursor: "abc_123-test" });
+  assert.equal(calls[0]?.url, `https://atrium.test${path}&cursor=abc_123-test`);
+  for (const commentCursor of ["", "a&b", "a".repeat(1025), VALID_PAT]) {
+    await assert.rejects(api.request(path, { commentCursor }));
+  }
+  await assert.rejects(api.request(path, { commentCursor: "abc", auth: false }));
+  await assert.rejects(api.request(path, { commentCursor: "abc", method: "POST" }));
+  assert.equal(calls.length, 1);
+});
+
+test("intake checks project, task, capture and distinct submitted round before acknowledging a link", async () => {
+  const data = intakeResponse();
+  for (const change of [{ id: IDS.round }, { id: IDS.capture }, { id: "local" }, { id: undefined },
+    { capture_id: IDS.draft }, { task_id: IDS.draft }, { project_id: IDS.draft }, { kind: "proof" },
+    { status: "draft" }, { round_number: 0 }, { run_id: IDS.draft }, { previous_round_id: IDS.draft },
+    { round_number: 2, previous_round_id: null }, { error: "bad" }]) {
+    const round = { ...data.round, ...change };
+    await assert.rejects(client({ ...data, round }).createTaskFromCapture(intakeSource, { title: "Test" }), invalid);
+    await assert.rejects(client(round).attachCaptureToTask(intakeSource, { task_id: IDS.task }), invalid);
+  }
+  for (const change of [{ id: IDS.draft }, { title: "" }, { kind: "design_study" }, { status: "ready" },
+    { created_by: IDS.draft }, { project_id: IDS.draft }]) {
+    await assert.rejects(client({ ...data, task: { ...data.task, ...change } })
+      .createTaskFromCapture(intakeSource, { title: "Test" }), invalid);
+  }
+  for (const change of [{ role_key: "programmer" }, { priority: 1 }, { priority: undefined }, { role_key: null }]) {
+    await assert.rejects(client({ ...data, task: { ...data.task, priority: 0, role_key: "qa", ...change } })
+      .createTaskFromCapture(intakeSource, { title: "Fix overlap", priority: 0, role_key: "qa" }), invalid);
+  }
+  for (const change of [{ task_id: IDS.draft }, { round_id: IDS.draft }, { capture_id: IDS.draft },
+    { kind: "attached" }, { project_id: IDS.draft }]) {
+    await assert.rejects(client({ ...data, link: { ...data.link, ...change } })
+      .createTaskFromCapture(intakeSource, { title: "Test" }), invalid);
+  }
+  await assert.rejects(client({ round: data.round }).attachCaptureToTask(intakeSource, { task_id: IDS.task }), invalid);
+  const next = { ...data.round, round_number: 2, previous_round_id: IDS.draft };
+  const result = await client(next).attachCaptureToTask(intakeSource, { task_id: IDS.task });
+  assert.deepEqual(result, { task_id: IDS.task, round_id: IDS.taskRound });
+});
+
 test("task intake client methods use P5-02/P5-07 routes and never put tokens in URLs or bodies", async () => {
   const { impl, calls } = mockFetch((url) => {
     if (url.includes("/tasks?limit=50")) {
       return jsonResponse({
         items: [
-          { id: IDS.task, title: "Fix overlap", kind: "visual_task", status: "backlog" },
+          { id: IDS.task, project_id: IDS.project, title: "Fix overlap", kind: "visual_task", status: "backlog" },
           { title: "missing id" },
         ],
         has_more: false,
       });
     }
     if (url.endsWith(`/api/v1/captures/${IDS.capture}/task`)) {
-      return jsonResponse({
-        task: { id: IDS.task, title: "Fix overlap" },
-        round: { id: IDS.round },
-        link: { task_id: IDS.task, capture_id: IDS.capture, kind: "created_task" },
-      });
+      return jsonResponse(intakeResponse());
     }
     if (url.endsWith(`/api/v1/captures/${IDS.capture}/attach`)) {
-      return jsonResponse({ round: { id: IDS.round } });
+      return jsonResponse(intakeResponse().round);
     }
     if (url.endsWith(`/api/v1/tasks/${IDS.task}/rounds`)) {
       return jsonResponse({ round: { id: IDS.round } });
@@ -432,25 +515,26 @@ test("task intake client methods use P5-02/P5-07 routes and never put tokens in 
   const tasks = await api.listTasks(IDS.project);
   assert.deepEqual(tasks, [{ id: IDS.task, title: "Fix overlap", kind: "visual_task", status: "backlog" }]);
 
-  const created = await api.createTaskFromCapture(IDS.capture, {
+  const created = await api.createTaskFromCapture(intakeSource, {
     title: "Fix overlap",
     description: "From capture",
   });
   assert.equal(created.task_id, IDS.task);
-  assert.equal(created.round_id, IDS.round);
+  assert.deepEqual(created, { task_id: IDS.task, round_id: IDS.taskRound, task_title: "Fix overlap" });
   const createCall = calls.at(-1)!;
   assert.equal(createCall.url, `https://atrium.test/api/v1/captures/${IDS.capture}/task`);
   assert.equal(createCall.init.method, "POST");
   const createHeaders = createCall.init.headers as Record<string, string>;
   assert.equal(createHeaders.Authorization, `Bearer ${VALID_PAT}`);
-  assert.match(createHeaders["Idempotency-Key"]!, /^[0-9a-f-]{36}$/);
+  assert.equal(createHeaders["Idempotency-Key"], `extension-task:${IDS.capture}`);
   assert.equal(createHeaders["Content-Type"], "application/json");
   const createBody = JSON.parse(String(createCall.init.body));
   assert.deepEqual(createBody, { title: "Fix overlap", description: "From capture" });
   assert.equal(JSON.stringify(createBody).includes(VALID_PAT), false);
 
-  await api.attachCaptureToTask(IDS.capture, { task_id: IDS.task, summary: "Looks broken" });
+  await api.attachCaptureToTask(intakeSource, { task_id: IDS.task, summary: "Looks broken" });
   const attachCall = calls.at(-1)!;
+  assert.equal(new Headers(attachCall.init.headers).get("Idempotency-Key"), `extension-task:${IDS.capture}`);
   assert.equal(attachCall.url, `https://atrium.test/api/v1/captures/${IDS.capture}/attach`);
   assert.deepEqual(JSON.parse(String(attachCall.init.body)), {
     task_id: IDS.task,
@@ -480,7 +564,7 @@ test("task intake client methods use P5-02/P5-07 routes and never put tokens in 
     (error: unknown) => error instanceof ApiError && error.code === "malformed_request",
   );
   await assert.rejects(
-    () => api.createTaskFromCapture(IDS.capture, { title: "   " }),
+    () => api.createTaskFromCapture(intakeSource, { title: "   " }),
     (error: unknown) => error instanceof ApiError && error.code === "validation_failed",
   );
 });
@@ -539,6 +623,48 @@ test("Retry-After dates and zero delays survive malformed details; diagnostics o
       else assert.equal(error.retryAfterMs, header === "0" ? 0 : null);
       return true;
     });
+  }
+});
+
+test("pairing requires an active account with consistent global roles and unambiguous project grants", async () => {
+  const { account, principal, available_projects: [project] } = validAuthMe();
+  for (const change of [{ status: "disabled" }, { status: undefined }, { global_role: "unknown" },
+    { global_role: undefined }, { global_role: "member" }]) {
+    await assert.rejects(client(validAuthMe({ account: { ...account, ...change } })).getMe(), invalid);
+  }
+  for (const global_role of ["unknown", null, undefined]) {
+    await assert.rejects(client(validAuthMe({
+      account: { ...account, global_role }, principal: { ...principal, global_role },
+    })).getMe(), invalid);
+  }
+  for (const change of [{ role: "other" }, { status: "pending" }, { status: undefined }]) {
+    await assert.rejects(client(validAuthMe({ available_projects: [{ ...project, ...change }] })).getMe(), invalid);
+  }
+  await assert.rejects(client(validAuthMe({ available_projects: [project, { ...project, role: "viewer" }] })).getMe(), invalid);
+  await assert.rejects(client({ items: [project, { ...project, status: "archived" }] }).listProjects(), invalid);
+  for (const global_role of ["owner", "admin", "member"]) {
+    const me = await client(validAuthMe({
+      account: { ...account, global_role }, principal: { ...principal, global_role },
+      available_projects: [{ ...project, role: global_role === "member" ? "tester" : undefined }],
+    })).getMe();
+    assert.equal(me.global_role, global_role);
+  }
+});
+
+test("only /auth/me grants project roles and either project response may close writes", async () => {
+  const { account, principal, available_projects: [project] } = validAuthMe();
+  for (const source of ["auth", "list", "neither", "missing"]) {
+    const auth = validAuthMe({
+      account: { ...account, global_role: "member" }, principal: { ...principal, global_role: "member" },
+      available_projects: source === "missing" ? [] :
+        [{ ...project, status: source === "auth" ? "archived" : "active", role: "tester" }],
+    });
+    const { impl } = mockFetch(url => jsonResponse(url.endsWith("/auth/me") ? auth : {
+      items: [{ ...project, status: source === "list" ? "archived" : "active", role: "manager" }],
+    }));
+    const result = await new AtriumApi({ serverUrl, token: VALID_PAT, fetchImpl: impl }).testConnection();
+    assert.equal(result.projects[0]?.status, ["auth", "list"].includes(source) ? "archived" : "active");
+    assert.equal(result.projects[0]?.role ?? null, source === "missing" ? null : "tester");
   }
 });
 
@@ -632,6 +758,32 @@ test("video receipt verifies all three SHA-256 references in one bounded pass af
   assert.equal(bytesRead, bytes.length);
   bytes[bytes.length - 1] = 122;
   await assert.rejects(client(receipt).submitCapture({ ...input, mediaBlob: new Blob([bytes], { type: mediaBlob.type }) }), invalid);
+});
+
+test("video without measured statistics matches only null response values", async () => {
+  const media = { width: 640, height: 480, duration_ms: 1000 };
+  const submission = { ...draftToUploadMetadata(makeDraft()), kind: "video" as const, media };
+  const input = { projectId: IDS.project, submission, mediaBlob: new Blob(["webm"], { type: "video/webm" }) };
+  const receipt = (stats: object) => ({
+    capture: { id: IDS.capture, schema_version: 1, media: { ...media, ...stats } }, round: { id: IDS.round },
+  });
+  const unknown = { fps: null, frame_count: null };
+  const { impl, calls } = mockFetch(() => jsonResponse(receipt(unknown), 201));
+  const api = new AtriumApi({ serverUrl: "https://atrium.test", token: VALID_PAT, fetchImpl: impl });
+  assert.equal((await api.submitCapture(input)).capture_id, IDS.capture);
+  const request = new Request(calls[0]!.url, calls[0]!.init);
+  const form = await request.formData();
+  assert.deepEqual(JSON.parse(String(form.get("metadata"))).media, media);
+  assert.equal(await (form.get("media") as File).text(), "webm");
+  for (const stats of [{ fps: 30 }, { frame_count: 30 }, { fps: 0 }, { frame_count: 0 }]) {
+    await assert.rejects(client(receipt({ ...unknown, ...stats })).submitCapture(input), invalid);
+  }
+  for (const stats of [{ fps: null }, { frame_count: null }, { fps: undefined }, { frame_count: undefined }]) {
+    await assert.rejects(api.submitCapture({
+      ...input, submission: { ...submission, media: { ...media, ...stats } as typeof media },
+    }), { code: "validation_failed" });
+  }
+  assert.equal(calls.length, 1);
 });
 
 test("video with trace checks timing and links primary media and canonical trace separately", async () => {

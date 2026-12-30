@@ -50,7 +50,7 @@ export function mountContactSheet(
           sheet.png.length > 4 * Math.ceil(524288 / 3) || sheet.png.length % 4 ||
           !/^iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/.test(sheet.png) ||
           !Array.isArray(sheet.times) || sheet.times.length !== 4 ||
-          !sheet.times.every((t, i, times) => Number.isInteger(t) && t >= 0 && t < 10_000 &&
+          !sheet.times.every((t, i, times) => Number.isInteger(t) && t >= 0 && t <= 10_000 &&
             (i === 0 || t > times[i - 1]!))) return close(labels.unavailable);
       const image = document.createElement("img");
       image.setAttribute("alt", labels.alt);

@@ -8,8 +8,11 @@ import {
   type RecordingDeps,
 } from "../src/background/recording.ts";
 import { MSG } from "../src/lib/messages.ts";
+import { createVideoMarkerAnnotation } from "../src/overlay/timeline.ts";
 import {
   MemoryRecordingMediaStore,
+  recordingItemToUploadMetadata,
+  replaceRecordingAnnotations,
   loadRecordingSession,
   loadRecordingStatus,
   loadRecordingStore,
@@ -111,7 +114,7 @@ function createHarness(options: HarnessOptions = {}) {
       },
       async send(message) {
         calls.offscreenSends.push(message);
-        return { ok: true };
+        return { ok: true, captureStopped: (message as { type: string }).type === MSG.offscreenRecordingStop };
       },
     },
     tabCapture: {
@@ -170,6 +173,10 @@ function createHarness(options: HarnessOptions = {}) {
       });
     },
     async completeVideo(recordingId: string, overrides: Record<string, unknown> = {}): Promise<RecordingStatus> {
+      await manager.handleOffscreenMessage({
+        type: MSG.recordingStateEvent, recordingId, state: "stopping", captureStopped: true,
+      });
+      const session = await manager.activeSession();
       return manager.handleOffscreenMessage({
         type: MSG.recordingCompleteEvent,
         recordingId,
@@ -177,8 +184,10 @@ function createHarness(options: HarnessOptions = {}) {
         width: 1280,
         height: 720,
         duration_ms: 2_000,
-        fps: 30,
-        frame_count: 60,
+        playback_ms: 2_000,
+        media_revision: await mediaStore.revision(recordingId),
+        chunks: session?.chunks,
+        size_bytes: session?.bytes_received,
         stop_reason: "user",
         truncated: false,
         warnings: [],
@@ -277,8 +286,6 @@ test("video recording stores bounded chunks, finalizes a redacted ready draft an
     width: 1280,
     height: 720,
     duration_ms: 2_000,
-    fps: 30,
-    frame_count: 60,
   });
   assert.equal(draft.upload_state, "local");
   assert.equal((await h.mediaStore.get(draft.draft_id))?.size, 10);
@@ -286,6 +293,184 @@ test("video recording stores bounded chunks, finalizes a redacted ready draft an
   assert.equal(h.calls.offscreenClose >= 1, true);
   assert.deepEqual(h.calls.permissionsRemove, [{ permissions: ["offscreen"] }]);
   assert.equal(h.calls.debuggerAttach.length, 0);
+});
+
+test("keep elapsed time through Stop but constrain notes and uploads to the measured video", async () => {
+  const h = createHarness();
+  const id = (await startAndSendChunk(h)).recording_id!;
+  const status = await h.completeVideo(id, {
+    duration_ms: 119_900, playback_ms: 118_355, stop_reason: "duration_cap",
+    frame_gap: { start_ms: 21_203, end_ms: 27_432 },
+  });
+  const saved = await loadRecordingStatus(h.storage);
+  assert.equal(status.state, "ready");
+  assert.equal(saved.elapsed_ms, 119_900);
+  assert.ok(saved.warnings.includes("recording_timeline_difference:118355"));
+  const [draft] = (await loadRecordingStore(h.storage)).recordings;
+  assert.ok(draft);
+  assert.equal(draft.media.duration_ms, 118_355);
+  assert.equal(draft.capture_elapsed_ms, 119_900);
+  assert.equal(draft.timeline_estimated, undefined);
+  assert.deepEqual(draft.frame_gap, { start_ms: 21_203, end_ms: 27_432 });
+  assert.equal("frame_gap" in recordingItemToUploadMetadata(draft), false);
+  assert.equal("frame_gap" in recordingItemToUploadMetadata(draft).media, false);
+  assert.equal(recordingItemToUploadMetadata(draft).media.duration_ms, 118_355);
+  assert.equal("capture_elapsed_ms" in recordingItemToUploadMetadata(draft), false);
+  const marker = createVideoMarkerAnnotation(draft, 118_355, 118_355, { color: "#f43f5e" });
+  assert.equal(replaceRecordingAnnotations(draft, [marker]).annotations.length, 1);
+  assert.throws(() => replaceRecordingAnnotations(draft, [{ ...marker, time: { at_ms: 118_356 } }]));
+  assert.equal((await new RecordingManager(h.deps).recover()).elapsed_ms, 119_900);
+});
+
+test("short frame intervals, unknown duration and elapsed time over the cap are distinguished", async () => {
+  for (const [playback, duration, warning] of [
+    [1_938, 1_938, false], [1_001, 1_001, false], [1_000, 1_000, true], [null, 2_000, true],
+  ] as const) {
+    const h = createHarness();
+    const id = (await startAndSendChunk(h)).recording_id!;
+    const saved = await h.completeVideo(id, { playback_ms: playback });
+    assert.equal(saved.elapsed_ms, 2_000);
+    const [draft] = (await loadRecordingStore(h.storage)).recordings;
+    assert.equal(draft?.media.duration_ms, duration);
+    assert.equal(draft?.timeline_estimated, playback === null ? true : undefined);
+    assert.equal(draft?.capture_elapsed_ms, 2_000);
+    assert.equal(saved.warnings.some(w => w.startsWith("recording_timeline_")), warning);
+    if (playback === null) assert.ok(saved.warnings.includes("recording_timeline_estimated"));
+  }
+  const h = createHarness();
+  const id = (await startAndSendChunk(h)).recording_id!;
+  const result = await h.completeVideo(id, { duration_ms: 120_001, playback_ms: 118_355 });
+  assert.equal(result.error?.code, "recording_invalid_metadata");
+  assert.equal(h.mediaStore.size(id), 0);
+});
+
+for (const [field, value] of [
+  ["width", 1921], ["height", 1081], ["width", 640.25], ["height", 479.8],
+  ["duration_ms", 120001], ["duration_ms", 1.25], ["duration_ms", 0.6],
+  ["playback_ms", 120001], ["playback_ms", 1.25], ["playback_ms", 0], ["playback_ms", "1000"],
+  ["playback_ms", undefined], ["playback_ms", -1],
+  ["frame_gap", { start_ms: 0, end_ms: 2_001 }], ["frame_gap", { start_ms: 0, end_ms: 999 }],
+  ["frame_gap", { start_ms: -1, end_ms: 2000 }], ["frame_gap", { start_ms: 0, end_ms: 1_500, data: "extra" }],
+  ["frame_gap", null],
+  ["stop_reason", "size_cap"], ["truncated", true], ["media_revision", null],
+  ["media_revision", IDS.draft], ["size_bytes", undefined], ["chunks", undefined],
+  ["fps", 30], ["frame_count", 60],
+] as const) test(`finalization rejects ${field}=${value} and removes only the incomplete recording`, async () => {
+  const h = createHarness();
+  const id = (await startAndSendChunk(h)).recording_id!;
+  const result = await h.completeVideo(id, { [field]: value });
+  assert.equal(result.error?.code, "recording_invalid_metadata");
+  assert.equal(await h.manager.activeSession(), null);
+  assert.equal((await loadRecordingStore(h.storage)).recordings.length, 0);
+  assert.equal(h.mediaStore.size(id), 0);
+  assert.ok(h.calls.offscreenClose && h.calls.permissionsRemove.length);
+});
+
+test("the configured resolution and duration also apply to the offscreen receipt", async () => {
+  for (const [width, height, duration_ms] of [[641, 480, 400], [640, 481, 400], [640, 480, 401]]) {
+    const h = createHarness({ config: { maxWidth: 640, maxHeight: 480, maxDurationMs: 400 } });
+    const id = (await startAndSendChunk(h)).recording_id!;
+    const result = await h.completeVideo(id, { width, height, duration_ms, playback_ms: 390 });
+    assert.equal(result.error?.code, "recording_invalid_metadata");
+    assert.equal(h.mediaStore.size(id), 0);
+  }
+});
+
+test("the frame budget limits both the capture clock and the video endpoint", async () => {
+  for (const [duration_ms, playback_ms] of [[1000, 1001], [1001, 1000], [1000, 1000]] as const) {
+    const h = createHarness({ config: { maxFrameCount: 30, fps: 30 } });
+    const id = (await startAndSendChunk(h)).recording_id!;
+    const result = await h.completeVideo(id, { duration_ms, playback_ms });
+    if (duration_ms === 1000 && playback_ms === 1000) assert.equal(result.state, "ready");
+    else {
+      assert.equal(result.error?.code, "recording_invalid_metadata");
+      assert.equal(h.mediaStore.size(id), 0);
+    }
+  }
+});
+
+test("the old nominal frame rate and inferred frame count cannot be persisted as measurements", async () => {
+  const h = createHarness();
+  const id = (await startAndSendChunk(h)).recording_id!;
+  const result = await h.completeVideo(id, { fps: 30, frame_count: 60 });
+  assert.equal(result.error?.code, "recording_invalid_metadata");
+  assert.equal((await loadRecordingStore(h.storage)).recordings.length, 0);
+  assert.equal(h.mediaStore.size(id), 0);
+});
+
+test("a failed session write after appending the last chunk cleans up that exact revision", async () => {
+  const h = createHarness();
+  const id = (await startAndSendChunk(h)).recording_id!;
+  const save = h.sessionStorage.set.bind(h.sessionStorage);
+  h.sessionStorage.set = async values => {
+    if (values["atrium.recording.session.v1"]) throw new Error("session write failed");
+    await save(values);
+  };
+  const result = await h.manager.handleOffscreenMessage({
+    type: MSG.recordingChunk, recordingId: id, seq: 2, mime: "video/webm", data_base64: b64("b"),
+  });
+  assert.equal(result.error?.code, "recording_chunk_failed");
+  assert.equal(h.mediaStore.size(id), 0);
+  assert.equal(await h.manager.activeSession(), null);
+});
+
+for (const step of ["next chunk", "complete", "cancel", "during read", "after restart"]) {
+  test(`another media revision is never overwritten, saved or deleted on ${step}`, async () => {
+    const h = createHarness();
+    const id = (await startAndSendChunk(h, "12345")).recording_id!;
+    const expected = await h.mediaStore.revision(id);
+    const replace = () => h.mediaStore.put(id, new Blob(["other"], { type: "video/webm" }));
+    const get = h.mediaStore.get.bind(h.mediaStore);
+    if (step === "during read") {
+      h.mediaStore.get = async key => {
+        const blob = await get(key);
+        await replace();
+        return blob;
+      };
+    } else await replace();
+    if (step === "next chunk") {
+      const status = await h.manager.handleOffscreenMessage({
+        type: MSG.recordingChunk, recordingId: id, seq: 2, mime: "video/webm", data_base64: b64("a"),
+      });
+      assert.equal(status.state, "error");
+    } else if (step === "cancel") {
+      assert.equal((await h.manager.cancelRecording()).state, "idle");
+    } else if (step === "after restart") {
+      h.setOffscreenHasDocument(false);
+      assert.equal((await new RecordingManager(h.deps).recover()).state, "error");
+    } else {
+      const status = await h.completeVideo(id, { media_revision: expected });
+      assert.equal(status.state, "error");
+    }
+    assert.equal(await (await get(id))?.text(), "other");
+    assert.notEqual(await h.mediaStore.revision(id), expected);
+    assert.equal((await loadRecordingStore(h.storage)).recordings.length, 0);
+    assert.equal(await h.manager.activeSession(), null);
+  });
+}
+
+test("automatic stop ends trace collection before local media inspection", async () => {
+  const h = createHarness();
+  const id = (await h.startVideo({ attachTrace: true })).recording_id!;
+  h.emitDebuggerEvent(7, "Runtime.consoleAPICalled", { type: "log", args: [{ value: "before" }] });
+  const stopped = { type: MSG.recordingStateEvent, recordingId: id, state: "stopping", captureStopped: true };
+  const status = await h.manager.handleOffscreenMessage(stopped);
+  assert.equal(status.state, "processing");
+  assert.equal(status.debugger_active, false);
+  await h.manager.handleOffscreenMessage(stopped);
+  await h.manager.stopRecording();
+  assert.deepEqual(h.calls.debuggerDetach, [{ tabId: 7 }]);
+  assert.deepEqual(h.calls.stopActionTrace, [7]);
+  assert.equal(h.calls.offscreenSends.length, 1);
+  h.emitDebuggerEvent(7, "Runtime.consoleAPICalled", { type: "log", args: [{ value: "after" }] });
+  await h.manager.handleOffscreenMessage({
+    type: MSG.recordingChunk, recordingId: id, seq: 1, mime: "video/webm", data_base64: b64("last"),
+  });
+  assert.equal((await h.completeVideo(id, { stop_reason: "duration_cap" })).state, "ready");
+  const draft = (await loadRecordingStore(h.storage)).recordings[0]!;
+  assert.equal(draft.trace!.console.length, 1);
+  assert.match(JSON.stringify(draft.trace), /before/);
+  assert.doesNotMatch(JSON.stringify(draft.trace), /after/);
 });
 
 test("invalid/empty recorder metadata and chunk size cap abort with typed error cleanup", async () => {

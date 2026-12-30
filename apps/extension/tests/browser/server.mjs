@@ -19,7 +19,7 @@ function executable() {
   return matched[0].executable;
 }
 
-async function credentials(path) {
+async function credentials(path, scenario) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = await file.stat();
@@ -27,6 +27,11 @@ async function credentials(path) {
     const data = JSON.parse(await file.readFile("utf8"));
     assert.match(data.serverUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
     assert.ok(/^atr_pat_[\w-]{43}$/.test(data.token));
+    if (scenario === "all-attach-receipt") {
+      assert.ok(/^atr_pat_[\w-]{43}$/.test(data.testerToken) && data.testerToken !== data.token);
+    } else {
+      assert.ok(!("testerToken" in data));
+    }
     assert.match(data.projectId, /^[0-9a-f-]{36}$/);
     return data;
   } finally {
@@ -58,7 +63,7 @@ export async function withServer(scenario, test) {
   try {
     await Promise.race([ready, done.then(() => { throw new Error("Server fixture terminated before handoff"); })]);
     watcher.close();
-    await test(await credentials(path));
+    await test(await credentials(path, scenario));
     success = true;
   } finally {
     watcher.close();

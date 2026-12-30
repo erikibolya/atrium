@@ -32,7 +32,9 @@ the unchanged draft. The worker retries interrupted media cleanup on startup.
 3. If the target changes during setup, start confirmation again. Switching tabs during
    recording does not transfer capture to the new tab. Use **Stop** to save or **Cancel**
    to abandon. Closing the target, reloading, navigating away or closing the last panel
-   can cancel the session. Stop before leaving the page.
+   cancels active capture. Once the recorder confirms that sharing has stopped,
+   the last bytes can finish saving after the panel or tab closes. Choose **Cancel**
+   to discard a pending recording. Wait for **Ready** before closing the browser.
 4. Check the elapsed time and debugger indicator while capturing. After stopping, check
    that the debugger has detached. Review the **Filtered trace** on both standalone and
    video drafts. **Previous** and **Next** show eight saved entries at a time: network
@@ -46,6 +48,8 @@ Play or pause, drag the timeline, step with **Previous frame** / **Next frame** 
 in to place a note. **Add marker at playhead** marks one instant. For **Add time range**,
 enter whole milliseconds with `0 ≤ start < end ≤ duration`. Select a marker or range to
 revisit it. Undo and redo cover adding and deleting annotations. Check note edits separately.
+When the frame rate is unknown, the step buttons move 33 ms and the thumbnails
+sample positions in time. Variable-rate video can show the same frame at nearby positions.
 
 **Show local frames** decodes up to five thumbnails on this device. Choose one to seek.
 This needs seekable media within the local 1080p limit. If playback is unavailable, you
@@ -56,16 +60,45 @@ can still edit annotations. Missing video bytes cannot be recovered from annotat
 | Evidence | Draft slots | Limits and storage |
 |---|---:|---|
 | Screenshot | 3 | 25 MiB per PNG. Up to 256 KiB inline; larger PNGs in IndexedDB, verified by SHA-256. |
-| Video | 3 | Recorder defaults: 120 s, 1920×1080, 30 fps, 3,600 frames, 500 MiB. WebM preferred, MP4 fallback. New recordings use IndexedDB. |
+| Video | 3 | Up to 120 s, 1920×1080 and 500 MiB. Requests up to 30 fps. WebM preferred, MP4 fallback. New recordings use IndexedDB. |
 | Standalone trace | 5 | Up to 2,000 entries per section, 4,096 characters per string and 5 MiB per trace. Traces can be truncated. |
 
 These are ceilings. Browser quotas, available memory, codecs and server limits can reduce
 capacity. Trace data, metadata, small images, the queue and up to 10 receipts share
 `chrome.storage.local`. Reopen the panel to retry unavailable screenshots. Export and
-verify recoverable work before discarding drafts to free space.
+verify recoverable work before discarding drafts to free space. A recording in
+progress reserves its ID and one video or standalone trace slot. A conflicting
+import leaves the whole bundle unchanged. Finish or cancel before trying again.
 If the browser runs out of storage while writing video, Capture stops the stream
 and discards the incomplete recording. Previously saved drafts are kept. Free
 space outside Atrium or record a shorter clip, then check the new preview.
+
+The timer measures elapsed time from recorder start to the stop request. Automatic
+stop is scheduled 100 ms before the two-minute limit to allow for timer delays.
+Exceeding the limit discards the recording. Finalizing and checking the file can
+take a few seconds. Before showing **Ready**, Capture checks the stored revision,
+size, type and dimensions of a decoded frame. New local drafts keep the verified
+video revision. Replacing the video blocks playback, complete ZIP export and
+upload, even if the new file has the same size. JSON export marks it as omitted.
+Deleting the draft leaves a different revision untouched. The local revision
+stays out of uploads and exported bundles. On import, a different decoded size
+or a known duration inconsistent with the draft blocks sending from the panel.
+
+The timeline, notes and upload use the playable duration when the browser
+reports it. For supported streaming WebM, Capture reads the last video frame's
+timestamp. This marks the start of that frame. A difference of at least one
+second from the recording timer prompts you to check the end of the video.
+When no positive endpoint is available, the draft shows an **estimated** duration
+based on recording time. Offline exports retain the timer and estimate label.
+For streaming WebM, **Go to interval start** jumps to the longest interval
+between frames if it lasts at least a second. A still page can also produce
+these intervals. Review the picture before sharing. The local interval stays
+in offline exports and is excluded from uploads.
+
+The 3,600-frame budget at 30 fps limits the requested recording time. MediaRecorder
+does not report the encoded frame count or actual average rate. New drafts, exports
+and uploads omit `frame_count` and `fps`; existing numeric values on older drafts
+are preserved so an unchanged retry keeps its original identity.
 
 ## Connect and send
 
@@ -83,19 +116,37 @@ or `[::1]`. Use the final URL without credentials, query or fragment. Redirects 
   testing health, identity and projects. **Unverified** can mean the token is still saved.
   The API client uses Bearer authorization and omits cookies. Local storage is neither
   browser sync nor a credential vault. Use a private browser profile.
-- Verify the account and project. Choose project intake alone, select an existing task,
-  or check **Create task from capture after upload** and enter a title. Choose **Send to
-  Atrium**. Task creation is a separate step. After a retry or a task error, check the
-  receipt and Atrium before trying to create another task. New tasks start in Backlog.
+- Verify the account and project. A tester or viewer can send to the project and
+  comment. Creating or linking a task requires a member, manager, owner or admin
+  with the corresponding scopes. Archived projects only allow reading.
+- The screenshot and the recording or trace have separate task selectors. Use
+  **Refresh tasks** or explicitly **Search** by title or description (up to 200
+  characters; leave out private details). If a saved destination is unavailable,
+  restore access, select a different task or explicitly choose **No task**.
+- To create a visual task, check **Create task from capture after upload** on
+  the intended draft. Review the suggested title, description and acceptance
+  criteria. Priority can range from −1,000,000 to 1,000,000. Leave the role blank
+  for default routing or enter an available role key. Resolve any conflict between
+  manual criteria and an approved AI draft before submitting.
+- Choose **Send to Atrium**. Creation is a separate, one-time request after upload.
+  New tasks start in Backlog. Upload retries only recover the capture. If creation
+  is unconfirmed, check the project and the latest receipt. Repeat the same action
+  with the original details and token. Keep the panel open to retain unsaved fields.
 
 ### Upload history
 
 The panel shows successful uploads for the current connection and project. It keeps
 the last ten receipts **across all connections** in this browser profile. These are
 local records; check Atrium for current task state. Only the latest unambiguous receipt
-offers capture/round references and task actions. To attach it, select a task under
-**Destination**, then choose **Attach to selected task**. Older entries are read-only.
+offers task actions and comments. To link an unassigned upload, choose **Existing
+task for this upload**, then **Attach to selected task**. The receipt preserves
+the original round and the new task round. Once linked, further task actions are
+locked. Older entries are read-only.
 
+- Load the task or round discussion explicitly. Comments and replies are plain
+  text (up to 4,000 characters). Each thread has its own draft. Cancelling a
+  reply keeps the text. If a submission is unconfirmed, refresh the discussion
+  before deciding whether to send again. Reloading the panel clears these drafts.
 - **Show video frames** on an eligible video receipt requests a server preview on
   demand. Use `capture:read` and `artifact:read` for this. A sheet has four timestamped
   frames, read across each row. It can be unavailable even after a successful upload:
@@ -120,7 +171,7 @@ offers capture/round references and task actions. To attach it, select a task un
 - For one draft, use **Discard** or **Discard recording** and confirm. To erase all
   drafts, finish any active work, disconnect if other queues are hidden, and review
   all drafts. Choose **Settings → Clear local drafts → Confirm clear drafts** within
-  four seconds. This closes the overlay, cancels recording and clears draft media,
+  four seconds. Finish or cancel recording first. Clearing closes the overlay and removes draft media,
   unavailable drafts and queued uploads across connections. It leaves the connection
   and receipts intact. To remove remaining extension data, remove the extension from
   the disposable profile. Delete exported files separately. Server copies remain.
@@ -251,19 +302,25 @@ pass on that isolated Linux host, repeat with
 screenshot, video, paged trace review, both exports, permission revocation and retry.
 After a committed upload lost its response, the test stopped and restarted the MV3
 worker. The unchanged draft and queue survived. No background POST ran. Manual replay
-returned the original capture and round. History showed three receipts and one
-Backlog task. Both decoder modes passed, including a four-frame preview on request
-when enabled. Chrome/Edge release checks and distribution approval remain open.
+returned the original capture and round. The full scenario checks five member
+receipts, one tester receipt, one Backlog task with edited fields, a lost attach
+reply, plain-text threaded comments and two server-side denials. Both decoder modes
+passed, including a four-frame preview on request when enabled. Chrome/Edge
+release checks and distribution approval remain open.
 
 ### Recording limits and recovery
 
 Run these checks individually from the repository root with the headed Chromium
 prerequisites above. Each uses a fresh profile, a private display and a synthetic
-tab. Neither requires a server account.
+tab. No server account is required.
 
 ```sh
 node apps/extension/tests/limits/quota/recording.mjs
 node apps/extension/tests/limits/duration/recording.mjs
+node apps/extension/tests/limits/motion/recording.mjs
+node apps/extension/tests/limits/integrity/recording.mjs
+node apps/extension/tests/limits/panels/recording.mjs
+node apps/extension/tests/limits/restart/recording.mjs
 ```
 
 The quota check lowers the extension origin's limit during the second recording
@@ -271,8 +328,14 @@ and observes a real IndexedDB `QuotaExceededError`. It checks the EN/CS message,
 cleanup and recovery, including the first draft's bytes, revision and playback
 after reload. The duration check records for two real minutes without clicking
 Stop. It verifies increasing byte counts, the automatic stop, released stream
-and permissions, a 120,000 ms draft and playback near the end after reload.
-The WebM's last frame can precede the recording timer.
+and permissions, a measured duration close to and at most 120,000 ms, the absence
+of estimated video statistics and playback near the end after reload. The WebM's
+last frame can precede the recording timer. The motion check adds a changing
+canvas for two minutes and compares playback and the saved timeline against
+decoded frames. It requires FFmpeg and ffprobe. If a gap of at least one
+second occurs, verify the displayed interval and jump to its first frame.
+The last three checks cover changed media, stale controls in a second panel,
+service worker restart and cleanup after the final panel closes.
 
 ### Large video limits
 
@@ -298,8 +361,9 @@ cargo test --locked -p atrium-server --test p5_04_large_video -- --ignored --noc
    two positions. Discard through the side panel and verify another restart.
 3. The extension API sends a 500 MiB WebM over loopback HTTP to Axum. Check
    the receipt, original bytes and decoded frames, one persisted capture, round
-   and artifact, and cleanup. An extra byte is rejected locally, and a separate
-   oversized multipart request returns HTTP 413.
+   and artifact, and cleanup. Check peak RSS growth under 128 MiB and a longest
+   delay under two seconds on the single-thread server's 20 ms timer. An extra
+   byte is rejected locally, and a separate oversized multipart request returns HTTP 413.
 
 Both VP8 tests use ten synthetic frames and an EBML Void element to reach
 524,288,000 bytes. They exercise storage and transfer at the byte limit.

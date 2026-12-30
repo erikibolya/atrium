@@ -94,8 +94,8 @@ async function write(page) {
     if (blob.size !== api.MAX_VIDEO_BYTES) throw new Error("unexpected input size");
     const id = draft.draft_id;
     await store.put(id, blob);
-    await api.saveRecordingItem(draft);
     const revision = await store.revision(id);
+    await api.saveRecordingItem({ ...draft, media_revision: revision });
     // The byte cap belongs to draft validation, not the low-level IDB adapter.
     const tooBig = new Blob([blob, "x"], { type: blob.type });
     try {
@@ -185,7 +185,7 @@ try {
         type: blob.type, digest: await api.mediaDigest(blob),
       };
     }, IDS.draft);
-    assert.deepEqual(saved.metadata.recordings, [draft]);
+    assert.deepEqual(saved.metadata.recordings, [{ ...draft, media_revision: revision }]);
     assert.equal(saved.metadata.active_id, IDS.draft);
     assert.equal(saved.revision, revision);
     assert.equal(saved.size, limit);

@@ -22,6 +22,7 @@ import {
 import {
   ApiError,
   AtriumApi,
+  validTaskSearch,
   type TaskSummary,
 } from "./api.ts";
 import {
@@ -43,15 +44,19 @@ import {
   setRecordingSummary,
   updateRecordingAnnotationNote,
   type RecordingDraftLike,
+  type RecordingSession,
   type RecordingStore,
 } from "./recording-drafts.ts";
 import { createUploads, queueAfterEdit } from "./uploads.ts";
+import { matchesDestination } from "./destination.ts";
+import { parseTaskFields } from "./task-fields.ts";
 import { serializedStorageWrite } from "./storage-writer.ts";
 import { cleanVideos, cleanupPatch, videoRetirements } from "./media-cleanup.ts";
 import {
   ConfigError,
   MAX_CACHED_PROJECTS,
   disconnectConfig,
+  intakeAccess,
   loadConfig,
   normalizeServerUrl,
   requireExpectedConnection,
@@ -65,6 +70,7 @@ import {
 } from "./config.ts";
 import {
   emptyDraftStore,
+  activeDraft,
   persistDraftStore,
   removeDraft,
   upsertDraft,
@@ -83,6 +89,7 @@ import {
   type MessageResponse,
 } from "./messages.ts";
 import { readContactSheet, sheetKey } from "./contact-sheet.ts";
+import { receiptCommentRequest } from "./receipt-comments.ts";
 import {
   OfflineBundleError,
   QUEUE_STORAGE_KEY,
@@ -98,6 +105,7 @@ import {
   receiptsForConnection,
   updateReceiptTask,
   visibleDrafts,
+  type UploadReceipt,
 } from "./offline.ts";
 import { parsePngDataUrl, type PngInfo } from "./png.ts";
 import { redactJsonValue, redactSecrets } from "./redaction.ts";
@@ -215,6 +223,8 @@ function projectOption(raw: {
 
 function profileFromAuth(auth: {
   account_id: string | null;
+  token_id: string | null;
+  global_role?: ConnectionProfile["global_role"];
   display_name: string | null;
   email: string | null;
   scopes: string[];
@@ -222,11 +232,22 @@ function profileFromAuth(auth: {
 }): ConnectionProfile {
   return {
     account_id: auth.account_id,
+    ...(auth.token_id && { token_id: auth.token_id }),
+    ...(auth.global_role && { global_role: auth.global_role }),
     display_name: auth.display_name,
     email: auth.email,
     scopes: [...auth.scopes],
     read_only: auth.read_only,
   };
+}
+
+function requireAccess(config: ConnectionConfig, action: "readTasks" | "readComments" | "capture" | "create" | "attach" | "discuss") {
+  const access = intakeAccess(config);
+  if (access[action]) return;
+  if (access.archived && action !== "readTasks" && action !== "readComments") {
+    throw new RouterError("project_archived", "Archived project.", { status: 409 });
+  }
+  throw new RouterError("forbidden", "Check project role and token scopes.", { status: 403 });
 }
 
 function mapConfigError(error: unknown): never {
@@ -344,16 +365,20 @@ export function createRouter(deps: RouterDeps): Router {
   // Revalidate the origin and saved destination for every step (including
   // the transition from public health check to Bearer requests). A host can
   // allow ordinary cross-origin fetch even after the Chrome grant is gone.
+  async function checkConnection(serverUrl: string, expected?: ConnectionConfig) {
+    if (deps.hasOriginPermission && !await deps.hasOriginPermission(serverUrl).catch(() => false)) {
+      throw new ApiError({
+        status: 403, code: "host_permission_required", message: "Reconnect to confirm server access.",
+      });
+    }
+    if (expected && !sameConnection(expected, await loadConfig(deps.storage))) {
+      throw new ApiError({ status: 409, code: "connection_changed", message: "Pairing changed." });
+    }
+  }
+
   function fetchFor(serverUrl: string, expected?: ConnectionConfig, sending?: () => void): typeof fetch {
     return async (input, init) => {
-      if (deps.hasOriginPermission && !await deps.hasOriginPermission(serverUrl).catch(() => false)) {
-        throw new ApiError({
-          status: 403, code: "host_permission_required", message: "Reconnect to confirm server access.",
-        });
-      }
-      if (expected && !sameConnection(expected, await loadConfig(deps.storage))) {
-        throw new ApiError({ status: 409, code: "connection_changed", message: "Pairing changed." });
-      }
+      await checkConnection(serverUrl, expected);
       init?.signal?.throwIfAborted();
       if (init?.body instanceof FormData) sending?.();
       return (deps.fetchImpl ?? globalThis.fetch)(input, init);
@@ -574,6 +599,9 @@ export function createRouter(deps: RouterDeps): Router {
     const draftId = requireDraftId(raw);
     const draft = await loadDraft(draftId, deps.storage);
     if (!draft) throw new RouterError("not_found", "Draft not found.", { status: 404 });
+    if (raw.expectedDestination !== undefined && !matchesDestination(draft, raw.expectedDestination)) {
+      throw new RouterError("upload_changed", "Check the current draft and destination.", { status: 409 });
+    }
     const destination: { project_id?: string | null; task_id?: string | null } = {};
     if ("projectId" in raw) {
       if (raw.projectId !== null && typeof raw.projectId !== "string") {
@@ -626,10 +654,17 @@ export function createRouter(deps: RouterDeps): Router {
   }
 
   async function handleDraftClearAll(expected: unknown): Promise<MessageResponse> {
+    const clear = async (active: Pick<RecordingSession, "recording_id" | "kind"> | null) => {
+      if (active) throw new RouterError("already_recording", "Finish or cancel the current capture first.", { status: 409 });
+      return clearSavedDrafts(expected);
+    };
+    return deps.recording ? deps.recording.withRecordingReservation(clear) : clear(null);
+  }
+
+  async function clearSavedDrafts(expected: unknown): Promise<MessageResponse> {
     await requireClearAccess(expected);
     const session = await loadActiveSession();
     if (session) await closeOverlayForSession(session.draft_id);
-    await deps.recording?.cancelRecording();
     const store = await write(async () => {
       await requireClearAccess(expected);
       const recordingStore = await loadRecordingStore(deps.storage);
@@ -685,12 +720,17 @@ export function createRouter(deps: RouterDeps): Router {
       throw new RouterError("invalid_bundle", "Offline bundle JSON is required.", { status: 422 });
     }
     try {
-      const imported = await importOfflineBundle(raw.json, deps.storage);
-      return okResponse({
-        ...(raw.countOnly ? {} : { store: await visibleScreens(imported.store) }),
-        imported_count: imported.imported_count,
-        imported_recordings_count: imported.imported_recordings_count,
+      const json = raw.json;
+      const commit = (active: Pick<RecordingSession, "recording_id" | "kind"> | null) => write(async () => {
+        requireExpectedConnection(await loadConfig(deps.storage), raw.expected);
+        const imported = await importOfflineBundle(json, deps.storage, active);
+        return okResponse({
+          ...(raw.countOnly ? {} : { store: await visibleScreens(imported.store) }),
+          imported_count: imported.imported_count,
+          imported_recordings_count: imported.imported_recordings_count,
+        });
       });
+      return await (deps.recording ? deps.recording.withRecordingReservation(commit) : commit(null));
     } catch (error) {
       if (error instanceof OfflineBundleError) {
         throw new RouterError(error.code, error.message, { status: 422 });
@@ -785,26 +825,62 @@ export function createRouter(deps: RouterDeps): Router {
     });
   }
 
+  // Resolve only the two currently visible drafts. Never accept arbitrary
+  // task IDs in a search message, or query another installation's hidden queue.
+  async function currentDestinations(config: ConnectionConfig) {
+    return write(async () => {
+      const { store, recordingStore } = visibleDrafts(
+        await loadDraftStore(deps.storage), await loadRecordingStore(deps.storage),
+        await loadQueueStore(deps.storage), config,
+      );
+      const recording = allRecordingItems(recordingStore).find(item => item.draft_id === recordingStore.active_id);
+      const ids = new Set<string>();
+      for (const draft of [activeDraft(store), recording]) {
+        if (draft && draft.project_id === config.project_id && isUuidV7(draft.task_id)) ids.add(draft.task_id);
+      }
+      return ids;
+    });
+  }
+
   async function handleApiListTasks(raw: Record<string, unknown>): Promise<MessageResponse> {
     const config = await requireConnectedConfig(raw.expected);
-    const projectId =
-      typeof raw.projectId === "string" && raw.projectId.trim()
-        ? raw.projectId.trim()
-        : config.project_id;
+    const projectId = config.project_id;
     if (!projectId) {
       throw new RouterError("project_required", "No project is selected for this connection.", {
         status: 422,
       });
     }
-    if (!isAllowedProjectId(config, projectId)) {
-      throw new RouterError("validation_failed", "Project is not available to this connection.", {
+    if (!isUuidV7(config.profile?.account_id) || !isUuidV7(projectId) ||
+        !config.projects.some(project => project.id === projectId) ||
+        (raw.projectId !== undefined && raw.projectId !== projectId) ||
+        (raw.search !== undefined && !validTaskSearch(raw.search, config.token)) ||
+        (raw.includeDestinations !== undefined && typeof raw.includeDestinations !== "boolean")) {
+      throw new RouterError("validation_failed", "Check the selected project and task search.", {
         status: 422,
       });
     }
+    requireAccess(config, "readTasks");
     const api = apiFor(config);
     try {
-      const tasks: TaskSummary[] = await api.listTasks(projectId);
-      return okResponse({ tasks });
+      const tasks: TaskSummary[] = await api.listTasks(projectId, 50, raw.search);
+      const matches = tasks.length;
+      if (raw.includeDestinations) {
+        await checkConnection(config.server_url, config);
+        const ids = await currentDestinations(config);
+        for (const id of ids) {
+          if (tasks.some(task => task.id === id)) continue;
+          try {
+            tasks.push(await api.taskById(projectId, id));
+          } catch (error) {
+            // A missing, inaccessible or inconsistent detail cannot validate a
+            // destination. Other verified tasks are still usable.
+            if (!(error instanceof ApiError) || error.code === "host_permission_required" ||
+                (![403, 404].includes(error.status) && error.code !== "invalid_response")) throw error;
+          }
+        }
+      }
+      await checkConnection(config.server_url, config);
+      return okResponse({ tasks, matches });
     } catch (error) {
       if (error instanceof ApiError) {
         if (error.code !== "host_permission_required" && [403, 404, 405, 501].includes(error.status)) {
@@ -818,19 +894,45 @@ export function createRouter(deps: RouterDeps): Router {
     }
   }
 
-  async function requireReceipt(raw: Record<string, unknown>, config: ConnectionConfig, conversation = false) {
+  async function requireReceipt(raw: Record<string, unknown>, config: ConnectionConfig, strict = false) {
     const store = receiptsForConnection(await loadReceiptStore(deps.storage), config);
-    const receipt = store.receipts.find(item => item.capture_id === raw.captureId);
-    if (!receipt || ((conversation || "projectId" in raw) && raw.projectId !== receipt.project_id) ||
-        ((conversation || "accountId" in raw) && raw.accountId !== receipt.account_id)) {
+    const [receipt, ...older] = store.receipts;
+    if (!receipt || !isUuidV7(receipt.capture_id) || receipt.capture_id !== raw.captureId ||
+        older.some(item => item.capture_id.toLowerCase() === receipt.capture_id.toLowerCase()) ||
+        ((strict || "projectId" in raw) && raw.projectId !== receipt.project_id) ||
+        ((strict || "accountId" in raw) && raw.accountId !== receipt.account_id)) {
       throw new RouterError("not_found", "Receipt unavailable.", { status: 404 });
     }
     return receipt;
   }
 
+  async function checkReceipt(raw: Record<string, unknown>, config: ConnectionConfig, original: UploadReceipt) {
+    const current = await requireReceipt(raw, config);
+    if (current.draft_id !== original.draft_id || current.created_at !== original.created_at ||
+        current.kind !== original.kind || current.round_id !== original.round_id ||
+        current.task_id !== original.task_id || current.task_round_id !== original.task_round_id) {
+      throw new RouterError("not_found", "Receipt changed.", { status: 404 });
+    }
+    await checkConnection(config.server_url, config);
+  }
+
+  async function handleReceiptComments(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const config = await requireConnectedConfig(raw.expected);
+    const receipt = await requireReceipt(raw, config, true);
+    requireAccess(config, "readComments");
+    if (raw.body !== undefined) requireAccess(config, "capture");
+    const result = await receiptCommentRequest(apiFor(config), config, receipt, raw);
+    await checkReceipt(raw, config, receipt);
+    return okResponse(result);
+  }
+
   async function handleConversation(raw: Record<string, unknown>): Promise<MessageResponse> {
     const config = await requireConnectedConfig(raw.expected);
     const receipt = await requireReceipt(raw, config, true);
+    if (receipt.task_id || receipt.kind !== "screenshot") {
+      throw new RouterError("not_found", "Screenshot discussion unavailable.", { status: 404 });
+    }
+    requireAccess(config, "discuss");
     const request = raw.request;
     let body;
     if (request !== undefined) {
@@ -839,6 +941,7 @@ export function createRouter(deps: RouterDeps): Router {
       body = { request_id: request.request_id, question: request.question, draft: request.draft };
     }
     const view = await apiFor(config).conversation(receipt.project_id, receipt.capture_id, body);
+    await checkReceipt(raw, config, receipt);
     return okResponse({ view });
   }
 
@@ -847,46 +950,61 @@ export function createRouter(deps: RouterDeps): Router {
     if (typeof raw.captureId !== "string" || !isUuidV7(raw.captureId.trim())) {
       throw new RouterError("validation_failed", "A valid captureId is required.", { status: 422 });
     }
-    const captureId = raw.captureId.trim();
     if (typeof raw.title !== "string" || !raw.title.trim()) {
       throw new RouterError("validation_failed", "A task title is required.", { status: 422 });
     }
-    await requireReceipt(raw, config, raw.approvedDraft !== undefined);
-    const title = redactSecrets(raw.title.trim(), [config.token]).slice(0, 200);
-    const description =
-      typeof raw.description === "string" && raw.description.trim()
-        ? redactSecrets(raw.description).slice(0, 8000)
-        : undefined;
+    const receipt = await requireUnlinked(raw, config);
+    requireAccess(config, raw.approvedDraft === undefined ? "create" : "discuss");
+    const fields = parseTaskFields(raw, config.token);
+    if ("error" in fields || "queue" in raw || "kind" in raw) {
+      throw new RouterError("validation_failed", "Check the task fields.", { status: 422 });
+    }
+    const { title, description, acceptanceCriteria, priority, roleKey } = fields.data;
     const api = apiFor(config);
     const value = raw.approvedDraft;
     let approved;
     if (value !== undefined) {
-      if (!isRecord(value) || typeof value.turn_id !== "string" || !isUuidV7(value.turn_id) ||
+      if (receipt.kind !== "screenshot" || !isRecord(value) || typeof value.turn_id !== "string" || !isUuidV7(value.turn_id) ||
           typeof value.documentation !== "string" || typeof value.acceptance_criteria !== "string" ||
           [value.documentation, value.acceptance_criteria].some(text => !text.trim() || text !== redactSecrets(text, [config.token]))) {
         throw new RouterError("validation_failed", "Check documentation.", { status: 422 });
       }
       approved = { turn_id: value.turn_id, documentation: value.documentation, acceptance_criteria: value.acceptance_criteria };
     }
-    const result = await api.createTaskFromCapture(captureId, {
+    const result = await api.createTaskFromCapture(receipt, {
       ...(approved ? { approved_draft: approved } : {}),
       title,
       ...(description ? { description } : {}),
+      ...(acceptanceCriteria && { acceptance_criteria: acceptanceCriteria }),
+      ...(priority !== undefined && { priority }),
+      ...(roleKey && { role_key: roleKey }),
     });
-    try {
-      await updateReceiptTaskSafe(captureId, { task_id: result.task_id, task_title: result.task_title }, config);
-    } catch {
-      // receipt update is best effort
-    }
+    await saveTaskLink(raw, config, receipt, result);
     return okResponse({ result });
   }
 
-  async function updateReceiptTaskSafe(
-    captureId: string,
-    task: { task_id: string; task_title: string },
-    config: ConnectionConfig,
-  ): Promise<void> {
-    await write(() => updateReceiptTask(captureId, task, deps.storage, config));
+  async function requireUnlinked(raw: Record<string, unknown>, config: ConnectionConfig) {
+    const receipt = await requireReceipt(raw, config, raw.approvedDraft !== undefined);
+    if (receipt.task_id || receipt.task_round_id) {
+      throw new RouterError("idempotency_conflict", "This capture already has a task.", { status: 409 });
+    }
+    return receipt;
+  }
+
+  async function saveTaskLink(
+    raw: Record<string, unknown>, config: ConnectionConfig, receipt: UploadReceipt,
+    result: { task_id: string; task_title: string; round_id: string },
+  ) {
+    await write(async () => {
+      await checkReceipt(raw, config, receipt);
+      try {
+        await updateReceiptTask(receipt.capture_id, {
+          task_id: result.task_id, task_title: result.task_title, task_round_id: result.round_id,
+        }, deps.storage, config);
+      } catch {
+        throw new RouterError("receipt_save_failed", "The server confirmed the link but local storage failed.");
+      }
+    });
   }
 
   async function handleApiAttachCapture(raw: Record<string, unknown>): Promise<MessageResponse> {
@@ -897,13 +1015,14 @@ export function createRouter(deps: RouterDeps): Router {
     if (typeof raw.taskId !== "string" || !isUuidV7(raw.taskId.trim())) {
       throw new RouterError("validation_failed", "A valid taskId is required.", { status: 422 });
     }
-    await requireReceipt(raw, config);
+    const receipt = await requireUnlinked(raw, config);
+    requireAccess(config, "attach");
     const summary =
       typeof raw.summary === "string" && raw.summary.trim()
-        ? redactSecrets(raw.summary.trim()).slice(0, 4000)
+        ? redactSecrets(raw.summary.trim(), [config.token]).slice(0, 4000)
         : undefined;
     const api = apiFor(config);
-    const result = await api.attachCaptureToTask(raw.captureId.trim(), {
+    const result = await api.attachCaptureToTask(receipt, {
       task_id: raw.taskId.trim(),
       ...(summary ? { summary } : {}),
     });
@@ -911,11 +1030,7 @@ export function createRouter(deps: RouterDeps): Router {
       typeof raw.taskTitle === "string" && raw.taskTitle.trim()
         ? raw.taskTitle.trim()
         : raw.taskId.trim();
-    try {
-      await updateReceiptTaskSafe(raw.captureId.trim(), { task_id: raw.taskId.trim(), task_title: title }, config);
-    } catch {
-      // receipt update is best effort
-    }
+    await saveTaskLink(raw, config, receipt, { ...result, task_title: redactSecrets(title, [config.token]) });
     return okResponse({ result });
   }
 
@@ -941,7 +1056,7 @@ export function createRouter(deps: RouterDeps): Router {
     }
     const numberField = (key: string): number | null => {
       const value = limits[key];
-      return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+      return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
     };
     if (draft.kind === "video") {
       const maxMedia = numberField("max_media_bytes_for_kind");
@@ -962,7 +1077,7 @@ export function createRouter(deps: RouterDeps): Router {
         });
       }
       const maxFps = numberField("max_fps");
-      if (maxFps !== null && draft.media.fps > maxFps) {
+      if (maxFps !== null && (maxFps === 0 || (draft.media.fps !== undefined && draft.media.fps > maxFps))) {
         throw new ApiError({
           status: 422,
           code: "validation_failed",
@@ -970,7 +1085,7 @@ export function createRouter(deps: RouterDeps): Router {
         });
       }
       const maxFrames = numberField("max_frame_count");
-      if (maxFrames !== null && draft.media.frame_count > maxFrames) {
+      if (maxFrames !== null && (maxFrames === 0 || (draft.media.frame_count !== undefined && draft.media.frame_count > maxFrames))) {
         throw new ApiError({
           status: 422,
           code: "validation_failed",
@@ -1015,6 +1130,7 @@ export function createRouter(deps: RouterDeps): Router {
     const draftId = requireDraftId(raw);
     const upload = await uploads.submit(draftId, {
       expected: raw.expected,
+      expectedDestination: raw.expectedDestination,
       ...(typeof raw.projectId === "string" ? { projectId: raw.projectId } : {}),
       ...("taskId" in raw ? { taskId: raw.taskId as string | null } : {}),
     });
@@ -1033,6 +1149,7 @@ export function createRouter(deps: RouterDeps): Router {
     }
     const upload = await uploads.submit(recordingId, {
       expected: raw.expected,
+      expectedDestination: raw.expectedDestination,
       ...(typeof raw.projectId === "string" ? { projectId: raw.projectId } : {}),
       ...("taskId" in raw ? { taskId: raw.taskId as string | null } : {}),
     });
@@ -1159,10 +1276,11 @@ export function createRouter(deps: RouterDeps): Router {
 
   async function handleRecordingStop(raw: Record<string, unknown>): Promise<MessageResponse> {
     const manager = requireRecordingManager();
-    if (raw.kind === "trace") {
-      return okResponse({ status: await manager.stopTrace() });
+    const recordingId = requireRecordingId(raw);
+    if (raw.type === MSG.traceStop || raw.kind === "trace") {
+      return okResponse({ status: await manager.stopTrace(recordingId) });
     }
-    return okResponse({ status: await manager.stopRecording() });
+    return okResponse({ status: await manager.stopRecording(recordingId) });
   }
 
   async function handleRecordingList(): Promise<MessageResponse> {
@@ -1244,6 +1362,9 @@ export function createRouter(deps: RouterDeps): Router {
     const recordingId = requireRecordingId(raw);
     const draft = await loadRecordingItem(recordingId, deps.storage);
     if (!draft) throw new RouterError("not_found", "Recording draft not found.", { status: 404 });
+    if (raw.expectedDestination !== undefined && !matchesDestination(draft, raw.expectedDestination)) {
+      throw new RouterError("upload_changed", "Check the current draft and destination.", { status: 409 });
+    }
     const destination: { project_id?: string | null; task_id?: string | null } = {};
     if ("projectId" in raw) {
       if (raw.projectId !== null && typeof raw.projectId !== "string") {
@@ -1350,6 +1471,8 @@ export function createRouter(deps: RouterDeps): Router {
         return cancelUpload(raw);
       case MSG.apiListTasks:
         return handleApiListTasks(raw);
+      case MSG.apiReceiptComments:
+        return handleReceiptComments(raw);
       case MSG.apiConversation:
         return handleConversation(raw);
       case MSG.apiCreateTaskFromCapture:
@@ -1360,13 +1483,14 @@ export function createRouter(deps: RouterDeps): Router {
       case MSG.traceStart:
         return handleRecordingStart(raw);
       case MSG.recordingStop:
+      case MSG.traceStop:
         return handleRecordingStop(raw);
       case MSG.recordingReleaseUnused:
         await requireRecordingManager().releaseUnusedPermission();
         return okResponse({});
       case MSG.recordingCancel: {
         const manager = requireRecordingManager();
-        return okResponse({ status: await manager.cancelRecording() });
+        return okResponse({ status: await manager.cancelRecording(requireRecordingId(raw)) });
       }
       case MSG.recordingStatusGet: {
         const manager = requireRecordingManager();
@@ -1388,10 +1512,6 @@ export function createRouter(deps: RouterDeps): Router {
         return handleRecordingSetSummary(raw);
       case MSG.recordingSetDestination:
         return handleRecordingSetDestination(raw);
-      case MSG.traceStop: {
-        const manager = requireRecordingManager();
-        return okResponse({ status: await manager.stopTrace() });
-      }
       case MSG.traceAction: {
         const manager = deps.recording;
         if (manager) {
@@ -1459,7 +1579,7 @@ export function createRouter(deps: RouterDeps): Router {
   }
 
   const mutations = new Set<string>([
-    MSG.draftImportBundle, MSG.draftSetActive, MSG.draftSetDestination, MSG.draftSetAnnotations,
+    MSG.draftSetActive, MSG.draftSetDestination, MSG.draftSetAnnotations,
     MSG.draftUpdateNote, MSG.draftSetSummary, MSG.cancelUpload, MSG.recordingSetActive,
     MSG.recordingDelete, MSG.recordingSetAnnotations, MSG.recordingUpdateNote,
     MSG.recordingSetSummary, MSG.recordingSetDestination,

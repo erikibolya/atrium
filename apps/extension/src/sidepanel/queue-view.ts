@@ -14,6 +14,7 @@ export function renderQueueItems(
     active: ReadonlyMap<string, UploadProgress>;
     stop: (progress: UploadProgress) => void;
     retry: (item: QueueItem) => void;
+    retryDisabled?: (draftId: string) => boolean;
   },
 ): void {
   window.clearTimeout(expiryTimers.get(container));
@@ -45,7 +46,7 @@ export function renderQueueItems(
       action.className = "button button--compact";
       action.textContent = t(progress ? "upload.cancel" : "upload.retry", undefined, language);
       action.setAttribute("aria-label", `${action.textContent}: ${title.textContent}`);
-      action.disabled = !progress && busy;
+      action.disabled = !progress && (busy || !!actions.retryDisabled?.(item.draft_id));
       action.addEventListener("click", () => progress ? actions.stop(progress) : actions.retry(item));
       row.append(action);
     }

@@ -1,4 +1,4 @@
-import { CONFIG_STORAGE_KEY, loadConfig } from "../lib/config.ts";
+import { CONFIG_STORAGE_KEY, canUploadTo, loadConfig } from "../lib/config.ts";
 import {
   QUEUE_STORAGE_KEY, loadQueueStore, queueForConnection, replayHold,
 } from "../lib/offline.ts";
@@ -51,7 +51,7 @@ export function createQueueScheduler({ storage, flush, alarms }: SchedulerDeps) 
     const [queue, config] = await Promise.all([loadQueueStore(storage), loadConfig(storage)]);
     const now = Date.now();
     const pending = queueForConnection(queue, config).items
-      .filter(item => item.status !== "failed" && !replayHold(item, now))
+      .filter(item => item.status !== "failed" && !replayHold(item, now) && canUploadTo(config, item.task_id))
       .map(item => {
         // Re-enqueuing the same request before transport can refresh updated_at.
         const key = `${item.draft_id}:${item.idempotency_key}:${item.status}:${item.next_retry_at}`;

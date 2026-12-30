@@ -9,15 +9,18 @@ import {
   MAX_CACHED_PROJECTS,
   REQUIRED_CAPTURE_SCOPE,
   RECOMMENDED_SCOPES,
+  connectionReference,
   configForDisplay,
   disconnectConfig,
   hasOriginPermission,
+  intakeAccess,
   loadConfig,
   maskToken,
   normalizeServerUrl,
   originPattern,
   removeOriginPermission,
   requestOriginPermission,
+  requireExpectedConnection,
   saveConfig,
   setConnectionState,
   setSelectedProject,
@@ -136,6 +139,59 @@ test("validatePatProfile enforces a least-privilege non-admin PAT with capture:w
   // The PAT profile fixture matches the accepted shape.
   const me = validAuthMe();
   assert.doesNotThrow(() => validatePatProfile(me.principal));
+});
+
+test("intake grants honor project roles, archive state and per-resource wildcard scopes", async () => {
+  const storage = createMemoryStorage();
+  const saved = await saveConfig({
+    server_url: "https://atrium.test", token: VALID_PAT, connected: true, connected_at: BASE_TIME,
+    project_id: IDS.project, projects: [{ id: IDS.project, name: "Atrium", role: "viewer", status: "active" }],
+    profile: { account_id: IDS.user, display_name: null, email: null, global_role: "member",
+      scopes: ["capture:*", "task:*"], read_only: false },
+  }, storage);
+  assert.deepEqual(intakeAccess(saved), {
+    archived: false, capture: true, create: false, attach: false, discuss: false,
+    readTasks: true, readComments: true, hint: "destination.roleDenied",
+  });
+  for (const global_role of ["owner", "admin"] as const) {
+    const elevated = await saveConfig({
+      ...saved, projects: [{ ...saved.projects[0]!, role: null }], profile: { ...saved.profile!, global_role },
+    }, storage);
+    assert.deepEqual(intakeAccess(elevated), {
+      archived: false, capture: true, create: true, attach: true, discuss: true,
+      readTasks: true, readComments: true, hint: null,
+    });
+    const closed = { ...elevated, projects: [{ ...elevated.projects[0]!, status: "archived" }] };
+    assert.deepEqual(intakeAccess(closed), {
+      archived: true, capture: false, create: false, attach: false, discuss: false,
+      readTasks: true, readComments: true, hint: "destination.archived",
+    });
+    assert.equal(intakeAccess({ ...elevated, profile: { ...elevated.profile!, scopes: ["capture:*", "task:read"] } }).create, false);
+  }
+});
+
+test("a delayed panel action is invalid after a grant change at the same verification timestamp", async () => {
+  const current = await saveConfig({
+    server_url: "https://atrium.test", token: VALID_PAT, connected: true, connected_at: BASE_TIME,
+    project_id: IDS.project, projects: [{ id: IDS.project, name: "Atrium", role: "member", status: "active" }],
+    profile: { account_id: IDS.user, display_name: null, email: null, global_role: "member",
+      scopes: ["capture:write", "task:write"], read_only: false },
+  }, createMemoryStorage());
+  const reference = connectionReference(current);
+  assert.equal(JSON.stringify(reference).includes(VALID_PAT), false);
+  requireExpectedConnection(current, structuredClone(reference));
+  for (const profile of [
+    { ...current.profile!, global_role: "admin" as const },
+    { ...current.profile!, token_id: IDS.draft2 },
+    { ...current.profile!, read_only: true },
+    { ...current.profile!, scopes: ["capture:write"] },
+  ]) {
+    assert.throws(() => requireExpectedConnection({ ...current, profile }, reference), { code: "connection_changed" });
+  }
+  for (const change of [{ status: "archived" }, { role: "manager" }]) {
+    assert.throws(() => requireExpectedConnection({ ...current, projects: [{ ...current.projects[0]!, ...change }] },
+      reference), { code: "connection_changed" });
+  }
 });
 
 test("a stale panel cannot select a project on a different pairing with the same project list", async () => {

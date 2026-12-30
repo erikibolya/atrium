@@ -38,6 +38,7 @@ import {
   validateRecordingItem,
   type RecordingDraft,
   type RecordingDraftLike,
+  type RecordingSession,
   type RecordingStore,
   type TraceDraft,
 } from "./recording-drafts.ts";
@@ -422,6 +423,8 @@ export interface UploadReceipt {
   draft_id: string;
   capture_id: string;
   round_id: string | null;
+  /** Creating or attaching a task adds a distinct round. Keep the upload round intact. */
+  task_round_id?: string | null;
   project_id: string;
   server_origin: string;
   server_path?: string;
@@ -488,6 +491,7 @@ function normalizeReceipt(raw: unknown): UploadReceipt | null {
     url: truncate(redactSecrets(typeof raw.url === "string" ? raw.url : ""), MAX_URL_LENGTH),
     created_at: raw.created_at,
     ...(typeof raw.task_id === "string" ? { task_id: raw.task_id } : {}),
+    ...(isUuidV7(raw.task_id) && isUuidV7(raw.task_round_id) ? { task_round_id: raw.task_round_id } : {}),
     ...(typeof raw.task_title === "string"
       ? { task_title: truncate(redactSecrets(raw.task_title), MAX_PAGE_TITLE_LENGTH) }
       : {}),
@@ -541,7 +545,7 @@ export function withReceipt(store: ReceiptStore, receipt: UploadReceipt): Receip
 
 export async function updateReceiptTask(
   captureId: string,
-  task: { task_id: string; task_title: string },
+  task: { task_id: string; task_title: string; task_round_id?: string },
   storage: StorageAreaLike = defaultLocalStorage(),
   config?: ConnectionConfig,
 ): Promise<ReceiptStore> {
@@ -554,6 +558,7 @@ export async function updateReceiptTask(
           ? {
               ...receipt,
               task_id: task.task_id,
+              task_round_id: task.task_round_id,
               task_title: truncate(redactSecrets(task.task_title), MAX_PAGE_TITLE_LENGTH),
             }
           : receipt,
@@ -649,6 +654,8 @@ function redactRecordingsForExport(
     try {
       const redacted = redactRecordingItemForUpload(validateRecordingItem(item));
       if (redacted.kind === "video") {
+        // A revision is meaningful only in this installation's IndexedDB.
+        delete redacted.media_revision;
         if (recordings.length < MAX_BUNDLE_DRAFTS) recordings.push(redacted);
       } else if (traces.length < MAX_BUNDLE_DRAFTS) {
         traces.push(redacted);
@@ -693,8 +700,15 @@ export function buildReviewMarkdown(
       lines.push(`- Created: ${recording.created_at}`);
       lines.push(`- URL: ${evidenceText(recording.url) || "(none)"}`);
       lines.push(
-        `- Media: ${recording.media.width}x${recording.media.height} ${recording.media.mime}, ${recording.media.size_bytes} bytes, ${recording.media.duration_ms}ms, ${recording.media.fps} fps, ${recording.media.frame_count} frames`,
+        `- Media: ${recording.media.width}x${recording.media.height} ${recording.media.mime}, ${recording.media.size_bytes} bytes, ${recording.media.duration_ms}ms` +
+          (recording.timeline_estimated ? " (estimated)" : "") +
+          (recording.capture_elapsed_ms === undefined ? "" : `, recording time: ${recording.capture_elapsed_ms} ms`) +
+          (recording.media.fps === undefined ? "" : `, ${recording.media.fps} fps`) +
+          (recording.media.frame_count === undefined ? "" : `, ${recording.media.frame_count} frames`),
       );
+      if (recording.frame_gap) {
+        lines.push(`- Longest interval between frames: ${recording.frame_gap.start_ms}–${recording.frame_gap.end_ms} ms`);
+      }
       if (recording.media_omitted) lines.push("- Video binary omitted from offline export (size cap)");
       if (recording.summary) lines.push("", "### Summary", "", `> ${evidenceText(recording.summary)}`);
       lines.push("", "### Annotations", "");
@@ -760,8 +774,13 @@ export function buildAiPromptMarkdown(
       lines.push(`url: ${evidenceText(recording.url) || "(none)"}`);
       lines.push(`page_title: ${evidenceText(recording.page_title) || "(untitled)"}`);
       lines.push(
-        `media: ${recording.media.width}x${recording.media.height} ${recording.media.mime} duration_ms=${recording.media.duration_ms} fps=${recording.media.fps} frames=${recording.media.frame_count}`,
+        `media: ${recording.media.width}x${recording.media.height} ${recording.media.mime} duration_ms=${recording.media.duration_ms}` +
+          (recording.timeline_estimated ? " timeline_estimated=true" : "") +
+          (recording.capture_elapsed_ms === undefined ? "" : ` capture_elapsed_ms=${recording.capture_elapsed_ms}`) +
+          (recording.media.fps === undefined ? "" : ` fps=${recording.media.fps}`) +
+          (recording.media.frame_count === undefined ? "" : ` frames=${recording.media.frame_count}`),
       );
+      if (recording.frame_gap) lines.push(`frame_gap_ms=${recording.frame_gap.start_ms}–${recording.frame_gap.end_ms}`);
       lines.push(`summary: ${evidenceText(recording.summary) || "(none)"}`);
       lines.push("annotations:");
       lines.push(...annotationSummaryLines(recording));
@@ -966,7 +985,7 @@ export function parseOfflineBundle(json: string): OfflineBundle {
     } catch {
       throw new OfflineBundleError("Offline bundle contains an invalid recording.");
     }
-    if (valid.kind !== "video") {
+    if (valid.kind !== "video" || valid.media_revision !== undefined) {
       throw new OfflineBundleError("Offline bundle recordings must be video drafts.");
     }
     if (seen.has(valid.draft_id)) throw new OfflineBundleError("Offline bundle has duplicate draft ids.");
@@ -1036,6 +1055,7 @@ export async function exportOfflineBundle(
 export async function importOfflineBundle(
   json: string,
   storage: StorageAreaLike = defaultLocalStorage(),
+  active: Pick<RecordingSession, "recording_id" | "kind"> | null = null,
 ): Promise<{
   bundle: OfflineBundle;
   store: DraftStore;
@@ -1050,6 +1070,7 @@ export async function importOfflineBundle(
   const importedItems = [...(bundle.recordings ?? []), ...(bundle.traces ?? [])];
   const reserved = new Set([...current.drafts, ...allRecordingItems(media), ...queue.items]
     .map(item => item.draft_id.toLowerCase()));
+  if (active) reserved.add(active.recording_id.toLowerCase());
   for (const item of [...bundle.drafts, ...importedItems]) {
     const id = item.draft_id.toLowerCase();
     if (reserved.has(id)) throw new OfflineBundleError("Import would replace a local or queued draft.", "import_conflict");
@@ -1066,8 +1087,10 @@ export async function importOfflineBundle(
       }
     }
   }
-  if (media.recordings.length + (bundle.recordings?.length ?? 0) > MAX_RECORDING_DRAFTS ||
-      media.traces.length + (bundle.traces?.length ?? 0) > MAX_TRACE_DRAFTS) {
+  const videos = media.recordings.length + (bundle.recordings?.length ?? 0);
+  const traces = media.traces.length + (bundle.traces?.length ?? 0);
+  if (videos + Number(active?.kind === "video") > MAX_RECORDING_DRAFTS ||
+      traces + Number(active?.kind === "trace") > MAX_TRACE_DRAFTS) {
     throw new OfflineBundleError("Not enough space for all recordings or traces.", "import_conflict");
   }
   const next = mergeImportedDrafts(current, bundle.drafts);

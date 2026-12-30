@@ -28,6 +28,7 @@ import {
   IDS,
   OTHER_PAT,
   VALID_PAT,
+  intakeResponse,
   validAuthMe,
   validViewport,
 } from "./helpers.ts";
@@ -103,7 +104,11 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (url.endsWith("/health/live")) return jsonResponse({ status: "ok", server_time: BASE_TIME });
-    if (url.endsWith("/api/v1/auth/me")) return jsonResponse(validAuthMe());
+    if (url.endsWith("/api/v1/auth/me")) {
+      const auth = validAuthMe();
+      auth.principal.scopes = [...auth.principal.scopes, "capture:read"];
+      return jsonResponse(auth);
+    }
     if (url.endsWith("/api/v1/projects?limit=50")) {
       return jsonResponse({
         items: [{ id: IDS.project, name: "Atrium", slug: "atrium", status: "active" }],
@@ -111,7 +116,7 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
     }
     if (url.endsWith(`/api/v1/projects/${IDS.project}/tasks?limit=50`)) {
       return jsonResponse({
-        items: [{ id: IDS.task, title: "Fix overlap", kind: "visual_task", status: "backlog" }],
+        items: [{ id: IDS.task, project_id: IDS.project, title: "Fix overlap", kind: "visual_task", status: "backlog" }],
       });
     }
     if (url.endsWith(`/api/v1/projects/${IDS.project}/captures`)) {
@@ -155,21 +160,15 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
     if (url.endsWith(`/api/v1/captures/${secondCapture}/task`) && init?.method === "POST") {
       const body = JSON.parse(String(init.body));
       fallbackBodies.push(body);
-      return jsonResponse({ task: { id: fallbackTask, title: body.title }, round: { id: IDS.round }, link: { kind: "created_task" } }, 201);
+      return jsonResponse(intakeResponse(body.title, secondCapture, fallbackTask), 201);
     }
     if (url.endsWith(`/api/v1/captures/${IDS.capture}/task`)) {
       assert.equal(init?.method, "POST");
       const body = JSON.parse(String(init?.body)) as { title: string };
       assert.equal(body.title, "Fix overlap task");
       assert.deepEqual(body, { title: "Fix overlap task", approved_draft: { turn_id: IDS.round, documentation: "Reviewed", acceptance_criteria: "Check size" } });
-      return jsonResponse(
-        {
-          task: { id: IDS.task, title: body.title },
-          round: { id: IDS.round },
-          link: { kind: "created_task" },
-        },
-        201,
-      );
+      assert.equal(new Headers(init?.headers).get("Idempotency-Key"), `extension-task:${IDS.capture}`);
+      return jsonResponse(intakeResponse(body.title), 201);
     }
     if (url.endsWith(`/api/v1/captures/${IDS.capture}/attach`)) {
       return jsonResponse({ round: { id: IDS.round } });
@@ -493,7 +492,7 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   URL.revokeObjectURL(link.href);
   URL.revokeObjectURL(downloaded(".json")!.href);
   change(taskSelect, "");
-  await flush();
+  await waitFor(() => !createTaskCheckbox.disabled && taskSelect.value === "", "unlinked screenshot");
   change(projectSelect, IDS.project);
   await flush();
 
@@ -501,6 +500,12 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   change(createTaskCheckbox);
   assert.equal(createTaskFields.hidden, false);
   assert.equal(taskTitleInput.value, "Fix <b>overlap</b>");
+  const taskFields = byId("task-details");
+  assert.equal(taskFields.querySelector("#task-description")!.value, "Fix <b>overlap</b>");
+  const criteria = taskFields.querySelector("#task-criteria")!;
+  assert.match(criteria.value, /Latest note <img src=x onerror=alert\(1\)> \[REDACTED\]/);
+  assert.ok(!criteria.value.includes(VALID_PAT) && !taskFields.querySelector("img"));
+  criteria.value = "Only in this task form";
   taskTitleInput.value = "Fix overlap task";
 
   // ---------------------------------------------------------------- offline submit + queue + retry
@@ -521,6 +526,8 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   assert.match(queueSummary.textContent, /1 queued/);
   assert.equal(retryQueueButton.disabled, false);
   assert.equal((await loadQueueStore(storage)).items.length, 1);
+  assert.equal(criteria.value, "Only in this task form");
+  assert.ok(!JSON.stringify(await baseStorage.get(null)).includes("Only in this task form"));
   const uploadsBeforeOffline = await loadDraftStore(storage);
   assert.equal(uploadsBeforeOffline.drafts.length, 1);
   const pending = await loadQueueStore(storage);
@@ -541,6 +548,8 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   assert.equal(draftCard.hidden, true);
   assert.equal(draftList.textContent, "");
   assert.equal(taskTitleInput.value, "");
+  assert.equal(criteria.value, "");
+  assert.equal(taskFields.querySelector("#task-description")!.value, "");
   assert.equal(taskSelect.value, "");
   assert.equal(byId("export-review").disabled, true);
   assert.equal(byId("clear-drafts").disabled, true);
@@ -620,9 +629,20 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   byId("chat-question").value = "Unsent private context";
   assert.equal(byId("receipt-task-title").value, "Checkout");
   byId("receipt-task-title").value = "Private title";
+  const manual = byId("receipt-task-details");
+  const manualCriteria = manual.querySelector("#receipt-task-criteria")!;
+  manualCriteria.value = "Manual criteria";
+  byId("receipt-create-task").click();
+  await waitFor(() => byId("receipt-status").textContent.includes("approved"), "ambiguous criteria rejected");
+  assert.equal(manualCriteria.value, "Manual criteria");
+  assert.equal(byId("chat-approve").checked, true);
+  assert.equal(manual.open, true);
+  assert.equal((await loadReceiptStore(storage)).receipts[0]!.task_id, undefined);
   await appendReceipt({ ...first, draft_id: IDS.draft2, capture_id: secondCapture, page_title: "Other screenshot" }, storage);
   await waitFor(() => byId("receipt-card").dataset.captureId === secondCapture, "new capture selected");
   assert.equal(byId("receipt-task-title").value, "Other screenshot");
+  assert.equal(manualCriteria.value, "");
+  assert.equal(manual.open, false);
   assert.equal(byId("chat-panel").hidden, true);
   assert.equal(byId("chat-log").textContent, "");
   assert.equal(byId("chat-question").value, "");
@@ -639,6 +659,9 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   const saved = (await loadReceiptStore(storage)).receipts;
   assert.equal(saved[0]?.capture_id, secondCapture);
   assert.equal(saved[0]?.task_id, fallbackTask);
+  assert.equal(byId("receipt-create-task").disabled, true);
+  assert.equal(byId("receipt-attach-task").disabled, true);
+  assert.equal(byId("receipt-actions").hidden, true);
   assert.ok(!saved[1]?.task_id);
   const history = byId("receipt-history");
   assert.equal(history.children.length, 2);
@@ -690,6 +713,15 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   const receipts = await loadReceiptStore(storage);
   assert.equal(receipts.receipts.length, 2);
   assert.equal(receipts.receipts[0]!.task_id, IDS.task);
+  assert.equal(receipts.receipts[0]!.task_round_id, IDS.taskRound);
+  assert.equal(byId("receipt-actions").hidden, true);
+  assert.equal(byId("receipt-task-title").value, "");
+  assert.equal(byId("receipt-task-select").disabled, true);
+  // Only an unlinked upload can start a new action. Restore the earlier
+  // snapshot to exercise navigating away while that request is in flight.
+  const unlinked = { ...receipts, receipts: [first, saved[0]!] };
+  await persistReceiptStore(unlinked, storage);
+  await waitFor(() => !byId("receipt-create-task").disabled, "unlinked upload restored");
   let finishHistory!: (result: unknown) => void;
   intercept = message => message.type === MSG.apiCreateTaskFromCapture
     ? new Promise(resolve => { finishHistory = resolve; }) : undefined;
@@ -752,13 +784,15 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   assert.equal(sheet.children.length, 0);
   assert.equal(byId("receipt-video").textContent, "");
   intercept = undefined;
-  await persistReceiptStore(receipts, storage);
+  await persistReceiptStore(unlinked, storage);
   await waitFor(() => history.value === "0", "removed video selection reset");
   assert.equal(byId("receipt-video").textContent, "");
   for (const create of [true, false]) {
     for (const success of [true, false]) {
-      await waitFor(() => !byId("receipt-create-task").disabled && byId("task-select").textContent.includes("Fix overlap"), "tasks ready");
-      change(byId("task-select"), IDS.task);
+      await waitFor(() => !byId("receipt-create-task").disabled && byId("receipt-task-select").textContent.includes("Fix overlap"), "tasks ready");
+      change(byId("receipt-task-select"), IDS.task);
+      assert.equal(byId("task-select").value, "");
+      assert.equal(byId("receipt-attach-task").disabled, false);
       let finish!: (result: unknown) => void;
       intercept = message => message.type === (create ? MSG.apiCreateTaskFromCapture : MSG.apiAttachCapture)
         ? new Promise(resolve => { finish = resolve; }) : undefined;

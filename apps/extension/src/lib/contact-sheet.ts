@@ -179,7 +179,7 @@ export async function readContactSheet(
     const dimension = (n: number) => 2 * Math.max(1, Math.round(n * 1440 / divisor));
     check(item.width === dimension(width) && item.height === dimension(height) &&
       Array.isArray(times) && times.length === 4 && times.every((t, i) =>
-        Number.isInteger(t) && t >= 0 && t < duration_ms && (!i || t > times[i - 1])));
+        Number.isInteger(t) && t >= 0 && t <= duration_ms && (!i || t > times[i - 1])));
 
     const path = `artifacts/${artifact_id}/preview`;
     const descriptor = await json(`${path}/descriptor`);

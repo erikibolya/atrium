@@ -110,25 +110,22 @@
       <section id="destination-card" class="card" aria-labelledby="destination-heading" hidden>
         <div class="card-head">
           <h2 id="destination-heading" class="card-title" data-i18n="destination.heading">Destination</h2>
+          <button type="button" class="button button--compact" id="refresh-tasks" aria-describedby="tasks-status" data-i18n="destination.refresh">Refresh tasks</button>
         </div>
         <label class="field">
           <span class="field-label" data-i18n="project.label">Project</span>
           <select id="project-select" class="input select" aria-label="Project" data-i18n-aria-label="project.label"></select>
         </label>
         <p id="project-role" class="hint"></p>
-        <label class="field">
-          <span class="field-label" data-i18n="destination.task">Task</span>
-          <select id="task-select" class="input select" aria-label="Task" data-i18n-aria-label="destination.task"></select>
-        </label>
+        <p id="destination-access" class="queue-note" role="status" hidden></p>
+        <form id="task-search-form" class="field" role="search" autocomplete="off">
+          <label for="task-search" class="field-label" data-i18n="destination.searchLabel">Find a task by title or description</label>
+          <div class="button-row">
+            <input id="task-search" class="input" type="search" maxlength="400" spellcheck="false" aria-describedby="tasks-status" />
+            <button type="submit" class="button button--compact" id="task-search-button" data-i18n="destination.search">Search</button>
+          </div>
+        </form>
         <p id="tasks-status" class="hint" role="status" aria-live="polite"></p>
-        <label class="checkbox-field">
-          <input id="create-task-checkbox" type="checkbox" />
-          <span data-i18n="destination.createTask">Create task from capture after upload</span>
-        </label>
-        <label id="create-task-fields" class="field" hidden>
-          <span class="field-label" data-i18n="destination.taskTitle">Task title</span>
-          <input id="task-title-input" class="input" type="text" maxlength="200" placeholder="What should be fixed?" data-i18n-placeholder="destination.taskTitlePlaceholder" />
-        </label>
       </section>
 
       <section id="record-library" class="card record-card" aria-labelledby="record-heading" hidden>
@@ -144,6 +141,10 @@
 
           <video id="record-video" class="record-video" aria-labelledby="record-detail-title" preload="auto" playsinline controls hidden></video>
           <p id="record-media-status" class="status" role="status"></p>
+          <div id="record-frame-gap" class="button-row" hidden>
+            <p id="record-frame-interval" class="status" data-tone="warn" role="status"></p>
+            <button type="button" class="button button--compact" id="record-review-gap" aria-describedby="record-frame-interval" data-i18n="record.reviewGap" disabled>Go to interval start</button>
+          </div>
           <div id="record-contact-sheet" class="contact-sheet" hidden>
             <div class="button-row">
               <button id="record-frames-toggle" class="button button--compact" type="button" aria-controls="record-frames" aria-expanded="false" data-i18n="record.frames.show">Show local frames</button>
@@ -202,6 +203,22 @@
             <span class="field-label" data-i18n="draft.summaryLabel">Summary for Atrium</span>
             <textarea id="record-summary" class="input textarea" rows="3" maxlength="4000" placeholder="What should the agent look at?" data-i18n-placeholder="draft.summaryPlaceholder"></textarea>
           </label>
+          <div class="form-stack" id="record-task-destination" hidden>
+            <label class="field">
+              <span class="field-label" data-i18n="destination.recordTask">Task for this recording or trace</span>
+              <select id="record-task-select" class="input select" aria-describedby="record-task-warning"></select>
+            </label>
+            <p class="status" id="record-task-warning" data-tone="warn" role="status"></p>
+            <label class="checkbox-field">
+              <input id="record-create-task-checkbox" type="checkbox" aria-controls="record-create-task-fields" />
+              <span data-i18n="destination.createTask">Create task from capture after upload</span>
+            </label>
+            <label id="record-create-task-fields" class="field" hidden>
+              <span class="field-label" data-i18n="destination.taskTitle">Task title</span>
+              <input id="record-task-title-input" class="input" type="text" maxlength="400" autocomplete="off" placeholder="What should be fixed?" data-i18n-placeholder="destination.taskTitlePlaceholder" />
+            </label>
+            <details id="record-task-details" hidden></details>
+          </div>
           <div class="button-row">
             <button id="record-submit" class="button button--primary" type="button" data-i18n="record.send">Send to Atrium</button>
             <button id="record-discard" class="button button--danger" type="button" data-i18n="record.discard">Discard recording</button>
@@ -229,6 +246,22 @@
           <span class="field-label" data-i18n="draft.summaryLabel">Summary for Atrium</span>
           <textarea id="draft-summary" class="input textarea" rows="3" maxlength="4000" placeholder="What should the agent look at?" data-i18n-placeholder="draft.summaryPlaceholder"></textarea>
         </label>
+        <div class="form-stack" id="task-destination" hidden>
+          <label class="field">
+            <span class="field-label" data-i18n="destination.screenshotTask">Task for this screenshot</span>
+            <select id="task-select" class="input select" aria-describedby="task-warning"></select>
+          </label>
+          <p class="status" id="task-warning" data-tone="warn" role="status"></p>
+          <label class="checkbox-field">
+            <input id="create-task-checkbox" type="checkbox" aria-controls="create-task-fields" />
+            <span data-i18n="destination.createTask">Create task from capture after upload</span>
+          </label>
+          <label id="create-task-fields" class="field" hidden>
+            <span class="field-label" data-i18n="destination.taskTitle">Task title</span>
+            <input id="task-title-input" class="input" type="text" maxlength="400" autocomplete="off" placeholder="What should be fixed?" data-i18n-placeholder="destination.taskTitlePlaceholder" />
+          </label>
+          <details id="task-details" hidden></details>
+        </div>
         <div class="button-row">
           <button id="reopen-overlay" class="button" type="button" data-i18n="draft.editOnPage">Edit on page</button>
           <button id="submit-capture" class="button button--primary" type="button" data-i18n="draft.send">Send to Atrium</button>
@@ -276,13 +309,19 @@
         </section>
         <label class="field" id="receipt-title-field">
           <span class="field-label" data-i18n="receipt.taskTitle">Task title</span>
-          <input id="receipt-task-title" class="input" type="text" maxlength="200" placeholder="Fix the visual issue" data-i18n-placeholder="receipt.taskTitlePlaceholder" />
+          <input id="receipt-task-title" class="input" type="text" maxlength="400" autocomplete="off" placeholder="Fix the visual issue" data-i18n-placeholder="receipt.taskTitlePlaceholder" />
         </label>
-        <div class="button-row" id="receipt-actions">
+        <div class="form-stack" id="receipt-actions">
+          <details id="receipt-task-details" hidden></details>
           <button id="receipt-create-task" class="button button--primary" type="button" data-i18n="receipt.createTask">Create task from capture</button>
+          <label class="field">
+            <span class="field-label" data-i18n="destination.receiptTask">Existing task for this upload</span>
+            <select id="receipt-task-select" class="input select"></select>
+          </label>
           <button id="receipt-attach-task" class="button" type="button" data-i18n="receipt.attachTask">Attach to selected task</button>
         </div>
         <p id="receipt-status" class="status" role="status" aria-live="polite"></p>
+        <div id="receipt-comments" hidden></div>
       </section>
 
       <section class="card" aria-labelledby="settings-heading">

@@ -12,6 +12,7 @@ function run(credentials) {
   });
 }
 
-if (process.argv.length === 2) await withServer("all", run);
+if (process.argv.length === 2) await withServer("all-attach-receipt", data => run({ ...data, attachReceipt: true }));
+else if (process.argv.length === 3 && process.argv[2] === "--existing-task") await withServer("all-existing-task", run);
 else if (process.argv.length === 3 && process.argv[2] === "--offline") await run();
-else throw new Error("Usage: node tests/browser/run.mjs [--offline]");
+else throw new Error("Usage: node tests/browser/run.mjs [--offline|--existing-task]");

@@ -1,6 +1,7 @@
 import { formatTimecode } from "@atrium/annotations";
 import { t, type Language } from "../lib/i18n.ts";
 import type { RecordingMediaInfo } from "../lib/recording-drafts.ts";
+import { matchesVideo } from "./record-preview.ts";
 
 type Status = "idle" | "loading" | "ready" | "resolution" | "unseekable" | "failed";
 const MAX_FRAMES = 5;
@@ -23,11 +24,13 @@ interface Elements {
   toggle: HTMLButtonElement;
   status: HTMLElement;
   frames: HTMLElement;
+  mismatch?: () => void;
 }
 
 /** Borrow the preview's local URL. Only an explicit thumbnail click seeks the player. */
-export function bindFilmstrip({ player, panel, toggle, status, frames }: Elements, seek: (ms: number) => void) {
+export function bindFilmstrip({ player, panel, toggle, status, frames, mismatch }: Elements, seek: (ms: number) => void) {
   let media: RecordingMediaInfo | null = null;
+  let url = "";
   let language: Language = "en";
   let state: Status = "idle";
   let stopDecoder: (() => void) | undefined;
@@ -57,7 +60,13 @@ export function bindFilmstrip({ player, panel, toggle, status, frames }: Element
 
   function clear(): void {
     media = null;
+    url = "";
     finish("idle");
+  }
+
+  function rejectSource(): void {
+    clear();
+    mismatch?.();
   }
 
   function addFrame(video: HTMLVideoElement, ms: number): void {
@@ -91,26 +100,33 @@ export function bindFilmstrip({ player, panel, toggle, status, frames }: Element
   }
 
   function start(info: RecordingMediaInfo): void {
-    if (oversized(info.width, info.height) || oversized(player.videoWidth, player.videoHeight)) {
-      return finish("resolution");
-    }
-    if (!player.src.startsWith("blob:")) return finish("failed");
+    if (!url.startsWith("blob:") || !matchesVideo(player, url, info)) return rejectSource();
+    if (oversized(info.width, info.height)) return finish("resolution");
+    const source = url;
     const decoder = document.createElement("video");
     decoder.muted = true;
     decoder.playsInline = true;
     decoder.preload = "auto";
     let span = info.duration_ms;
-    let count = Math.min(MAX_FRAMES, info.frame_count, info.duration_ms);
+    let count = Math.min(MAX_FRAMES, info.frame_count ?? MAX_FRAMES, info.duration_ms);
     let target: number | undefined;
 
     function fail(): void {
       finish("failed");
     }
+    function valid(): boolean {
+      if (matchesVideo(player, source, info) && matchesVideo(decoder, source, info)) return true;
+      rejectSource();
+      return false;
+    }
+    function resize(): void {
+      if (decoder.readyState >= 1) valid();
+    }
     function advance(): void {
       try {
-        const { videoWidth, videoHeight, duration, currentTime } = decoder;
-        if (oversized(videoWidth, videoHeight)) return finish("resolution");
-        if (!videoWidth || !videoHeight || decoder.readyState < 2) return fail();
+        if (!valid()) return;
+        const { duration, currentTime } = decoder;
+        if (decoder.readyState < 2) return fail();
         const available = Math.floor(Math.min(span, duration * 1000));
         if (!Number.isFinite(available) || available < 1) return finish("unseekable");
         if (available < span) {
@@ -138,17 +154,21 @@ export function bindFilmstrip({ player, panel, toggle, status, frames }: Element
     stopDecoder = () => {
       window.clearTimeout(timer);
       decoder.removeEventListener("loadeddata", advance);
+      decoder.removeEventListener("resize", resize);
+      decoder.removeEventListener("loadedmetadata", resize);
       decoder.removeEventListener("seeked", advance);
       decoder.removeEventListener("error", fail);
       decoder.removeAttribute("src");
       decoder.load();
     };
     decoder.addEventListener("loadeddata", advance);
+    decoder.addEventListener("resize", resize);
+    decoder.addEventListener("loadedmetadata", resize);
     decoder.addEventListener("seeked", advance);
     decoder.addEventListener("error", fail);
     state = "loading";
     render();
-    decoder.src = player.src;
+    decoder.src = source;
   }
 
   toggle.addEventListener("click", () => {
@@ -159,8 +179,12 @@ export function bindFilmstrip({ player, panel, toggle, status, frames }: Element
   return {
     clear,
     show(info: RecordingMediaInfo, locale: Language) {
+      if (media && (url !== player.src || media.width !== info.width || media.height !== info.height ||
+          media.duration_ms !== info.duration_ms || media.frame_count !== info.frame_count)) clear();
+      if (!matchesVideo(player, player.src, info)) return rejectSource();
       language = locale;
-      media = info;
+      url = player.src;
+      media = { ...info };
       render();
     },
   };

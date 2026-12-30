@@ -28,7 +28,7 @@ export async function assertMediaRemoved(panel, screenshot, video) {
   assert.equal(await mediaDigest(panel, "atrium-capture-media", "recordings", video.id), null);
 }
 
-async function screenshot({ page, panel, base }) {
+export async function screenshot({ page, panel, base }, note = screenNote) {
   await panel.click("#capture-button");
   await panel.waitFor(() => !document.getElementById("draft-card").hidden);
   // The editor removes the single-use grant from the URL as soon as it boots.
@@ -47,11 +47,11 @@ async function screenshot({ page, panel, base }) {
     page.waitForEvent("framedetached", item => item === frame),
     frame.locator("#overlay-close").click(),
   ]);
-  await panel.fill("#annotation-list textarea", screenNote);
+  await panel.fill("#annotation-list textarea", note);
   await panel.waitFor(async text => {
     const key = "atrium.drafts.v1";
     return (await chrome.storage.local.get(key))[key].drafts[0].annotations[0].note === text;
-  }, screenNote);
+  }, note);
   const draft = await panel.evaluate(async () => (await chrome.storage.local.get("atrium.drafts.v1"))["atrium.drafts.v1"].drafts[0]);
   assert.equal(draft.annotations.length, 1);
   assert.equal(draft.annotations[0].type, "rectangle");
@@ -62,9 +62,9 @@ async function screenshot({ page, panel, base }) {
   const media = await mediaDigest(panel, "atrium-screenshot-media", "png", draft.image_sha256);
   assert.deepEqual(media, { sha256: draft.image_sha256, size: draft.media.size_bytes });
   await panel.reload();
-  await panel.waitFor(note => document.querySelector("#annotation-list textarea")?.value === note, screenNote);
+  await panel.waitFor(note => document.querySelector("#annotation-list textarea")?.value === note, note);
   console.log("Screenshot: PNG in IndexedDB, overlay rectangle, note and panel reload verified.");
-  return { ...media, id: draft.draft_id, note: screenNote };
+  return { ...media, id: draft.draft_id, note };
 }
 
 async function start(panel, trace) {
@@ -135,6 +135,21 @@ async function video({ panel, page }) {
   const draft = await panel.evaluate(async () =>
     (await chrome.storage.local.get("atrium.recordings.v1"))["atrium.recordings.v1"].recordings[0]);
   assert.equal(draft.media.mime, "video/webm");
+  assert.match(draft.media_revision, /^[a-f\d]{8}-[a-f\d]{4}-7[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/);
+  assert.equal(draft.timeline_estimated, undefined);
+  const status = await panel.evaluate(async () =>
+    (await chrome.storage.local.get("atrium.recording.state.v1"))["atrium.recording.state.v1"]);
+  assert.equal(status.draft_id, draft.draft_id);
+  assert.equal(status.elapsed_ms, draft.capture_elapsed_ms);
+  assert.equal(status.warnings.includes("recording_timeline_estimated"), false);
+  assert.equal(await panel.evaluate(() => Number(document.querySelector("#timeline-scrub").max)),
+    draft.media.duration_ms);
+  assert.deepEqual(await panel.evaluate(() => {
+    const video = document.getElementById("record-video");
+    return [video.videoWidth, video.videoHeight];
+  }), [draft.media.width, draft.media.height]);
+  assert.equal("fps" in draft.media, false);
+  assert.equal("frame_count" in draft.media, false);
   assert.ok(!draft.media_data_url && !draft.media_omitted && !draft.trace);
   assert.equal(await panel.evaluate(() => document.getElementById("record-trace-preview").hidden), true);
   assert.ok(draft.annotations[0].time.at_ms >= 300 && draft.annotations[0].time.at_ms < draft.media.duration_ms);
@@ -166,7 +181,7 @@ async function video({ panel, page }) {
   await panel.waitFor(note => document.querySelector("#record-annotation-list textarea")?.value === note &&
     document.getElementById("record-video").readyState >= 2, videoNote);
   console.log("Video: offscreen WebM, playback, timed note, local frames and reload verified.");
-  return { ...media, id: draft.draft_id, note: videoNote };
+  return { ...media, id: draft.draft_id, note: videoNote, metadata: draft.media };
 }
 
 export function assertScrubbed(text) {

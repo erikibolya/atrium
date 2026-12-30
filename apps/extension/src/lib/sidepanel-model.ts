@@ -284,8 +284,9 @@ export function queueSummaryModel(
   store: QueueStore,
   nowMs: number,
   language: Language = getLanguage(),
+  allowed: (item: QueueItem) => boolean = () => true,
 ): { count: number; text: string; retryEnabled: boolean; nextRetryAt: number | null } {
-  const items = store.items.filter(item => !replayHold(item, nowMs));
+  const items = store.items.filter(item => allowed(item) && !replayHold(item, nowMs));
   const count = items.length;
   const paused = store.items.length - count;
   const heldText = paused ? t("settings.queueHeld", { count: paused }, language) : "";
@@ -336,12 +337,10 @@ export function receiptSummaryLines(
   };
 }
 
-export function suggestedTaskTitle(draft: CaptureDraft | null, language: Language = getLanguage()): string {
+export function suggestedTaskTitle(draft: Pick<CaptureDraft, "summary" | "page_title"> | null, language: Language = getLanguage()): string {
   if (!draft) return "";
-  const summary = draft.summary.trim();
-  if (summary) return summary.slice(0, 200);
-  const title = draft.page_title.trim();
-  if (title) return title.slice(0, 200);
+  const title = (draft.summary.trim() || draft.page_title.trim()).replace(/[\r\n]+/g, " ");
+  if (title) return [...title].slice(0, 200).join("");
   return t("receipt.taskTitlePlaceholder", undefined, language);
 }
 

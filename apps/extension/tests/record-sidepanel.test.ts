@@ -111,7 +111,7 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
     chunk("IHDR", Buffer.concat([number(320), number(180), Buffer.from([8, 2, 0, 0, 0])])),
     chunk("IDAT", deflateSync(Buffer.alloc(961 * 180))), chunk("IEND", Buffer.alloc(0))]);
   const sheet = { artifact_id: newUuidV7(), kind: "contact_sheet", status: "ready", source_artifact_id: source.artifact_id,
-    mime: "image/png", sha256: hash(png), size_bytes: png.length, width: 320, height: 180, timestamps_ms: [0, 333, 888, 1999] };
+    mime: "image/png", sha256: hash(png), size_bytes: png.length, width: 320, height: 180, timestamps_ms: [0, 333, 888, 2000] };
   const capture = { id: IDS.capture, schema_version: 1, project_id: IDS.project, round_id: IDS.round, kind: "video",
     source: "extension", status: "submitted", created_by: { kind: "user", id: IDS.user }, media: source,
     derivation: { status: "ready", artifacts: [sheet] } };
@@ -132,7 +132,7 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
       return jsonResponse({ items: [{ id: IDS.project, name: "Atrium", role: "member" }] });
     }
     if (url.endsWith(`/api/v1/projects/${IDS.project}/tasks?limit=50`)) {
-      return jsonResponse({ items: [{ id: IDS.task, title: "Fix overlap", kind: "visual_task", status: "backlog" }] });
+      return jsonResponse({ items: [{ id: IDS.task, project_id: IDS.project, title: "Fix overlap", kind: "visual_task", status: "backlog" }] });
     }
     if (url.endsWith(`/api/v1/projects/${IDS.project}/captures/uploads`)) {
       return jsonResponse({
@@ -174,6 +174,7 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
 
   const mediaStore = new MemoryRecordingMediaStore();
   const reads = ctx.mock.method(IndexedDbRecordingMediaStore.prototype, "get", mediaStore.get.bind(mediaStore));
+  ctx.mock.method(IndexedDbRecordingMediaStore.prototype, "revision", mediaStore.revision.bind(mediaStore));
   let nowMs = BASE_DATE.getTime();
   let idCounter = 0;
   const recordingCalls = {
@@ -212,7 +213,7 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
       hasDocument: async () => true,
       send: async (message) => {
         recordingCalls.offscreenSends.push(message);
-        return { ok: true };
+        return { ok: true, captureStopped: (message as { type: string }).type === MSG.offscreenRecordingStop };
       },
     },
     tabCapture: { getMediaStreamId: async () => "stream-id" },
@@ -300,11 +301,16 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
   let blockSummary = false;
   let delayedSummary: Promise<unknown> | undefined;
   let pendingGrant: Promise<boolean> | undefined;
+  let delayStop: Promise<void> | undefined;
   let navigated: (tab: number, change: { status?: string; url?: string }) => void = () => {};
   globalObject.chrome = {
     runtime: {
       getManifest: () => ({ version: "0.1.0" }),
       sendMessage: (message: { type: string }) => {
+        if (message.type === MSG.recordingStop && delayStop) {
+          const stopped = router.handleMessage(message);
+          return delayStop.then(() => stopped);
+        }
         if (message.type === MSG.recordingSetSummary) {
           if (delayedSummary) return delayedSummary;
           if (blockSummary) return Promise.resolve({ ok: false, error: { code: "extension_error", message: "Save failed" } });
@@ -505,9 +511,12 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
     mime: "video/webm",
     width: 1280,
     height: 720,
-    duration_ms: 2_000,
-    fps: 30,
-    frame_count: 60,
+    duration_ms: 3_545,
+    playback_ms: 2_000,
+    frame_gap: { start_ms: 325, end_ms: 1_755 },
+    media_revision: await manager.mediaStore.revision(liveRecordingId),
+    size_bytes: 10,
+    chunks: 1,
     stop_reason: "user",
     truncated: false,
     warnings: [{ code: "duration_warning", detail: "near cap" }],
@@ -517,6 +526,12 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
   assert.equal(recordListEmpty.hidden, true);
   assert.match(recordDetailTitle.textContent, /Video · Checkout/);
   assert.equal(recordDetailMeta.textContent, "1280×720 px · 00:02.000 · 0 annotation(s)");
+  assert.match(recordStatus.textContent, /00:03\.545.*00:02\.000/);
+  assert.equal(recordStatus.dataset.tone, "warn");
+  assert.doesNotMatch(recordStatus.textContent, /duration_warning|near cap/);
+  assert.equal(byId("record-frame-gap").hidden, false);
+  assert.match(byId("record-frame-interval").textContent, /00:00\.325.*00:01\.755/);
+  assert.equal(byId("record-review-gap").disabled, true);
   assert.equal(recordDraftList.children.length, 1);
   assert.match(recordDraftList.children[0]!.textContent, /Video · Checkout · Local/);
   assert.equal(recordTimeline.hidden, false);
@@ -547,9 +562,21 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
   const initialUrl = video.src;
   assert.equal(await resolveObjectURL(initialUrl)?.text(), "0123456789");
   assert.equal(timelinePlay.disabled, true);
+  video.readyState = 1;
   video.dispatchEvent(new FakeEvent("loadedmetadata"));
+  assert.equal(video.hidden, true);
+  assert.equal(recordSubmit.disabled, true);
+  video.readyState = 2;
+  video.dispatchEvent(new FakeEvent("loadeddata"));
   assert.equal(video.hidden, false);
   assert.equal(timelinePlay.disabled, false);
+  assert.equal(byId("record-review-gap").disabled, false);
+  assert.equal(byId("record-review-gap").getAttribute("aria-describedby"), "record-frame-interval");
+  byId("record-review-gap").click();
+  assert.equal(video.paused, true);
+  assert.equal(video.currentTime, 0.325);
+  assert.equal(timelineTimecode.textContent, "00:00.325");
+  assert.equal(timelineNextFrame.getAttribute("aria-label"), "Step forward (33 ms)");
   const strip = byId("record-contact-sheet");
   const frames = byId("record-frames");
   const toggleFrames = byId("record-frames-toggle");
@@ -606,11 +633,6 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
   assert.equal(unavailable.src, "");
   assert.match(frameStatus.textContent, /seek/i);
   assert.equal(frames.children.length, 0);
-  video.videoWidth = 4096;
-  toggleFrames.click();
-  assert.equal(decoders().length, 2);
-  assert.match(frameStatus.textContent, /resolution/i);
-  video.videoWidth = 1280;
   // MediaRecorder WebM starts at Infinity in Chromium. A seek can reveal
   // a shorter duration after one or more thumbnails have been decoded.
   toggleFrames.click();
@@ -811,7 +833,10 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
   assert.equal(video.src, initialUrl);
   assert.equal(reads.mock.callCount(), 1);
   const saved = storedAfterSummary.recordings[0]!;
-  const missing = { ...saved, draft_id: newUuidV7(), media_omitted: true, trace: undefined };
+  assert.equal(saved.media_revision, await mediaStore.revision(saved.draft_id));
+  assert.doesNotMatch(contents, /media_revision/);
+  const { media_revision: _local, ...portable } = saved;
+  const missing = { ...portable, draft_id: newUuidV7(), media_omitted: true, trace: undefined };
   toggleFrames.click();
   const interrupted = decoders().at(-1)!;
   interrupted.dispatchEvent(new FakeEvent("loadeddata"));
@@ -837,7 +862,7 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
   assert.equal(recordAnnotationList.children.length, 2);
   await persistRecordingStore(storedAfterSummary, storage);
   await waitFor(() => video.src.startsWith("blob:"), "restored video");
-  video.dispatchEvent(new FakeEvent("loadedmetadata"));
+  video.dispatchEvent(new FakeEvent("loadeddata"));
   const restoredUrl = video.src;
 
   // Submit the video with attached trace: multipart metadata+media+trace and receipt update.
@@ -847,6 +872,39 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
   await waitFor(() => progress.textContent.includes("Sending"), "multipart transfer");
   assert.equal(progress.getAttribute("role"), "status");
   assert.doesNotMatch(progress.textContent, /%/);
+  // Another panel can begin capture while this panel is waiting for upload.
+  // It must still be possible to stop or cancel that exact recording here.
+  const startElsewhere = () => manager.startRecording({
+    userInitiated: true, tab: { id: 7, windowId: 3, url: "https://example.test/checkout" },
+  });
+  const live = await startElsewhere();
+  await waitFor(() => recordStateBadge.textContent === "Recording", "concurrent recording");
+  assert.equal(recordStop.disabled, false);
+  assert.equal(recordCancel.disabled, false);
+  assert.equal(byId("clear-drafts").disabled, true);
+  let releaseStop!: () => void;
+  delayStop = new Promise(resolve => { releaseStop = resolve; });
+  recordStop.click();
+  await waitFor(() => recordStateBadge.textContent === "Processing", "stopping while sending");
+  assert.deepEqual(recordingCalls.offscreenSends.at(-1), {
+    type: MSG.offscreenRecordingStop, recordingId: live.recording_id,
+  });
+  assert.equal(recordCancel.disabled, false);
+  recordCancel.click();
+  await waitFor(() => recordStateBadge.textContent === "Idle", "cancel during delayed Stop reply");
+  assert.equal(await manager.activeSession(), null);
+  assert.equal(byId("export-bundle").disabled, true, "the previous upload still owns the busy state");
+  const replacement = await startElsewhere();
+  await waitFor(() => recordStateBadge.textContent === "Recording", "new recording");
+  releaseStop();
+  delayStop = undefined;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await manager.activeSession())?.recording_id, replacement.recording_id);
+  assert.match(recordStatus.textContent, /Recording started/);
+  assert.equal(recordDetailStatus.textContent.includes("Processing"), false);
+  recordCancel.click();
+  await waitFor(() => recordStateBadge.textContent === "Idle", "cancel replacement");
+  assert.equal(progress.dataset.phase, "sending");
   const cancel = byId("record-upload-cancel");
   assert.equal(cancel.hidden || cancel.disabled, false);
   cancel.click();
@@ -871,8 +929,6 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
     width: 1280,
     height: 720,
     duration_ms: 2_000,
-    fps: 30,
-    frame_count: 60,
   });
   const uploadedAnnotations = uploadedMetadata.annotations as Array<{ time?: unknown; note?: string }>;
   assert.equal(uploadedAnnotations.length, 2);
@@ -901,7 +957,7 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
   assert.equal(previewCalls().length, 0);
   hostAllowed = true;
   toggleSheet().click();
-  await waitFor(() => container.textContent.includes("00:01.999"), "verified server preview");
+  await waitFor(() => container.textContent.includes("00:02.000"), "verified server preview");
   assert.equal(previewCalls().length, 3);
   assert.ok(doc.allElements.some(el => el.tagName === "IMG" &&
     el.getAttribute("src") === `data:image/png;base64,${png.toString("base64")}`));
@@ -938,6 +994,8 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
   emitDebugger("Runtime.consoleAPICalled", { type: "error", args: [{ value: `boom ${VALID_PAT}` }] });
   recordStop.click();
   await waitFor(() => recordStateBadge.textContent === "Ready" && recordTracePreview.hidden === false, "trace ready preview");
+  assert.equal(byId("record-frame-gap").hidden, true);
+  assert.equal(byId("record-frame-interval").textContent, "");
   assert.match(recordDetailTitle.textContent, /Trace · Checkout/);
   assert.match(recordDetailMeta.textContent, /1 console · 1 network · 0 actions/);
   assert.equal(recordTimeline.hidden, true);
@@ -993,14 +1051,38 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
   void traceStart;
   void recordDiscard;
   void recordDetailTitle;
-  await persistRecordingStore(storedAfterSummary, storage);
+  // A legacy draft with no revision can still reopen restored media.
+  const legacyRecordings = { ...storedAfterSummary, recordings: [portable] };
+  await persistRecordingStore(legacyRecordings, storage);
   await waitFor(() => byId("record-media-status").textContent.includes("chybí"), "missing video in Czech");
   assert.equal(timelinePlay.disabled, true);
-  const inline = { ...saved, media_data_url: "data:video/webm;base64,MDEyMzQ1Njc4OQ==" };
+  const inline = { ...portable, media_data_url: "data:video/webm;base64,MDEyMzQ1Njc4OQ==" };
+  const large = { ...inline, media: { ...inline.media, width: 3840, height: 2160 } };
+  await persistRecordingStore({ ...storedAfterSummary, recordings: [large] }, storage);
+  await waitFor(() => video.src.startsWith("blob:"), "large local preview");
+  const largeUrl = video.src;
+  video.videoWidth = 3840;
+  video.videoHeight = 2160;
+  video.dispatchEvent(new FakeEvent("loadeddata"));
+  const decoderCount = decoders().length;
+  toggleFrames.click();
+  assert.equal(decoders().length, decoderCount);
+  assert.match(frameStatus.textContent, /rozlišení/i);
+  assert.equal(recordSubmit.disabled, false);
   await persistRecordingStore({ ...storedAfterSummary, recordings: [inline] }, storage);
-  await waitFor(() => video.src.startsWith("blob:"), "inline preview");
+  await waitFor(() => video.src.startsWith("blob:") && video.src !== largeUrl, "inline preview");
+  assert.equal(resolveObjectURL(largeUrl), undefined);
+  video.videoWidth = 1280;
+  video.videoHeight = 719;
+  video.dispatchEvent(new FakeEvent("loadeddata"));
+  assert.equal(video.hidden, true);
+  assert.equal(recordSubmit.disabled, true);
+  assert.match(byId("record-media-status").textContent, /rozměry/i);
+  video.videoHeight = 720;
+  recordDraftList.querySelector("button")!.click();
+  await waitFor(() => video.src.startsWith("blob:"), "retry inline preview");
   const inlineUrl = video.src;
-  video.dispatchEvent(new FakeEvent("loadedmetadata"));
+  video.dispatchEvent(new FakeEvent("loadeddata"));
   assert.match(toggleFrames.textContent, /snímky/i);
   toggleFrames.click();
   const failed = decoders().at(-1)!;
@@ -1014,9 +1096,14 @@ test("side panel recording/trace flow: explicit consent, consent gating, timelin
   assert.equal(recordSubmit.disabled, false, "local decode errors do not prevent upload of existing bytes");
   await mediaStore.put(saved.draft_id, new Blob(["0123456789"], { type: "video/webm" }));
   await persistRecordingStore(storedAfterSummary, storage);
+  await waitFor(() => byId("record-media-status").dataset.state === "mismatch", "replaced video blocked");
+  assert.match(byId("record-media-status").textContent, /délka/);
+  assert.equal(recordSubmit.disabled, true);
+  assert.equal(video.src, "");
+  await persistRecordingStore(legacyRecordings, storage);
   await waitFor(() => video.src.startsWith("blob:"), "reopened video");
   const lastUrl = video.src;
-  video.dispatchEvent(new FakeEvent("loadedmetadata"));
+  video.dispatchEvent(new FakeEvent("loadeddata"));
   toggleFrames.click();
   const short = decoders().at(-1)!;
   short.duration = 0.003;

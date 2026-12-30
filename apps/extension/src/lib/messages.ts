@@ -33,6 +33,7 @@ export const MSG = {
   cancelUpload: "atrium.api.cancelUpload",
   uploadsChanged: "atrium.uploads.changed",
   apiListTasks: "atrium.api.listTasks",
+  apiReceiptComments: "atrium.api.receiptComments",
   apiConversation: "atrium.api.conversation",
   apiCreateTaskFromCapture: "atrium.api.createTaskFromCapture",
   apiAttachCapture: "atrium.api.attachCapture",
@@ -40,6 +41,8 @@ export const MSG = {
   recordingStart: "atrium.recording.start",
   recordingStop: "atrium.recording.stop",
   recordingCancel: "atrium.recording.cancel",
+  /** Worker -> open panels: restore disconnect notifications after MV3 restart. */
+  recordingReconnect: "atrium.recording.reconnect",
   recordingReleaseUnused: "atrium.recording.releaseUnused",
   recordingStatusGet: "atrium.recording.status",
   recordingList: "atrium.recording.list",

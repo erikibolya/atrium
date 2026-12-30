@@ -266,6 +266,7 @@ export class FakeElement {
 
 /** Tests advance currentTime explicitly; no wall clock or implicit decoding. */
 export class FakeVideo extends FakeElement {
+  get currentSrc(): string { return this.src; }
   videoWidth = 1280;
   videoHeight = 720;
   readyState = 2;

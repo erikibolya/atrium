@@ -10,7 +10,8 @@ import { BASE_DATE, BASE_TIME, IDS, VALID_PAT } from "./helpers.ts";
 const now = BASE_DATE.getTime();
 const config = {
   connected: true, server_url: "https://example.test/atrium", token: VALID_PAT,
-  project_id: IDS.project, projects: [{ id: IDS.project }], profile: { account_id: IDS.user },
+  project_id: IDS.project, projects: [{ id: IDS.project, role: "member" }],
+  profile: { account_id: IDS.user, scopes: ["capture:write"] },
 };
 const item: QueueItem = {
   draft_id: IDS.draft, status: "queued", attempts: 0, next_retry_at: null,
@@ -123,6 +124,28 @@ test("only verified pending entries for the selected connection qualify; disconn
   scheduler.onChanged({ [CONFIG_STORAGE_KEY]: {} }, "local");
   await setImmediate();
   assert.equal(deps.active.size, 0);
+});
+
+test("archived projects and unavailable task grants do not arm retries until access returns", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const deps = fixture();
+  let calls = 0;
+  const scheduler = createQueueScheduler({ ...deps, async flush() { calls++; } });
+  const task = { ...item, task_id: IDS.task };
+  await deps.storage.set({ [QUEUE_STORAGE_KEY]: { items: [task] } });
+  const granted = { ...config, profile: { ...config.profile, scopes: ["task:*", "capture:write"] } };
+  for (const pair of [config, { ...granted, projects: [{ id: IDS.project, role: "tester" }] },
+    { ...granted, projects: [{ id: IDS.project, role: "member", status: "archived" }] }]) {
+    await deps.storage.set({ [CONFIG_STORAGE_KEY]: pair });
+    await scheduler.reconcile();
+    assert.equal(calls, 0);
+    assert.equal(deps.active.size, 0);
+    assert.deepEqual((await deps.storage.get(QUEUE_STORAGE_KEY))[QUEUE_STORAGE_KEY], { items: [task] });
+  }
+  await deps.storage.set({ [CONFIG_STORAGE_KEY]: granted });
+  await scheduler.reconcile();
+  assert.equal(calls, 1);
+  assert.equal(deps.active.size, 1);
 });
 
 test("without alarms an unchanged failed dispatch waits a minute before retrying", async t => {

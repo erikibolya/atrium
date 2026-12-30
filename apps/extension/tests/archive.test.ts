@@ -82,14 +82,14 @@ test("review ZIP regenerates redacted v1 files and includes PNG, trace and large
   };
   // An omitted import must never resolve to a local recording by ID, even
   // when its descriptor and an existing local video's size match exactly.
-  await assert.rejects(reviewArchive(buildOfflineBundle([draft], { recordings: [item, trace] }), store), /omitted/);
+  await assert.rejects(reviewArchive(buildOfflineBundle([draft], { recordings: [item, trace] }), store, []), /omitted/);
   const bundle = buildOfflineBundle([draft], { recordings: [video(bytes.length), trace] });
   bundle.drafts[0]!.summary = `Český ${VALID_PAT}`;
   for (const name of Object.keys(bundle.files)) Object.assign(bundle.files, { [name]: "forged" });
-  const archive = await reviewArchive(bundle, store);
+  const archive = await reviewArchive(bundle, store, [video(bytes.length)]);
   assert.equal(archive.type, "application/zip");
   const raw = Buffer.from(await archive.arrayBuffer());
-  assert.deepEqual(raw, Buffer.from(await (await reviewArchive(bundle, store)).arrayBuffer()));
+  assert.deepEqual(raw, Buffer.from(await (await reviewArchive(bundle, store, [video(bytes.length)])).arrayBuffer()));
   const files = unpack(raw);
   assert.equal(files.size, 7);
   assert.deepEqual(files.get(`media/${IDS.draft}.png`), png);
@@ -108,18 +108,36 @@ test("review ZIP regenerates redacted v1 files and includes PNG, trace and large
   assert.equal(bundle.recordings![0]!.media_omitted, undefined);
 });
 
+test("ZIP verifies the saved local revision, even when two videos have the same header and size", async () => {
+  const bytes = Buffer.alloc(42, 1);
+  bytes.writeUInt32BE(0x1a45dfa3);
+  const store = new MemoryRecordingMediaStore();
+  await store.put(IDS.draft2, new Blob([bytes], { type: "video/webm" }));
+  const item = { ...video(bytes.length), media_revision: (await store.revision(IDS.draft2))! };
+  const bundle = buildOfflineBundle([], { recordings: [item] });
+  const archive = () => reviewArchive(bundle, store, [item]);
+  const raw = Buffer.from(await (await archive()).arrayBuffer());
+  assert.ok(!raw.includes(item.media_revision));
+  assert.ok(!raw.includes("media_revision"));
+  assert.deepEqual(unpack(raw).get(`media/${IDS.draft2}.webm`), bytes);
+  bytes[21] = 2;
+  await store.put(IDS.draft2, new Blob([bytes], { type: "video/webm" }));
+  await assert.rejects(archive(), /revision|changed/);
+  await assert.rejects(reviewArchive(bundle, store, []), /missing|unavailable/);
+});
+
 test("inline MP4 is extracted as binary without needing the store", async () => {
   const bytes = Buffer.from("000000146674797069736f6d0000000069736f6d", "hex");
   const item = video(bytes.length);
   item.media.mime = "video/mp4";
   item.media_data_url = `data:video/mp4;base64,${bytes.toString("base64")}`;
-  const blob = await reviewArchive(buildOfflineBundle([], { recordings: [item] }), new MemoryRecordingMediaStore());
+  const blob = await reviewArchive(buildOfflineBundle([], { recordings: [item] }), new MemoryRecordingMediaStore(), []);
   assert.deepEqual(unpack(Buffer.from(await blob.arrayBuffer())).get(`media/${IDS.draft2}.mp4`), bytes);
 });
 
 test("rejects incomplete or unsafe evidence and oversize archives without returning partial results", async () => {
   const store = new MemoryRecordingMediaStore();
-  const run = (bundle: ReturnType<typeof buildOfflineBundle>) => reviewArchive(bundle, store);
+  const run = (bundle: ReturnType<typeof buildOfflineBundle>) => reviewArchive(bundle, store, [video(42)]);
   const bundle = buildOfflineBundle([], { recordings: [video(42)] });
   await assert.rejects(run(bundle), /missing/);
   for (const [size, type, error] of [[41, "video/webm", /size/], [42, "video/mp4", /type/],

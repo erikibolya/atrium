@@ -45,6 +45,7 @@ export async function exportDrafts(browser, { screenshot, video, trace }) {
   const json = await download(browser, folder, "#export-bundle", /^atrium-capture-offline-\d{8}T\d{6}Z\.json$/);
   const text = await readFile(json, "utf8");
   assertScrubbed(text);
+  assert.doesNotMatch(text, /media_revision/);
   const offline = JSON.parse(text);
   const { drafts, recordings, traces } = offline;
   assert.deepEqual([...drafts, ...recordings, ...traces].map(item => item.draft_id), [screenshot.id, video.id, trace.id]);
@@ -65,6 +66,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
       if entry.filename.startswith("media/") else archive.read(entry).decode("utf8")
       for entry in archive.infolist()}))`, zip], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   assertScrubbed(result);
+  assert.doesNotMatch(result, /media_revision/);
   const files = JSON.parse(result);
   assert.deepEqual(Object.keys(files).sort(), [
     "AI-PROMPT.md", "annotations.json", "recordings.json", "review.md", "traces.json",

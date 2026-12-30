@@ -2,7 +2,8 @@ import { isUuidV7, newUuidV7, stableStringify, type CaptureDraft } from "@atrium
 import { traceDocumentToJson } from "../background/recording-trace.ts";
 import { draftToUploadMetadata } from "./annotation-bridge.ts";
 import { ApiError, isRetryableApiError, type AtriumApi, type SubmitCaptureInput } from "./api.ts";
-import { loadConfig, originPattern, sameConnection, type ConnectionConfig } from "./config.ts";
+import { canUploadTo, intakeAccess, loadConfig, originPattern, sameConnection, type ConnectionConfig } from "./config.ts";
+import { matchesDestination } from "./destination.ts";
 import { isRecord, type UploadProgress } from "./messages.ts";
 import { cleanVideos, cleanupPatch, videoRetirements, type RetiredVideo } from "./media-cleanup.ts";
 import { getDraft, loadDraftStore, persistDraftStore, removeDraft, upsertDraft } from "./drafts.ts";
@@ -23,7 +24,7 @@ import type { StorageAreaLike } from "./storage.ts";
 import { serializedStorageWrite } from "./storage-writer.ts";
 
 type Draft = CaptureDraft | RecordingDraftLike;
-type Destination = { projectId?: string; taskId?: string | null; expected?: unknown };
+type Destination = { projectId?: string; taskId?: string | null; expected?: unknown; expectedDestination?: unknown };
 interface UploadDeps {
   storage: StorageAreaLike;
   session?: StorageAreaLike;
@@ -219,7 +220,7 @@ export function createUploads(deps: UploadDeps) {
           ? redactDraftForUpload(draft) : redactRecordingItemForUpload(draft);
         updated = retryable ? { ...safe, upload_state: "local" } : { ...safe, upload_state: "failed", last_error: message };
       } else {
-        changes[QUEUE_STORAGE_KEY] = holdUpload(queue, id, latest.draft ? "edited" : "missing");
+        changes[QUEUE_STORAGE_KEY] = holdUpload(queue, id, active.hold ?? (latest.draft ? "edited" : "missing"));
       }
       await requireScope(config, item);
       signal.throwIfAborted();
@@ -285,6 +286,18 @@ export function createUploads(deps: UploadDeps) {
         if (retry && (!prior || prior.idempotency_key !== retry.idempotency_key ||
             prior.attempt_id !== retry.attempt_id || prior.hold !== retry.hold ||
             (!reset && !dueQueueItems(queue, now()).includes(prior)))) throw changed();
+        const current = await snapshot(id);
+        // Check before touching any existing attempt. A queue retry uses its
+        // own original target and fingerprint instead of a panel selection.
+        if (destination.expectedDestination !== undefined && current.draft &&
+            (!matchesDestination(current.draft, destination.expectedDestination) ||
+              destination.taskId !== current.draft.task_id ||
+              (current.draft.project_id !== null && current.draft.project_id !== projectId))) throw changed();
+        const target = "taskId" in destination ? destination.taskId : current.draft?.task_id;
+        if (!canUploadTo(config, target)) {
+          if (intakeAccess(config).archived) throw failure("project_archived", "Archived project.");
+          throw failure("forbidden", "Check project role and token scopes.", 403);
+        }
         if (prior) {
           await requireScope(config, prior);
           // A worker can disappear during hashing, the caps request or the POST.
@@ -297,7 +310,7 @@ export function createUploads(deps: UploadDeps) {
         }
         inFlight.set(id, { controller, config, progress });
         phase("preparing");
-        return snapshot(id);
+        return current;
       });
       signal.throwIfAborted();
       if (!draft || (draft.kind === "screenshot" && screens.unavailable_count)) {
@@ -360,6 +373,13 @@ export function createUploads(deps: UploadDeps) {
         const active = queueItemForDraft(await loadQueueStore(storage), id);
         if (active?.idempotency_key !== item.idempotency_key || active.attempt_id !== progress.attemptId || active.hold) throw changed();
         await requireScope(config, item);
+        // Limits and hashing may have taken long enough for the media to be
+        // replaced. Even the original snapshot now needs a fresh review.
+        const local = retired[0];
+        if (local && await deps.media?.revision(id).catch(() => undefined) !== local.revision) {
+          await park(item, "missing");
+          throw failure("recording_media_missing", "The local recording changed before upload.", 422);
+        }
         result = await cancellable(signal, () => api.submitCapture({
           ...input, idempotencyKey: item.idempotency_key, signal, onResponse: () => phase("confirming"),
         }));
@@ -408,7 +428,7 @@ export function createUploads(deps: UploadDeps) {
     let failed = 0;
     let processed = 0;
     for (const item of due) {
-      if (inFlight.has(item.draft_id)) continue;
+      if (inFlight.has(item.draft_id) || !canUploadTo(config, item.task_id)) continue;
       const hold = replayHold(item, now().getTime());
       if (hold) {
         await park(item, hold);
@@ -424,7 +444,8 @@ export function createUploads(deps: UploadDeps) {
     }
     const after = queueForConnection(await loadQueueStore(storage), config);
     if (!sameConnection(config, await loadConfig(storage))) throw changed();
-    return { processed, sent, failed, remaining: after.items.length, next_retry_at: nextRetryAt(after) };
+    const allowed = after.items.filter(item => canUploadTo(config, item.task_id));
+    return { processed, sent, failed, remaining: after.items.length, next_retry_at: nextRetryAt({ ...after, items: allowed }) };
   }
 
   async function retryOne(id: string, key: unknown, attempt: unknown, expected: unknown) {

@@ -113,7 +113,21 @@ export function recordingStatusModel(
     canCancel: active,
     canTraceStart: !active,
     traceActive: status.state === "recording" && status.kind === "trace",
-    warnings: [...status.warnings].map((entry) => redactSecrets(entry)),
+    warnings: status.warnings.map(entry => {
+      if (entry.startsWith("duration_warning:")) return status.state === "recording" ? t("record.nearDuration", undefined, language) : "";
+      if (entry.startsWith("size_warning:")) return status.state === "recording" ? t("record.nearSize", undefined, language) : "";
+      if (entry.startsWith("cap_reached:Duration")) return t("record.durationReached", undefined, language);
+      if (entry.startsWith("cap_reached:Size")) return t("record.sizeReached", undefined, language);
+      if (entry.startsWith("debugger_detached:")) return t("record.traceDetached", undefined, language);
+      if (entry === "service_worker_recovered") return t("record.workerRecovered", undefined, language);
+      if (entry === "session_cleanup_failed") return t("record.cleanupFailed", undefined, language);
+      if (entry === "recording_timeline_estimated") return t("record.timelineEstimated", undefined, language);
+      const difference = /^recording_timeline_difference:([1-9]\d{0,6})$/.exec(entry);
+      if (difference) return t("record.timelineDifference", {
+        elapsed: duration, end: formatRecordingDuration(Number(difference[1])),
+      }, language);
+      return redactSecrets(entry);
+    }).filter(Boolean),
   };
 }
 
@@ -183,12 +197,13 @@ export function recordingListLabel(
 
 export function recordingMetaLabel(item: RecordingDraftLike, language: Language = getLanguage()): string {
   if (item.kind === "video") {
+    const time = formatRecordingDuration(item.media.duration_ms);
     return t(
       "record.metaVideo",
       {
         width: item.media.width,
         height: item.media.height,
-        duration: formatRecordingDuration(item.media.duration_ms),
+        duration: item.timeline_estimated ? t("record.estimatedDuration", { time }, language) : time,
         count: item.annotations.length,
       },
       language,

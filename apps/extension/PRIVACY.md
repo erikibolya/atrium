@@ -30,13 +30,19 @@ uploaded or exported screenshot or silent tab video.
 - **Connect:** use a trusted HTTPS server (HTTP only on loopback) and a dedicated
   project-scoped token. The extension saves it before verification, even if verification
   fails. It checks server health, then uses the token to request identity and projects.
+  The saved profile includes the public token ID, scopes and project roles.
   API requests omit cookies and reject redirects.
 - **Send to Atrium** submits the original media and/or filtered trace to the selected
   project with page URL/title, viewport, media details, annotations, summary and any
   task link. Eligible failures can retry automatically with the panel closed or after
   reconnecting to the same server, account and project. **Remove from queue** keeps the
   draft. Cancelling cannot recall data already sent.
-- Task actions send IDs, titles or approved text as applicable. Video previews can be
+- **Search** sends the query in the request URL to Atrium. Keep sensitive data
+  out of searches. Task actions can send IDs, title, description, acceptance criteria,
+  priority, role and approved text. Loading discussions requests comments on the
+  selected task or round. Sending a comment shares its text and any reply reference
+  with Atrium. The panel keeps discussions and unfinished task forms in memory.
+  Server copies remain after the panel closes. Video previews can be
   requested from the server. Optional AI questions and documentation requests go to
   Atrium and can share the screenshot and project context with its configured model.
 
@@ -44,6 +50,9 @@ uploaded or exported screenshot or silent tab video.
 
 Drafts, traces, queue, pairing and receipts persist in the browser profile
 (`chrome.storage.local` and IndexedDB); session storage helps recover active work.
+After the recorder confirms that sharing has stopped, a video can finish saving
+locally even if you close the panel or the recorded tab. Use **Cancel** to
+discard a pending recording. Saving a recording does not send it to Atrium.
 Local storage is no credential vault. Screenshot drafts can retain unfiltered text.
 Successful upload removes the unchanged draft and attempts media cleanup. The last
 10 receipts across connections can retain URLs, titles, timestamps, server, account,
@@ -90,14 +99,20 @@ ani exportovaném snímku nebo videu z karty. Video je bez zvuku.
   identifikátory, poznámky i celé video kvůli osobním údajům a tajným informacím.
 - **Připojit:** použijte důvěryhodný server HTTPS (HTTP jen na místní smyčce) a samostatný
   token omezený na projekt. Uloží se před ověřením a může zůstat i po jeho selhání.
-  Rozšíření ověří dostupnost serveru a s tokenem načte identitu a projekty. Požadavky
+  Rozšíření ověří dostupnost serveru a s tokenem načte identitu a projekty. Profil
+  uchovává také veřejné ID tokenu, jeho oprávnění a role v projektech. Požadavky
   na API neposílají cookies a odmítají přesměrování.
 - **Odeslat do Atria** předá vybranému projektu původní média nebo filtrovanou stopu,
   případně obojí, včetně adresy a názvu stránky, údajů o zobrazení a médiích, anotací,
   shrnutí a případného odkazu na úkol. Po některých chybách se odeslání automaticky
   opakuje i se zavřeným panelem nebo po návratu ke stejnému serveru, účtu a projektu.
   **Odebrat z fronty** zachová koncept. Zrušení nestáhne zpět již odeslaná data.
-- Při práci s úkoly se podle akce odesílají identifikátory, názvy či schválený text.
+- **Hledat** posílá dotaz v adrese požadavku do Atria. Vynechte citlivé údaje.
+  Při práci s úkoly se podle akce odesílají identifikátory, název, popis, kritéria
+  přijetí, priorita, role a schválený text. Načtení diskuse vyžádá komentáře
+  vybraného úkolu či kola. Při odeslání komentáře předáte Atriu text i případný
+  odkaz na původní komentář. Panel drží diskuse a rozepsané formuláře úkolů
+  v paměti. Zavřením panelu se kopie na serveru nesmažou.
   Ze serveru lze vyžádat náhled videa. Volitelné dotazy na AI a žádosti o dokumentaci
   jdou do Atria, které může snímek a kontext projektu sdílet s nastaveným modelem.
 
@@ -105,6 +120,9 @@ ani exportovaném snímku nebo videu z karty. Video je bez zvuku.
 
 Koncepty, stopy, fronta, párování a potvrzení o odeslání zůstávají v profilu i po restartu
 (`chrome.storage.local` a IndexedDB). Úložiště relace pomáhá obnovit rozpracovanou práci.
+Po potvrzeném ukončení sdílení se video může uložit místně i po zavření panelu
+nebo nahrávané karty. Rozpracovaný záznam zahodíte tlačítkem **Zrušit**.
+Samotné uložení záznamu video do Atria neodešle.
 Místní úložiště není trezor. Koncept snímku může obsahovat nefiltrovaný text. Po úspěšném
 odeslání rozšíření odstraní nezměněný koncept a pokusí se smazat média. Posledních 10
 potvrzení napříč připojeními může obsahovat adresy, názvy, časy, údaje o médiích a odkazy

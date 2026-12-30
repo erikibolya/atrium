@@ -4,7 +4,7 @@ import {
 } from "./offline.ts";
 import { parsePngDataUrl, PNG_DATA_URL_PREFIX } from "./png.ts";
 import {
-  base64ToBytes, dataUrlToBlob, type RecordingDraft, type RecordingMediaStore,
+  base64ToBytes, dataUrlToBlob, readStoredRecording, type RecordingDraft, type RecordingMediaStore,
 } from "./recording-drafts.ts";
 import { redactUrl } from "./redaction.ts";
 
@@ -64,12 +64,20 @@ function screenshot(draft: OfflineBundle["drafts"][number]): Blob {
   throw new OfflineBundleError("Corrupt or incomplete PNG evidence.");
 }
 
-async function recording(item: RecordingDraft, store: RecordingMediaStore): Promise<Blob> {
+async function recording(item: RecordingDraft, store: RecordingMediaStore, local?: RecordingDraft): Promise<Blob> {
   let blob: Blob | null;
   if (item.media_omitted) throw new OfflineBundleError("Recording data was omitted from the imported bundle.");
   try {
-    blob = item.media_data_url ? dataUrlToBlob(item.media_data_url) : await store.get(item.draft_id);
-  } catch {
+    if (item.media_data_url) {
+      blob = dataUrlToBlob(item.media_data_url);
+    } else {
+      if (!local) throw new OfflineBundleError("Local recording reference is missing.");
+      const current = await readStoredRecording(local, store);
+      if (!current) throw new OfflineBundleError("Local recording revision changed.");
+      blob = current.blob;
+    }
+  } catch (error) {
+    if (error instanceof OfflineBundleError) throw error;
     throw new OfflineBundleError("Cannot read recording data from this device.");
   }
   if (!blob) throw new OfflineBundleError("Recording data is missing from this device.");
@@ -87,7 +95,9 @@ async function recording(item: RecordingDraft, store: RecordingMediaStore): Prom
 }
 
 /** Export a complete review or fail. No queue, credentials or server lookups. */
-export async function reviewArchive(bundle: OfflineBundle, mediaStore: RecordingMediaStore): Promise<Blob> {
+export async function reviewArchive(
+  bundle: OfflineBundle, mediaStore: RecordingMediaStore, localVideos: readonly RecordingDraft[],
+): Promise<Blob> {
   const { drafts, recordings = [], traces = [], exported_at } = validatedCopy(bundle);
   const items = [...drafts, ...recordings, ...traces];
   if (!items.length) throw new OfflineBundleError("No evidence to export.");
@@ -111,10 +121,12 @@ export async function reviewArchive(bundle: OfflineBundle, mediaStore: Recording
     }
   }
   const files = new Map<string, Blob>();
+  // The portable manifest never carries authority to look up this device's blobs.
+  const local = new Map(localVideos.map(draft => [draft.draft_id, { ...draft }]));
   for (const draft of drafts) files.set(`media/${draft.draft_id}.png`, screenshot(draft));
   for (const item of recordings) {
     const suffix = item.media.mime === "video/webm" ? "webm" : "mp4";
-    files.set(`media/${item.draft_id}.${suffix}`, await recording(item, mediaStore));
+    files.set(`media/${item.draft_id}.${suffix}`, await recording(item, mediaStore, local.get(item.draft_id)));
     delete item.media_data_url;
     delete item.media_omitted;
   }
