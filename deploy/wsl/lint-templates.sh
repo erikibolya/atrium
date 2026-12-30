@@ -67,6 +67,7 @@ require_grep "worker unit has WorkingDirectory=" '^WorkingDirectory=/var/lib/atr
 require_grep "worker unit uses EnvironmentFile under /etc/atrium-worker" '^EnvironmentFile=/etc/atrium-worker/worker\.env$' "$U"
 require_grep "worker unit ExecStart is Linux binary under /opt/atrium/bin" '^ExecStart=/opt/atrium/bin/atrium-worker$' "$U"
 require_grep "worker unit Restart=always" '^Restart=always$' "$U"
+require_grep "worker unit stops after permanent rejection" '^RestartPreventExitStatus=3$' "$U"
 require_grep "worker unit graceful stop TimeoutStopSec" '^TimeoutStopSec=[0-9]+$' "$U"
 require_grep "worker unit has MemoryMax" '^MemoryMax=[0-9]+[KMGT]?$' "$U"
 require_grep "worker unit has CPUQuota" '^CPUQuota=[0-9]+%$' "$U"

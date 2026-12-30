@@ -35,6 +35,9 @@ use crate::tokens::grant::Credential;
 use crate::updates::error::UpdateError;
 
 mod receipt;
+mod transition;
+
+pub(crate) use transition::settle_revoked_in_tx;
 
 const UPDATE_JOB_COLUMNS: &str = concat!(
     "id, worker_id, status, target_version, expected_commit, artifact_url, sha256, signature, ",
@@ -803,44 +806,12 @@ impl UpdateJobService {
             UpdateJobStatus::Failed => EVENT_UPDATE_FAILED,
             UpdateJobStatus::Requested => EVENT_UPDATE_REQUESTED,
         };
-        let actor = QueueActor::Worker(worker_id);
-        let payload = json!({
-            "job_id": updated.id,
-            "worker_id": updated.worker_id,
-            "status": updated.status.as_str(),
-            "target_version": updated.target_version,
-            "expected_commit": updated.expected_commit,
-            "installed_version": updated.installed_version,
-            "drained": updated.drained,
-            "restart_scheduled": updated.restart_scheduled,
-            "error_code": updated.last_error_code,
-            "drain_deadline_at_ms": updated
-                .drain_deadline_at
-                .map(|value| value.unix_timestamp_nanos() / 1_000_000),
-            "attempt": updated.attempt,
-        });
-        let event = NewEvent::new(event_type, None, actor, payload, now)
-            .with_links(None, None, Some(worker_id))
-            .with_resource("worker_update_job", updated.id.to_string(), None);
-        append_event_in_tx(&mut tx, &event).await?;
-        record_audit_in_tx(
+        transition::record(
             &mut tx,
-            actor,
+            &updated_row,
+            QueueActor::Worker(worker_id),
             event_type,
-            None,
-            "worker_update_job",
-            updated.id,
-            json!({
-                "job_id": updated.id,
-                "worker_id": updated.worker_id,
-                "status": updated.status.as_str(),
-                "target_version": updated.target_version,
-                "expected_commit": updated.expected_commit,
-                "installed_version": updated.installed_version,
-                "drained": updated.drained,
-                "restart_scheduled": updated.restart_scheduled,
-                "error_code": updated.last_error_code,
-            }),
+            now,
         )
         .await?;
         let view = updated.to_view()?;

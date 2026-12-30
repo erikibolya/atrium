@@ -4,7 +4,7 @@
 //! The executor verifies the signed manifest (trusted key, expiry, expected version/commit,
 //! payload consistency, artifact hash), drains active leases through a runtime `DrainGate`, fetches
 //! the worker + first-party renderer + dependency bundle through an injected
-//! `UpdateArtifactFetcher` (production fails closed until the release bundle transport is wired),
+//! `UpdateArtifactFetcher` (production requires an approved HTTPS base),
 //! stages every component in a confined directory under the configured update root, verifies all
 //! component hashes, moves the complete release into `releases/<version>-<hash>` and atomically
 //! swaps the `current` pointer. Any failure before the pointer swap leaves the old release and
@@ -41,9 +41,13 @@ fn unique_suffix() -> String {
 use super::drain::DrainGate;
 use super::policy::UpdateVerifierConfig;
 use crate::cleanup::cargo::{directory, is_link};
+use crate::exec::CancelToken;
 
+#[cfg(target_os = "linux")]
+pub(super) mod managed;
 mod release;
-pub(super) use release::VerifiedRelease;
+mod replay;
+pub(super) use release::{VerificationStart, VerifiedRelease};
 use release::{conflict, read_pointer};
 
 /// Update artifact fetch transport abstraction.
@@ -55,9 +59,23 @@ pub trait UpdateArtifactFetcher: Send + Sync {
     ///
     /// Returns [`UpdateFailure`] with a typed stage/code on failure.
     fn fetch(&self, artifact_url: &str, max_bytes: u64) -> Result<Vec<u8>, UpdateFailure>;
+
+    /// Interrupt network I/O on shutdown or revocation. Synchronous adapters
+    /// can use the default; the caller checks cancellation again on return.
+    ///
+    /// # Errors
+    /// Returns a typed transport failure when cancelled or unavailable.
+    fn fetch_cancellable(
+        &self,
+        artifact_url: &str,
+        max_bytes: u64,
+        _shutdown: &CancelToken,
+    ) -> Result<Vec<u8>, UpdateFailure> {
+        self.fetch(artifact_url, max_bytes)
+    }
 }
 
-/// Fail-closed artifact fetcher used until the release bundle transport is wired.
+/// Fail-closed artifact fetcher used without an explicit approval.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnavailableArtifactFetcher;
 
@@ -247,6 +265,7 @@ impl UpdateExecutionReport {
 /// Worker update executor with injected verifier/fetcher/drain/restart adapters.
 #[derive(Clone)]
 pub struct UpdateExecutor {
+    pub(super) shutdown: CancelToken,
     update_root: PathBuf,
     verifier: UpdateVerifierConfig,
     fetcher: Arc<dyn UpdateArtifactFetcher>,
@@ -278,6 +297,7 @@ impl UpdateExecutor {
         max_artifact_bytes: u64,
     ) -> Self {
         Self {
+            shutdown: CancelToken::new(),
             update_root: update_root.into(),
             verifier,
             fetcher,
@@ -293,21 +313,47 @@ impl UpdateExecutor {
         &self.update_root
     }
 
+    pub(super) fn is_managed(&self) -> bool {
+        self.verifier.managed_job.is_some()
+    }
+
+    // Only the runtime bridge interleaves installation with server receipts
+    // and a heartbeat. Neither standalone entry point can consume this job.
+    pub(super) fn standalone_rejection(&self) -> Option<UpdateExecutionReport> {
+        self.is_managed().then(|| {
+            Self::fail(
+                Vec::new(),
+                None,
+                None,
+                false,
+                UpdateFailure::new(
+                    "requested",
+                    "managed_runtime_required",
+                    "Managed updates require the worker runtime control exchange.",
+                    false,
+                ),
+            )
+        })
+    }
+
     /// Reads the active release pointer (if any).
     #[must_use]
     pub fn current_pointer(&self) -> Option<CurrentReleasePointer> {
         read_current_pointer(&self.update_root)
     }
 
-    /// Executes one signed update dispatch with an explicit verification instant.
+    /// Executes one unmanaged signed dispatch. Managed jobs require the runtime bridge.
     #[must_use]
     pub fn execute(
         &self,
         dispatch: &WorkerUpdateJobDispatch,
         now: Timestamp,
     ) -> UpdateExecutionReport {
+        if let Some(rejection) = self.standalone_rejection() {
+            return rejection;
+        }
         let mut events = Vec::new();
-        let release = match self.verify(dispatch, now, Instant::now()) {
+        let release = match self.verify(dispatch, VerificationStart::capture(now)) {
             Ok(release) => release,
             Err(error) => return Self::fail(events, None, None, false, error),
         };
@@ -355,10 +401,14 @@ impl UpdateExecutor {
     pub(super) fn verify(
         &self,
         dispatch: &WorkerUpdateJobDispatch,
-        now: Timestamp,
-        started: Instant,
+        started: VerificationStart,
     ) -> Result<VerifiedRelease, UpdateFailure> {
         if dispatch.status.is_terminal()
+            || self
+                .verifier
+                .managed_job
+                .as_ref()
+                .is_some_and(|job| job != &dispatch.job_id)
             || dispatch.attempt == 0
             || !atrium_contracts::ids::is_canonical_uuid_v7(&dispatch.job_id)
         {
@@ -382,13 +432,13 @@ impl UpdateExecutor {
                 &payload.artifact_url,
                 &payload.sha256,
                 &payload.sha256,
-                now,
+                started.now,
             )
             .map_err(rejected)?;
         if payload.signature != signed.signature {
             return Err(rejected(UpdateVerificationFailure::PayloadManifestMismatch));
         }
-        VerifiedRelease::new(verified, dispatch, now, started)
+        VerifiedRelease::new(verified, dispatch, started, self.shutdown.clone())
     }
 
     pub(super) fn drain(&self, release: &VerifiedRelease) -> Result<(), UpdateFailure> {
@@ -428,8 +478,24 @@ impl UpdateExecutor {
 
     pub(super) fn install(&self, release: &VerifiedRelease) -> Result<RestartPlan, UpdateFailure> {
         release.check_time()?;
+        #[cfg(target_os = "linux")]
+        if self.verifier.managed_job.is_some() {
+            managed::validate_root(&self.update_root)?;
+        }
         let root = prepare_update_root(&self.update_root)?;
+        let _lock = self
+            .verifier
+            .approval
+            .as_ref()
+            .map(|_| replay::lock(&root))
+            .transpose()?;
         let previous = read_pointer(&root.join("current"))?;
+        if self.verifier.managed_job.is_some() && previous.is_some() {
+            return Err(conflict());
+        }
+        if self.verifier.approval.is_some() {
+            replay::check(&root, release, previous.as_ref())?;
+        }
         if previous.as_ref() == Some(&release.pointer) {
             release.verify_files(&root, self.max_artifact_bytes)?;
         } else if release.resume_installed
@@ -458,9 +524,19 @@ impl UpdateExecutor {
     ) -> Result<RestartOutcome, UpdateFailure> {
         // The server acknowledgement may have waited on authorization or
         // network I/O. Verify the active files again before the handoff.
+        let _lock = self
+            .verifier
+            .approval
+            .as_ref()
+            .map(|_| replay::lock(&self.update_root))
+            .transpose()?;
         release.verify_files(&self.update_root, self.max_artifact_bytes)?;
         if read_pointer(&self.update_root.join("current"))?.as_ref() != Some(&release.pointer) {
             return Err(conflict());
+        }
+        if self.verifier.approval.is_some() {
+            release.check_time()?;
+            replay::consume(&self.update_root, release)?;
         }
         release.check_time()?;
         self.restart_requester.request_restart(plan)
@@ -502,6 +578,13 @@ impl UpdateExecutor {
         // A previous attempt might have moved the directory just before
         // losing its response. Verify all bytes before choosing it.
         release.verify_files(root, self.max_artifact_bytes)?;
+        if self.verifier.approval.is_some() {
+            replay::same_job(root, release)?;
+        }
+        #[cfg(target_os = "linux")]
+        if self.verifier.managed_job.is_some() {
+            managed::prepare(root, release)?;
+        }
         let current_path = root.join("current");
         let temp_path = root.join(format!("current.next-{}", unique_suffix()));
         let mut file = fs::File::create_new(&temp_path).map_err(|_| install_io())?;
@@ -592,6 +675,13 @@ impl UpdateExecutor {
                 .map_err(|failure| UpdateFailure::from_verification("installed", failure))?;
 
             write_component_file(&staging, "manifest.json", pointer_json)?;
+            if self.verifier.approval.is_some() {
+                write_component_file(&staging, "delivery", release.job_id.as_bytes())?;
+            }
+            #[cfg(target_os = "linux")]
+            if self.verifier.managed_job.is_some() {
+                managed::stage(&staging, release)?;
+            }
             release.check_time()?;
             if !directory(&root.join("releases")) || !directory(&root.join("staging")) {
                 return Err(conflict());
@@ -617,7 +707,20 @@ impl UpdateExecutor {
                 false,
             ));
         }
-        let bytes = self.fetcher.fetch(artifact_url, self.max_artifact_bytes)?;
+        // The approved transport requires the exact signed Content-Length.
+        // Existing injected adapters take a ceiling and report short/long
+        // bodies through the executor's size_mismatch check below.
+        let limit = if self.verifier.approval.is_some() {
+            expected_size
+        } else {
+            self.max_artifact_bytes
+        };
+        let bytes = self
+            .fetcher
+            .fetch_cancellable(artifact_url, limit, &self.shutdown)?;
+        if self.shutdown.is_cancelled() {
+            return Err(cancelled());
+        }
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != expected_size {
             return Err(UpdateFailure::new(
                 "verified",
@@ -628,6 +731,17 @@ impl UpdateExecutor {
         }
         Ok(bytes)
     }
+}
+
+/// Fixed diagnostic for transports interrupted by worker shutdown or revocation.
+#[must_use]
+pub fn cancelled() -> UpdateFailure {
+    UpdateFailure::new(
+        "draining",
+        "update_cancelled",
+        "Worker update cancelled.",
+        false,
+    )
 }
 
 fn verify_component_hash(

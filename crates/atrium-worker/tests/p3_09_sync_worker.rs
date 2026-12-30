@@ -5,6 +5,8 @@
 #![allow(clippy::too_many_lines, clippy::similar_names)]
 
 mod p3_09_support;
+#[path = "p3_09_sync_worker/update_runtime.rs"]
+mod update_runtime;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

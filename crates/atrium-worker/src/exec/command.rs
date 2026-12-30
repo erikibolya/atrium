@@ -61,7 +61,7 @@ impl CancelToken {
     }
 
     /// Waits for cancellation, including cancellation from blocking Git code.
-    pub(crate) async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         // Create the waiter before checking the flag: notify_waiters also
         // wakes Notified futures that have been created but not yet polled.
         let notified = self.inner.notify.notified();

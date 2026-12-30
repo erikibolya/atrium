@@ -2767,6 +2767,7 @@ pub(crate) async fn recover_locked_run_in_tx(
 ///
 /// Sets `revoked_at` and `status = 'offline'` on the worker on first revoke and revokes every
 /// still-active agent token bound to that worker so all worker routes are rejected immediately.
+/// Outstanding updates fail in this transaction while the worker row remains locked.
 /// Idempotent: replaying returns the existing revocation timestamp without duplicating token
 /// revocation or state changes. The caller owns the transaction and writes Ops audit/event rows.
 ///
@@ -2796,6 +2797,7 @@ pub async fn revoke_worker_in_tx(
         .execute(tx.as_mut())
         .await?;
     }
+    crate::updates::update_jobs::settle_revoked_in_tx(tx, worker_id, revoked_at).await?;
     let token_rows = sqlx::query(
         "UPDATE agent_tokens SET revoked_at = $2, updated_at = $2 \
          WHERE worker_id = $1 AND revoked_at IS NULL RETURNING id",

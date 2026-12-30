@@ -25,13 +25,14 @@ const HELP: &str = "\
 atrium-worker — Atrium headless worker (worker protocol v1)
 
 USAGE:
-  atrium-worker [--check-config]
+  atrium-worker [--launch-managed] [--check-config]
   atrium-worker --disk-host DIRECTORY [--repo ROOT] [--publish-wsl DISTRO] [--trim-wsl DISTRO] [--once]
   atrium-worker --version
   atrium-worker --help
 
 OPTIONS:
   --check-config   Validate environment configuration and token file permissions, then exit
+  --launch-managed Linux only: enable one owner-approved worker upgrade (see P3-09-UPDATES.md)
   --disk-host      Publish free space on DIRECTORY's volume every 30 s; no worker token required
   --repo           Clean old ignored Cargo caches in linked ROOT/.tools worktrees
   --publish-wsl    Mirror the reading to ~/.atrium-disk in a running WSL distro
@@ -59,7 +60,15 @@ never printed or logged.";
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
 async fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let managed = args.first().is_some_and(|arg| arg == "--launch-managed");
+    if managed {
+        args.remove(0);
+        if !args.is_empty() && args != ["--check-config"] {
+            eprintln!("atrium-worker: --launch-managed accepts only --check-config");
+            return ExitCode::from(2);
+        }
+    }
     match args.first().map(String::as_str) {
         Some("--disk-host") => {
             return match atrium_worker::disk::run_host(&args[1..]) {
@@ -96,6 +105,18 @@ async fn main() -> ExitCode {
             return ExitCode::from(3);
         }
     };
+    let (update_bridge, update_config) = match WorkerUpdateBridge::for_launch(&config, managed) {
+        Ok((bridge, update_config)) => (Arc::new(bridge), update_config),
+        Err(error) => {
+            eprintln!("atrium-worker: update configuration error: {error}");
+            return ExitCode::from(3);
+        }
+    };
+    #[cfg(target_os = "linux")]
+    if managed && update_bridge.executor().launch_managed(check_only).is_err() {
+        eprintln!("atrium-worker: managed release unavailable; inspect state before recovery");
+        return ExitCode::from(3);
+    }
     init_tracing(config.log_filter());
     tracing::info!(
         capacity = config.capacity(),
@@ -162,14 +183,6 @@ async fn main() -> ExitCode {
         CommandKind::DesignGenerate,
         CommandKind::WorkerUpdate,
     ];
-    let (update_bridge, update_config) =
-        match WorkerUpdateBridge::production_with_config(&config, &renderers) {
-            Ok((bridge, update_config)) => (Arc::new(bridge), update_config),
-            Err(error) => {
-                eprintln!("atrium-worker: update configuration error: {error}");
-                return ExitCode::from(3);
-            }
-        };
     let checkout_sync_policy = CheckoutSyncPolicy {
         allow_local_remote: update_config.allow_local_remote,
         credential_helper: update_config.credential_helper.clone(),
@@ -206,7 +219,19 @@ async fn main() -> ExitCode {
         Err(RuntimeError::RestartRequired { exit_code }) => {
             ExitCode::from(u8::try_from(exit_code).unwrap_or(75))
         }
-        Err(error) => {
+        Err(
+            error @ (RuntimeError::Config(_)
+            | RuntimeError::Auth(_)
+            | RuntimeError::ProtocolUnsupported(_)
+            | RuntimeError::Revoked
+            | RuntimeError::UpdateRejected
+            | RuntimeError::UpdateReconciliation
+            | RuntimeError::UpdateDeliveryExhausted),
+        ) => {
+            eprintln!("atrium-worker: stopped: {error}");
+            ExitCode::from(3)
+        }
+        Err(error @ RuntimeError::Transport(_)) => {
             eprintln!("atrium-worker: stopped: {error}");
             ExitCode::from(4)
         }

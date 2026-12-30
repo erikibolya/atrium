@@ -32,30 +32,112 @@ checked the worker against the current policy, including an empty policy.
 |---|---|
 | `ATRIUM_WORKER_UPDATE_ROOT` | Absolute confined update root (default `<ATRIUM_WORKER_DATA_DIR>/updates`). Holds `staging/`, `releases/` and the atomically swapped `current` pointer. No writes outside this root. |
 | `ATRIUM_WORKER_UPDATE_TRUSTED_KEYS` | Optional trusted update public keys: comma/newline-separated `key_id=public_key` (public material only, never a private key). |
-| `ATRIUM_WORKER_UPDATE_TRUSTED_KEYS_FILE` | Optional owner-managed public-key file (`key_id=key` per line, absolute path). |
+| `ATRIUM_WORKER_UPDATE_TRUSTED_KEYS_FILE` | Optional owner-managed public-key file (`key_id=key` per line, absolute path). Use a regular file up to 64 KiB, without hardlinks or symlinked path components. |
+| `ATRIUM_WORKER_UPDATE_JOB_ID` | Exact UUIDv7 of the scheduled update for this worker. |
+| `ATRIUM_WORKER_UPDATE_MANIFEST_SHA256` | Owner-approved `sha256:` plus 64 lowercase hex characters over `canonical_manifest_bytes` for the v1 manifest. |
+| `ATRIUM_WORKER_UPDATE_RESTART_APPROVAL` | Separate owner consent to restart, containing the identical prefixed digest. |
+| `ATRIUM_WORKER_UPDATE_RELEASE_BASE` | Canonical HTTPS directory with trailing slash, no credentials, escapes, query or fragment. All artifact URLs must be under this directory. |
 | `ATRIUM_WORKER_UPDATE_RESTART_MODE` | `exit` (default; exit-for-restart handoff, exit code 75, for systemd `Restart=always`). |
 | `ATRIUM_WORKER_UPDATE_MAX_ARTIFACT_BYTES` | Per-artifact fetch cap (default 256 MiB, hard max 1 GiB). |
 | `ATRIUM_WORKER_GIT_ALLOW_LOCAL_REMOTE` | `0` default (production). Never enable on shared/production workers; local/file remotes are for isolated tests/local repos only. |
 | `ATRIUM_WORKER_GIT_CREDENTIAL_HELPER` | Optional absolute path to an owner-managed git credential helper executable. The secret itself is never in URLs, process argv, logs, artifacts, prompts or server payloads. |
 
-### Signing / verifier status (blocker until release pipeline lands)
+### Single-release Linux launcher (optional, owner-managed)
 
 - Update manifests must be signed over canonical manifest bytes and include the worker artifact
   plus every first-party renderer adapter (`static-html`, `playwright-web`, `blazor-static`) and
   dependency bundle hashes in sync, expected version/commit, issue/expiry timestamps and drain
   timeout.
-- Verification fails closed when no trusted key is configured or no real verifier is wired.
-  The worker/config loader currently installs `FailClosedUpdateVerifier` in production; a
-  deterministic fixture verifier (`FixtureUpdateVerifier` + fixture keys) exists only for tests
-  and fixtures and must never be configured in production.
-- **Release signing integration is an explicit blocker/follow-up:** a real asymmetric verifier
-  (e.g. Ed25519/RSA supplied by the release pipeline) must be injected through the
-  `UpdateSignatureVerifier` trait / `UpdateVerifierConfig` together with owner-provisioned public
-  keys. Do not commit private keys or weaken verification.
-- The production bridge uses `UnavailableArtifactFetcher`. A real release needs a
-  reviewed artifact transport and verifier. `ImmediateDrainGate` relies on the
-  idle runtime and the server's command and Git lease checks. Keep the bridge
-  inside that runtime. The fixture adapters exercise the complete handoff locally.
+- Ordinary startup keeps delivery disabled. A key alone grants no permission. Any approval
+  setting requires all four settings above, exactly one public-key source, and the explicit
+  `--launch-managed` option. Keys are `key_id=ed25519:<standard padded base64 of 32 bytes>`;
+  signatures are `ed25519:<standard padded base64 of 64 bytes>`. Sign canonical bytes offline.
+  Keep the private key off the worker. Validate platform, architecture, provenance, channel
+  and compatibility independently before pinning. Require a strictly higher numeric
+  major/minor/patch core. HTTPS responses must be direct 200 identity bodies with exact
+  Content-Length. No proxy, redirects, credentials, Content-Encoding, Content-Range or
+  Transfer-Encoding. Include 1–64 unique dependencies. The 1 GiB aggregate cap includes
+  the worker, all three adapters and all dependencies; the per-file cap also applies.
+  The serialized selection (previous build and dispatch) must fit in 1 MiB.
+- The only executable selected is the Linux worker. It must support `--version` with
+  `atrium-worker VERSION (FULL_COMMIT)` and run without arguments. All renderer and dependency
+  bytes are verified and retained as evidence. They are never executed, unpacked or added to
+  PATH. The runtime builds its registry from the locally configured static HTML program;
+  set `ATRIUM_RENDERER_STATIC_HTML_BIN` to the trusted absolute executable outside the release
+  tree if required. Managed workers reject unlisted executable siblings. Optional adjacent
+  `atrium-modulator` assets are unavailable. Provisioning compatible tools and validating
+  actual registrations remain owner duties.
+  Do not approve releases that need automatic adapter or dependency replacement.
+- Use a trusted fixed launcher at `/opt/atrium/bin/atrium-worker` (root-owned, 0755), a
+  dedicated unprivileged service account, trusted parent directories, `/proc/self/fd`, and a
+  fresh private local executable filesystem directory owned by the service account (0700).
+  Isolate it from task processes and other writers. The service account and its state are a
+  trust boundary: local receipts cannot defend against an administrator or same-UID writer
+  deleting or restoring the whole state. Use one process and one directory per upgrade.
+  `ImmediateDrainGate` relies on the idle runtime and server command/Git lease checks.
+  Use the full runtime: standalone `WorkerUpdateBridge::claim_and_execute` rejects
+  managed delivery before claiming because it cannot confirm the final heartbeat.
+- Pre-create the canonical update root inside the service's writable area. With a job
+  configured, Linux includes its filesystem in the local free-space minimum and uses
+  the worst pressure across volumes and any required host sample. Default clean/stop
+  thresholds are 80/40 GiB, capped per local volume at 20%/10% unless either threshold
+  is explicit. `Stop` or `Unavailable` blocks claims and pre-install retries. Allow
+  idle cleanup to finish. Pending `installed` and terminal reports can still proceed
+  under pressure. This check reserves no space; budget for staging and retained files.
+- Stop the worker before scheduling. Record the job ID and obtain the digest independently.
+  Set the approval variables in an owner-controlled service environment and preflight as
+  the worker with `atrium-worker --launch-managed --check-config`. This checks configuration
+  and persisted selection without starting downloaded code, contacting the publisher or
+  proving that a job is available. Only after owner approval, use
+  a systemd drop-in overriding the fixed startup command. Include the exit policy
+  for older installations of the service template:
+
+  ```ini
+  [Service]
+  ExecStart=
+  ExecStart=/opt/atrium/bin/atrium-worker --launch-managed
+  RestartPreventExitStatus=3
+  ```
+
+### Activation and recovery
+
+The fixed worker on a clean root verifies the download and runs the approved binary's
+`--version` with an empty environment and working directory `/`. This executes code
+before activation. Require success and exactly `atrium-worker VERSION (FULL_COMMIT)`
+followed by a single LF. The worker must be the only entry in its directory, a regular
+single-link file with mode 0500 and the signed size and SHA-256. `pending` records the
+fixed previous build and the signed dispatch.
+`current` is an installation pointer only. `restart-<manifest hex>` consumes the job's
+restart permission before the exit request. A matching `restarted` acknowledgement (ACK)
+and a successful control heartbeat (§3) are both required. The launcher rechecks the
+original expiry deadline, selection, job, attempt and files before atomically renaming
+`pending` to `committed`. Exit 75 asks systemd to invoke the fixed
+launcher again. Each managed startup rechecks the owner pin, signature, validity interval,
+job, receipt, pointer, bundle and executable identity. It executes the verified descriptor
+without arguments and removes delivery approvals from the child. `restarted` records scheduling;
+confirm the new registration separately. Ordinary restarts reuse the committed selection.
+The identity process and its stdout share a five-second deadline. Descendants holding
+the output pipe open cannot extend it.
+
+Exit **0** means success or graceful shutdown; **2** indicates invalid CLI usage.
+The service template leaves exit **3** stopped. This applies to configuration errors,
+permanent registration or heartbeat authentication failures, revocation, protocol
+mismatch, rejected update receipts, failed or uncertain managed handoffs and exhausted
+delivery. Exit **4** is a runtime
+transport error. Automatic restart applies to exit 4 and the approved handoff (75).
+`Restart=always` also retries bad arguments (2) subject to start limits. Check the
+effective unit and drop-ins before starting; use `systemctl stop` for a planned stop.
+
+**Recovery:** stop the service on a pending, damaged, expired, failed or uncertain handoff.
+Preserve the entire directory and reconcile the server job and attempt, audit events,
+`pending`/`committed`, `current`, delivery and restart receipts, and observed registration.
+The server may already show `restarted` while local activation remains pending. Keep
+work paused until the actual running build and adapters are confirmed.
+Never rename pending by hand, clear receipts, or retry a consumed approval. Remove the drop-in
+and all four approval variables to run the unchanged fixed binary after ordinary `--check-config`.
+This rollback needs no activation. Before manifest expiry or another upgrade, have the owner
+promote a verified healthy build to the fixed location, retain a rollback copy, retire the
+approval and use fresh state for a new job. Expired selections refuse managed startup.
 
 ## 2. Checkout sync to `origin/dev`
 
@@ -103,7 +185,10 @@ with zero remaining work before maintenance.
 ## 3. Signed update schedule, drain and restart handoff
 
 1. A global owner or admin uses a session with CSRF or a writable global `ops:admin` PAT to schedule
-   an update with `POST /api/v1/ops/updates`:
+   an update for 1–100 distinct, non-revoked workers with `POST /api/v1/ops/updates`.
+   Neither `ops:read` nor an agent token can schedule. Scheduling, publisher signature
+   and the local owner's release and restart approvals are separate requirements.
+   Example shape (replace the sample validity window before signing):
    ```json
    {
      "worker_ids": ["<worker_id>"],
@@ -146,32 +231,58 @@ with zero remaining work before maintenance.
    matching evidence, including the redacted failure reason. A stale attempt or
    contradictory report returns `409 conflict`.
 3. Worker verification (`atrium-worker` `update::UpdateExecutor`) checks trusted key/signature,
-   expiry, payload/expected version+commit+URL+hash consistency, downloads through the injected
-   fetcher, verifies the worker + all first-party renderer + dependency bundle hashes/sizes, and
+   expiry, payload/expected version+commit+URL+hash consistency and owner approval before
+   drain. After drain it downloads over pinned-base HTTPS, verifies the worker + all
+   first-party renderer + dependency bundle hashes/sizes, and
    rejects unsigned/wrong-key/wrong-hash/wrong-commit/expired/mismatched bundles before any swap.
 4. Drain: scheduling stops new assignments. The server withholds dispatch while
    any command or Git lease is live. Waiting uses no delivery attempt. The worker
    waits for local work to finish, then requires matching `verified` and `draining`
-   acknowledgements. The local drain must finish within `drain_timeout_ms`.
+   acknowledgements. `drain_timeout_ms` (1–3,600,000) bounds the local drain.
+   The server records a drain deadline and checks leases again at `installed` and
+   `restarted`; do not treat the deadline as automatic cancellation.
 5. Before activation the worker checks the signed expiry, actual component bytes,
    size, hashes, metadata, links and prior `current` pointer under the update root.
-   On redelivery of `installed`, a changed pointer, local rollback or damaged file
-   stops the handoff. Inspect the active release before authorizing a replacement.
+   A pending managed installation requires manual reconciliation after interruption.
 6. Restart: `installed` records `drained: true` and `restart_scheduled: false`.
    After acknowledgement the worker rechecks the active files and pointer, then
    requests the handoff and reports `restarted` with `restart_scheduled: true`.
    Both reports require an explicit flag, including retries. Before scheduling,
    check that the running worker supports the two acknowledgements. If an older
    worker reports a premature restart, inspect the service and active release
-   before retrying. With `exit` mode the worker returns code 75 only after the
-   server acknowledges `restarted`. A failed handoff retains the installation evidence.
+   before retrying. A failed handoff retains the installation evidence.
    Confirm the service launcher actually uses the selected release and check the
    next registration's running version, commit and adapters separately.
-7. If a final reply is lost, the running worker repeats the same terminal POST
-   before taking any other work, even after a `run` heartbeat. It keeps this
-   request in memory. After process loss or a rejected receipt, inspect the job,
-   active files and service status before restarting. Never run two instances over
-   the same worker data directory.
+7. An idle claim returning 204 means no dispatch this poll, including lock contention.
+   After an uncertain `verified` or `draining` transition, reclaim only the same worker,
+   job, signed manifest and payload with a strictly higher attempt. Keep the original
+   expiry deadline. Changed identity or a non-increasing positive attempt requires
+   reconciliation. A 204 during retry spends the delivery budget and keeps work paused;
+   it neither resets the budget nor increments the server attempt.
+8. With a pinned release, a lost `installed` reply repeats the same POST and
+   `attempt`, without another download, install or claim. A lost terminal reply
+   also reuses its report. The process holds these reports in memory. While waiting,
+   it keeps heartbeating and takes no new work even after a `run` heartbeat.
+   Shutdown or revocation interrupts HTTPS and prevents later activation steps.
+   After eight consecutive retryable delivery failures (including malformed
+   claim, transition or terminal replies), `update_delivery_exhausted` stops the process.
+   Permanent rejection stops immediately. Only an ordinary idle worker may disable
+   optional update polling on authorization denial. Idle transport outages
+   before a job do not count. After process loss or a rejected receipt, inspect
+   the job, active files and service status before restarting. Never run two
+   instances over the same worker data directory.
+9. After the `restarted` ACK, await the heartbeat still in flight at that ACK or
+   issue a fresh one. Registration and earlier heartbeats cannot substitute. Revocation,
+   auth or protocol failure, shutdown or an unavailable final heartbeat prevents
+   activation; never retry a denial as a new authorization. Ops worker revocation
+   transactionally closes active jobs as `failed` (`worker_revoked`) with event and
+   audit, preserves installed evidence and terminal history, and fences late reports.
+   Revocation cannot undo a committed local selection. Stop the service and reconcile.
+10. Each component has one 120-second deadline including retries, delays and body
+   (10-second connect, 30-second wait for headers per try). Only a timeout before headers
+   or HTTP 502, 503 or 504 allows another GET (three attempts total with delays of
+   250 and 500 ms). Invalid headers, redirects, short bodies and hash mismatches
+   fail immediately. A partial response is never resumed.
 
 ## 4. Stale-build / stale-renderer reporting (Ops / P3-08)
 
@@ -192,11 +303,11 @@ with zero remaining work before maintenance.
 
 ## 5. Owner approval and real smoke steps (blocked in this environment)
 
-The following require explicit owner approval and a real native WSL/Linux environment; tests in
-this repository cover fixture keys/temp bare origins/simulated restart handoff only:
+The following require explicit owner approval and a real native WSL/Linux environment.
+See [local evidence](SMOKE_EVIDENCE.md) for the Linux handoff with loopback HTTPS.
 
 1. Owner provisions real release signing key(s) (private key outside the repo/CI secrets),
-   injects a real `UpdateSignatureVerifier`, and sets public keys via
+   sets worker public keys via
    `ATRIUM_WORKER_UPDATE_TRUSTED_KEYS`/`_FILE` plus `ATRIUM_EXPECTED_COMMIT`/`_VERSION`/
    `ATRIUM_EXPECTED_RENDERERS` on the server.
 2. Owner provisions the worker project repository under `/var/lib/atrium-worker/repos/<project>`
@@ -208,7 +319,7 @@ this repository cover fixture keys/temp bare origins/simulated restart handoff o
 4. Owner performs a reviewed merge, observes a `checkout_sync_jobs` row, worker push to
    `origin/dev` (fast-forward only), persisted remote ref/head evidence and audit/events; verifies
    a diverged remote is left unchanged/needs_attention.
-5. Owner schedules a signed update to the expected commit, observes typed state transitions,
+5. Owner follows the stopped-worker scheduling and launcher procedure above, observes typed state transitions,
    active lease drain, atomic release/current swap and systemd restart, then re-registration with
    the new build commit and stale status cleared. Failure cases must leave the old release intact.
 6. Record actual results or explicit blockers in deployment evidence. Do not claim live smoke
@@ -216,8 +327,7 @@ this repository cover fixture keys/temp bare origins/simulated restart handoff o
 
 ## 6. Known blockers / follow-ups
 
-- Real asymmetric signature verifier + release signing keys/updater bundle hosting are not part
-  of P3; production worker verification fails closed until wired.
-- Real artifact transport, service restart and registration of the selected
-  build require a separate owner-approved smoke test. Keep this gate closed
+- Release signing keys, publisher infrastructure, bundle hosting and owner approval remain external.
+- Live publisher HTTPS, systemd restart and registration of the deployed
+  build on WSL require a separate owner-approved smoke test. Keep this gate closed
   until the release pipeline provides verifiable artifacts.
