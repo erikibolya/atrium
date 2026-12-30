@@ -277,6 +277,14 @@ project, the checked-in development defaults and an ephemeral loopback port. It 
 health, the server version, UTC, creating and dropping a fixture DB, and a sentinel row after
 replacing the container. Its exit trap removes the disposable project's volume.
 
+## Concurrent session activity
+
+Run `cargo test -p atrium-server --test p1_02_db --test at_s06_brief_images --test p7_03_recovery_db --test p3_02_http`
+against PostgreSQL 17. A trigger holds a real session activity update between authentication
+and publication. Concurrent image reimport and preview repair must preserve annotations
+and attachment identity. An uncommitted revocation must still block publication. Recovery
+tests observe both the command lock and the idempotency wait before releasing the requests.
+
 ## Current automated suite inventory
 
 Run locally with the project-local toolchain and a disposable PostgreSQL 17 test server:

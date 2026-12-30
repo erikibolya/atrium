@@ -257,9 +257,30 @@ async fn lease_race_recovery_rejects_late_stale_results_and_is_concurrency_safe(
     );
     let body = json!({ "reason_code": "stuck_lease", "note": "concurrent recover" });
     let uri = format!("/api/v1/ops/actions/runs/{run2}/recover");
-    let (first, second) = tokio::join!(
+    // Hold the first recovery at its command lock until the other request is
+    // waiting on the same idempotency key. This forces a real overlap at
+    // recovery admission even when one HTTP request authenticates faster.
+    let mut blocker = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM worker_commands WHERE id=$1 FOR UPDATE")
+        .bind(claimed2.command.id)
+        .fetch_one(blocker.as_mut())
+        .await
+        .unwrap();
+    let release = async {
+        support::db::wait_for_row_waiter(&mut blocker, "recover command").await;
+        support::db::wait_for_lock_wait(
+            &app.pool,
+            "INSERT INTO knowledge_idempotency_keys",
+            Some(false),
+            "concurrent recovery idempotency claim",
+        )
+        .await;
+        blocker.commit().await.unwrap();
+    };
+    let (first, second, ()) = tokio::join!(
         send_json(&app, Method::POST, &uri, headers.clone(), Some(&body)),
         send_json(&app, Method::POST, &uri, headers.clone(), Some(&body)),
+        release,
     );
     assert_eq!(first.status, StatusCode::OK, "first: {}", first.text);
     assert_eq!(second.status, StatusCode::OK, "second: {}", second.text);

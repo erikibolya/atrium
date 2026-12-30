@@ -5,7 +5,7 @@
 use super::{apply_policy, parse_project_role, parse_project_status, require_actor};
 use crate::AppState;
 use crate::api::http::{conflict_error, forbidden_error, lock_error};
-use crate::auth::{Principal, invalid_token_error, session_expired_error};
+use crate::auth::{Principal, SessionRepository, invalid_token_error, session_expired_error};
 use crate::authz::{AccessPolicy, Capability};
 use crate::error::{ApiError, ApiResult};
 use crate::queue::TaskRecord;
@@ -186,6 +186,9 @@ impl<'a> MutationCredential<'a> {
             return Err(forbidden_error());
         }
         let deadline = if let Some(session) = self.principal.session.as_ref() {
+            SessionRepository::finish_activity(conn, session.session_id)
+                .await
+                .map_err(|error| lock_error(&error))?;
             let (stored,csrf,expires): (String,String,OffsetDateTime) = sqlx::query_as(
                 "SELECT token_hash,csrf_token_hash,LEAST(expires_at,last_seen_at+$3::interval)
                  FROM sessions WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL FOR SHARE NOWAIT",
