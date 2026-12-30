@@ -20,7 +20,9 @@ env:
 jobs:
   rust:
     name: Rust workspace
-    runs-on: ubuntu-24.04
+    # Resolute ships AppArmor's bwrap-userns-restrict profile. Keep the
+    # runner's namespace policy and the application sandbox intact.
+    runs-on: ubuntu-26.04
     services: &test-services
       postgres:
         image: postgres:17-alpine
@@ -54,11 +56,11 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - name: Ubuntu Noble dependencies for containment, WebM and PostgreSQL fixtures
+      - name: Ubuntu Resolute dependencies for containment, WebM and PostgreSQL fixtures
         run: |
           sudo apt-get update --error-on=any
           sudo apt-get install -y bubblewrap iproute2 util-linux python3 ffmpeg ca-certificates curl gpgv \
-            libicu74 libldap2 libxml2 libxslt1.1 libreadline8t64 liblz4-1 libzstd1 \
+            libicu78 libldap2 libxml2-16 libxslt1.1 libreadline8t64 liblz4-1 libzstd1 \
             libpam0g libsystemd0 libssl3t64 libgssapi-krb5-2 libuuid1 zlib1g
           source scripts/ci/bubblewrap.sh
           test -x /opt/google/chrome/chrome
@@ -139,7 +141,7 @@ jobs:
 
   extension:
     name: Atrium Capture extension
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     services: *test-services
     steps:
       - *checkout
@@ -330,9 +332,37 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Check committed contract schemas on Windows
         run: cargo test --locked -p atrium-contracts --test schema_export
+      - name: Require Media Foundation on the disposable Windows Server runner
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module ServerManager
+          $feature = Get-WindowsFeature Server-Media-Foundation
+          $feature | Format-List Name, InstallState
+          if (-not $feature.Installed) {
+            $result = Install-WindowsFeature Server-Media-Foundation
+            $result | Format-List Success, RestartNeeded, ExitCode
+            if (-not $result.Success -or $result.RestartNeeded -eq 'Yes') {
+              throw 'Media Foundation setup failed or needs a reboot'
+            }
+          }
+          if (-not (Get-WindowsFeature Server-Media-Foundation).Installed) {
+            throw 'Media Foundation unavailable'
+          }
+          foreach ($dll in 'mfplat.dll', 'mfreadwrite.dll', 'mfh264enc.dll') {
+            $path = Join-Path ([Environment]::SystemDirectory) $dll
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing Media Foundation component: $dll"
+            }
+            Get-Item -LiteralPath $path | Select-Object Name, Length
+          }
       - name: Windows recording engine
         working-directory: apps/desktop/src-tauri
-        run: cargo test --locked -p atrium-windows-capture --all-targets
+        shell: bash
+        run: |
+          cargo test --locked -p atrium-windows-capture --all-targets -- --format pretty --color never | tee windows-engine.log
+          grep -Fq 'encoder::tests::synthetic_nv12_produces_one_avc_track_in_memory ... ok' windows-engine.log
+          grep -Fq 'privacy::tests::trusted_inheritance_is_hardened_individually_and_exclusively ... ok' windows-engine.log
       # Limit library tests to Capture: the updater IPC fixture signs a disposable payload.
       - name: Default desktop Capture and GDI backend
         working-directory: apps/desktop/src-tauri
