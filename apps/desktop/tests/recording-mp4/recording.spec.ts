@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { createMemoryDraftStorage } from "../../src/modules/capture/storage";
-import type { CaptureVideoResult, DraftWrite } from "../../src/modules/capture/types";
+import type { CaptureVideoResult, DraftWrite, HotkeyStatus } from "../../src/modules/capture/types";
 
 function silentClip(path: string): CaptureVideoResult {
   execFileSync("ffmpeg", [
@@ -35,6 +35,8 @@ test("Windows picker → silent MP4 → saved timestamp and decoded frame after 
       case "capture_draft_list": return store.list();
       case "capture_draft_load": return store.load(args.draftId as string);
       case "capture_draft_save": return store.save(args.draft as DraftWrite, args.expectedRevision as string | null);
+      case "capture_hotkey_status":
+        return { supported: true, accelerator: null, backend: "windows", error: null } satisfies HotkeyStatus;
       case "capture_video_start":
         expect(args.capturePageId).toBe("0193b7a2-5c1e-4f30-9a44-2b8f1c6d9e32");
         starts.push(args.request);
@@ -51,6 +53,8 @@ test("Windows picker → silent MP4 → saved timestamp and decoded frame after 
   });
   await page.goto("/tests/recording-mp4/index.html");
   await expect(page.getByTestId("capture-sources-empty")).toBeVisible();
+  const shortcut = page.getByRole("button", { name: /Ctrl\+Shift\+4/ });
+  await expect(shortcut).toHaveAttribute("aria-pressed", "false");
   await expect(page.getByText(/Windows system dialog/)).toContainText("H.264 (MP4) without audio");
   const consent = page.getByRole("checkbox", { name: /for this recording only/ });
   const start = page.getByTestId("capture-video-start");
@@ -107,6 +111,7 @@ test("Windows picker → silent MP4 → saved timestamp and decoded frame after 
     media: { mime: clip.mime, size_bytes: clip.size_bytes, duration_ms: clip.duration_ms },
   }]);
   await page.reload();
+  await expect(shortcut).toHaveAttribute("aria-pressed", "false");
   await expect(consent).not.toBeChecked();
   await expect(start).toBeDisabled();
   await page.getByRole("button", { name: "Restore: Windows recording" }).click();
