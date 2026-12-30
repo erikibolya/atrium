@@ -301,6 +301,8 @@ Tasks:
   notifications, needs-attention badge, shared contracts with server.
 - [x] **P6-03 Hub/Board UI**: projects, board tabs, task detail, needs-attention, run evidence,
   metrics summary; responsive/keyboard accessible; i18n EN/CS.
+  Active filters show a count. Each field can be cleared with Escape. Invalid
+  priorities or searches show localized explanations and leave other filters active.
 - [x] **P6-04 Studio UI**: variant compare/preview, viewports/resizer/fullscreen, brief/comment/
   decision panels, annotations/visual proof comparison; keyboard/focus tests.
 - [x] **P6-05 Capture UI integration**: desktop capture window + extension pairing/connection,

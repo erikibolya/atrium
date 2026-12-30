@@ -45,6 +45,7 @@ import type {
 import type { HubPermissions } from "./permissions";
 
 const DEFAULT_TABS: BoardTab[] = ["backlog", "queued", "in_progress", "failed", "done"];
+const MAX_BOARD_SEARCH_CHARS = 200;
 
 type BoardViewTab = BoardTab | "attention" | "approvals";
 
@@ -90,7 +91,14 @@ function parsePriorityInput(raw: string): number | undefined {
   if (!trimmed) return undefined;
   if (!/^-?\d+$/.test(trimmed)) return undefined;
   const parsed = Number.parseInt(trimmed, 10);
-  return Number.isFinite(parsed) ? parsed : undefined;
+  return parsed >= -2147483648 && parsed <= 2147483647 ? parsed : undefined;
+}
+
+function clearFieldOnEscape(event: React.KeyboardEvent<HTMLInputElement>, setValue: (value: string) => void) {
+  if (event.key !== "Escape" || event.nativeEvent.isComposing || !event.currentTarget.value) return;
+  event.preventDefault();
+  event.stopPropagation();
+  setValue("");
 }
 
 export function BoardView({ api, projectId, permissions, onSelectTask, currentAccountId, initialLocation }: BoardViewProps) {
@@ -119,8 +127,14 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
     setCreatedNotice(false);
   }, [projectId, currentAccountId]);
 
-  const trimmedSearch = search.trim();
+  // Match BoardQuery's Unicode character limit and signed 32-bit priority.
+  const searchText = search.trim();
+  const invalidSearch = searchText.length > 2 * MAX_BOARD_SEARCH_CHARS ||
+    Array.from(searchText).length > MAX_BOARD_SEARCH_CHARS;
+  const trimmedSearch = invalidSearch ? "" : searchText;
   const priority = parsePriorityInput(priorityInput);
+  const invalidPriority = Boolean(priorityInput.trim()) && priority === undefined;
+  const filterCount = Number(Boolean(trimmedSearch)) + Number(priority !== undefined);
 
   React.useEffect(() => {
     if (typeof window === "undefined") return;
@@ -330,7 +344,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
   };
   const tabs = separateBacklog ? DEFAULT_TABS : DEFAULT_TABS.filter(tab => tab !== "backlog");
   const tabItems = items.filter((item) => item.tab === boardTab);
-  const hasActiveFilter = Boolean(trimmedSearch) || priority !== undefined;
+  const hasActiveFilter = filterCount > 0;
   const legacyBacklog = !separateBacklog && boardTab === "queued" && !hasActiveFilter &&
     !hasMore && !boardQuery.isFetching && tabItems.every(item => item.status === "backlog" && !item.active_child_count);
   const loading = boardQuery.isPending || (boardQuery.isFetching && !snapshot);
@@ -425,13 +439,16 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
             />
             <Input
               ref={searchInputRef}
-              aria-keyshortcuts="/"
+              aria-keyshortcuts="/ Escape"
+              aria-invalid={invalidSearch}
+              aria-describedby={invalidSearch ? "hub-board-search-error" : undefined}
               title={t("board.keyboardHint")}
               aria-label={t("board.search.label")}
               placeholder={t("board.search.placeholder")}
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              className="h-7 w-full pl-7 pr-7"
+              onKeyDown={event => clearFieldOnEscape(event, setSearch)}
+              className={cn("h-7 w-full pl-7 pr-7", trimmedSearch && "border-brand")}
             />
             {search ? (
               <button
@@ -455,25 +472,33 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
             </label>
             <Input
               id="hub-board-priority"
+              aria-keyshortcuts="Escape"
+              title={t("board.priority.hint")}
+              aria-invalid={invalidPriority}
+              aria-describedby={invalidPriority ? "hub-board-priority-error" : undefined}
               aria-label={t("board.priority.label")}
               inputMode="numeric"
               placeholder={t("board.priority.any")}
               value={priorityInput}
               onChange={(event) => setPriorityInput(event.target.value)}
-              className="h-7 w-24"
+              onKeyDown={event => clearFieldOnEscape(event, setPriorityInput)}
+              className={cn("h-7 w-28", priority !== undefined && "border-brand")}
             />
           </div>
-          {hasActiveFilter ? (
+          {hasActiveFilter || invalidSearch || invalidPriority ? (
             <Button
               variant="ghost"
               size="xs"
               onClick={() => {
                 setSearch("");
                 setPriorityInput("");
+                searchInputRef.current?.focus();
               }}
               className="motion-reduce:transition-none"
             >
-              {t("common.clear")}
+              {hasActiveFilter
+                ? t("board.clearActive", { count: i18n.formatNumber(filterCount) })
+                : t("board.clearFilters")}
             </Button>
           ) : null}
           {temporaryAgents > 0 ? (
@@ -495,6 +520,16 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
             </Button>
           ) : null}
         </div>
+        {invalidSearch && (
+          <p role="status" id="hub-board-search-error" className="text-xs text-danger">
+            {t("board.search.invalid", { limit: i18n.formatNumber(MAX_BOARD_SEARCH_CHARS) })}
+          </p>
+        )}
+        {invalidPriority && (
+          <p role="status" id="hub-board-priority-error" className="text-xs text-danger">
+            {t("board.priority.invalid")}
+          </p>
+        )}
         {createdNotice ? (
           <p
             role="status"

@@ -27,6 +27,54 @@ function memoryCache(initial?: AccountPreferencesView): PreferencesCache {
 }
 
 describe("Hub module board projection (contract board_snapshot fixture)", () => {
+  it("counts Unicode characters in trimmed searches and keeps valid priority filters applied", async () => {
+    const api = createFakeHubApi();
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    const search = screen.getByLabelText("Search tasks");
+    const atLimit = "📋".repeat(200);
+    fireEvent.change(screen.getByLabelText("Priority"), { target: { value: "10" } });
+    fireEvent.change(search, { target: { value: ` ${atLimit} ` } });
+    expect(api.calls.filter(c => c.method === "getBoard").at(-1)?.args[1]).toMatchObject({ q: atLimit, priority: 10 });
+    fireEvent.change(search, { target: { value: `${atLimit}x` } });
+    expect(search).toHaveAccessibleDescription(/Search ignored.*200/);
+    expect(search).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByRole("button", { name: "Clear filters (1)" })).toBeVisible();
+    expect(await screen.findByRole("tab", { name: "In progress: 1" })).toBeVisible();
+    for (const call of api.calls.filter(c => c.method === "getBoard")) {
+      expect(call.args[1]).not.toMatchObject({ q: `${atLimit}x` });
+    }
+  });
+
+  it.each([
+    ["en", "Priority", "Priority ignored", "Clear filters"],
+    ["cs", "Priorita", "Filtr priority se nepoužil", "Vymazat filtry"],
+  ] as const)("explains invalid priorities without sending them to the board (%s)", async (locale, label, hint, clear) => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeHubApi({ state: { preferences: makePreferences({ locale }) } });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    const priority = await screen.findByLabelText(label);
+    for (const value of ["2147483648", "-2147483649", "2.5"]) {
+      fireEvent.change(priority, { target: { value } });
+      expect(priority).toHaveAttribute("aria-invalid", "true");
+      expect(priority).toHaveAccessibleDescription(new RegExp(hint));
+      expect(screen.getByText(new RegExp(hint))).toHaveClass("text-danger");
+      expect(screen.getByText("Add receipt PDF export")).toBeVisible();
+    }
+    for (const call of api.calls.filter(c => c.method === "getBoard")) {
+      expect(call.args[1]).not.toHaveProperty("priority");
+    }
+    await user.click(screen.getByRole("button", { name: clear }));
+    expect(priority).toHaveValue("");
+    expect(screen.queryByText(new RegExp(hint))).toBeNull();
+    for (const value of [-2147483648, 0, 2147483647]) {
+      fireEvent.change(priority, { target: { value: String(value) } });
+      expect(priority).not.toHaveAttribute("aria-invalid", "true");
+      expect(api.calls.filter(c => c.method === "getBoard").at(-1)?.args[1]).toMatchObject({ priority: value });
+    }
+  });
+
   it("places each tab's summary before empty results, including filtered approvals and attention", async () => {
     const user = userEvent.setup({ delay: null });
     const submitted = makeTask({ status: "backlog", pending_approver_id: "owner", title: "Check wording" });
@@ -55,7 +103,7 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     expect(await screen.findByText("Review wording")).toBeVisible();
     await user.type(screen.getByLabelText("Priority"), "9");
     expect(await screen.findByText("No matching tasks.")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Clear" }));
+    await user.click(screen.getByRole("button", { name: "Clear filters (1)" }));
     expect(await screen.findByText("Review wording")).toBeVisible();
     expect(api.state.projectTasks).toEqual([submitted]);
   });
@@ -82,6 +130,31 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     expect(screen.getByLabelText("Priority")).toHaveValue("12");
     expect(await screen.findByRole("tab", { name: "Blocked: 1" })).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByText("Add receipt PDF export")).toBeVisible();
+    const search = screen.getByLabelText("Search tasks");
+    const priority = screen.getByLabelText("Priority");
+    expect(search).toHaveClass("border-brand");
+    expect(priority).toHaveClass("border-brand");
+    expect(screen.getByRole("button", { name: "Clear filters (2)" })).toBeVisible();
+    await user.click(priority);
+    await user.keyboard("{Escape}");
+    expect(priority).toHaveFocus();
+    expect(priority).toHaveValue("");
+    expect(search).toHaveValue("receipt");
+    await user.type(priority, "12");
+    await user.click(search);
+    fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+    expect(search).toHaveValue("receipt");
+    await user.keyboard("{Escape}");
+    expect(search).toHaveValue("");
+    expect(priority).toHaveValue("12");
+    await user.type(search, "receipt");
+    await user.click(screen.getByRole("button", { name: "Clear filters (2)" }));
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("");
+    expect(priority).toHaveValue("");
+    expect(await screen.findByRole("tab", { name: "Blocked: 1" })).toHaveAttribute("aria-selected", "true");
+    await user.type(search, "receipt");
+    await user.type(priority, "12");
     page.rerender(view(otherId));
     await waitFor(() => expect(screen.getByLabelText("Search tasks")).toHaveValue(""));
     expect(screen.getByLabelText("Priority")).toHaveValue("");
