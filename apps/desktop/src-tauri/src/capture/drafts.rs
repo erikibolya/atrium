@@ -1371,8 +1371,7 @@ mod tests {
             "media":{"mime":"image/png", "size_bytes":8, "width":1, "height":1}
         });
         let revision = store.save_draft(draft.clone()).unwrap().revision;
-        // Create the external link outside any store operation. Holding the
-        // root guard here would block CreateHardLinkW at the destination.
+        // Simulate an external link created between store operations.
         let dir = root.join(&id);
         for name in [DRAFT_FILE, MEDIA_FILE] {
             let shared = root.join("other");

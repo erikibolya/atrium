@@ -226,6 +226,61 @@ fn ancestor_allows_writers_but_blocks_rename_until_released() {
 }
 
 #[test]
+fn private_guards_pin_directories_during_publish_replace_and_retirement() {
+    let root = Scratch::new();
+    let staging = root.0.join(".creating");
+    let live = root.0.join("live");
+    let retired = root.0.join(".deleting");
+    let parent = directory_guard(&root.0, true, true).unwrap();
+    create_directory(&staging).unwrap();
+    let guard = directory_guard(&staging, true, true).unwrap();
+    assert!(fs::rename(&staging, &live).is_err());
+    let publish = |dir: &Path, bytes: &[u8]| {
+        let temp = dir.join(".draft.json.tmp");
+        let target = dir.join("draft.json");
+        create_file(&temp).unwrap().write_all(bytes).unwrap();
+        fs::rename(temp, &target).unwrap();
+        assert_private(&inspect(&target));
+        assert_eq!(fs::read(target).unwrap(), bytes);
+    };
+    publish(&staging, b"first");
+    drop(guard);
+    fs::rename(&staging, &live).unwrap();
+    let guard = directory_guard(&live, true, true).unwrap();
+    publish(&live, b"second");
+    assert!(fs::rename(&live, &retired).is_err());
+    drop(guard);
+    fs::rename(&live, &retired).unwrap();
+    assert_private(&parent);
+    assert_private(&inspect(&retired));
+    assert_eq!(fs::read(retired.join("draft.json")).unwrap(), b"second");
+}
+
+#[test]
+fn long_account_paths_keep_private_creation_and_stream_checks() {
+    let root = Scratch::new();
+    let account = root.0.join(format!("v2-{}", "a".repeat(64)));
+    create_directory(&account).unwrap();
+    let dir = account.join("b".repeat(180));
+    assert!(dir.as_os_str().encode_wide().count() > 260);
+    let wide = wide_path(&dir).unwrap();
+    assert!(String::from_utf16_lossy(&wide).starts_with(r"\\?\"));
+    let ambiguous = Path::new(r"C:\drafts").join("x".repeat(240)).join("..");
+    assert_eq!(wide_path(&ambiguous.join("alias")), Err(InsecureStorage));
+    create_directory(&dir).unwrap();
+    let guard = directory_guard(&dir, true, true).unwrap();
+    assert_private(&guard);
+    let path = dir.join("draft.json");
+    create_file(&path).unwrap().write_all(b"private").unwrap();
+    assert_private(&read_file(&path).unwrap());
+    assert_eq!(
+        create_file(&dir.join("draft.json:extra")).unwrap_err(),
+        InsecureStorage
+    );
+    assert_eq!(fs::read(path).unwrap(), b"private");
+}
+
+#[test]
 fn explicit_full_access_for_the_same_trustees_is_not_inheritance() {
     let root = Scratch::new();
     let path = root.0.join("explicit.json");

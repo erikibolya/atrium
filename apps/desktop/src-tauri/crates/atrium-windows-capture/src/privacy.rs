@@ -8,7 +8,7 @@ use std::os::windows::{
     ffi::OsStrExt,
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
-use std::path::{Component, Path};
+use std::path::{Component, Path, Prefix};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::{LocalFree, ERROR_SUCCESS, INVALID_HANDLE_VALUE},
@@ -157,6 +157,23 @@ fn wide_path(path: &Path) -> Result<Vec<u16>, Error> {
     }))?;
     let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
     require(!name.contains(&0))?;
+    // Account hashes plus staging and temporary names can exceed MAX_PATH.
+    // Unlike std::fs, raw Win32 calls don't supply an extended path prefix.
+    // Only prefix already-normalized absolute drive paths: verbatim parsing
+    // must not change which components the directory guards checked.
+    if name.len() >= 248
+        && path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+    {
+        let normalized: std::path::PathBuf = path.components().collect();
+        require(normalized.as_os_str() == path.as_os_str())?;
+        require(path.components().all(|c| match c {
+            Component::Prefix(_) | Component::RootDir => true,
+            Component::Normal(part) => !matches!(part.encode_wide().last(), Some(32 | 46)),
+            _ => false,
+        }))?;
+        name.splice(..0, r"\\?\".encode_utf16());
+    }
     name.push(0);
     Ok(name)
 }
@@ -241,7 +258,11 @@ fn open(path: &Path, operation: Operation, exclusive: bool) -> Result<File, Erro
     // Attribute-only handles don't participate in delete sharing checks.
     let share = if exclusive {
         0
-    } else if matches!(operation, Operation::Ancestor) {
+    } else if matches!(operation, Operation::Ancestor | Operation::PrivateDirectory) {
+        // A rename opens the destination directory for FILE_ADD_FILE or
+        // FILE_ADD_SUBDIRECTORY. Allow that open under the verified user-only
+        // DACL while still denying delete sharing on the directory itself.
+        // Profile, migration, cleanup and file handles remain restrictive.
         FILE_SHARE_READ | FILE_SHARE_WRITE
     } else {
         FILE_SHARE_READ
