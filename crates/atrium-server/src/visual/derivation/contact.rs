@@ -55,6 +55,12 @@ pub(super) fn decode(
     let (pixels, metadata) =
         sandbox::run(bytes, &filter, size * times.len(), Duration::from_secs(5))?;
     if pixels.len() != size * times.len() || !matches_pts(&metadata, &times) {
+        #[cfg(test)]
+        eprintln!(
+            "decoded RGB length matches={}; PTS match={}",
+            pixels.len() == size * times.len(),
+            matches_pts(&metadata, &times)
+        );
         return None;
     }
     let last = times.len() - 1;

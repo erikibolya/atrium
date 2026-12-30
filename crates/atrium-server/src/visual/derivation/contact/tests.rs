@@ -54,6 +54,7 @@ fn real_webm_contact_sheet() {
     let bytes = fixture("N");
     let times = [0, 250, 500, 750];
     assert_eq!(webm::inspect(&bytes, 64, 48, 1000).unwrap(), times);
+    assert_eq!(webm::inspect(&bytes, 64, 48, 750).unwrap(), times);
     let sheet = decode(&bytes, 64, 48, 750).expect("sandboxed VP8 decode at last PTS");
     assert_eq!(sheet.timestamps_ms, times);
     let sparse = fixture("floor(N*40/3)");

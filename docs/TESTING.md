@@ -293,8 +293,10 @@ BRIEF_BROWSER=chromium npm run test:studio --prefix apps/desktop -- --reporter=l
   Use the [local decoder commands](runbooks/visual-decoder.md) or the
   [CI-only runner](../scripts/ci/decoder.sh) for sandbox, persistence, headers and video proof.
   The MV3 job runs `bash scripts/ci/decoder.sh --preflight` before the preview-enabled
-  browser scenario. This checks FFmpeg startup inside the sandbox and verifies four
-  synthetic frames and their timestamps. The Rust job runs the complete suite.
+  browser scenario. This checks FFmpeg startup, stack and address-space limits inside
+  the sandbox and verifies four synthetic frames and their timestamps. The Rust job
+  runs the complete suite. To check a large inherited thread stack on Linux, run
+  the decoder unit suite under `prlimit --stack=67108864 --` where permitted.
 - [Studio and Hub](../apps/desktop/tests/studio-live/studio.spec.ts): reopen the held
   task and study, compare images, seek each proof video independently, reply, confirm
   only the latest proof and exercise STOP. Verify retained evidence and no implicit

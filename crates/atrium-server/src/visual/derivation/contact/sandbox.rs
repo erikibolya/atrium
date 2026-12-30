@@ -143,28 +143,49 @@ fn exchange(
             && b == ReadState::Eof
             && let Some(status) = guard.0.try_wait().ok()?
         {
+            #[cfg(test)]
+            eprintln!(
+                "isolated process: {status}; sent all={closed}; RGB bytes={}/{}; metadata bytes={}",
+                pixels.len(),
+                limit,
+                times.len()
+            );
             return (closed && status.success()).then_some((pixels, times));
         }
         if !progress && a != ReadState::Progress && b != ReadState::Progress {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+    #[cfg(test)]
+    eprintln!("isolated process exceeded {timeout:?}");
     None
 }
 
-fn decoder() -> Command {
-    let mut command = isolated(&[]);
+fn limited(extra_mounts: &[&str]) -> Command {
+    let mut command = isolated(extra_mounts);
+    // FFmpeg still creates pipeline threads with a single codec thread.
+    // Bound their default stacks and glibc's arena reservations inside the
+    // existing 512 MiB address space, independent of the launching service.
     command.args([
+        "--setenv",
+        "MALLOC_ARENA_MAX",
+        "1",
         "--",
         "/prlimit",
         "--as=536870912",
+        "--stack=8388608",
         "--cpu=3",
         "--core=0",
         "--nofile=32",
         "--fsize=0",
         "--",
-        "/ffmpeg",
     ]);
+    command
+}
+
+fn decoder() -> Command {
+    let mut command = limited(&[]);
+    command.arg("/ffmpeg");
     command
 }
 
@@ -236,7 +257,7 @@ fn real_webm_contact_sandbox() {
     assert!(version.success(), "isolated FFmpeg startup: {version}");
 
     // This trusted probe replaces FFmpeg inside the same namespace setup.
-    let probe = isolated(&["--ro-bind", "/usr/bin/python3", "/usr/bin/python3"]);
+    let probe = limited(&["--ro-bind", "/usr/bin/python3", "/usr/bin/python3"]);
     let status = Command::new("/usr/bin/python3")
         .env_clear()
         .current_dir("/")
@@ -245,10 +266,12 @@ fn real_webm_contact_sandbox() {
         .arg(probe.get_program())
         .args(probe.get_args())
         .args([
-            "--",
             "/usr/bin/python3", "-IS", "-c",
-            "import os,socket\n\
+            "import os,resource,socket\n\
              assert not any(os.path.exists(p) for p in ['/proc','/home','/work','/etc','/dev','/run','/tmp'])\n\
+             assert resource.getrlimit(resource.RLIMIT_AS) == (536870912,)*2\n\
+             assert resource.getrlimit(resource.RLIMIT_STACK) == (8388608,)*2\n\
+             assert os.environ.pop('MALLOC_ARENA_MAX',None) == '1'\n\
              assert not os.environ.keys() - {'PWD','LC_CTYPE'}\n\
              assert os.statvfs('/').f_flag & os.ST_RDONLY\n\
              assert all(name == 'lo' for _,name in socket.if_nameindex())\n\

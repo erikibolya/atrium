@@ -50,7 +50,9 @@ CPU and process-count limits as well; `prlimit` applies per process.
 - One active decode per server process, no waiting. The subprocess has a
   five-second wall deadline, three CPU seconds, 512 MiB address space, 32 file
   descriptors, zero core/file size, no host network, no project, home or
-  artifact mounts and no inherited environment. The parent caps RGB at
+  artifact mounts and no inherited environment. The launcher caps the stack at
+  8 MiB and sets `MALLOC_ARENA_MAX=1` inside the sandbox to bound virtual memory
+  reserved by FFmpeg pipeline threads. The parent caps RGB at
   12,960,000 bytes and timestamp output at 32 KiB. Neither stream is logged.
 - The result contains four actual frames in row-major order, selected at
   indices `0`, `floor(last/3)`, `floor(2*last/3)`, `last`. Each fits 160×90
