@@ -61,11 +61,11 @@ pub(super) async fn record(
         "drained": row.try_get::<Option<bool>, _>("drained")?,
         "restart_scheduled": row.try_get::<Option<bool>, _>("restart_scheduled")?,
         "error_code": row.try_get::<Option<&str>, _>("last_error_code")?,
+        "attempt": row.try_get::<i32, _>("attempt")?,
     });
     let mut payload = metadata.clone();
     let deadline: Option<OffsetDateTime> = row.try_get("drain_deadline_at")?;
     payload["drain_deadline_at_ms"] = json!(deadline.map(|v| v.unix_timestamp_nanos() / 1_000_000));
-    payload["attempt"] = json!(row.try_get::<i32, _>("attempt")?);
     let event = NewEvent::new(event_type, None, actor, payload, now)
         .with_links(None, None, Some(worker_id))
         .with_resource("worker_update_job", job_id.to_string(), None);

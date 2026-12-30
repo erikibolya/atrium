@@ -84,6 +84,22 @@ try {
       await page.goto("about:blank");
       await page.goto(origin + `tests/e2e/access.html#workers-${locale}`);
       await checkWorkers(page, locale);
+      await page.goto("about:blank");
+      await page.goto(origin + `tests/e2e/access.html#workers-detail-${locale}`);
+      const workers = page.getByTestId("ops-workers");
+      const cs = locale === "cs";
+      await workers.getByRole("button", { name: `${cs ? "Zobrazit workera" : "Inspect worker"}: wsl-worker-1` }).click();
+      const detail = workers.getByTestId("worker-detail");
+      const active = detail.getByRole("button", {
+        name: `${cs ? "Prozkoumat úlohu aktualizace" : "Inspect update job"}: 0193b7a2-5c1e-7f30-9a44-2b8f1c6d9a10`,
+        exact: true,
+      });
+      await active.focus();
+      await page.keyboard.press("Enter");
+      await expect(page.getByTestId("update-job-detail-dialog").getByRole("checkbox")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(active).toBeFocused();
+      await checkAbandon(page, workers, cs, true);
       assert.deepEqual(errors, []);
       console.log(`Ops workers ${locale} ${width}×${height} @${deviceScaleFactor}x passed`);
     }
@@ -186,4 +202,41 @@ async function checkWorkers(page, locale) {
   await expect(inspect).toHaveAttribute("aria-pressed", "false");
   assert.deepEqual(await page.evaluate(() => window.workerCalls.filter(call =>
     ["revokeWorker", "scheduleUpdate", "updateWorkerCapacity"].includes(call.method))), []);
+  await checkAbandon(page, workers, cs);
+}
+
+async function checkAbandon(page, workers, cs, fromDetail = false) {
+  const inspect = workers.getByRole("button", { name: cs ? /Prozkoumat úlohu aktualizace/ : /Inspect update job/ });
+  await inspect.focus();
+  await expect(inspect).toBeInViewport({ ratio: 0.99 });
+  await page.keyboard.press("Enter");
+  const update = page.getByTestId("update-job-detail-dialog");
+  const abandon = update.getByRole("button", { name: cs ? "Označit jako selhané" : "Mark as failed" });
+  await expect(abandon).toBeDisabled();
+  const consent = update.getByRole("checkbox");
+  await expect(update.getByRole("heading").first()).toBeInViewport({ ratio: 0.99 });
+  await page.keyboard.press("Tab");
+  await expect(consent).toBeFocused();
+  await expect(consent).toBeInViewport({ ratio: 0.99 });
+  await expect(consent.locator("..")).toBeInViewport({ ratio: 0.99 });
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Tab");
+  await expect(abandon).toBeFocused();
+  await expect(abandon).toBeInViewport({ ratio: 0.99 });
+  assert.ok(await update.evaluate(el => el.scrollWidth <= el.clientWidth), "Update dialog horizontal overflow");
+  await page.keyboard.press("Enter");
+  await expect(update).toContainText("operator_abandoned");
+  await page.keyboard.press("Escape");
+  if (fromDetail) {
+    await expect(workers.getByTestId("worker-detail")).toBeVisible();
+    await expect(inspect).toHaveCount(0);
+    const back = workers.getByRole("button", { name: cs ? "Zpět na seznam workerů" : "Back to worker list" });
+    await expect(back).toBeFocused();
+    await expect(back).toBeInViewport({ ratio: 0.99 });
+  } else {
+    await expect(workers.locator("[data-job-id] [data-state=failed]")).toHaveCount(1);
+    await expect(inspect).toBeFocused();
+    await expect(inspect).toBeInViewport({ ratio: 0.99 });
+  }
+  assert.equal(await page.evaluate(() => window.workerCalls.filter(c => c.method === "abandonUpdate").length), 1);
 }

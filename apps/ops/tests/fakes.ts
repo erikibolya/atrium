@@ -1232,6 +1232,7 @@ export function createFakeApi(overrides: Partial<OpsApi> = {}): FakeOpsApi {
     listUpdateJobs: async () => ({ items: fixtureUpdateJobs() }),
     getUpdateJob: async (jobId: string) =>
       fixtureUpdateJobView({ job_id: jobId }),
+    abandonUpdate: async () => { throw new Error("Unexpected update abandonment"); },
     scheduleUpdate: async (input: {
       worker_ids: string[];
       signed_manifest: SignedUpdateManifest;
@@ -1337,6 +1338,7 @@ export function createFakeApi(overrides: Partial<OpsApi> = {}): FakeOpsApi {
     "revokeAgentTokenAdmin",
     "listUpdateJobs",
     "getUpdateJob",
+    "abandonUpdate",
     "scheduleUpdate",
     "getStaleBuilds",
     "refreshStaleBuilds",

@@ -505,14 +505,27 @@ impl WorkerUpdateBridge {
         self.dispatcher.clear();
         let pending = &mut delivery.pending;
         if pending.is_none() {
+            let expected = match &delivery.redelivery {
+                Some((worker, _, _)) if *worker != worker_id => {
+                    return Err((UpdatePhase::Transition, reconciliation()));
+                }
+                Some((_, job, _)) => Some(job.job_id.as_str()),
+                None => self.executor.managed_job(),
+            };
             let Some(dispatch) = client
-                .claim_update_job(worker_id)
+                .claim_expected_update_job(worker_id, expected)
                 .await
-                .map_err(|error| (UpdatePhase::Claim, error))?
+                .map_err(|error| match error {
+                    ClientError::Conflict { .. } if expected.is_some() => {
+                        (UpdatePhase::Transition, reconciliation())
+                    }
+                    other => (UpdatePhase::Claim, other),
+                })?
             else {
-                // SKIP LOCKED also returns 204 while a heartbeat owns the row.
-                // Only an idle poll can treat that as a successful no-op.
-                if delivery.failures != 0 {
+                // A malformed poll alone never accepted a job. Once an
+                // acknowledged transition may be missing, even SKIP LOCKED
+                // must keep work paused until the same job is redelivered.
+                if delivery.redelivery.is_some() {
                     return Err((
                         UpdatePhase::Transition,
                         ClientError::Transport {
@@ -523,16 +536,19 @@ impl WorkerUpdateBridge {
                 }
                 return Ok(());
             };
+            // Check independently of the server. Never issue a failed
+            // receipt for a job outside this launcher's approval.
+            if expected.is_some_and(|id| id != dispatch.job_id) {
+                return Err((UpdatePhase::Transition, reconciliation()));
+            }
             if dispatch.status.is_terminal()
                 || dispatch.attempt == 0
                 || !atrium_contracts::ids::is_canonical_uuid_v7(&dispatch.job_id)
             {
                 return Err((UpdatePhase::Transition, ClientError::Decode));
             }
-            let started = if let Some((worker, prior, original)) = &delivery.redelivery {
-                if *worker != worker_id
-                    || prior.job_id != dispatch.job_id
-                    || prior.signed_manifest != dispatch.signed_manifest
+            let started = if let Some((_, prior, original)) = &delivery.redelivery {
+                if prior.signed_manifest != dispatch.signed_manifest
                     || prior.payload != dispatch.payload
                     || dispatch.attempt <= prior.attempt
                 {

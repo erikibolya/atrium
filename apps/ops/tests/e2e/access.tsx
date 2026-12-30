@@ -4,11 +4,12 @@ import { opsActionRenderer } from "../../src/features/actions";
 import "../../src/styles.css";
 import {
   createFakeApi, emptyPreferences, fixtureAuditEvents, fixtureStaleSnapshot,
-  fixtureWorkerDetail, fixtureWorkers,
+  fixtureWorkerDetail, fixtureWorkers, fixtureUpdateJobView,
 } from "../fakes";
 
 const workers = location.hash.startsWith("#workers-");
-const locale = location.hash === "#workers-cs" ? "cs" : "en";
+const locale = location.hash.endsWith("-cs") ? "cs" : "en";
+const outsideHistory = location.hash.startsWith("#workers-detail-");
 const list = fixtureWorkers();
 const snapshot = fixtureStaleSnapshot();
 const stale = snapshot.workers[1]!;
@@ -25,16 +26,27 @@ Object.assign(draining, {
   last_heartbeat_age_ms: list.workers[0]!.last_heartbeat_age_ms,
 });
 stale.name = draining.name;
-Object.assign(list.summary, { online: 2, offline: 0, draining: 1, active_leases: 1, used_slots: 1 });
+Object.assign(list.workers[0]!, { status: "offline", wire_status: "offline" });
+Object.assign(list.summary, { online: 1, offline: 1, draining: 1, active_leases: 1, used_slots: 1 });
+let job = fixtureUpdateJobView({ status: "installed", installed_version: "0.2.0" });
 
 const event = fixtureAuditEvents()[0]!;
 const api = createFakeApi({
   getPreferences: async () => ({ preferences: { ...emptyPreferences(), locale } }),
   getWorkers: async () => list,
+  listUpdateJobs: async () => ({ items: outsideHistory ? [] : [job] }),
+  getUpdateJob: async () => job,
+  abandonUpdate: async () => {
+    job = { ...job, status: "failed", last_error_code: "operator_abandoned" };
+    return job;
+  },
   getStaleBuilds: async () => snapshot,
   getWorkerDetail: async (id) => ({
     ...fixtureWorkerDetail(),
     ...list.workers.find(worker => worker.worker_id === id)!,
+    ...(id === job.worker_id && job.status === "installed"
+      ? { active_update_job_id: job.job_id, update_recovery_available: true }
+      : {}),
     build_status: snapshot.workers.find(worker => worker.worker_id === id)!,
     expected_commit: snapshot.expected_commit!,
     desired_state: id === draining.worker_id ? "update" : "run",

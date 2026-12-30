@@ -133,6 +133,30 @@ Preserve the entire directory and reconcile the server job and attempt, audit ev
 `pending`/`committed`, `current`, delivery and restart receipts, and observed registration.
 The server may already show `restarted` while local activation remains pending. Keep
 work paused until the actual running build and adapters are confirmed.
+
+If an **active** job cannot receive its final report, close the server hold before
+rolling back:
+
+1. Verify the service is stopped and cannot restart. Inspect the installation and
+   preserve its receipts. In Ops → Workers, inspect the affected worker and follow
+   its active job link, even if the latest 50 updates no longer include it.
+2. Check `GET /api/v1/ops/workers/{worker_id}`. Require the matching
+   `active_update_job_id` and `update_recovery_available: true`. An offline health
+   label alone can reflect a missed heartbeat. The server requires recorded offline
+   status, no revocation, no recent registration or heartbeat and no live command
+   or checkout lease. If the check fails, investigate before proceeding.
+3. Compare `GET /api/v1/ops/updates/{job_id}` with the stopped host: worker ID,
+   status, attempt, **worker binary** SHA-256 and any installation evidence.
+   A global owner or administrator with the scheduling grant can confirm the
+   stop in Ops within 60 seconds of inspection. Ops submits one
+   [`POST /api/v1/ops/updates/{job_id}/abandon`](../../docs/CONTRACTS.md#64-signed-worker-updates-and-build-compatibility).
+   On conflict, expiry or an uncertain response, read both records again.
+   Never repeat a write automatically.
+4. Verify `failed` / `operator_abandoned`, the audit entry and the preserved
+   installation evidence. A terminal job, including `restarted`, cannot be
+   abandoned. Resolve local `pending` state separately: closing the server
+   hold leaves the service and files untouched.
+
 Never rename pending by hand, clear receipts, or retry a consumed approval. Remove the drop-in
 and all four approval variables to run the unchanged fixed binary after ordinary `--check-config`.
 This rollback needs no activation. Before manifest expiry or another upgrade, have the owner
@@ -223,8 +247,13 @@ with zero remaining work before maintenance.
    The server rechecks the original credential, role and `issued_at <= now < expires_at`
    before commit. One active update job per worker is allowed. A changed signature
    or signing key cannot reuse an earlier success.
-2. The bound worker claims via `POST /api/v1/worker/update-jobs/claim` (`worker:update` scope)
-   and reports typed states through `POST /api/v1/worker/update-jobs/{job_id}/state`:
+2. The bound worker claims via `POST /api/v1/worker/update-jobs/claim` (`worker:update` scope).
+   Deploy server support for `expected_job_id` first. The managed launcher includes
+   the approved job ID on every claim. A different eligible job returns 409 without
+   changing its attempt. Even if a peer returns a different job, the launcher stops
+   for reconciliation without downloading or reporting it. Never retry a rejected
+   managed claim without the pin. The worker reports typed states through
+   `POST /api/v1/worker/update-jobs/{job_id}/state`:
    `requested -> verified -> draining -> installed -> restarted` (or `failed`). Every transition
    writes audit/realtime events in the same transaction. Echo the dispatch `attempt`.
    Only the first delivery accepts an omitted attempt. Replaying a state requires
@@ -254,6 +283,7 @@ with zero remaining work before maintenance.
    Confirm the service launcher actually uses the selected release and check the
    next registration's running version, commit and adapters separately.
 7. An idle claim returning 204 means no dispatch this poll, including lock contention.
+   It resets the malformed-response counter when no dispatch has been accepted.
    After an uncertain `verified` or `draining` transition, reclaim only the same worker,
    job, signed manifest and payload with a strictly higher attempt. Keep the original
    expiry deadline. Changed identity or a non-increasing positive attempt requires

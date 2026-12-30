@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
+import { renderOpsApp } from "./render-ops-app";
 import userEvent from "@testing-library/user-event";
 import { OpsApp } from "../src/app/OpsApp";
 import { opsActionRenderer } from "../src/features/actions";
@@ -54,7 +55,7 @@ function renderOps(
     withActions?: boolean;
   } = {},
 ) {
-  return render(
+  return renderOpsApp(
     <OpsApp
       api={api}
       initialView={initialView}
@@ -94,7 +95,7 @@ describe("P7-03 Ops action UI wiring", () => {
       ) => actionCall(fixtureWorkerRevokeResponse(workerId)),
     );
     const api = createActionApi({ revokeWorker });
-    renderOps(api, "workers");
+    await renderOps(api, "workers");
     await screen.findByText("wsl-worker-1");
 
     const listSlots = actionSlots("worker");
@@ -176,7 +177,7 @@ describe("P7-03 Ops action UI wiring", () => {
       getWorkers: vi.fn().mockResolvedValue(workers),
       revokeWorker,
     });
-    renderOps(api, "workers");
+    await renderOps(api, "workers");
     await screen.findByText("wsl-worker-1");
     const slots = actionSlots("worker");
     expect(slots).toHaveLength(2);
@@ -217,7 +218,7 @@ describe("P7-03 Ops action UI wiring", () => {
       ) => actionCall(fixtureRunActionResponse(runId, "retry")),
     );
     const api = createActionApi({ retryRun });
-    renderOps(api, "queue");
+    await renderOps(api, "queue");
     await screen.findByTestId("queue-health");
     await screen.findByRole("button", { name: `Inspect run: ${RUN_ID}` });
 
@@ -309,7 +310,7 @@ describe("P7-03 Ops action UI wiring", () => {
       getRuns: vi.fn().mockResolvedValue(runs),
       recoverRun,
     });
-    renderOps(api, "queue");
+    await renderOps(api, "queue");
     await screen.findByTestId("queue-health");
     await user.click(
       screen.getByRole("button", { name: `Inspect run: ${RUN_ID}` }),
@@ -359,7 +360,7 @@ describe("P7-03 Ops action UI wiring", () => {
       },
     ];
     const api = createActionApi({ getRuns: vi.fn().mockResolvedValue(runs) });
-    renderOps(api, "queue");
+    await renderOps(api, "queue");
     await screen.findByTestId("queue-health");
     await user.click(
       screen.getByRole("button", {
@@ -397,7 +398,7 @@ describe("P7-03 Ops action UI wiring", () => {
       ) => actionCall(fixtureLoopActionResponse(projectId, "drain")),
     );
     const api = createActionApi({ pauseLoop, resumeLoop, drainLoop });
-    renderOps(api, "queue");
+    await renderOps(api, "queue");
     await screen.findByTestId("queue-health");
     const loopSlot = await findActionSlot("loop");
     expect(within(loopSlot).getByRole("button", { name: "Pause loop" })).toBeInTheDocument();
@@ -467,7 +468,7 @@ describe("P7-03 Ops action UI wiring", () => {
     const queue = fixtureQueue();
     queue.projects[0] = { ...queue.projects[0]!, project_status: "archived" };
     const api = createActionApi({ getQueue: vi.fn().mockResolvedValue(queue) });
-    renderOps(api, "queue");
+    await renderOps(api, "queue");
     await screen.findByTestId("queue-health");
     const slot = await findActionSlot("loop");
     const pause = within(slot).getByRole("button", { name: "Pause loop" });
@@ -521,7 +522,7 @@ describe("P7-03 Ops action UI wiring", () => {
       revokeSession,
       revokeAccountSessions,
     });
-    renderOps(api, "access");
+    await renderOps(api, "access");
     await screen.findByTestId("access-accounts");
 
     const accountSlot = await findActionSlot("account");
@@ -619,7 +620,7 @@ describe("P7-03 Ops action UI wiring", () => {
         actionCall(fixtureRestoreDrillPlanResponse()),
     );
     const api = createActionApi({ verifyBackup, restoreDrillPlan });
-    renderOps(api, "storage");
+    await renderOps(api, "storage");
     await screen.findByTestId("storage-backup");
     const backupSlot = await findActionSlot("backup");
     await user.click(within(backupSlot).getByRole("button", { name: "Verify backup" }));
@@ -683,7 +684,7 @@ describe("P7-03 Ops action UI wiring", () => {
         ),
       ),
     });
-    renderOps(api, "storage");
+    await renderOps(api, "storage");
     await screen.findByTestId("storage-backup");
     const slot = await findActionSlot("backup");
     await user.click(within(slot).getByRole("button", { name: "Verify backup" }));
@@ -703,7 +704,7 @@ describe("P7-03 Ops action UI wiring", () => {
     const readOnlyApi = createActionApi({
       getSession: vi.fn().mockResolvedValue(makePatSession({ readOnly: true, scopes: ["ops:read"] })),
     });
-    const readOnlyView = renderOps(readOnlyApi, "workers");
+    const readOnlyView = await renderOps(readOnlyApi, "workers");
     await screen.findByText("wsl-worker-1");
     expect(screen.getByText(/Read-only view/)).toBeInTheDocument();
     const readOnlySlot = await findActionSlot("worker");
@@ -731,7 +732,7 @@ describe("P7-03 Ops action UI wiring", () => {
         .fn()
         .mockResolvedValue(makePatSession({ readOnly: false, scopes: ["ops:read"] })),
     });
-    const scopeView = renderOps(scopeApi, "workers");
+    const scopeView = await renderOps(scopeApi, "workers");
     await screen.findByText("wsl-worker-1");
     const scopeSlot = await findActionSlot("worker");
     expect(scopeSlot).toHaveAttribute("data-can-mutate", "false");
@@ -758,7 +759,7 @@ describe("P7-03 Ops action UI wiring", () => {
     const memberApi = createActionApi({
       getSession: vi.fn().mockResolvedValue(makeMemberSession()),
     });
-    const memberView = renderOps(memberApi, "workers");
+    const memberView = await renderOps(memberApi, "workers");
     expect(await screen.findByRole("heading", { name: "Access denied" })).toBeInTheDocument();
     expect(actionSlots("worker")).toHaveLength(0);
     expect(callCount(memberApi, "getWorkers")).toBe(0);
@@ -777,7 +778,7 @@ describe("P7-03 Ops action UI wiring", () => {
     const agentApi = createActionApi({
       getSession: vi.fn().mockResolvedValue(agentSession),
     });
-    renderOps(agentApi, "workers");
+    await renderOps(agentApi, "workers");
     expect(await screen.findByTestId("ops-forbidden")).toBeInTheDocument();
     expect(actionSlots("worker")).toHaveLength(0);
     expect(callCount(agentApi, "getWorkers")).toBe(0);
@@ -794,7 +795,7 @@ describe("P7-03 Ops action UI wiring", () => {
     const api = createActionApi({
       getPreferences: vi.fn().mockResolvedValue({ preferences }),
     });
-    renderOps(api, "workers", { preferences });
+    await renderOps(api, "workers", { preferences });
     await screen.findByText("wsl-worker-1");
     await waitFor(() =>
       expect(document.documentElement.dataset.atriumTheme).toBe("ops-custom"),

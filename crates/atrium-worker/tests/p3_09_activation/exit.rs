@@ -171,6 +171,12 @@ async fn approved_job_cannot_silently_disable_updates_after_first_claim_denial()
 }
 
 #[tokio::test]
+async fn refused_managed_job_pin_requires_manual_reconciliation() {
+    let error = run(Stop::ManagedClaim(409)).await;
+    assert!(error.contains("reconciliation"), "{error}");
+}
+
+#[tokio::test]
 async fn permanent_registration_rejection_stops_the_process_without_restarting() {
     for code in [401, 403, 426] {
         let error = run(Stop::Registration(code)).await;

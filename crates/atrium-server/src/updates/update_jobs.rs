@@ -34,6 +34,7 @@ use crate::queue::{QueueActor, WorkerStatus};
 use crate::tokens::grant::Credential;
 use crate::updates::error::UpdateError;
 
+mod abandon;
 mod receipt;
 mod transition;
 
@@ -611,7 +612,7 @@ impl UpdateJobService {
         worker_id: Uuid,
         now: OffsetDateTime,
     ) -> Result<Option<WorkerUpdateJobDispatch>, UpdateError> {
-        self.claim_scoped(worker_id, now, None).await
+        self.claim_scoped(worker_id, now, None, None).await
     }
 
     pub(super) async fn claim_scoped(
@@ -619,6 +620,7 @@ impl UpdateJobService {
         worker_id: Uuid,
         now: OffsetDateTime,
         credential: Option<&Credential>,
+        expected_job_id: Option<&str>,
     ) -> Result<Option<WorkerUpdateJobDispatch>, UpdateError> {
         let mut tx = self.pool.begin().await?;
         let available: bool = sqlx::query_scalar(
@@ -647,6 +649,12 @@ impl UpdateJobService {
             return Ok(None);
         };
         let job = UpdateJobRow::from_row(&row)?;
+        // Check the locked row before issuing a new attempt. A stale service
+        // configuration must not invalidate another launcher's receipt.
+        if expected_job_id.is_some_and(|expected| expected != job.id.to_string()) {
+            check_update_grant(tx.as_mut(), worker_id, credential).await?;
+            return Err(UpdateError::Conflict("The active update job differs."));
+        }
         let update_sql = format!(
             "UPDATE worker_update_jobs SET attempt = attempt + 1, \
                  claimed_at = COALESCE(claimed_at, $2), updated_at = $2 \

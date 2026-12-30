@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
+import { renderOpsApp } from "./render-ops-app";
 import userEvent from "@testing-library/user-event";
 import { OpsApp } from "../src/app/OpsApp";
 import { OpsApiError } from "../src/lib/api";
@@ -21,7 +22,7 @@ import {
 const MEMBER_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02";
 
 function renderAccess(api: ReturnType<typeof createFakeApi>) {
-  return render(
+  return renderOpsApp(
     <OpsApp api={api} initialView="access" preferencesCache={createPreferencesCache()} />,
   );
 }
@@ -52,7 +53,7 @@ describe("P7-04 access parity: accounts, resets and invites", () => {
       updated_at: NOW,
     }));
     const api = createFakeApi({ createAccount });
-    renderAccess(api);
+    await renderAccess(api);
     const panel = await screen.findByTestId("access-accounts");
     await within(panel).findByText("owner@ops.test");
 
@@ -113,7 +114,7 @@ describe("P7-04 access parity: accounts, resets and invites", () => {
       has_more: false,
     }));
     const api = createFakeApi({ updateAccount, listAccounts });
-    renderAccess(api);
+    await renderAccess(api);
     const panel = await screen.findByTestId("access-accounts");
     await within(panel).findByText("member@ops.test");
 
@@ -161,7 +162,7 @@ describe("P7-04 access parity: accounts, resets and invites", () => {
     const user = userEvent.setup();
     const createAccount = vi.fn().mockRejectedValueOnce(networkError());
     const api = createFakeApi({ createAccount });
-    renderAccess(api);
+    await renderAccess(api);
     const panel = await screen.findByTestId("access-accounts");
     await within(panel).findByText("owner@ops.test");
     await user.click(within(panel).getByRole("button", { name: "Create account" }));
@@ -200,7 +201,7 @@ describe("P7-04 access parity: accounts, resets and invites", () => {
       createPasswordReset,
       revokePasswordReset,
     });
-    renderAccess(api);
+    await renderAccess(api);
     const panel = await screen.findByTestId("access-accounts");
     const memberRow = (await within(panel).findByText("member@ops.test")).closest("tr")!;
     await user.click(within(memberRow).getByRole("button", { name: "Password reset" }));
@@ -258,7 +259,7 @@ describe("P7-04 access parity: accounts, resets and invites", () => {
       revoked_at: NOW,
     }));
     const api = createFakeApi({ listInvites, createInvite, revokeInvite });
-    renderAccess(api);
+    await renderAccess(api);
     await screen.findByTestId("access-accounts");
     await user.click(screen.getByRole("tab", { name: "Invites" }));
     const panel = await screen.findByTestId("access-invites");
@@ -316,7 +317,7 @@ describe("P7-04 access parity: accounts, resets and invites", () => {
     const api = createFakeApi({
       getSession: vi.fn().mockResolvedValue(makePatSession({ readOnly: true, scopes: ["ops:read"] })),
     });
-    const firstView = renderAccess(api);
+    const firstView = await renderAccess(api);
     const accounts = await screen.findByTestId("access-accounts");
     await within(accounts).findByText("owner@ops.test");
     expect(within(accounts).getByRole("button", { name: "Create account" })).toBeDisabled();
@@ -334,7 +335,7 @@ describe("P7-04 access parity: accounts, resets and invites", () => {
         .fn()
         .mockResolvedValue(makePatSession({ readOnly: true, scopes: ["ops:admin"] })),
     });
-    render(
+    await renderOpsApp(
       <OpsApp
         api={opsAdminReadOnly}
         initialView="access"
@@ -363,7 +364,7 @@ describe("P7-04 access parity: accounts, resets and invites", () => {
         }),
       );
     const api = createFakeApi({ createInvite });
-    renderAccess(api);
+    await renderAccess(api);
     await screen.findByTestId("access-accounts");
     await user.click(screen.getByRole("tab", { name: "Invites" }));
     const panel = await screen.findByTestId("access-invites");

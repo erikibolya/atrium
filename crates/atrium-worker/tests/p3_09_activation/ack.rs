@@ -127,6 +127,97 @@ pub(super) async fn handoff(
 }
 
 #[tokio::test]
+async fn idle_claim_recovers_after_a_malformed_reply_without_an_accepted_dispatch() {
+    use atrium_worker::client::ClientError;
+    use atrium_worker::update::UpdateJobOutcome;
+    use tokio::io::AsyncWriteExt;
+
+    let env = TestEnv::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let worker_id = WorkerId::parse("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e0d").unwrap();
+    let client = WorkerClient::from_url_and_token(&url, SecretToken::new(WORKER_TOKEN)).unwrap();
+    let bridge = WorkerUpdateBridge::production(&env.config_at(&url, "fake"), &[]).unwrap();
+    let server = async {
+        for poll in 0..10 {
+            let (mut socket, path, body) = request(&listener).await;
+            assert_eq!(path, "/api/v1/worker/update-jobs/claim");
+            let claim: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(claim, json!({"worker_id": worker_id}));
+            if poll == 0 {
+                respond(socket, "{").await;
+            } else {
+                socket
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let run = async {
+        for poll in 0..10 {
+            let result = bridge.claim_and_execute(&client, worker_id, now_ts()).await;
+            if poll == 0 {
+                assert_eq!(result, Err(ClientError::Decode));
+            } else {
+                assert_eq!(result, Ok(UpdateJobOutcome::NoJob));
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(server, run);
+    })
+    .await
+    .unwrap();
+    assert!(!bridge.update_root().join("current").exists());
+}
+
+#[tokio::test]
+async fn stale_managed_approval_never_reports_failure_for_a_different_first_job() {
+    let env = TestEnv::new();
+    let root = super::private_root(&env);
+    let selection = super::managed(&env, b"unused".to_vec(), "9.0.0");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut dispatch = selection.dispatch.clone();
+    dispatch.job_id = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e0f".into();
+    assert_ne!(dispatch.job_id, selection.dispatch.job_id);
+    let worker = WorkerRuntime::new(
+        env.config_at(&url, "fake"),
+        std::sync::Arc::new(UnavailableExecutorHandler),
+    )
+    .unwrap()
+    .with_updates(std::sync::Arc::new(selection.bridge));
+    let mut claim = None;
+    let server = async {
+        loop {
+            let (socket, path, body) = request(&listener).await;
+            match path.as_str() {
+                "/api/v1/worker/register" => respond(socket, &control(true, false)).await,
+                "/api/v1/worker/heartbeat" => respond(socket, &control(false, false)).await,
+                "/api/v1/worker/update-jobs/claim" => {
+                    assert!(claim.is_none());
+                    claim = Some(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+                    respond(socket, &json!({"job":dispatch}).to_string()).await;
+                }
+                _ => panic!("worker must not report or run the unapproved job: {path}"),
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = worker.run() => result,
+        () = server => unreachable!(),
+        () = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("worker stalled"),
+    };
+    assert_eq!(result, Err(RuntimeError::UpdateReconciliation));
+    assert_eq!(claim.unwrap()["expected_job_id"], selection.dispatch.job_id);
+    assert_eq!(selection.fetcher.calls(), 0);
+    assert!(selection.restart.plans.lock().unwrap().is_empty());
+    assert!(!root.join("current").exists());
+    assert!(!root.join("pending").exists());
+}
+
+#[tokio::test]
 async fn uncertain_transition_cannot_be_replaced_by_a_different_job() {
     let env = TestEnv::new();
     let root = super::private_root(&env);

@@ -13,10 +13,11 @@ import {
   Select,
   Textarea,
 } from "@atrium/ui";
-import { generateIdempotencyKey } from "../../lib/api";
+import { generateIdempotencyKey, OpsApiError } from "../../lib/api";
 import { useOpsI18n } from "../../lib/i18n";
 import type { OpsPermissions } from "../../lib/permissions";
 import type {
+  AbandonUpdateRequest,
   OpsActionCall,
   RendererAdapterName,
   ScheduleUpdateResponse,
@@ -138,7 +139,7 @@ export function WorkerUpdatesPanel({
   refreshingStale: boolean;
   staleActionError: unknown;
   onRefreshStale: () => void;
-  onInspectJob: (jobId: string) => void;
+  onInspectJob: (job: UpdateJobView) => void;
 }) {
   const i18n = useOpsI18n();
   const { t, formatDateTime } = i18n;
@@ -325,7 +326,7 @@ export function WorkerUpdatesPanel({
                             variant="secondary"
                             size="xs"
                             aria-label={`${t("workers.updates.inspect")}: ${job.job_id}`}
-                            onClick={() => onInspectJob(job.job_id)}
+                            onClick={() => onInspectJob(job)}
                           >
                             {t("common.details")}
                           </Button>
@@ -924,39 +925,145 @@ export function ScheduleUpdateDialog({
   );
 }
 
+function abandonRequest(job: UpdateJobView): AbandonUpdateRequest | undefined {
+  const { status, attempt, sha256, worker_id } = job;
+  if (
+    (status !== "requested" && status !== "verified" && status !== "draining" && status !== "installed") ||
+    job.finished_at != null || !Number.isSafeInteger(attempt) || attempt < 0 ||
+    typeof sha256 !== "string" || !/^sha256:[0-9a-f]{64}$/.test(sha256) ||
+    sha256 !== job.manifest.worker.sha256
+  ) return;
+  return { worker_id, expected_status: status, attempt, sha256, worker_stopped: true };
+}
+
+function isAbandoned(result: UpdateJobView, job: UpdateJobView) {
+  return result?.job_id === job.job_id && result.worker_id === job.worker_id &&
+    result.attempt === job.attempt && result.sha256 === job.sha256 &&
+    result.status === "failed" && result.last_error_code === "operator_abandoned" &&
+    result.installed_version === job.installed_version && result.drained === job.drained &&
+    result.restart_scheduled === job.restart_scheduled;
+}
+
+// A remount during an outstanding POST must not authorize a second write from an earlier GET.
+const pendingUpdates = new Set<string>();
+const MAX_INSPECTION_AGE_MS = 60_000;
+
 export function UpdateJobDetailDialog({
   api,
   jobId,
+  workerId,
+  canManage,
+  onRefreshJobs,
   onClose,
   onAuthError,
 }: {
   api: Api;
   jobId: string;
+  workerId: string;
+  canManage: boolean;
+  onRefreshJobs: () => void;
   onClose: () => void;
   onAuthError: AuthHandler;
 }) {
   const { t, formatDateTime, formatBytes } = useOpsI18n();
-  const query = useOpsQuery((signal) => api.getUpdateJob(jobId, signal), [api, jobId], onAuthError);
-  const job = query.data;
+  const title = React.useRef<HTMLHeadingElement>(null);
+  const mounted = React.useRef(false);
+  React.useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const [confirmed, setConfirmed] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [failure, setFailure] = React.useState<"abandonConflict" | "abandonUnknown" | "abandonExpired">();
+  const completed = React.useRef<UpdateJobView | undefined>(undefined);
+  const query = useOpsQuery(async (signal) => {
+    if (pendingUpdates.has(jobId)) return null;
+    const checkedAt = Date.now();
+    const job = await api.getUpdateJob(jobId, signal);
+    if (
+      !jobId || !workerId || job?.job_id !== jobId || job.worker_id !== workerId ||
+      !job.manifest?.worker || !Array.isArray(job.manifest.renderers) ||
+      !Array.isArray(job.manifest.dependencies) ||
+      (completed.current && !isAbandoned(job, completed.current))
+    ) return null;
+    const request = canManage && !signal.aborted ? abandonRequest(job) : undefined;
+    if (!request) return { job };
+    const worker = await api.getWorkerDetail(workerId, signal);
+    if (worker?.worker_id !== workerId) return null;
+    const eligible = worker.update_recovery_available === true && worker.active_update_job_id === jobId &&
+      worker.status === "offline" && worker.wire_status === "offline" &&
+      worker.revoked_at == null && worker.active_leases === 0 && worker.used_slots === 0;
+    return { job, checkedAt, request: eligible ? request : undefined, locked: !eligible };
+  }, [api, jobId, workerId, canManage], onAuthError);
+  const { job, request, locked, checkedAt } = query.data ?? {};
+
+  const reload = () => {
+    setConfirmed(false);
+    setFailure(undefined);
+    query.reload();
+    onRefreshJobs();
+  };
+  const abandon = async () => {
+    if (!mounted.current || !canManage || !job || !request || !confirmed || busy || failure ||
+        completed.current || pendingUpdates.has(jobId)) return;
+    setConfirmed(false);
+    // Check at the point of use: a suspended tab may miss timers.
+    const age = Date.now() - (checkedAt ?? 0);
+    if (age < 0 || age >= MAX_INSPECTION_AGE_MS) {
+      setFailure("abandonExpired");
+      return;
+    }
+    pendingUpdates.add(jobId);
+    setBusy(true);
+    try {
+      const result = await api.abandonUpdate(jobId, request);
+      if (!mounted.current) return;
+      if (!isAbandoned(result, job)) {
+        setFailure("abandonUnknown");
+        return;
+      }
+      completed.current = job;
+      reload();
+    } catch (error) {
+      if (!mounted.current || onAuthError(error)) return;
+      setFailure(error instanceof OpsApiError && error.status === 409 ? "abandonConflict" : "abandonUnknown");
+    } finally {
+      pendingUpdates.delete(jobId);
+      if (mounted.current) setBusy(false);
+    }
+  };
 
   return (
     <Dialog
       open
       onOpenChange={(next) => {
-        if (!next) onClose();
+        if (!next && !busy) onClose();
       }}
     >
       <DialogContent
         data-testid="update-job-detail-dialog"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          title.current?.focus();
+        }}
         showCloseButton={false}
         closeLabel={t("common.close")}
-        className="max-h-[88vh] max-w-2xl overflow-y-auto"
+        className="max-h-[88vh] max-w-2xl grid-cols-1 overflow-y-auto wrap-anywhere"
       >
         <DialogHeader>
-          <DialogTitle>{t("workers.updates.detailTitle")}</DialogTitle>
+          <DialogTitle ref={title} tabIndex={-1}>{t("workers.updates.detailTitle")}</DialogTitle>
           <DialogDescription className="font-mono">{jobId}</DialogDescription>
         </DialogHeader>
-        {query.loading ? (
+        {failure || query.data === null ? (
+          <div className="grid justify-items-start gap-2">
+            <p role="alert" className="m-0 text-xs text-danger">
+              {t(`workers.updates.${failure ?? "invalidDetail"}`)}
+            </p>
+            <Button type="button" variant="secondary" size="sm" onClick={reload}>
+              {t("workers.updates.reload")}
+            </Button>
+          </div>
+        ) : query.loading ? (
           <div role="status" className="text-xs text-secondary">
             {t("workers.updates.detailLoading")}
           </div>
@@ -973,7 +1080,7 @@ export function UpdateJobDetailDialog({
           <div data-testid="update-job-detail" className="grid gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <StateBadge state={job.status} label={statusLabel(t, job.status)} />
-              <Badge variant="neutral">{job.target_version}</Badge>
+              <Badge variant="neutral" className="max-w-full whitespace-normal">{job.target_version}</Badge>
             </div>
             <dl className="m-0">
               <KeyValue label={t("workers.updates.jobId")} mono>
@@ -1075,12 +1182,28 @@ export function UpdateJobDetailDialog({
                 </KeyValue>
               </dl>
             </section>
+            {locked && <p className="m-0 text-xs text-secondary">{t("workers.updates.abandonLocked")}</p>}
+            {canManage && request && !completed.current && (
+              <section className="grid min-w-0 justify-items-start gap-2 rounded-sm border border-danger-border p-2 text-xs">
+                <p className="m-0">{t("workers.updates.abandonWarning")}</p>
+                <label className="flex items-start gap-2">
+                  <input type="checkbox" className="shrink-0" disabled={busy} checked={confirmed}
+                    onFocus={event => event.currentTarget.closest("section")?.scrollIntoView?.({ block: "nearest" })}
+                    onChange={event => setConfirmed(event.currentTarget.checked)} />
+                  {t("workers.updates.abandonConfirm")}
+                </label>
+                <Button type="button" variant="danger" size="sm" disabled={busy || !confirmed}
+                  onClick={() => void abandon()}>
+                  {t("workers.updates.abandon")}
+                </Button>
+              </section>
+            )}
           </div>
         ) : (
           <EmptyState message={t("workers.updates.detailEmpty")} />
         )}
         <DialogFooter>
-          <Button type="button" variant="secondary" size="sm" onClick={onClose}>
+          <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={onClose}>
             {t("common.close")}
           </Button>
         </DialogFooter>

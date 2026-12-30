@@ -314,7 +314,11 @@ impl UpdateExecutor {
     }
 
     pub(super) fn is_managed(&self) -> bool {
-        self.verifier.managed_job.is_some()
+        self.managed_job().is_some()
+    }
+
+    pub(super) fn managed_job(&self) -> Option<&str> {
+        self.verifier.managed_job.as_deref()
     }
 
     // Only the runtime bridge interleaves installation with server receipts
@@ -404,11 +408,7 @@ impl UpdateExecutor {
         started: VerificationStart,
     ) -> Result<VerifiedRelease, UpdateFailure> {
         if dispatch.status.is_terminal()
-            || self
-                .verifier
-                .managed_job
-                .as_ref()
-                .is_some_and(|job| job != &dispatch.job_id)
+            || self.managed_job().is_some_and(|job| job != dispatch.job_id)
             || dispatch.attempt == 0
             || !atrium_contracts::ids::is_canonical_uuid_v7(&dispatch.job_id)
         {

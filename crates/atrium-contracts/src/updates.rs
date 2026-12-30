@@ -2780,16 +2780,80 @@ pub struct UpdateJobListResponse {
     pub items: Vec<UpdateJobView>,
 }
 
+/// Operator confirmation for closing one interrupted update as failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AbandonUpdateRequest {
+    /// Worker whose local installation was inspected.
+    pub worker_id: WorkerId,
+    /// Active state shown to the operator.
+    #[schemars(with = "String", extend("enum" = ["requested", "verified", "draining", "installed"]))]
+    pub expected_status: UpdateJobStatus,
+    /// Last issued attempt, or zero before the first claim.
+    pub attempt: u32,
+    /// Worker artifact digest shown with this job.
+    pub sha256: Sha256Hash,
+    /// Explicit confirmation that the operator stopped the worker service.
+    #[schemars(extend("const" = true))]
+    pub worker_stopped: bool,
+}
+
+impl Validate for AbandonUpdateRequest {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if self.expected_status.is_terminal() {
+            issues.push(ValidationIssue::body(
+                "/expected_status",
+                "invalid_value",
+                "Only an active update can be abandoned.",
+            ));
+        }
+        if !self.worker_stopped {
+            issues.push(ValidationIssue::body(
+                "/worker_stopped",
+                "invalid_value",
+                "Confirm that the worker service is stopped.",
+            ));
+        }
+        issues
+    }
+}
+
 /// Worker claim request for a pending update job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerUpdateClaimRequest {
     /// Bound worker id (must match the agent token binding).
     pub worker_id: WorkerId,
+    /// Only claim this job. A different eligible job returns 409 without a new attempt.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_job_id"
+    )]
+    #[schemars(with = "String", default, extend("pattern" = crate::ids::UUID_V7_PATTERN))]
+    pub expected_job_id: Option<String>,
+}
+
+// Only an omitted field denotes a legacy, unpinned claim. A supplied null
+// must never turn a managed request into a claim on any active job.
+fn present_job_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
 }
 
 impl Validate for WorkerUpdateClaimRequest {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
+        if self
+            .expected_job_id
+            .as_deref()
+            .is_some_and(|job| !crate::ids::is_canonical_uuid_v7(job))
+        {
+            return vec![ValidationIssue::body(
+                "/expected_job_id",
+                "invalid_format",
+                "Expected a canonical UUIDv7 update job id.",
+            )];
+        }
         Vec::new()
     }
 }

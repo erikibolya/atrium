@@ -557,6 +557,15 @@ export function createOpsApi(transport: OpsTransport): OpsApi {
         ...(signal ? { signal } : {}),
       });
     },
+    async abandonUpdate(jobId, { worker_id, expected_status, attempt, sha256, worker_stopped }) {
+      const response = await sendRaw(transport, {
+        method: "POST",
+        path: `/api/v1/ops/updates/${encodeURIComponent(jobId)}/abandon`,
+        body: { worker_id, expected_status, attempt, sha256, worker_stopped },
+      });
+      if (response.status !== 200) throw new OpsApiError(response.status, null);
+      return response.body as UpdateJobView;
+    },
     async scheduleUpdate(input: ScheduleUpdateRequest, options: OpsActionOptions = {}) {
       return postOpsAction<ScheduleUpdateResponse>(
         transport,
@@ -805,12 +814,18 @@ export function createFetchTransport(options: FetchTransportOptions = {}): OpsTr
     ) {
       headers["X-CSRF-Token"] = credentials.csrfToken;
     }
+    const updateRead = method === "GET" && (
+      request.path.startsWith("/api/v1/ops/updates") ||
+      request.path.startsWith("/api/v1/ops/workers/")
+    );
     const response = await fetchImpl(
       `${baseUrl}${request.path}${encodeQuery(request.query)}`,
       {
         method,
         headers,
         credentials: credentials.bearerToken ? "omit" : "include",
+        ...(updateRead ? { cache: "no-store" as const } : {}),
+        ...(request.path.endsWith("/abandon") ? { redirect: "error" as const } : {}),
         ...(request.body !== undefined ? { body: JSON.stringify(request.body) } : {}),
         ...(request.signal ? { signal: request.signal } : {}),
       },
