@@ -18,14 +18,17 @@ export function checkProjectTasks(rows: TaskView[], projectId: string, client: Q
   return visible;
 }
 
-export function useProjectAttention(api: HubApi, projectId?: string | null) {
+export function useProjectAttention(api: HubApi, projectId?: string | null, accessScope?: string) {
   const client = useQueryClient();
+  const prefix = queryKeys.needsAttention(projectId ?? undefined);
   return useQuery({
-    queryKey: queryKeys.needsAttention(projectId ?? undefined),
+    queryKey: accessScope ? [...prefix, accessScope] : prefix,
+    ...(accessScope ? { gcTime: 0 } : {}),
     enabled: Boolean(projectId),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!projectId) return { items: [], count: 0 };
       const page = await api.getNeedsAttention(projectId);
+      signal.throwIfAborted();
       const items = visibleTaskRows(client, projectId, page.items);
       return { items, count: Math.max(0, page.count - (page.items.length - items.length)) };
     },

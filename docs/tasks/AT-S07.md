@@ -117,3 +117,13 @@ frame order, the selected image, and zero reads of the other original.
   -- --test-threads=2 --nocapture`: 4 + 6 + 4 + 11 passed, no skips. This includes approval of
   a study from `journeys:1`, persisted variant and round lookup, unchanged workspace and Brief
   approval, plus existing generation/retry behavior. Desktop verification is separate.
+
+## Desktop and native return links
+
+Studio uses the displayed variant when returning from another round. Brief
+restores explicit node IDs first, including when two nodes share one sketch.
+For a sketch-only link, it selects the sketch node and clears the old selection.
+Run `at_s07_design_brief_link.test.tsx` and `runtime-shell.test.tsx` for both
+return paths. Native `deeplink` tests cover 32 maximal node IDs, a maximal
+sketch ID, duplicate IDs, the largest signed 64-bit revision and a fully
+percent-encoded 64-character screen within the 4 KiB URL bound.

@@ -236,7 +236,7 @@ export function createFakeProvider(options: FakeProviderOptions = {}): FakeProvi
     async startVideo(request) {
       calls.startVideo.push(request);
       if (options.videoError) throw options.videoError;
-      return crypto.randomUUID();
+      return { recordingId: crypto.randomUUID(), remainingMs: null };
     },
     async stopVideo() {
       calls.stopVideo += 1;

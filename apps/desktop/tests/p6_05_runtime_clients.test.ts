@@ -42,6 +42,15 @@ function makeApi(handler: (request: ProxyRequest) => ApiResponse | Promise<ApiRe
 }
 
 describe("P6-05 runtime module clients and context mappers", () => {
+  it("forwards the Hub submission key only when supplied", async () => {
+    const { api, requests } = makeApi(() => jsonResponse(200, {}));
+    const transport = createHubBridgeTransport(api);
+    const create = { method: "POST" as const, path: "/api/v1/projects/p1/tasks", body: { title: "Export" } };
+    await transport({ ...create, idempotencyKey: "submission-1" });
+    await transport(create);
+    expect(requests).toStrictEqual([{ ...create, idempotency_key: "submission-1" }, create]);
+  });
+
   it("keeps the run revision and the safe conflict reason through the native transport", async () => {
     const { api, requests } = makeApi(() => jsonResponse(409, { error: {
       code: "conflict", message: "Merge started", details: {

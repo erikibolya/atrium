@@ -159,8 +159,9 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       height: 720,
       fps: 30,
     };
-    const recordingId = await provider.startVideo(startRequest);
+    const { recordingId, remainingMs } = await provider.startVideo(startRequest);
     expect(recordingId).toBe(CAPTURE_ID);
+    expect(remainingMs).toBeNull();
     await provider.cancelVideo(recordingId);
 
     const find = (command: string) => calls.find((call) => call.command === command);
@@ -188,7 +189,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       },
     });
     // Optional fields are sent as explicit nulls for Rust Option deserialization.
-    const second = await provider.startVideo({ source_id: "screen-1", consent: true });
+    const { recordingId: second } = await provider.startVideo({ source_id: "screen-1", consent: true });
     expect(await provider.videoFinished!(second)).toBe(true);
     expect(find("capture_video_finished")?.args).toEqual({ recordingId: second });
     expect(await provider.stopVideo(second)).toMatchObject({ media_data_url: TINY_WEBM_DATA_URL });
@@ -217,11 +218,38 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     ).rejects.toMatchObject({ code: "capture_backend_unavailable", retryable: false });
   });
 
+  it("binds a queued start to the document that displayed its capture capabilities", async () => {
+    const request = { source_id: "windows:picker", consent: true as const };
+    const { invoke, calls } = createFakeInvoke(command => command === "capture_capabilities"
+      ? { capture_page_id: DRAFT_ID, video: { available: true } }
+      : { recording: true, recording_id: CAPTURE_ID, remaining_ms: 600 });
+    const provider = createTauriCaptureProvider(invoke);
+    expect(await provider.capabilities()).not.toHaveProperty("capture_page_id");
+    await provider.startVideo(request);
+    expect(calls.at(-1)?.args).toMatchObject({ capturePageId: DRAFT_ID, request });
+    const replacement = createTauriCaptureProvider(invoke);
+    await replacement.startVideo(request);
+    expect(calls.at(-1)?.args).not.toHaveProperty("capturePageId");
+  });
+
   it("keeps an unconfirmed native stop distinct from a recorded video", async () => {
     const { invoke } = createFakeInvoke(() => null);
     await expect(createTauriCaptureProvider(invoke).stopVideo(CAPTURE_ID)).rejects.toMatchObject({
       code: "invalid_capture",
     });
+  });
+
+  it("preserves controls for malformed optional clocks and limits page cleanup to the returned ID", async () => {
+    for (const remaining_ms of [0, 123, 123.5, 60001, -1, "123", null]) {
+      const { invoke, calls } = createFakeInvoke(command => command === "capture_video_start"
+        ? { recording: true, recording_id: CAPTURE_ID, remaining_ms }
+        : { recording: false, recording_id: null });
+      const provider = createTauriCaptureProvider(invoke);
+      const session = await provider.startVideo({ source_id: "screen-1", consent: true, max_duration_ms: 60000 });
+      expect(session).toEqual({ recordingId: CAPTURE_ID, remainingMs: remaining_ms === 0 || remaining_ms === 123 ? remaining_ms : null });
+      await provider.cancelVideo(session.recordingId, { abandon: true });
+      expect(calls[1]?.args).toEqual({ recordingId: CAPTURE_ID, abandon: true });
+    }
   });
 
   it("rejects unconfirmed native video starts and cancellations", async () => {

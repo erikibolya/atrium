@@ -52,23 +52,6 @@ function kindLabel(kind: VisualProofRoundKind, labels: Record<VisualProofLabelKe
   }
 }
 
-function artifactKindLabel(kind: VisualProofArtifactKind): string {
-  switch (kind) {
-    case "annotated_png":
-      return "annotated PNG";
-    case "screenshot":
-      return "screenshot";
-    case "video":
-      return "video";
-    case "contact_sheet":
-      return "contact sheet";
-    case "trace":
-      return "trace";
-    case "manifest":
-      return "manifest";
-  }
-}
-
 function isVisualArtifact(kind: VisualProofArtifactKind): boolean {
   return (
     kind === "screenshot" ||
@@ -78,10 +61,40 @@ function isVisualArtifact(kind: VisualProofArtifactKind): boolean {
   );
 }
 
-function primaryArtifact(
+type ResolvedArtifact = VisualProofArtifactView & { src: string | null };
+
+function resolveArtifacts(
   artifacts: VisualProofArtifactView[],
-): VisualProofArtifactView | undefined {
-  return artifacts.find((artifact) => isVisualArtifact(artifact.kind));
+  artifactUrl: (id: string) => string,
+  readOnly: boolean,
+): ResolvedArtifact[] {
+  return artifacts.map((artifact) => {
+    const image = isVisualArtifact(artifact.kind) && artifact.kind !== "video";
+    const video = artifact.kind === "video" &&
+      (artifact.mime === "video/webm" || artifact.mime === "video/mp4") &&
+      Number.isSafeInteger(artifact.size_bytes) &&
+      artifact.size_bytes > 0 && artifact.size_bytes <= 8 * 1024 * 1024;
+    const url = artifact.available && (!readOnly || image || video)
+      ? artifactUrl(artifact.artifact_id)?.trim()
+      : "";
+    const localPreview = (image || video) && /^blob:\S+$/i.test(url);
+    const download = !readOnly && /^(?:https?:\/\/|\/(?!\/)|\.{1,2}\/)/i.test(url);
+    return { ...artifact, src: localPreview || download ? url : null };
+  });
+}
+
+function primaryArtifact(artifacts: ResolvedArtifact[]) {
+  const visuals = artifacts.filter((artifact) => isVisualArtifact(artifact.kind));
+  return visuals.find((artifact) => artifact.src) ?? visuals[0];
+}
+
+// V1 proof timecodes have no artifact ID. Availability cannot disambiguate
+// the original upload: even expired files count toward the visual ref total.
+function matchesProofTimeline(round: VisualProofRoundView, file?: ResolvedArtifact) {
+  const refs = round.artifacts?.filter(ref => isVisualArtifact(ref.kind));
+  const target = refs?.[0];
+  return refs?.length === 1 && target?.kind === "video" && file?.kind === "video" &&
+    target.artifact_id === file.artifact_id && target.sha256 === file.sha256;
 }
 
 function annotationTimeLabel(
@@ -235,17 +248,32 @@ function AnnotationOverlay({
   );
 }
 
+function seekSeconds(time: VisualProofAnnotation["time"], duration: number) {
+  if (!time || !Number.isFinite(duration) || duration <= 0) return null;
+  const { at_ms: at, start_ms: start, end_ms: end } = time;
+  if (at !== undefined) {
+    return start === undefined && end === undefined && Number.isSafeInteger(at) &&
+      at >= 0 && at / 1000 <= duration ? at / 1000 : null;
+  }
+  return start !== undefined && end !== undefined && Number.isSafeInteger(start) &&
+    Number.isSafeInteger(end) && start >= 0 && start < end && end / 1000 <= duration
+    ? start / 1000 : null;
+}
+
 function AnnotationList({
+  player,
   title,
   annotations,
   labels,
   emptyText,
 }: {
+  player: { video: HTMLVideoElement; duration: number } | null;
   title: string;
   annotations: VisualProofAnnotation[];
   labels: Record<VisualProofLabelKey, string>;
   emptyText: string;
 }) {
+  const video = player?.video;
   return (
     <div className="min-w-0" data-slot="visual-proof-annotation-list">
       <h4 className="mb-1 text-xs font-semibold uppercase tracking-wide text-secondary">
@@ -257,6 +285,7 @@ function AnnotationList({
         <ul className="space-y-1.5">
           {annotations.map((annotation, index) => {
             const time = annotationTimeLabel(annotation, labels);
+            const seconds = seekSeconds(annotation.time, player?.duration ?? NaN);
             const label = formatVisualProofLabel(labels.annotationLabel, { index: index + 1 });
             const note = annotation.note?.trim() ? annotation.note : labels.noNote;
             return (
@@ -265,14 +294,28 @@ function AnnotationList({
                 data-annotation-list-id={annotation.id}
                 className="rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-xs text-primary"
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium">
-                    {label} · {annotation.type}
+                    {label} · {labels[annotation.type]}
                     {annotation.type === "pin" && annotation.number !== undefined
                       ? ` #${annotation.number}`
                       : ""}
                   </span>
-                  {time ? <span className="shrink-0 font-mono text-muted">{time}</span> : null}
+                  {time && video && seconds !== null ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      aria-label={`${title}: ${formatVisualProofLabel(labels.seekVideo, { time })}`}
+                      onClick={() => {
+                        if (!video.isConnected || seekSeconds(annotation.time, video.duration) !== seconds) return;
+                        if (!video.paused) video.pause();
+                        video.currentTime = seconds;
+                      }}
+                    >
+                      {time}
+                    </Button>
+                  ) : time ? <span className="font-mono text-muted">{time}</span> : null}
                 </div>
                 <p className="mt-0.5 whitespace-pre-wrap break-words text-secondary">{note}</p>
               </li>
@@ -286,32 +329,33 @@ function AnnotationList({
 
 function ArtifactLinks({
   artifacts,
-  artifactUrl,
+  mediaLoading,
   labels,
 }: {
-  artifacts: VisualProofArtifactView[];
-  artifactUrl: (artifactId: string) => string;
+  artifacts: ResolvedArtifact[];
+  mediaLoading: boolean;
   labels: Record<VisualProofLabelKey, string>;
 }) {
-  if (artifacts.length === 0) return null;
+  const entries = artifacts.filter((artifact) => !artifact.src?.toLowerCase().startsWith("blob:"));
+  if (entries.length === 0) return null;
   return (
     <ul className="flex flex-wrap gap-x-3 gap-y-1 text-xs" aria-label={labels.artifactsLabel}>
-      {artifacts.map((artifact) => {
+      {entries.map((artifact) => {
         const label = formatVisualProofLabel(labels.artifactLabel, {
-          kind: artifactKindLabel(artifact.kind),
+          kind: labels[artifact.kind],
         });
         const filename = artifact.filename || label;
-        if (!artifact.available) {
+        if (!artifact.src) {
           return (
             <li key={`${artifact.kind}-${artifact.artifact_id}`} className="text-muted">
-              {filename}: {labels.artifactUnavailable}
+              {filename}: {mediaLoading ? labels.mediaLoading : labels.artifactUnavailable}
             </li>
           );
         }
         return (
           <li key={`${artifact.kind}-${artifact.artifact_id}`}>
             <a
-              href={artifactUrl(artifact.artifact_id)}
+              href={artifact.src}
               target="_blank"
               rel="noreferrer"
               className="text-link underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
@@ -325,14 +369,151 @@ function ArtifactLinks({
   );
 }
 
+function ImageStage({
+  side, primary, annotations, showAnnotations, stageLabel,
+}: {
+  side: "original" | "proof";
+  primary: ResolvedArtifact;
+  annotations: VisualProofAnnotation[];
+  showAnnotations: boolean;
+  stageLabel: string;
+}) {
+  return (
+    <div className="relative w-full overflow-hidden">
+      <img
+        data-testid={`${side}-image`}
+        className="block h-auto w-full bg-canvas object-contain"
+        src={primary.src ?? undefined}
+        alt={primary.filename || stageLabel}
+        width={primary.width ?? undefined}
+        height={primary.height ?? undefined}
+        loading="lazy"
+      />
+      <AnnotationOverlay
+        annotations={annotations.filter(annotation => !annotation.time)}
+        show={showAnnotations}
+        label={stageLabel}
+        testId={`${side}-overlay`}
+      />
+    </div>
+  );
+}
+
+// Match packages/annotations/timecode: a decoded frame may land just off a marker.
+const MARKER_TOLERANCE_MS = 150;
+
+function videoKey(round: VisualProofRoundView | null | undefined, file?: ResolvedArtifact) {
+  return file?.kind === "video" && file.src
+    ? JSON.stringify([round?.id, file.artifact_id, file.sha256, file.mime, file.src])
+    : null;
+}
+
+function usePaneVideo() {
+  const [player, setPlayer] = React.useState<{ key: string; video: HTMLVideoElement } | null>(null);
+  const attach = React.useCallback((key: string, video: HTMLVideoElement | null) => {
+    setPlayer(video ? { key, video } : null);
+  }, []);
+  const video = player?.video;
+  const subscribe = React.useCallback((notify: () => void) => {
+    const events = ["loadedmetadata", "durationchange", "emptied"];
+    for (const event of events) video?.addEventListener(event, notify);
+    return () => {
+      for (const event of events) video?.removeEventListener(event, notify);
+    };
+  }, [video]);
+  const duration = React.useSyncExternalStore(subscribe, () => video?.duration ?? NaN, () => NaN);
+  return { attach, forKey: (key: string | null) => player?.key === key ? { video: player.video, duration } : null };
+}
+
+function VideoStage({
+  side, primary, annotations, showAnnotations, stageLabel, labels, videoRef, sourceKey,
+}: {
+  side: "original" | "proof";
+  primary: ResolvedArtifact;
+  annotations: VisualProofAnnotation[];
+  showAnnotations: boolean;
+  stageLabel: string;
+  labels: Record<VisualProofLabelKey, string>;
+  videoRef: ReturnType<typeof usePaneVideo>["attach"];
+  sourceKey: string;
+}) {
+  const [failed, setFailed] = React.useState(false);
+  const [ms, setMs] = React.useState(0);
+  const [playing, setPlaying] = React.useState<HTMLVideoElement | null>(null);
+  const sync = (event: React.SyntheticEvent<HTMLVideoElement>) =>
+    setMs(Math.round(event.currentTarget.currentTime * 1000));
+  const attach = React.useCallback((video: HTMLVideoElement | null) => {
+    if (!video) return;
+    videoRef(sourceKey, video);
+    // Revoking a blob URL prevents new reads, but a detached player can
+    // still have decoded media. Stop it when this particular pane goes away.
+    return () => {
+      if (!video.paused) video.pause();
+      videoRef(sourceKey, null);
+    };
+  }, [videoRef, sourceKey]);
+
+  // Native timeupdate events alone can skip short annotations during playback.
+  React.useEffect(() => {
+    if (!playing || failed || !showAnnotations || !annotations.some(a => a.time)) return;
+    let frame: number;
+    const tick = () => {
+      setMs(Math.round(playing.currentTime * 1000));
+      frame = requestAnimationFrame(tick);
+    };
+    tick();
+    return () => cancelAnimationFrame(frame);
+  }, [playing, failed, annotations, showAnnotations]);
+
+  if (failed) {
+    return <p role="status" className="p-4 text-xs text-warning">{labels.videoError}</p>;
+  }
+  const visible = annotations.filter(({ time }) => {
+    if (!time) return true;
+    if (time.at_ms !== undefined) return Math.abs(time.at_ms - ms) <= MARKER_TOLERANCE_MS;
+    return time.start_ms !== undefined && time.end_ms !== undefined &&
+      time.start_ms <= ms && ms <= time.end_ms;
+  });
+  return (
+    <>
+      <video
+        ref={attach}
+        data-testid={`${side}-video`}
+        className="block h-auto w-full bg-canvas object-contain"
+        style={{ aspectRatio: primary.width && primary.height
+          ? `auto ${primary.width} / ${primary.height}` : "auto 16 / 9" }}
+        controls
+        preload="metadata"
+        aria-label={formatVisualProofLabel(labels.artifactLabel, { kind: labels.video })}
+        onLoadedMetadata={sync}
+        onTimeUpdate={sync}
+        onSeeked={sync}
+        onPlaying={event => setPlaying(event.currentTarget)}
+        onPause={event => { setPlaying(null); sync(event); }}
+        onError={() => setFailed(true)}
+      >
+        <source src={primary.src ?? undefined} type={primary.mime} onError={() => setFailed(true)} />
+      </video>
+      <AnnotationOverlay
+        annotations={visible}
+        show={showAnnotations}
+        label={stageLabel}
+        testId={`${side}-overlay`}
+      />
+    </>
+  );
+}
+
 function MediaPane({
+  videoRef,
   side,
   title,
   summary,
   annotations,
   artifacts,
   showAnnotations,
-  artifactUrl,
+  readOnly,
+  mediaLoading,
   labels,
   selectedRound,
 }: {
@@ -340,14 +521,19 @@ function MediaPane({
   title: string;
   summary?: string | null;
   annotations: VisualProofAnnotation[];
-  artifacts: VisualProofArtifactView[];
+  artifacts: ResolvedArtifact[];
   showAnnotations: boolean;
-  artifactUrl: (artifactId: string) => string;
+  readOnly: boolean;
+  mediaLoading: boolean;
   labels: Record<VisualProofLabelKey, string>;
   selectedRound?: VisualProofRoundView | null;
+  videoRef: ReturnType<typeof usePaneVideo>["attach"];
 }) {
   const primary = primaryArtifact(artifacts);
-  const stageLabel = side === "original" ? labels.originalStage : labels.proofStage;
+  const sourceKey = videoKey(selectedRound, primary);
+  const stageLabel = side === "original"
+    ? labels.originalStage
+    : title === labels.selectedRound ? title : labels.proofStage;
   const testId = `${side}-pane`;
   return (
     <section
@@ -356,8 +542,8 @@ function MediaPane({
       className="flex min-w-0 flex-col gap-2 rounded-md border border-subtle bg-panel p-2"
       aria-label={title}
     >
-      <header className="flex items-center justify-between gap-2">
-        <h3 className="truncate text-sm font-semibold text-primary">{title}</h3>
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-primary">{title}</h3>
         {selectedRound ? (
           <Badge variant="neutral">
             {formatVisualProofLabel(labels.roundOption, {
@@ -372,12 +558,8 @@ function MediaPane({
       ) : null}
       <div
         data-testid={`${side}-stage`}
-        className="relative mx-auto flex aspect-video w-full items-center justify-center overflow-hidden rounded-sm border border-subtle bg-canvas"
-        style={
-          primary?.width && primary?.height
-            ? { aspectRatio: `${primary.width} / ${primary.height}` }
-            : undefined
-        }
+        className={cn("relative mx-auto flex w-full items-center justify-center overflow-hidden rounded-sm border border-subtle bg-canvas",
+          !primary?.src && "min-h-24")}
       >
         {!selectedRound && side === "proof" ? (
           <p className="p-4 text-center text-xs text-muted">{labels.noProofRound}</p>
@@ -386,7 +568,9 @@ function MediaPane({
             <ImageIcon className="size-3.5" aria-hidden="true" />
             {labels.noArtifacts}
           </p>
-        ) : !primary.available ? (
+        ) : !primary.src && mediaLoading ? (
+          <p role="status" className="p-4 text-center text-xs text-secondary">{labels.mediaLoading}</p>
+        ) : !primary.src ? (
           <p
             role="status"
             className="flex items-center gap-1.5 p-4 text-center text-xs text-warning"
@@ -394,33 +578,29 @@ function MediaPane({
             <AlertTriangle className="size-3.5" aria-hidden="true" />
             {labels.artifactUnavailable}
           </p>
-        ) : primary.kind === "video" ? (
-          <video
-            data-testid={`${side}-video`}
-            className="h-full w-full bg-canvas object-contain"
-            controls
-            preload="metadata"
-            aria-label={formatVisualProofLabel(labels.artifactLabel, { kind: "video" })}
-          >
-            <source src={artifactUrl(primary.artifact_id)} type={primary.mime} />
-          </video>
+        ) : sourceKey ? (
+          <VideoStage
+            key={sourceKey}
+            sourceKey={sourceKey}
+            side={side}
+            primary={primary}
+            videoRef={videoRef}
+            annotations={annotations}
+            showAnnotations={showAnnotations}
+            stageLabel={stageLabel}
+            labels={labels}
+          />
         ) : (
-          <img
-            data-testid={`${side}-image`}
-            className="h-full w-full bg-canvas object-contain"
-            src={artifactUrl(primary.artifact_id)}
-            alt={primary.filename || stageLabel}
-            loading="lazy"
+          <ImageStage
+            side={side}
+            primary={primary}
+            annotations={annotations}
+            showAnnotations={showAnnotations}
+            stageLabel={stageLabel}
           />
         )}
-        <AnnotationOverlay
-          annotations={annotations}
-          show={showAnnotations && Boolean(primary?.available) && isVisualArtifact(primary?.kind ?? "trace")}
-          label={stageLabel}
-          testId={`${side}-overlay`}
-        />
       </div>
-      <ArtifactLinks artifacts={artifacts} artifactUrl={artifactUrl} labels={labels} />
+      {!readOnly && <ArtifactLinks artifacts={artifacts} mediaLoading={mediaLoading} labels={labels} />}
     </section>
   );
 }
@@ -458,12 +638,22 @@ function reviewStatus(
 
 /** Props accepted by {@link VisualProofCompare}. */
 export interface VisualProofCompareProps {
+  /** Controlled history selection. Omit for internal selection, initially the latest proof. */
+  selectedRoundId?: string;
+  /** Called on user selection only; a controlled parent must supply the new ID. */
+  onRoundChange?: (id: string) => void;
+  /** Hide acknowledgement controls and downloads; preview verified local blob images and small videos. */
+  readOnly?: boolean;
+  /** Show a pending status for unavailable media while the host verifies files. */
+  mediaLoading?: boolean;
   /** Preloaded compare view from `GET /api/v1/tasks/{task_id}/visual-proof`. */
   view?: VisualProofCompareView | null;
   /** Task id used to fetch the compare view when `view` is not supplied. */
   taskId?: string;
-  /** Project id (used when fetching). */
+  /** Expected project id, also passed to the loader. */
   projectId?: string;
+  /** Optional exact task revision expected in the comparison. */
+  revision?: number;
   /** Locale for built-in EN/CS labels. */
   locale?: VisualProofLocale;
   /** Partial label overrides (for host-app catalogs). */
@@ -506,38 +696,90 @@ export interface VisualProofCompareProps {
  * verify/review/needs-attention status and an acknowledgement-only confirmation control. It never
  * renders artifact HTML/scripts, never uses raw colors and never implies merge approval.
  */
-export function VisualProofCompare({
-  view,
-  taskId,
-  projectId,
+export function VisualProofCompare(props: VisualProofCompareProps) {
+  const { taskId, implementationTaskId, projectId, revision, view, readOnly = false,
+    loadCompare, fetcher, apiBasePath = "/api/v1", onRetry } = props;
+  const effectiveTaskId = taskId ?? implementationTaskId;
+  const [reloadToken, setReloadToken] = React.useState(0);
+  // Each transition (including A → B → A) gets its own request identity.
+  // Never wait for passive effect cleanup to hide a previous result.
+  const request = React.useMemo(() => {
+    if (view !== undefined || !effectiveTaskId || (readOnly && !loadCompare)) return null;
+    return { effectiveTaskId, projectId, revision, loadCompare, fetcher, apiBasePath, reloadToken };
+  }, [view, effectiveTaskId, projectId, revision, readOnly, loadCompare, fetcher, apiBasePath, reloadToken]);
+  const [response, setResponse] = React.useState<{
+    request: NonNullable<typeof request>;
+    result: VisualProofCompareView | null;
+  }>();
+
+  React.useEffect(() => {
+    if (!request) return;
+    let cancelled = false;
+    const run = async () => {
+      const { effectiveTaskId, projectId, loadCompare, fetcher, apiBasePath } = request;
+      if (loadCompare) return loadCompare(effectiveTaskId, projectId);
+      const response = await (fetcher ?? fetch)(
+        `${apiBasePath}/tasks/${encodeURIComponent(effectiveTaskId)}/visual-proof`,
+        { method: "GET", credentials: "include", headers: { Accept: "application/json" } },
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return await response.json() as VisualProofCompareView;
+    };
+    void run().then(
+      result => { if (!cancelled) setResponse({ request, result }); },
+      () => { if (!cancelled) setResponse({ request, result: null }); },
+    );
+    return () => { cancelled = true; };
+  }, [request]);
+
+  const active = response?.request === request ? response : undefined;
+  const candidate = view !== undefined ? view : active?.result;
+  const matches = candidate && candidate.task && candidate.task.id === candidate.task_id &&
+    candidate.task.project_id === candidate.project_id && candidate.task.revision === candidate.revision &&
+    (effectiveTaskId === undefined || candidate.task_id === effectiveTaskId) &&
+    (projectId === undefined || candidate.project_id === projectId) &&
+    (revision === undefined || candidate.revision === revision);
+  const currentView = matches ? candidate : null;
+  const failed = (active || candidate) && !currentView;
+  const errorTitle = props.labels?.errorTitle ?? visualProofLabels(props.locale ?? "en").errorTitle;
+  return (
+    <CompareContent
+      {...props}
+      key={currentView && JSON.stringify([currentView.project_id, currentView.task_id, currentView.revision, readOnly])}
+      view={currentView}
+      loading={props.loading ?? Boolean(request && !active)}
+      error={props.error ?? (failed ? errorTitle : null)}
+      onRetry={onRetry ?? (() => setReloadToken(token => token + 1))}
+    />
+  );
+}
+
+function CompareContent({
+  selectedRoundId,
+  onRoundChange,
+  readOnly = false,
+  mediaLoading = false,
+  view: currentView,
   locale = "en",
   labels: labelOverrides,
-  loading,
-  error,
-  onRetry,
-  loadCompare,
-  fetcher,
+  loading: isLoading,
+  error: shownError,
+  onRetry: retryHandler,
   apiBasePath = "/api/v1",
   artifactUrl,
   onConfirm,
   onOpenTask,
   className,
-  implementationTaskId,
 }: VisualProofCompareProps) {
   const baseLabels = visualProofLabels(locale);
   const labels = React.useMemo(
     () => ({ ...baseLabels, ...(labelOverrides ?? {}) }) as Record<VisualProofLabelKey, string>,
     [baseLabels, labelOverrides],
   );
-  const effectiveTaskId = taskId ?? implementationTaskId;
   const resolveArtifactUrl = React.useMemo(
-    () => artifactUrl ?? ((artifactId: string) => `${apiBasePath}/artifacts/${artifactId}`),
-    [artifactUrl, apiBasePath],
+    () => artifactUrl ?? ((artifactId: string) => readOnly ? "" : `${apiBasePath}/artifacts/${encodeURIComponent(artifactId)}`),
+    [artifactUrl, apiBasePath, readOnly],
   );
-  const [loadedView, setLoadedView] = React.useState<VisualProofCompareView | null>(null);
-  const [internalLoading, setInternalLoading] = React.useState(false);
-  const [internalError, setInternalError] = React.useState<string | null>(null);
-  const [reloadToken, setReloadToken] = React.useState(0);
   const [showAnnotations, setShowAnnotations] = React.useState(true);
   const [compareMode, setCompareMode] = React.useState<"side" | "slider">("side");
   const [sliderPosition, setSliderPosition] = React.useState(50);
@@ -545,92 +787,25 @@ export function VisualProofCompare({
   const [confirming, setConfirming] = React.useState(false);
   const [confirmError, setConfirmError] = React.useState<string | null>(null);
   const [acknowledgedRoundId, setAcknowledgedRoundId] = React.useState<string | null>(null);
-  const [selectedRoundId, setSelectedRoundId] = React.useState<string>("");
+  const [internalRoundId, setInternalRoundId] = React.useState<string>();
+  const originalVideo = usePaneVideo();
+  const proofVideo = usePaneVideo();
 
-  React.useEffect(() => {
-    if (view !== undefined) return;
-    if (!effectiveTaskId) return;
-    let cancelled = false;
-    setInternalLoading(true);
-    setInternalError(null);
-    const run = async () => {
-      try {
-        let result: VisualProofCompareView;
-        if (loadCompare) {
-          result = await loadCompare(effectiveTaskId, projectId);
-        } else {
-          const fetchImpl = fetcher ?? fetch;
-          const response = await fetchImpl(
-            `${apiBasePath}/tasks/${encodeURIComponent(effectiveTaskId)}/visual-proof`,
-            {
-              method: "GET",
-              credentials: "include",
-              headers: { Accept: "application/json" },
-            },
-          );
-          if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`);
-          }
-          result = (await response.json()) as VisualProofCompareView;
-        }
-        if (!cancelled) setLoadedView(result);
-      } catch {
-        if (!cancelled) {
-          setInternalError(labels.errorTitle);
-        }
-      } finally {
-        if (!cancelled) setInternalLoading(false);
-      }
-    };
-    void run();
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    view,
-    effectiveTaskId,
-    projectId,
-    loadCompare,
-    fetcher,
-    apiBasePath,
-    labels.errorTitle,
-    reloadToken,
-  ]);
+  const history = currentView?.rounds ?? [];
+  const latest = currentView?.latest_proof_round?.kind === "proof"
+    ? currentView.latest_proof_round
+    : history.find((round) => round.kind === "proof" && round.is_latest_proof);
+  const latestProofId = latest?.id ?? null;
+  const rounds = latest && !history.some((round) => round.id === latest.id)
+    ? [...history, latest]
+    : history;
+  const requestedId = selectedRoundId ?? internalRoundId;
+  const selectedRound = latest
+    ? rounds.find((round) => round.id === requestedId) ?? latest
+    : null;
+  const selectedIsLatestProof = selectedRound !== null && selectedRound.id === latestProofId;
 
-  const currentView = view !== undefined ? view : loadedView;
-  const isLoading = loading ?? (currentView === null && internalLoading);
-  const shownError = error ?? (view !== undefined ? null : internalError);
-
-  const rounds = React.useMemo(() => currentView?.rounds ?? [], [currentView]);
-  const defaultRoundId =
-    currentView?.latest_proof_round?.id ??
-    currentView?.rounds?.find((round) => round.is_latest_proof)?.id ??
-    rounds[rounds.length - 1]?.id ??
-    "";
-  const roundIdsKey = rounds.map((round) => round.id).join(",");
-  React.useEffect(() => {
-    if (!selectedRoundId || !rounds.some((round) => round.id === selectedRoundId)) {
-      setSelectedRoundId(defaultRoundId);
-    }
-  }, [defaultRoundId, roundIdsKey, rounds, selectedRoundId]);
-
-  const selectedRound = React.useMemo(() => {
-    const found = rounds.find((round) => round.id === selectedRoundId);
-    if (found) return found;
-    if (currentView?.latest_proof_round) {
-      return {
-        ...currentView.latest_proof_round,
-        annotations:
-          currentView.latest_proof_round.annotations ?? currentView.proof_annotations ?? [],
-        artifact_details:
-          currentView.latest_proof_round.artifact_details ?? currentView.proof_artifacts ?? [],
-        is_latest_proof: true,
-      } satisfies VisualProofRoundView;
-    }
-    return null;
-  }, [currentView, rounds, selectedRoundId]);
-
-  const originalArtifacts = React.useMemo(() => {
+  const originalDetails = React.useMemo(() => {
     const list = currentView?.original_artifacts ?? currentView?.original_round?.artifact_details ?? [];
     if (list.length > 0) return list;
     const mediaId = currentView?.original_capture?.media?.artifact_id;
@@ -643,26 +818,16 @@ export function VisualProofCompare({
           filename: "capture",
           mime: currentView?.original_capture?.media?.mime ?? "image/png",
           size_bytes: 0,
-          available: true,
+          available: !readOnly,
         },
       ];
     }
     return [];
-  }, [currentView]);
+  }, [currentView, readOnly]);
 
-  const proofArtifacts = React.useMemo(() => {
-    if (selectedRound?.artifact_details && selectedRound.artifact_details.length > 0) {
-      return selectedRound.artifact_details;
-    }
-    if (
-      selectedRound &&
-      (!currentView?.latest_proof_round ||
-        selectedRound.id === currentView.latest_proof_round.id)
-    ) {
-      return currentView?.proof_artifacts ?? [];
-    }
-    return [];
-  }, [currentView, selectedRound]);
+  const proofDetails = selectedRound?.artifact_details?.length
+    ? selectedRound.artifact_details
+    : selectedIsLatestProof ? currentView?.proof_artifacts ?? [] : [];
 
   const originalAnnotations = React.useMemo(
     () =>
@@ -672,29 +837,15 @@ export function VisualProofCompare({
       [],
     [currentView],
   );
-  const proofAnnotations = React.useMemo(() => {
-    if (selectedRound?.annotations) return selectedRound.annotations;
-    if (
-      !selectedRound ||
-      !currentView?.latest_proof_round ||
-      selectedRound.id === currentView.latest_proof_round.id
-    ) {
-      return currentView?.proof_annotations ?? [];
-    }
-    return [];
-  }, [currentView, selectedRound]);
-
-  const latestProofId =
-    currentView?.latest_proof_round?.id ??
-    currentView?.rounds?.find((round) => round.is_latest_proof)?.id ??
-    null;
+  const selectedRoundAnnotations = selectedRound?.annotations ??
+    (selectedIsLatestProof ? currentView?.proof_annotations ?? [] : []);
   const latestProofConfirmed = Boolean(
     currentView?.latest_proof_confirmed ||
       (latestProofId !== null && acknowledgedRoundId === latestProofId),
   );
   const confirmDisabledReason = !latestProofId
     ? labels.noProofRound
-    : !currentView?.latest_proof_is_latest_round
+    : !selectedIsLatestProof || !currentView?.latest_proof_is_latest_round
       ? labels.confirmUnavailable
       : latestProofConfirmed
         ? labels.confirmed
@@ -714,14 +865,6 @@ export function VisualProofCompare({
       setConfirmError(labels.confirmFailed);
     } finally {
       setConfirming(false);
-    }
-  };
-
-  const retryHandler = () => {
-    if (onRetry) {
-      onRetry();
-    } else {
-      setReloadToken((token) => token + 1);
     }
   };
 
@@ -795,16 +938,20 @@ export function VisualProofCompare({
   const review = reviewStatus(currentView, labels);
   const originalSummary = currentView.original_round?.summary ?? null;
   const proofSummary = selectedRound?.summary ?? null;
-  const hasCompleteSliderPair =
-    compareMode === "slider" &&
-    Boolean(primaryArtifact(originalArtifacts)) &&
-    Boolean(primaryArtifact(proofArtifacts));
-  const selectedRoundAnnotations = proofAnnotations;
-  const selectedIsLatestProof = Boolean(
-    selectedRound &&
-      (selectedRound.is_latest_proof ||
-        selectedRound.id === currentView.latest_proof_round?.id),
+  const originalArtifacts = resolveArtifacts(originalDetails, resolveArtifactUrl, readOnly);
+  const proofArtifacts = resolveArtifacts(proofDetails, resolveArtifactUrl, readOnly);
+  const originalImage = primaryArtifact(originalArtifacts);
+  const proofImage = primaryArtifact(proofArtifacts);
+  const proofPlayer = selectedRound?.kind === "proof" && !matchesProofTimeline(selectedRound, proofImage)
+    ? null : proofVideo.forKey(videoKey(selectedRound, proofImage));
+  const proofOverlay = selectedRound?.kind === "proof"
+    ? selectedRoundAnnotations.filter(({ time }) => !time || seekSeconds(time, proofPlayer?.duration ?? NaN) !== null)
+    : selectedRoundAnnotations;
+  const canSlide = Boolean(
+    originalImage?.src && originalImage.kind !== "video" &&
+    proofImage?.src && proofImage.kind !== "video",
   );
+  const showSlider = compareMode === "slider" && canSlide;
   const proofPaneTitle = selectedRound && !selectedIsLatestProof
     ? labels.selectedRound
     : labels.proof;
@@ -814,16 +961,16 @@ export function VisualProofCompare({
       data-slot="visual-proof-compare"
       data-locale={locale}
       className={cn(
-        "flex min-w-0 flex-col gap-3 rounded-md border border-subtle bg-window p-3 text-primary",
+        "@container flex min-w-0 flex-col gap-3 rounded-md border border-subtle bg-window p-3 text-primary wrap-anywhere",
         className,
       )}
     >
       <header className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <h2 className="text-base font-semibold text-primary">{labels.title}</h2>
-          <p className="truncate text-xs text-secondary">{currentView.task.title}</p>
+          <p className="text-xs text-secondary">{currentView.task.title}</p>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 [&>span]:max-w-full [&>span]:whitespace-normal [&>span]:leading-snug">
           <Badge variant="info">{labels.evidenceOnly}</Badge>
           <Badge variant={verify.variant}>
             {labels.verify}: {verify.text}
@@ -841,25 +988,32 @@ export function VisualProofCompare({
       </header>
 
       <div className="flex flex-wrap items-center gap-3 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5">
-        <label className="flex items-center gap-1.5 text-xs text-primary">
-          <span>{labels.roundHistory}</span>
-          <select
-            data-testid="proof-round-select"
-            aria-label={labels.roundHistory}
-            value={selectedRoundId}
-            onChange={(event) => setSelectedRoundId(event.target.value)}
-            className="h-6 rounded-sm border border-default bg-input px-1.5 text-xs text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
-          >
-            {rounds.map((round) => (
-              <option key={round.id} value={round.id}>
-                {formatVisualProofLabel(labels.roundOption, {
-                  number: round.round_number,
-                  kind: kindLabel(round.kind, labels),
-                })}
-              </option>
-            ))}
-          </select>
-        </label>
+        {selectedRound && (
+          <label className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-primary">
+            <span>{labels.roundHistory}</span>
+            <select
+              data-testid="proof-round-select"
+              aria-label={labels.roundHistory}
+              value={selectedRound.id}
+              disabled={rounds.length < 2 || (selectedRoundId !== undefined && !onRoundChange)}
+              onChange={(event) => {
+                const id = event.target.value;
+                if (selectedRoundId === undefined) setInternalRoundId(id);
+                onRoundChange?.(id);
+              }}
+              className="h-6 min-w-0 max-w-full rounded-sm border border-default bg-input px-1.5 text-xs text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+            >
+              {rounds.map((round) => (
+                <option key={round.id} value={round.id}>
+                  {formatVisualProofLabel(labels.roundOption, {
+                    number: round.round_number,
+                    kind: kindLabel(round.kind, labels),
+                  })}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label className="flex items-center gap-1.5 text-xs text-primary">
           <input
             type="checkbox"
@@ -870,19 +1024,20 @@ export function VisualProofCompare({
           />
           <span>{labels.overlayToggle}</span>
         </label>
-        <div role="group" aria-label={labels.modeLabel} className="flex items-center gap-1">
+        <div role="group" aria-label={labels.modeLabel} className="flex flex-wrap items-center gap-1">
           <Button
-            variant={compareMode === "side" ? "primary" : "secondary"}
+            variant={!showSlider ? "primary" : "secondary"}
             size="xs"
-            aria-pressed={compareMode === "side"}
+            aria-pressed={!showSlider}
             onClick={() => setCompareMode("side")}
           >
             {labels.modeSideBySide}
           </Button>
           <Button
-            variant={compareMode === "slider" ? "primary" : "secondary"}
+            variant={showSlider ? "primary" : "secondary"}
             size="xs"
-            aria-pressed={compareMode === "slider"}
+            disabled={!canSlide}
+            aria-pressed={showSlider}
             onClick={() => setCompareMode("slider")}
           >
             {labels.modeSlider}
@@ -892,7 +1047,7 @@ export function VisualProofCompare({
           <div className="flex flex-wrap items-center gap-1">
             <span className="text-xs text-muted">{labels.needsAttention}:</span>
             {currentView.needs_attention.map((reason) => (
-              <Badge key={reason} variant="warning">
+              <Badge key={reason} variant="warning" className="max-w-full whitespace-normal">
                 {reason}
               </Badge>
             ))}
@@ -900,45 +1055,40 @@ export function VisualProofCompare({
         ) : null}
       </div>
 
-      {hasCompleteSliderPair ? (
+      {showSlider && originalImage && proofImage ? (
         <div className="flex flex-col gap-2" data-testid="proof-slider">
-          <div className="relative mx-auto w-full overflow-hidden rounded-sm border border-subtle bg-canvas">
+          <div className="flex flex-wrap justify-between gap-2 text-xs text-secondary">
+            <span>{labels.original}</span>
+            <span>{proofPaneTitle}</span>
+          </div>
+          <div className="grid w-full grid-cols-1 overflow-hidden rounded-sm border border-subtle bg-canvas">
             <div
-              className="absolute inset-0"
+              className="col-start-1 row-start-1 min-w-0"
               data-testid="slider-original-layer"
-              aria-hidden="true"
             >
-              <MediaPane
+              <ImageStage
                 side="original"
-                title={labels.original}
-                summary={originalSummary}
+                primary={originalImage}
+                stageLabel={labels.originalStage}
                 annotations={originalAnnotations}
-                artifacts={originalArtifacts}
                 showAnnotations={showAnnotations}
-                artifactUrl={resolveArtifactUrl}
-                labels={labels}
-                selectedRound={currentView.original_round ?? null}
               />
             </div>
             <div
-              className="relative"
+              className="col-start-1 row-start-1 min-w-0 bg-canvas"
               data-testid="slider-proof-layer"
               style={{ clipPath: `inset(0 0 0 ${sliderPosition}%)` }}
             >
-              <MediaPane
+              <ImageStage
                 side="proof"
-                title={proofPaneTitle}
-                summary={proofSummary}
+                primary={proofImage}
+                stageLabel={proofPaneTitle}
                 annotations={selectedRoundAnnotations}
-                artifacts={proofArtifacts}
                 showAnnotations={showAnnotations}
-                artifactUrl={resolveArtifactUrl}
-                labels={labels}
-                selectedRound={selectedRound}
               />
             </div>
           </div>
-          <label className="flex items-center gap-2 text-xs text-secondary">
+          <label className="flex flex-wrap items-center gap-2 text-xs text-secondary">
             <span>{labels.sliderLabel}</span>
             <input
               type="range"
@@ -946,33 +1096,38 @@ export function VisualProofCompare({
               max={100}
               value={sliderPosition}
               aria-label={labels.sliderLabel}
+              aria-valuetext={`${sliderPosition}% ${labels.original}, ${100 - sliderPosition}% ${proofPaneTitle}`}
               onChange={(event) => setSliderPosition(Number(event.target.value))}
-              className="w-full accent-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+              className="min-w-16 flex-1 accent-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
             />
             <span className="w-9 text-right font-mono">{sliderPosition}%</span>
           </label>
         </div>
       ) : (
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 @2xl:grid-cols-2">
           <MediaPane
             side="original"
+            videoRef={originalVideo.attach}
             title={labels.original}
             summary={originalSummary}
             annotations={originalAnnotations}
             artifacts={originalArtifacts}
             showAnnotations={showAnnotations}
-            artifactUrl={resolveArtifactUrl}
+            readOnly={readOnly}
+            mediaLoading={mediaLoading}
             labels={labels}
             selectedRound={currentView.original_round ?? null}
           />
           <MediaPane
             side="proof"
+            videoRef={proofVideo.attach}
             title={proofPaneTitle}
             summary={proofSummary}
-            annotations={selectedRoundAnnotations}
+            annotations={proofOverlay}
             artifacts={proofArtifacts}
             showAnnotations={showAnnotations}
-            artifactUrl={resolveArtifactUrl}
+            readOnly={readOnly}
+            mediaLoading={mediaLoading}
             labels={labels}
             selectedRound={selectedRound}
           />
@@ -992,46 +1147,50 @@ export function VisualProofCompare({
             })}
           </span>
         </div>
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 @2xl:grid-cols-2">
           <AnnotationList
+            player={originalVideo.forKey(videoKey(currentView.original_round, originalImage))}
             title={labels.originalNotes}
             annotations={originalAnnotations}
             labels={labels}
             emptyText={labels.noNotes}
           />
           <AnnotationList
-            title={labels.proofNotes}
+            player={proofPlayer}
+            title={selectedRound && !selectedIsLatestProof ? labels.selectedNotes : labels.proofNotes}
             annotations={selectedRoundAnnotations}
             labels={labels}
             emptyText={labels.noNotes}
           />
         </div>
-        <div className="border-t border-subtle pt-2 text-xs text-secondary">
-          <p>
-            {formatVisualProofLabel(labels.diffSummary, {
-              original: currentView.annotation_diff.original_count,
-              proof: currentView.annotation_diff.proof_count,
-            })}
-          </p>
-          {currentView.annotation_diff.added_notes.length > 0 ? (
-            <p className="mt-1 break-words">
-              <span className="font-medium text-primary">{labels.diffAdded}: </span>
-              {currentView.annotation_diff.added_notes.join(" · ")}
+        {selectedIsLatestProof && (
+          <div className="border-t border-subtle pt-2 text-xs text-secondary">
+            <p>
+              {formatVisualProofLabel(labels.diffSummary, {
+                original: currentView.annotation_diff.original_count,
+                proof: currentView.annotation_diff.proof_count,
+              })}
             </p>
-          ) : null}
-          {currentView.annotation_diff.removed_notes.length > 0 ? (
-            <p className="mt-1 break-words">
-              <span className="font-medium text-primary">{labels.diffRemoved}: </span>
-              {currentView.annotation_diff.removed_notes.join(" · ")}
-            </p>
-          ) : null}
-          {currentView.annotation_diff.persisting_notes.length > 0 ? (
-            <p className="mt-1 break-words">
-              <span className="font-medium text-primary">{labels.diffPersisting}: </span>
-              {currentView.annotation_diff.persisting_notes.join(" · ")}
-            </p>
-          ) : null}
-        </div>
+            {currentView.annotation_diff.added_notes.length > 0 ? (
+              <p className="mt-1 break-words">
+                <span className="font-medium text-primary">{labels.diffAdded}: </span>
+                {currentView.annotation_diff.added_notes.join(" · ")}
+              </p>
+            ) : null}
+            {currentView.annotation_diff.removed_notes.length > 0 ? (
+              <p className="mt-1 break-words">
+                <span className="font-medium text-primary">{labels.diffRemoved}: </span>
+                {currentView.annotation_diff.removed_notes.join(" · ")}
+              </p>
+            ) : null}
+            {currentView.annotation_diff.persisting_notes.length > 0 ? (
+              <p className="mt-1 break-words">
+                <span className="font-medium text-primary">{labels.diffPersisting}: </span>
+                {currentView.annotation_diff.persisting_notes.join(" · ")}
+              </p>
+            ) : null}
+          </div>
+        )}
       </section>
 
       <section
@@ -1042,7 +1201,7 @@ export function VisualProofCompare({
           <span>
             {labels.verify}: {verify.text}
             {currentView.verify?.exit_code !== undefined && currentView.verify?.exit_code !== null
-              ? ` (exit ${currentView.verify.exit_code})`
+              ? ` (${labels.exitCode} ${currentView.verify.exit_code})`
               : ""}
           </span>
           <span>
@@ -1070,46 +1229,48 @@ export function VisualProofCompare({
             ) : null}
           </div>
         ) : null}
-        <div className="flex flex-col gap-1.5 border-t border-subtle pt-2">
-          <p>{labels.confirmAcknowledgementOnly}</p>
-          <label className="flex flex-col gap-1">
-            <span className="text-xs text-muted">{labels.confirmNoteLabel}</span>
-            <input
-              type="text"
-              value={confirmNote}
-              maxLength={1000}
-              disabled={Boolean(confirmDisabledReason) || confirming}
-              onChange={(event) => setConfirmNote(event.target.value)}
-              aria-label={labels.confirmNoteLabel}
-              className="h-7 w-full max-w-md rounded-sm border border-default bg-input px-2 text-sm text-primary placeholder:text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:opacity-50"
-            />
-          </label>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              data-testid="confirm-proof-button"
-              variant="primary"
-              size="sm"
-              disabled={Boolean(confirmDisabledReason) || confirming}
-              title={confirmDisabledReason ?? labels.confirmAcknowledgementOnly}
-              onClick={() => void onConfirmClick()}
-            >
-              <Check className="size-3.5" aria-hidden="true" />
-              {latestProofConfirmed
-                ? labels.acknowledgedButton
-                : confirming
-                  ? labels.confirming
-                  : labels.confirmButton}
-            </Button>
-            {confirmDisabledReason && !latestProofConfirmed ? (
-              <span className="text-muted">{confirmDisabledReason}</span>
-            ) : null}
-            {confirmError ? (
-              <span role="alert" className="text-danger">
-                {confirmError}
-              </span>
-            ) : null}
+        <p className="border-t border-subtle pt-2">{labels.confirmAcknowledgementOnly}</p>
+        {!readOnly && (
+          <div className="flex flex-col gap-1.5">
+            <label className="flex flex-col gap-1">
+              <span className="text-xs text-muted">{labels.confirmNoteLabel}</span>
+              <input
+                type="text"
+                value={confirmNote}
+                maxLength={1000}
+                disabled={Boolean(confirmDisabledReason) || confirming}
+                onChange={(event) => setConfirmNote(event.target.value)}
+                aria-label={labels.confirmNoteLabel}
+                className="h-7 w-full max-w-md rounded-sm border border-default bg-input px-2 text-sm text-primary placeholder:text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:opacity-50"
+              />
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                data-testid="confirm-proof-button"
+                variant="primary"
+                size="sm"
+                disabled={Boolean(confirmDisabledReason) || confirming}
+                title={confirmDisabledReason ?? labels.confirmAcknowledgementOnly}
+                onClick={() => void onConfirmClick()}
+              >
+                <Check className="size-3.5" aria-hidden="true" />
+                {latestProofConfirmed
+                  ? labels.acknowledgedButton
+                  : confirming
+                    ? labels.confirming
+                    : labels.confirmButton}
+              </Button>
+              {confirmDisabledReason && !latestProofConfirmed ? (
+                <span className="text-muted">{confirmDisabledReason}</span>
+              ) : null}
+              {confirmError ? (
+                <span role="alert" className="text-danger">
+                  {confirmError}
+                </span>
+              ) : null}
+            </div>
           </div>
-        </div>
+        )}
       </section>
 
       {onOpenTask ? (

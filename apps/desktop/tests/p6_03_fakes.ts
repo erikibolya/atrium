@@ -1464,6 +1464,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       const created = makeTask({
         id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(index).padStart(2, "0").slice(-2)}`,
         project_id: projectId,
+        team_id: input.team_id ?? state.teams.find(team => team.is_default)?.id,
         title: input.title,
         description: input.description,
         kind: input.kind ?? "implementation",
@@ -1533,6 +1534,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       const created = makeTask({
         id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e${String(index).padStart(2, "0")}`,
         project_id: projectId,
+        team_id: input.team_id ?? state.teams.find(team => team.is_default)?.id,
         title,
         description: input.message.trim(),
         kind,
@@ -1977,6 +1979,8 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       state.board.revision += 1;
       return clone({ task: state.task });
     },
+    async stopTask() { throw new Error("Provide a STOP fixture"); },
+    async confirmProof() { throw new Error("Provide a visual confirmation fixture"); },
     async cancelTask(taskId, input) {
       calls.push({ method: "cancelTask", args: [taskId, clone(input)] });
       state.task = { ...state.task, status: "cancelled", revision: state.task.revision + 1 };

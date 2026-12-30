@@ -173,6 +173,7 @@ async function openEnvironments(
   const user = userEvent.setup({ delay: null });
   const cache = memoryCache({ ...makePreferences(), locale });
   render(<HubModule api={api} preferencesCache={cache} {...(queryClient ? { queryClient } : {})} />);
+  await act(async () => {});
   await screen.findByText("Add receipt PDF export");
   await user.click(screen.getByRole("tab", { name: locale === "cs" ? /Prostředí/ : /Environments/ }));
   const panel = await screen.findByRole("region", {

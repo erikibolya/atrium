@@ -20,6 +20,7 @@ export default defineConfig({
     // bundle and tests share one React instance (no invalid hook calls).
     dedupe: ["react", "react-dom"],
     alias: [
+      { find: /^@atrium\/ui$/, replacement: path.resolve(rootDir, "../../packages/ui/src/index.ts") },
       { find: /^react$/, replacement: path.resolve(rootDir, "node_modules/react") },
       { find: /^react-dom$/, replacement: path.resolve(rootDir, "node_modules/react-dom") },
     ],
@@ -35,6 +36,7 @@ export default defineConfig({
     target: "esnext",
     outDir: "dist",
     emptyOutDir: true,
+    modulePreload: { polyfill: false },
     sourcemap: Boolean(process.env.TAURI_ENV_DEBUG),
   },
 });

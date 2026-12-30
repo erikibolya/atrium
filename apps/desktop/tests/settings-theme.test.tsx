@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { settleWorkspaceImports } from "./helpers/workspace";
 import { BUILT_IN_THEMES } from "@atrium/tokens";
 
 import { App } from "../src/app/App";
@@ -74,6 +75,7 @@ async function openSettings() {
     session: base.session,
   });
   render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+  await settleWorkspaceImports();
   await screen.findByRole("navigation", { name: "Workspace modules" });
   await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
   await user.click(await screen.findByRole("menuitem", { name: "Settings" }));

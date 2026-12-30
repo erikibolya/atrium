@@ -238,13 +238,18 @@ export class RealtimeQueryBridge {
     if (this.appliedEventIds.has(event.id)) return;
     this.rememberEvent(event.id);
 
+    const teamEvent = event.type.startsWith("team.");
+    if (teamEvent && (!KNOWN_EVENT_TYPES.has(event.type) || !event.project_id ||
+        event.resource?.kind !== "team" || !event.resource.id)) return;
+
     // Several push observations can share one environment revision. Deployment
     // revisions are also independent of environment settings. These events
     // only refetch authoritative snapshots, so deduplicate them by event ID.
     const delivery = event.type.startsWith("environment.") || event.type.startsWith("checkout.sync_");
     // A run can emit several receipts, logs and recovery events at the same
     // revision. Their event IDs are independent of run status transitions.
-    const key = !delivery && event.type !== "run.event" && event.resource
+    // STOP shares the cancellation's task revision; its receipt still requires a refresh.
+    const key = !delivery && event.type !== "run.event" && event.type !== "task.stop_requested" && event.resource
       ? `${event.resource.kind}:${event.resource.id}` : null;
     const revision = event.resource?.revision;
     if (key && typeof revision === "number") {
@@ -257,6 +262,13 @@ export class RealtimeQueryBridge {
     }
 
     const projectId = event.project_id ?? null;
+    if (teamEvent && projectId) {
+      // Only a fresh directory can establish the caller's visible teams.
+      // Deletion has no revision, and even the first GET can predate it.
+      this.invalidate([...queryKeys.roster(projectId), "teams"], true);
+      this.invalidate([...queryKeys.knowledge(projectId), "teams"], true);
+      return;
+    }
     const payloadProjectId =
       typeof event.payload.project_id === "string" ? event.payload.project_id : null;
     const readyWaitProjectId = projectId ?? payloadProjectId;
@@ -331,6 +343,37 @@ export class RealtimeQueryBridge {
       return;
     }
     switch (event.type) {
+      case "comment.created":
+      case "comment.updated":
+      case "comment.deleted": {
+        const { target_kind, target_id } = event.payload;
+        if (projectId && target_kind === "task" && typeof target_id === "string" && target_id) {
+          this.invalidate(queryKeys.taskComments(target_id), true);
+        }
+        break;
+      }
+      case "proof.confirmed":
+      case "task.stop_requested": {
+        const taskId = event.payload.task_id;
+        if (!projectId || typeof taskId !== "string" || !taskId) break;
+        // These receipts contain no authoritative board state or attention counts.
+        // Refresh each active filter using its own query, including the first pending GET.
+        if (event.type === "task.stop_requested") {
+          if (resource?.kind !== "task" || resource.id !== taskId) break;
+          this.patchTask(taskId, event);
+          this.invalidate(queryKeys.projectRuns(projectId), true);
+          this.invalidate(queryKeys.roster(projectId), true);
+        } else {
+          this.invalidate(queryKeys.task(taskId), true);
+        }
+        this.invalidate(queryKeys.taskFeedback(taskId), true);
+        this.invalidate(queryKeys.taskRuns(taskId), true);
+        this.invalidate(queryKeys.projectTasks(projectId), true);
+        this.invalidate(queryKeys.board(projectId), true);
+        this.invalidate(queryKeys.needsAttention(projectId), true);
+        this.invalidate(queryKeys.metrics(projectId), true);
+        break;
+      }
       case "task.permanently_deleted":
       case "task.deleted": {
         const taskId =

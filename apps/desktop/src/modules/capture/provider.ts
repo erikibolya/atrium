@@ -14,7 +14,9 @@ import type {
   CaptureThumbnail,
   CaptureThumbnailRequest,
   CaptureVideoResult,
+  CaptureVideoSession,
   CaptureVideoStartRequest,
+  HotkeyStatus,
 } from "./types";
 
 export const UNAVAILABLE_VIDEO_CAPS = {
@@ -62,7 +64,7 @@ function unavailableProvider(reason: string): CaptureProvider {
     async captureThumbnail(_request: CaptureThumbnailRequest): Promise<CaptureThumbnail> {
       throw error();
     },
-    async startVideo(_request: CaptureVideoStartRequest): Promise<string> {
+    async startVideo(_request: CaptureVideoStartRequest): Promise<CaptureVideoSession> {
       throw videoError();
     },
     async stopVideo(): Promise<CaptureVideoResult> {
@@ -86,8 +88,15 @@ export function usesPortal(caps: CaptureCapabilities | null): boolean {
   return caps?.backend === "xdg-desktop-portal";
 }
 
+export function usesWindowsVideoPicker(caps: CaptureCapabilities | null): boolean {
+  return caps?.video.available === true && caps.video.source_picker === "windows";
+}
+
+export const CAPTURE_HOTKEY = "Ctrl+Shift+4";
+
 /** Tauri Rust-backed capture provider. */
 export function createTauriCaptureProvider(invoke: CaptureInvoke): CaptureProvider {
+  let capturePageId: string | null = null;
   const invalidRecording = () => new CaptureApiError({
     code: "invalid_capture",
     message: "Invalid recording response.",
@@ -100,8 +109,17 @@ export function createTauriCaptureProvider(invoke: CaptureInvoke): CaptureProvid
     }
   };
   return {
-    capabilities() {
-      return call<CaptureCapabilities>("capture_capabilities");
+    hotkey: {
+      status: () => call<HotkeyStatus>("capture_hotkey_status"),
+      register: () => call<HotkeyStatus>("capture_hotkey_register", { accelerator: CAPTURE_HOTKEY }),
+      unregister: () => call<HotkeyStatus>("capture_hotkey_unregister"),
+    },
+    async capabilities() {
+      const { capture_page_id, ...caps } = await call<CaptureCapabilities & { capture_page_id?: unknown }>(
+        "capture_capabilities",
+      );
+      capturePageId = isUuid(capture_page_id) ? capture_page_id : null;
+      return caps;
     },
     listSources() {
       return call<CaptureDisplaySource[]>("capture_list_sources");
@@ -123,7 +141,8 @@ export function createTauriCaptureProvider(invoke: CaptureInvoke): CaptureProvid
       });
     },
     async startVideo(request: CaptureVideoStartRequest) {
-      const status = await call<{ recording: boolean; recording_id: unknown }>("capture_video_start", {
+      const status = await call<{ recording: boolean; recording_id: unknown; remaining_ms?: unknown }>("capture_video_start", {
+        ...(capturePageId && { capturePageId }),
         request: {
           source_id: request.source_id,
           consent: request.consent,
@@ -134,7 +153,14 @@ export function createTauriCaptureProvider(invoke: CaptureInvoke): CaptureProvid
         },
       });
       if (status?.recording !== true || !isUuid(status.recording_id)) throw invalidRecording();
-      return status.recording_id;
+      // Timing is advisory. Retain the confirmed session ID for Stop/Cancel
+      // even when an older host omits the clock or reports an invalid value.
+      const left = status.remaining_ms;
+      return {
+        recordingId: status.recording_id,
+        remainingMs: typeof left === "number" && Number.isSafeInteger(left) && left >= 0 &&
+          left <= (request.max_duration_ms ?? 120_000) ? left : null,
+      };
     },
     async videoFinished(recordingId) {
       return (await call<unknown>("capture_video_finished", { recordingId })) === true;
@@ -144,8 +170,9 @@ export function createTauriCaptureProvider(invoke: CaptureInvoke): CaptureProvid
       if (typeof video?.media_data_url !== "string") throw invalidRecording();
       return video;
     },
-    async cancelVideo(recordingId) {
-      const status = await call<{ recording: boolean; recording_id: unknown }>("capture_video_cancel", { recordingId });
+    async cancelVideo(recordingId, options) {
+      const status = await call<{ recording: boolean; recording_id: unknown }>("capture_video_cancel",
+        options?.abandon ? { recordingId, abandon: true } : { recordingId });
       if (status?.recording !== false || status.recording_id !== null) throw invalidRecording();
     },
   };

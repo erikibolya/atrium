@@ -228,6 +228,9 @@ const en = {
   "studio.livePreview.other": "Stop the live preview of another variant or revision before starting this one.",
   "studio.livePreview.status.starting": "Starting",
   "studio.livePreview.status.ready": "Ready",
+  "studio.livePreview.status.expired": "Expired",
+  "studio.livePreview.unavailable": "Live preview unavailable. Showing the saved preview.",
+  "studio.livePreview.desktop": "The desktop app only displays saved previews.",
   "studio.livePreview.status.failed": "Failed",
   "studio.livePreview.status.stop_failed": "Stop failed",
   "studio.livePreview.status.stopped": "Stopped",
@@ -539,6 +542,8 @@ const en = {
   "studio.decision.conflictReload": "Stale revision — reload the study.",
 
   "studio.proof.heading": "Visual proof",
+  "studio.proof.noHandoff": "This study has no implementation task yet. After handoff, its visual evidence will appear here.",
+  "studio.proof.invalidTask": "Could not verify the linked implementation task. Reload the study.",
   "studio.proof.seam": "Visual proof comparison (P5-06) is not mounted in this build.",
   "studio.proof.seamHint":
     "Pass visualProofCompare={VisualProofCompare} to embed original intake annotations against the latest proof round.",
@@ -774,6 +779,9 @@ const cs: Record<StudioMessageKey, string> = {
   "studio.livePreview.other": "Nejdřív zastavte živý náhled jiné varianty nebo revize.",
   "studio.livePreview.status.starting": "Spouští se",
   "studio.livePreview.status.ready": "Připraveno",
+  "studio.livePreview.status.expired": "Platnost vypršela",
+  "studio.livePreview.unavailable": "Živý náhled není k dispozici. Zobrazuje se uložený náhled.",
+  "studio.livePreview.desktop": "Desktopová aplikace zobrazuje pouze uložené náhledy.",
   "studio.livePreview.status.failed": "Selhalo",
   "studio.livePreview.status.stop_failed": "Zastavení selhalo",
   "studio.livePreview.status.stopped": "Zastaveno",
@@ -1084,6 +1092,8 @@ const cs: Record<StudioMessageKey, string> = {
   "studio.decision.conflictReload": "Zastaralá revize — načtěte studii znovu.",
 
   "studio.proof.heading": "Vizuální důkaz",
+  "studio.proof.noHandoff": "Studie zatím nemá implementační úkol. Po předání se tu zobrazí jeho vizuální důkazy.",
+  "studio.proof.invalidTask": "Propojený implementační úkol se nepodařilo ověřit. Načtěte studii znovu.",
   "studio.proof.seam": "Porovnání vizuálních důkazů (P5-06) není v tomto sestavení namontováno.",
   "studio.proof.seamHint":
     "Předejte visualProofCompare={VisualProofCompare} pro vložení původních anotací proti poslednímu kolu důkazu.",

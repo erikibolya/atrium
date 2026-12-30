@@ -443,7 +443,7 @@ export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBrief
       const review: BriefReviewView = {
         id: `review-${(reviews.get(briefId)?.length ?? 0) + 1}`,
         brief_id: briefId,
-        project_id: PROJECT_ID,
+        project_id: brief.project_id,
         revision: updated.revision,
         action: "submitted",
         feedback: note,
@@ -475,7 +475,7 @@ export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBrief
         {
           id: `review-${(reviews.get(briefId)?.length ?? 0) + 1}`,
           brief_id: briefId,
-          project_id: PROJECT_ID,
+          project_id: brief.project_id,
           revision: updated.revision,
           action: "approved",
           feedback,
@@ -502,7 +502,7 @@ export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBrief
         {
           id: `review-${(reviews.get(briefId)?.length ?? 0) + 1}`,
           brief_id: briefId,
-          project_id: PROJECT_ID,
+          project_id: brief.project_id,
           revision: updated.revision,
           action: "changes_requested",
           feedback,

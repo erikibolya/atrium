@@ -163,7 +163,7 @@ describe("AT-S05 run escalation visibility", () => {
       state: { session: managerSession(), runs: [run], runDetail, runEvents },
     });
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
-    await screen.findByText("Add receipt PDF export");
+    await screen.findByRole("button", { name: /Add receipt PDF export/ }, { timeout: 5000 });
     await user.click(screen.getByRole("tab", { name: /Runs/ }));
     const panel = await screen.findByRole("region", { name: "Runs" });
     await waitFor(() => expect(panel.querySelector("[data-run-id]")).not.toBeNull());

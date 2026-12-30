@@ -59,6 +59,7 @@ export class NotificationsStore {
   private projectId: string | undefined;
   private needsAttentionRequestId = 0;
   private snapshotRequestId = 0;
+  private accountSnapshotId = -1;
   private listRevision = 0;
 
   constructor(adapter: NotificationsAdapter, now: () => Date = () => new Date()) {
@@ -91,13 +92,14 @@ export class NotificationsStore {
    * The shell gets project attention from its own query, independently of account events. */
   beginSnapshot(accountOnly = false) {
     const request = ++this.snapshotRequestId;
+    if (accountOnly) this.accountSnapshotId = request;
     const attention = this.needsAttentionRequestId;
     this.setState({ status: this.state.status === "idle" ? "loading" : this.state.status });
     return {
       apply: (snapshot: NotificationsSnapshot) => {
         if (request !== this.snapshotRequestId) return null;
         const keepAttention = accountOnly || attention !== this.needsAttentionRequestId;
-        this.replaceSnapshot(snapshot, !keepAttention);
+        this.replaceSnapshot(snapshot, !keepAttention, accountOnly);
         return snapshot;
       },
       fail: (error: unknown) => {
@@ -156,9 +158,9 @@ export class NotificationsStore {
     this.replaceSnapshot(snapshot, true);
   }
 
-  private replaceSnapshot(snapshot: NotificationsSnapshot, replaceAttention: boolean): void {
+  private replaceSnapshot(snapshot: NotificationsSnapshot, replaceAttention: boolean, accountOnly = false): void {
     ++this.snapshotRequestId;
-    ++this.listRevision;
+    if (!accountOnly) ++this.listRevision;
     if (replaceAttention) ++this.needsAttentionRequestId;
     const seen = new Set<string>();
     const items = snapshot.items.filter((item) => {
@@ -281,15 +283,30 @@ export class NotificationsStore {
     return { inserted: false, item: null };
   }
 
+  // An ids-only notification.created starts a GET, not a local insertion. If that
+  // GET overlaps a write, neither its page nor its separately fetched unread
+  // count is guaranteed current. Order a fresh account-only read after the POST.
+  private async refreshAfterRead(): Promise<boolean> {
+    const request = this.beginSnapshot(true);
+    try {
+      return request.apply(await this.adapter.listNotifications()) !== null;
+    } catch (error) {
+      request.fail(error);
+      return false;
+    }
+  }
+
   /** Marks one notification read on the server, then updates state; errors keep prior state. */
   async markRead(notificationId: string): Promise<boolean> {
     const existing = this.state.items.find((item) => item.id === notificationId);
     if (!existing) return false;
     if (existing.read_at) return true;
     const revision = this.listRevision;
+    const snapshot = this.snapshotRequestId;
     try {
       const updated = await this.adapter.markRead(notificationId);
       if (revision !== this.listRevision || (updated && updated.id !== notificationId)) return false;
+      if (this.accountSnapshotId >= snapshot) return this.refreshAfterRead();
       if (this.state.items.find(item => item.id === notificationId)?.read_at) return true;
       ++this.snapshotRequestId;
       const readAt = updated?.read_at ?? this.now().toISOString();
@@ -313,10 +330,12 @@ export class NotificationsStore {
   /** Marks all notifications read on the server (optionally per project). */
   async markAllRead(projectId?: string): Promise<boolean> {
     const revision = this.listRevision;
+    const snapshot = this.snapshotRequestId;
     const batch = new Set(this.state.items.map(item => item.id));
     try {
       await this.adapter.markAllRead(projectId);
       if (revision !== this.listRevision) return false;
+      if (this.accountSnapshotId >= snapshot) return this.refreshAfterRead();
       ++this.snapshotRequestId;
       const readAt = this.now().toISOString();
       const items = this.state.items.map((item) =>

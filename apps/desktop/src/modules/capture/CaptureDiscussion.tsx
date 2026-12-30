@@ -4,22 +4,32 @@ import { newUuidV7 } from "@atrium/annotations";
 import type { ApprovedDraft, CaptureApi, CaptureQuestion, CaptureTurn } from "./types";
 import { useCaptureI18n } from "./i18n";
 
-export function CaptureDiscussion({ project, projectName, capture, image, api, onApprove, onClose }: {
+interface DiscussionProps {
   project: string; projectName: string; capture: string; image: string;
   api: CaptureApi; onApprove: (value: ApprovedDraft | null) => void; onClose: () => void;
-}) {
+}
+
+export function CaptureDiscussion(props: DiscussionProps) {
+  return <Discussion key={JSON.stringify([props.project, props.capture])} {...props} />;
+}
+
+type Submission = { request: CaptureQuestion; input?: { text: string } };
+
+function Discussion({ project, projectName, capture, image, api, onApprove, onClose }: DiscussionProps) {
   const { t } = useCaptureI18n();
   const [turns, setTurns] = React.useState<CaptureTurn[]>([]);
-  const [text, setText] = React.useState("");
+  // Each edit has its own identity, even when the user types the same text again.
+  const [input, setInput] = React.useState({ text: "" });
+  const { text } = input;
   const [proposal, setProposal] = React.useState<ApprovedDraft | null>(null);
   const [approved, setApproved] = React.useState(false);
   const [busy, setBusy] = React.useState(true);
   const [failed, setFailed] = React.useState(false);
   const last = turns.at(-1);
   const pending = last?.status === "running" || last?.status === "queued";
-  const retry = React.useRef<CaptureQuestion | undefined>(undefined);
+  const retry = React.useRef<Submission | undefined>(undefined);
   const sequence = React.useRef(0);
-  const load = React.useCallback(async (request?: CaptureQuestion) => {
+  const load = React.useCallback(async (submission?: Submission) => {
     // A retry can recover a newer server draft after the user re-approved
     // the previous one. Revoke both copies of consent before any refresh.
     setApproved(false);
@@ -27,13 +37,13 @@ export function CaptureDiscussion({ project, projectName, capture, image, api, o
     const generation = ++sequence.current;
     setBusy(true);
     setFailed(false);
-    retry.current = request;
+    retry.current = submission;
     try {
-      const view = await api.conversation!(project, capture, request);
+      const view = await api.conversation!(project, capture, submission?.request);
       if (sequence.current !== generation) return;
       if (view.capture_id !== capture || view.project_id !== project) throw Error();
       setTurns(view.turns);
-      if (request) setText("");
+      if (submission?.input) setInput(current => current === submission.input ? { text: "" } : current);
       const source = [...view.turns].reverse().find(turn => turn.documentation && turn.acceptance_criteria);
       if (source) setProposal(previous => previous?.turn_id === source.turn_id ? previous : {
         turn_id: source.turn_id, documentation: source.documentation!, acceptance_criteria: source.acceptance_criteria!,
@@ -54,8 +64,10 @@ export function CaptureDiscussion({ project, projectName, capture, image, api, o
     return () => clearTimeout(timer);
   }, [pending, busy, failed, load]);
   function reset() { setApproved(false); onApprove(null); }
-  function send(draft: boolean, question = text.trim()) {
-    void load({ question: question || t("chat.draft"), draft, request_id: newUuidV7(Date.now()) });
+  function send(draft: boolean, previousQuestion?: string) {
+    const question = previousQuestion ?? (text.trim() || t("chat.draft"));
+    void load({ request: { question, draft, request_id: newUuidV7(Date.now()) },
+      input: previousQuestion === undefined ? input : undefined });
   }
   const status = failed ? "unavailable" : last?.status;
   const original = proposal && turns.find(turn => turn.turn_id === proposal.turn_id);
@@ -72,7 +84,7 @@ export function CaptureDiscussion({ project, projectName, capture, image, api, o
     {status && status !== "completed" && <p role="status">{t(status === "invalid_reply" ? "chat.unavailable" : `chat.${status}`)}</p>}
     {failed ? <Button size="xs" onClick={() => void load(retry.current)}>{t("chat.retry")}</Button>
       : last && !pending && last.status !== "completed" && last.status !== "cancelled" && <Button size="xs" onClick={() => send(last.draft, last.question)}>{t("chat.retry")}</Button>}
-    <Textarea aria-label={t("chat.question")} placeholder={t("chat.question")} maxLength={4000} value={text} onChange={event => setText(event.target.value)} />
+    <Textarea aria-label={t("chat.question")} placeholder={t("chat.question")} maxLength={4000} value={text} onChange={event => setInput({ text: event.target.value })} />
     <div className="flex flex-wrap gap-1">
       <Button size="xs" disabled={busy || pending || !text.trim()} onClick={() => send(false)}>{t("chat.send")}</Button>
       <Button size="xs" disabled={busy || pending} onClick={() => send(true)}>{t("chat.draft")}</Button>

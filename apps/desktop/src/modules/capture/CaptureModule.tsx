@@ -50,6 +50,7 @@ import {
   type CaptureAnnotationColor,
 } from "./annotation-state";
 import { CaptureDiscussion } from "./CaptureDiscussion";
+import { CapturePreviews } from "./CapturePreviews";
 import { WorkspaceHeader } from "../WorkspaceHeader";
 import { CaptureEditor } from "./CaptureEditor";
 import type { VideoNavigation } from "./VideoPreview";
@@ -90,7 +91,7 @@ import {
   captureWaitingReason,
   type CaptureQueueSnapshot,
 } from "./queue";
-import { usesPortal } from "./provider";
+import { usesPortal, usesWindowsVideoPicker } from "./provider";
 import { clipboardImageFile, cropFrozenScreen, importScreenshotFile, validateFrozenScreen } from "./screenshot-import";
 import type {
   ApprovedDraft,
@@ -376,7 +377,7 @@ function CaptureModuleInner({
       if (seq !== loadSeqRef.current) return;
       setCapabilities(caps);
       setCapabilitiesLoading(false);
-      if (caps.screenshots || caps.video.available) {
+      if (caps.screenshots || (caps.video.available && !usesWindowsVideoPicker(caps))) {
         setMode((current) =>
           usesPortal(caps) && !caps.regions && caps.windows ? "window" :
           (current === "window" && !caps.windows) ||
@@ -446,6 +447,21 @@ function CaptureModuleInner({
   const [importBusy, setImportBusy] = React.useState(false);
   const [importError, setImportError] = React.useState<unknown>(null);
   const [videoConsent, setVideoConsent] = React.useState(false);
+  const pageGeneration = React.useRef(0);
+  React.useLayoutEffect(() => {
+    const hide = () => {
+      // Invalidate pending portal replies and crops without interrupting source enumeration.
+      pageGeneration.current++;
+      setVideoConsent(false);
+      if (usesPortal(capabilities)) clearPreview();
+    };
+    window.addEventListener("pagehide", hide);
+    return () => window.removeEventListener("pagehide", hide);
+  }, [capabilities, clearPreview]);
+  const windowsPicker = usesWindowsVideoPicker(capabilities);
+  // Late GDI enumeration must not reset consent or dismiss a picker error.
+  const videoSource = windowsPicker ? "windows:picker" : selectedSource;
+  const videoMode = windowsPicker ? "screen" : mode;
   const video = useCaptureRecording(now, () => void handleStopVideo());
   const setupBusy = video.locked || captureBusy || importBusy;
   React.useEffect(() => {
@@ -457,10 +473,12 @@ function CaptureModuleInner({
     return () => window.removeEventListener("keydown", discard);
   }, [clearPreview, frozenScreen, setupBusy]);
   React.useEffect(() => {
-    setVideoConsent(false);
     setCaptureError(null);
-    video.clearError();
   }, [mode, selectedSource, provider]);
+  React.useEffect(() => {
+    setVideoConsent(false);
+    video.clearError();
+  }, [videoMode, videoSource, provider]);
 
   // Working draft / editor state.
   const [workingDraft, setWorkingDraft] = React.useState<DesktopCaptureDraft | null>(null);
@@ -665,10 +683,12 @@ function CaptureModuleInner({
     }
     setCaptureBusy(true);
     const sourceGeneration = loadSeqRef.current;
+    const page = pageGeneration.current;
+    const current = () => sourceGeneration === loadSeqRef.current && page === pageGeneration.current;
     try {
       if (portalRegion && !frozenScreen) {
         const frame = await provider.captureSnapshot({ mode: "screen", source_id: selectedSource.id });
-        if (sourceGeneration !== loadSeqRef.current) return;
+        if (!current()) return;
         validateFrozenScreen(frame);
         if (frame.source_id !== selectedSource.id) {
           throw new CaptureApiError({ code: "invalid_source", message: "Capture source changed." });
@@ -681,7 +701,7 @@ function CaptureModuleInner({
         : await provider.captureSnapshot({
             mode, source_id: selectedSource.id, ...(mode === "region" ? { region } : {}),
           });
-      if (sourceGeneration !== loadSeqRef.current) return;
+      if (!current()) return;
       if (snapshot.mode !== mode || snapshot.source_id !== selectedSource.id) {
         throw new CaptureApiError({ code: "invalid_source", message: "Capture source changed." });
       }
@@ -696,7 +716,7 @@ function CaptureModuleInner({
       });
       openDraftInEditor(draft, false);
     } catch (error) {
-      if (sourceGeneration === loadSeqRef.current) setCaptureError(toCaptureApiError(error));
+      if (current()) setCaptureError(toCaptureApiError(error));
     } finally {
       setCaptureBusy(false);
     }
@@ -756,10 +776,13 @@ function CaptureModuleInner({
   }, [actionBusy, bundleDialog, deleteTargetId, handleImportFile, setupBusy, pendingReplacement, saveBusy, t]);
 
   const handleStartVideo = async () => {
-    if (mediaBusy || !videoConsent || !selectedSource || mode === "region" ||
-      !capabilities?.video.available || capabilitiesLoading || sourcesLoading) return;
+    if (mediaBusy || !videoConsent || !videoSource || videoMode === "region" ||
+      !capabilities?.video.available || capabilitiesLoading || (!windowsPicker && sourcesLoading)) return;
+    const source = videoSource === "windows:picker"
+      ? { kind: "screen" as const, id: videoSource, title: t("capture.windows.recording") }
+      : videoSource;
     setVideoConsent(false);
-    await video.start(provider, selectedSource, selectedProjectId, capabilities.video.max_duration_ms);
+    await video.start(provider, source, selectedProjectId, capabilities.video.max_duration_ms);
   };
 
   const handleStopVideo = async () => {
@@ -1493,7 +1516,13 @@ function CaptureModuleInner({
               onModeChange={setMode}
               selectedSourceId={selectedSourceId}
               onSelectSource={setSelectedSourceId}
-              onRetrySources={() => void loadSources()}
+              onRetrySources={() => {
+                if (mediaBusy) return;
+                clearPreview();
+                setSelectedSourceId(null);
+                setVideoConsent(false);
+                void loadSources();
+              }}
               captureBusy={captureBusy}
               draftBusy={saveBusy}
               captureError={captureError}
@@ -1518,6 +1547,7 @@ function CaptureModuleInner({
               videoConsent={videoConsent}
               onVideoConsentChange={setVideoConsent}
               recording={video.recording}
+              videoPhase={video.phase}
               videoBusy={video.busy}
               videoError={video.error}
               onStartVideo={() => void handleStartVideo()}
@@ -1620,6 +1650,11 @@ function CaptureModuleInner({
               <Button size="xs" variant="secondary" disabled={actionBusy !== null || mediaBusy}
                 onClick={() => void handleCreateFromCapture("chat")}>{t("chat.open")}</Button>
             ))}
+            {!dirty && selectedProjectId && statusDraft?.project_id === selectedProjectId &&
+              statusDraft.upload_state === "uploaded" && statusDraft.receipt &&
+              <CapturePreviews key={`${selectedProjectId}:${statusDraft.receipt.capture_id}`}
+                project={selectedProjectId} capture={statusDraft.receipt.capture_id}
+                video={statusDraft.kind === "video"} read={waiting ? undefined : api.preview} />}
             <section aria-label={t("capture.actions.title")} className="space-y-1.5 border-t border-subtle pt-2">
               <div className="flex items-center justify-between gap-1">
                 <h2 className="text-xs font-semibold uppercase tracking-wide text-muted">

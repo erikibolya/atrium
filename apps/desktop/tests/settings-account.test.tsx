@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { App } from "../src/app/App";
 import type { ApiResponse, ProxyRequest } from "../src/lib/runtime/types";
 import { createFakeRuntime, createFakeSession } from "./helpers/fake-runtime";
+import { settleWorkspaceImports } from "./helpers/workspace";
 
 const CURRENT_PASSWORD = "old-passphrase-123";
 const NEW_PASSWORD = "new-strong-password-123";
@@ -81,6 +82,7 @@ async function openAccountTab(options: Parameters<typeof createFakeRuntime>[0] =
     ...(opts.session ? {} : { session: base.session }),
   });
   render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+  await settleWorkspaceImports();
   await screen.findByRole("navigation", { name: "Workspace modules" });
   await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
   await user.click(await screen.findByRole("menuitem", { name: "Settings" }));

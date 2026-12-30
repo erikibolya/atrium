@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { observedRunRevision, queryKeys, taskRemoved, visibleTaskRows } from "../../lib/events/reconcile";
 import { blocksResubmission, requireResponseMatch } from "./errors";
 import { useModelAvailability, type RunSnapshotSource } from "./model-display";
 import { checkDirectory } from "./roster";
+import { TeamAccess, useTeamDirectory } from "./TeamFilter";
 import type { AgentRosterView, HubApi, RunPage, RunStatus, RunView, TaskView } from "./types";
 import { checkRunList } from "./useRunEvidence";
 
@@ -100,16 +101,18 @@ function currentAssignments(runs: RunView[], agents: AgentRosterView[], tasks?: 
 
 export function useRoster(api: HubApi, projectId: string, refreshKey = 0) {
   const client = useQueryClient();
+  const scope = useContext(TeamAccess);
+  const teams = useTeamDirectory(api, projectId, scope);
   const directory = useQuery({
-    queryKey: [...queryKeys.roster(projectId), "directory"],
+    queryKey: [...queryKeys.roster(projectId), "directory", scope],
     retry: false,
     gcTime: 0,
     queryFn: async () => {
-      const [teams, agents, roles] = await Promise.all([
-        api.listTeams(projectId), api.listAgents(projectId), api.listRoles(projectId),
+      const [agents, roles] = await Promise.all([
+        api.listAgents(projectId), api.listRoles(projectId),
       ]);
       return {
-        teams: checkDirectory(projectId, teams), agents: checkDirectory(projectId, agents),
+        agents: checkDirectory(projectId, agents),
         roles: checkDirectory(projectId, roles),
       };
     },
@@ -137,16 +140,16 @@ export function useRoster(api: HubApi, projectId: string, refreshKey = 0) {
     previous.current = refreshKey;
     void refresh();
   }, [refreshKey, refresh]);
-  const error = directory.error ?? runs.error ?? tasks.error;
-  const loading = !error && (directory.isPending || runs.isPending || (ids.length > 0 && tasks.isPending));
+  const error = teams.error ?? directory.error ?? runs.error ?? tasks.error;
+  const loading = !error && (teams.isPending || directory.isPending || runs.isPending || (ids.length > 0 && tasks.isPending));
   const data = error || loading ? undefined : directory.data;
   const activeRuns = data ? items : emptyRuns;
   const assignments = useMemo(() => currentAssignments(activeRuns, data?.agents ?? [], tasks.data),
     [activeRuns, data, tasks.data]);
   return {
-    ...assignments, teams: data?.teams ?? [], roles: data?.roles ?? [], agents: data?.agents ?? [],
+    ...assignments, teams: data ? teams.data ?? [] : [], roles: data?.roles ?? [], agents: data?.agents ?? [],
     activeRuns, loading, error, refresh,
-    isFetching: directory.isFetching || runs.isFetching || tasks.isFetching || availability.isFetching,
+    isFetching: teams.isFetching || directory.isFetching || runs.isFetching || tasks.isFetching || availability.isFetching,
     availabilityError: availability.isError,
     modelAvailability: blocksResubmission(error) ? [] : availability.data ?? [],
   };

@@ -1,6 +1,9 @@
 import * as React from "react";
 import { ExternalLink, Image as ImageIcon, Puzzle } from "lucide-react";
 import { Button } from "@atrium/ui";
+import { isUuidV7 } from "@atrium/annotations";
+import type { AtriumApiClient } from "../../lib/api/client";
+import { TaskProof } from "../proof/TaskProof";
 import { shortId } from "./helpers";
 import { useStudioI18n } from "./i18n";
 import type {
@@ -23,6 +26,15 @@ export interface VisualProofPanelProps {
   onOpenTask?: (taskId: string, projectId?: string) => void;
 }
 
+export function StudioTaskProof({ client, context }: { client: AtriumApiClient; context: StudioVisualProofContext }) {
+  const { t } = useStudioI18n();
+  if (!context.implementationTaskId) {
+    return <p role="status" className="text-sm text-secondary">{t("studio.proof.noHandoff")}</p>;
+  }
+  return <TaskProof client={client} projectId={context.projectId} taskId={context.implementationTaskId} taskKind="implementation"
+    minimumRevision={context.implementationTaskRevision} locale={context.locale} onOpenTask={context.onOpenTask} />;
+}
+
 /**
  * Visual proof comparison slot. P5-06 owns `VisualProofCompare` in `@atrium/ui`; this module
  * never duplicates the comparison implementation. When the shell passes `visualProofCompare` it
@@ -40,22 +52,30 @@ export function VisualProofPanel({
   onOpenTask,
 }: VisualProofPanelProps) {
   const { t } = useStudioI18n();
-  const handoffTaskId = handoff?.handoff.implementation_task_id ?? handoff?.implementation_task.id;
-  // Only the human-approved implementation handoff task links visual proof; legacy DesignStudy
-  // backing task rows are not part of the board/task UI.
-  const taskId = handoffTaskId;
+  // The study's own legacy task is distinct from the task created by approval.
+  const task = handoff?.implementation_task;
+  const link = handoff?.handoff;
+  const taskId = link?.implementation_task_id;
+  if (study.project_id !== projectId || (handoff && (
+    !link || !task || !isUuidV7(taskId) || taskId === study.task_id || task.id !== taskId ||
+    task.kind !== "implementation" || task.project_id !== projectId || link.project_id !== projectId ||
+    link.study_id !== study.id || (study.selected_variant_id && study.selected_variant_id !== link.variant_id) ||
+    !Number.isSafeInteger(task.revision) || task.revision < 1
+  ))) {
+    return <p role="alert" className="text-sm text-warning">{t("studio.proof.invalidTask")}</p>;
+  }
   const context: StudioVisualProofContext = {
     projectId,
     studyId: study.id,
     ...(taskId ? { taskId } : {}),
     ...(selectedVariant ? { variantId: selectedVariant.id } : {}),
-    ...(handoffTaskId ? { implementationTaskId: handoffTaskId } : {}),
+    ...(taskId ? { implementationTaskId: taskId, implementationTaskRevision: task?.revision } : {}),
     locale,
     ...(onOpenTask ? { onOpenTask } : {}),
   };
 
   return (
-    <div data-proof-panel="true" className="grid gap-2">
+    <div data-proof-panel="true" className="grid min-w-0 grid-cols-1 gap-2">
       <h3 className="inline-flex items-center gap-1 text-sm font-semibold text-primary">
         <ImageIcon className="size-3.5" aria-hidden="true" />
         {t("studio.proof.heading")}
@@ -78,7 +98,7 @@ export function VisualProofPanel({
         <div
           data-proof-compare="slot"
           data-proof-task={taskId ?? ""}
-          className="rounded-sm border border-subtle bg-panel p-2"
+          className="min-w-0 rounded-sm border border-subtle bg-panel p-2"
         >
           {typeof visualProofSlot === "function" ? visualProofSlot(context) : visualProofSlot}
         </div>

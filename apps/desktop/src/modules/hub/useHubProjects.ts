@@ -11,6 +11,7 @@ function accessView({ account, principal, available_projects, server_time }: Ses
     account,
     principal: {
       kind: principal.kind,
+      ...(principal.token_id ? { token_id: principal.token_id } : {}),
       account_id: principal.account_id,
       global_role: principal.global_role,
       scopes: principal.scopes ?? [],

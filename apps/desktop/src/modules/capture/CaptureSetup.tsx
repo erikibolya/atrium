@@ -11,14 +11,17 @@ import {
 } from "lucide-react";
 import type { Point } from "@atrium/annotations";
 import { Badge, Button, cn } from "@atrium/ui";
-import { captureErrorLabel } from "./errors";
+import { captureErrorLabel, toCaptureApiError } from "./errors";
 import { useCaptureI18n } from "./i18n";
 import {
   dragNormalizedRect,
   pointerToNormalized,
 } from "./annotation-state";
 import { isValidRegion, regionToPercent } from "./draft";
-import { usesPortal } from "./provider";
+import { usesPortal, usesWindowsVideoPicker } from "./provider";
+import { CaptureHotkeyControl } from "./CaptureHotkeyControl";
+import type { useCaptureRecording } from "./useCaptureRecording";
+import { displayPixels, dragFields, normalizedPixels, RegionCoordinates } from "./RegionCoordinates";
 import { SCREENSHOT_IMPORT_ACCEPT, screenshotImportErrorKey } from "./screenshot-import";
 import type {
   CaptureCapabilities,
@@ -120,8 +123,9 @@ export interface CaptureSetupProps {
   onRegionInvalid: () => void;
   videoConsent: boolean;
   onVideoConsentChange: (value: boolean) => void;
-  recording: { startedAt: number; elapsedMs: number; sourceName: string } | null;
+  recording: { startedAt: number; elapsedMs: number; durationMs: number; sourceName: string } | null;
   videoBusy: boolean;
+  videoPhase?: ReturnType<typeof useCaptureRecording>["phase"];
   videoError: unknown;
   onStartVideo: () => void;
   onStopVideo: () => void;
@@ -170,6 +174,7 @@ export function CaptureSetup({
   onVideoConsentChange,
   recording,
   videoBusy,
+  videoPhase,
   videoError,
   onStartVideo,
   onStopVideo,
@@ -177,20 +182,52 @@ export function CaptureSetup({
 }: CaptureSetupProps) {
   const { t, formatBytes, formatDuration } = useCaptureI18n();
   const pickerRef = React.useRef<HTMLDivElement | null>(null);
+  const consentRef = React.useRef<HTMLInputElement>(null);
+  const stopRef = React.useRef<HTMLButtonElement>(null);
+  const previousPhase = React.useRef(videoPhase);
+  const [showCancelled, setShowCancelled] = React.useState(false);
+  React.useEffect(() => {
+    // The recording hook outlives setup while the editor is open.
+    const justCancelled = videoPhase === "cancelled" && previousPhase.current !== videoPhase;
+    previousPhase.current = videoPhase;
+    setShowCancelled(justCancelled);
+    if (justCancelled || (videoPhase === "idle" && videoError)) {
+      consentRef.current?.focus();
+    } else if (videoPhase === "recording" && videoError) {
+      stopRef.current?.focus();
+    }
+  }, [videoPhase, videoError]);
   const importInputRef = React.useRef<HTMLInputElement | null>(null);
   const [drag, setDrag] = React.useState<{ pointerId: number; start: Point; end: Point } | null>(null);
 
   const [thumbnails, setThumbnails] = React.useState<Record<string, SourceThumbnailState>>({});
+  const [previewConsent, setPreviewConsent] = React.useState<CaptureDisplaySource[] | null>(null);
+  const previewHint = React.useId();
   const [pageVisible, setPageVisible] = React.useState<boolean>(() =>
     typeof document === "undefined" ? true : !document.hidden,
   );
 
   React.useEffect(() => {
     if (typeof document === "undefined") return undefined;
-    const handleVisibility = () => setPageVisible(!document.hidden);
+    const handleVisibility = () => {
+      if (document.hidden) setPreviewConsent(null);
+      setPageVisible(!document.hidden);
+    };
     handleVisibility();
+    const hide = () => {
+      setPreviewConsent(null);
+      setThumbnails({});
+      setDrag(null);
+      setPageVisible(false);
+    };
     document.addEventListener("visibilitychange", handleVisibility);
-    return () => document.removeEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("pagehide", hide);
+    window.addEventListener("pageshow", handleVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("pagehide", hide);
+      window.removeEventListener("pageshow", handleVisibility);
+    };
   }, []);
 
   const wantedKind: "screen" | "window" = mode === "window" ? "window" : "screen";
@@ -200,18 +237,45 @@ export function CaptureSetup({
   );
   const selectedSource = modeSources.find((source) => source.id === selectedSourceId) ?? null;
   const portal = usesPortal(capabilities);
+  const windows = capabilities?.backend === "windows-gdi";
   const chooseScreen = portal && mode === "region" && !frozenScreen;
-  const size = frozenScreen ?? selectedSource?.bounds;
+  const windowsRegion = windows && mode === "region";
+  const pixels = windowsRegion ? displayPixels(selectedSource) :
+    portal && mode === "region" && frozenScreen ? { width: frozenScreen.width, height: frozenScreen.height } : null;
+  const size = pixels ?? selectedSource?.bounds;
   const sourceAspect = size ? size.width / size.height : 16 / 9;
+  const [fields, setFields] = React.useState<ReturnType<typeof dragFields>>({});
+  const normalized = pixels && normalizedPixels(fields, pixels);
+  const validSelection = normalized && region && normalized.x === region.x && normalized.y === region.y &&
+    normalized.width === region.width && normalized.height === region.height;
+  const currentRegion = pixels && !validSelection ? null : region;
+  const changeFields = (next: typeof fields) => {
+    setFields(next);
+    onRegionChange(pixels && normalizedPixels(next, pixels));
+  };
   React.useLayoutEffect(() => {
     setDrag(null);
-  }, [selectedSource, mode, frozenScreen]);
+    setFields({});
+  }, [provider, sources, selectedSource, mode, frozenScreen, pixels?.width, pixels?.height]);
   const screenshotsAvailable = capabilities
     ? capabilities.screenshots && (mode !== "region" || capabilities.regions) && (mode !== "window" || capabilities.windows)
     : false;
   const unavailable = Boolean(capabilities && !capabilities.screenshots);
   const canRecord = capabilities?.video.available === true;
+  const windowsPicker = usesWindowsVideoPicker(capabilities);
   const setupBusy = videoBusy || captureBusy || importBusy || draftBusy;
+  const videoDisabled = setupBusy || capabilitiesLoading || (!windowsPicker && (!selectedSource || sourcesLoading));
+  const videoErrorLabel = () => {
+    if (windowsPicker) {
+      switch (toCaptureApiError(videoError).code) {
+        case "invalid_source": return t("capture.windows.invalidSource");
+        case "capture_failed": return t("capture.video.failed");
+        case "capture_timeout": return t("capture.windows.timeout");
+        case "capture_cancelled": return t("capture.windows.cancelled");
+      }
+    }
+    return captureErrorLabel(t, videoError);
+  };
   const modes = (["screen", "window", "region"] as const).filter(item =>
     item === "screen" ? !portal || capabilities?.regions :
       item === "window" ? capabilities?.windows : capabilities?.screenshots && capabilities.regions
@@ -219,8 +283,8 @@ export function CaptureSetup({
   // Source identifiers can be reused by the next provider or enumeration.
   React.useLayoutEffect(() => {
     setThumbnails({});
-  }, [provider, sources]);
-  const thumbnailsEnabled =
+  }, [provider, sources, windows]);
+  const thumbnailsAvailable =
     !portal &&
     Boolean(provider) &&
     typeof provider?.captureThumbnail === "function" &&
@@ -230,11 +294,24 @@ export function CaptureSetup({
     !sourcesLoading &&
     !sourcesError &&
     modeSources.length > 0;
+  const canPreview = thumbnailsAvailable && pageVisible && !!selectedSource && !capabilitiesError &&
+    (!windowsRegion || !!pixels);
+  // Consent belongs to this provider, enumeration, mode and selection. Check
+  // identity during render so a changed source cannot trigger even one poll.
+  const previewSources = React.useMemo(
+    () => windows ? (selectedSource ? [selectedSource] : []) : modeSources,
+    [windows, selectedSource, modeSources, provider, mode, pixels?.width, pixels?.height],
+  );
+  const thumbnailsEnabled = windows ? canPreview && previewConsent === previewSources : thumbnailsAvailable;
+  React.useLayoutEffect(() => {
+    if (!windows || !thumbnailsEnabled) setPreviewConsent(null);
+    if (windows && !thumbnailsEnabled) setThumbnails({});
+  }, [windows, thumbnailsEnabled]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     if (!provider || !thumbnailsEnabled || !pageVisible) return undefined;
     const activeProvider = provider;
-    const sourceIds = modeSources.map((source) => source.id);
+    const sourceIds = previewSources.map((source) => source.id);
     if (sourceIds.length === 0) return undefined;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -246,7 +323,7 @@ export function CaptureSetup({
           ...previous,
           [sourceId]: {
             ...(existing ?? { dataUrl: null, error: false }),
-            dataUrl: existing?.dataUrl ?? null,
+            dataUrl: windows ? null : existing?.dataUrl ?? null,
             error: true,
           },
         };
@@ -254,7 +331,7 @@ export function CaptureSetup({
     };
 
     const poll = async () => {
-      if (disposed) return;
+      if (disposed || (windows && document.hidden)) return;
       await Promise.all(
         sourceIds.map(async (sourceId) => {
           if (disposed) return;
@@ -296,26 +373,27 @@ export function CaptureSetup({
         timer = null;
       }
     };
-  }, [provider, thumbnailsEnabled, pageVisible, mode, modeSources]);
+  }, [provider, thumbnailsEnabled, pageVisible, mode, previewSources, windows]);
 
   const previewFor = (source: CaptureDisplaySource): string | null =>
-    thumbnails[source.id]?.dataUrl ?? source.preview_data_url ?? null;
-  const selectedPreviewUrl = frozenScreen?.image_data_url ?? (selectedSource ? previewFor(selectedSource) : null);
+    windows
+      ? thumbnailsEnabled && source === selectedSource ? thumbnails[source.id]?.dataUrl ?? null : null
+      : thumbnails[source.id]?.dataUrl ?? source.preview_data_url ?? null;
+  const selectedPreviewUrl = (windows ? null : frozenScreen?.image_data_url) ?? (selectedSource ? previewFor(selectedSource) : null);
 
-  const pickerPoint = (clientX: number, clientY: number): Point => {
+  const pickerPoint = (clientX: number, clientY: number): Point | null => {
     const rect = pickerRef.current?.getBoundingClientRect();
-    if (!rect) return { x: 0, y: 0 };
-    return pointerToNormalized(
-      { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
-      clientX,
-      clientY,
-    );
+    if (!rect || rect.width <= 0 || rect.height <= 0 ||
+      ![rect.left, rect.top, rect.width, rect.height, clientX, clientY].every(Number.isFinite)) return null;
+    return pointerToNormalized(rect, clientX, clientY);
   };
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || drag || setupBusy || !selectedSource) return;
+    if (event.button !== 0 || drag || setupBusy || !selectedSource || sourcesLoading || capabilitiesLoading) return;
     const start = pickerPoint(event.clientX, event.clientY);
+    setFields({});
     onRegionChange(null);
+    if (!start) return onRegionInvalid();
     setDrag({ pointerId: event.pointerId, start, end: start });
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -326,14 +404,22 @@ export function CaptureSetup({
 
   const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!drag || drag.pointerId !== event.pointerId) return;
-    setDrag({ ...drag, end: pickerPoint(event.clientX, event.clientY) });
+    const end = pickerPoint(event.clientX, event.clientY);
+    setDrag(end ? { ...drag, end } : null);
   };
 
   const handlePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!drag || drag.pointerId !== event.pointerId) return;
     setDrag(null);
     const end = pickerPoint(event.clientX, event.clientY);
+    if (!end) return onRegionInvalid();
     const rect = dragNormalizedRect(drag.start, end);
+    if (pixels) {
+      const next = dragFields(rect, pixels);
+      if (isValidRegion(rect) && normalizedPixels(next, pixels)) changeFields(next);
+      else onRegionInvalid();
+      return;
+    }
     if (isValidRegion(rect) && rect.width > 0.001 && rect.height > 0.001) {
       onRegionChange(rect);
     } else {
@@ -341,8 +427,8 @@ export function CaptureSetup({
     }
   };
 
-  const previewRegion = drag ? dragNormalizedRect(drag.start, drag.end) : region;
-  const selectedPercent = region ? regionToPercent(region) : null;
+  const previewRegion = drag ? dragNormalizedRect(drag.start, drag.end) : currentRegion;
+  const selectedPercent = currentRegion ? regionToPercent(currentRegion) : null;
 
   if (recording) {
     // Keep stop/cancel visible even on short screens or when the provider
@@ -360,13 +446,20 @@ export function CaptureSetup({
               aria-label={t("capture.video.indicator")}
               className="inline-block size-2.5 rounded-full bg-danger"
             />
-            <span aria-live="off" className="tabular-nums text-danger">
+            {videoPhase === "stopping" || videoPhase === "cancelling" ? (
+              <span>{t(videoPhase === "stopping" ? "capture.video.stopping" : "capture.video.cancelling")}</span>
+            ) : <span aria-live="off" className="tabular-nums text-danger">
               {t("capture.video.recording", { elapsed: formatDuration(recording.elapsedMs) })}
+            </span>}
+            <span aria-live="off" className="tabular-nums text-secondary">
+              {t("capture.video.remaining", {
+                remaining: formatDuration(Math.ceil((recording.durationMs - recording.elapsedMs) / 1000) * 1000),
+              })}
             </span>
             <span className="min-w-0 truncate" title={recording.sourceName}>{recording.sourceName}</span>
           </p>
           <div className="flex flex-wrap items-center gap-2">
-            <Button autoFocus size="sm" disabled={videoBusy} onClick={onStopVideo}>
+            <Button ref={stopRef} autoFocus size="sm" disabled={videoBusy} onClick={onStopVideo}>
               {t("capture.video.stop")}
             </Button>
             <Button variant="secondary" size="sm" disabled={videoBusy} onClick={onCancelVideo}>
@@ -389,15 +482,16 @@ export function CaptureSetup({
       data-testid="capture-setup"
       className="flex min-h-0 flex-1 flex-col overflow-auto bg-canvas p-4"
     >
-      <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
+      <div className="mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-3">
         <div>
           <h2 className="text-base font-semibold text-primary">{t("capture.setup.title")}</h2>
           {!unavailable && <p className="mt-1 text-sm text-secondary">
-            {t(portal ? "capture.portal.hint" : "capture.setup.subtitle")}
+            {t(windowsPicker ? "capture.windows.screenshotHint" : portal ? "capture.portal.hint" : "capture.setup.subtitle")}
           </p>}
         </div>
 
-        {(!unavailable || canRecord) && (
+        {windows && provider?.hotkey && <CaptureHotkeyControl hotkey={provider.hotkey} />}
+        {(!unavailable || (canRecord && !windowsPicker)) && (
         <div className="rounded-md border border-subtle bg-panel p-3 shadow-[var(--atrium-shadow-panel)]">
           {modes.length > 1 && <div className="mb-3 flex flex-wrap items-center gap-2">
             <span id="capture-mode-label" className="text-xs font-semibold uppercase tracking-wide text-muted">
@@ -436,6 +530,29 @@ export function CaptureSetup({
           </div>}
 
           <div>
+            {windows && screenshotsAvailable && !sourcesError && (
+              <Button size="xs" variant="secondary" className="mb-2"
+                disabled={setupBusy || sourcesLoading || capabilitiesLoading}
+                onClick={() => {
+                  setPreviewConsent(null);
+                  setThumbnails({});
+                  setDrag(null);
+                  setFields({});
+                  onRetrySources();
+                }}>
+                <RefreshCw className="size-3" aria-hidden="true" />
+                {t("capture.sources.refresh")}
+              </Button>
+            )}
+            {windows && canPreview && (
+              <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-secondary">
+                <Button size="xs" variant="secondary" aria-describedby={previewHint}
+                  onClick={() => setPreviewConsent(thumbnailsEnabled ? null : previewSources)}>
+                  {t(thumbnailsEnabled ? "capture.preview.stop" : "capture.preview.start")}
+                </Button>
+                <span id={previewHint}>{t(windowsRegion ? "capture.region.previewHint" : "capture.preview.hint")}</span>
+              </div>
+            )}
             {!portal && <h2 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
               {t("capture.sources.aria")}
             </h2>}
@@ -461,7 +578,7 @@ export function CaptureSetup({
             ) : sourcesError ? (
               <div role="alert" className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1.5 text-xs text-danger">
                 <p>{t("capture.sources.error")}</p>
-                <Button variant="secondary" size="xs" className="mt-1" onClick={onRetrySources}>
+                <Button variant="secondary" size="xs" className="mt-1" disabled={setupBusy} onClick={onRetrySources}>
                   <RefreshCw className="size-3" aria-hidden="true" />
                   {t("capture.sources.retry")}
                 </Button>
@@ -526,7 +643,7 @@ export function CaptureSetup({
                                 <AppWindow className="size-4 text-brand" aria-hidden="true" />
                               )}
                               <span className="max-w-full truncate">
-                                {t("capture.sources.thumbnailUnavailable")}
+                                {t(windows && (!active || !thumbnailsEnabled) ? "capture.preview.off" : "capture.sources.thumbnailUnavailable")}
                               </span>
                             </span>
                           )}
@@ -555,21 +672,34 @@ export function CaptureSetup({
             )}
           </div>
 
-          {mode === "region" && screenshotsAvailable && !chooseScreen ? (
+          {windowsRegion && selectedSource && !pixels && (
+            <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-xs text-danger">
+              {t("capture.region.badSize")}
+              <Button variant="secondary" size="xs" disabled={setupBusy} onClick={onRetrySources}>
+                {t("capture.sources.retry")}
+              </Button>
+            </div>
+          )}
+          {mode === "region" && screenshotsAvailable && !chooseScreen && (!windowsRegion || pixels) ? (
             <div className="mt-3 rounded-sm border border-subtle bg-panel-raised p-2">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-primary">{t("capture.region.title")}</h3>
-                {region && selectedPercent ? (
-                  <span className="font-mono text-xs text-secondary" data-testid="capture-region-summary">
-                    {t("capture.region.selected", selectedPercent)}
-                  </span>
-                ) : null}
+                <span role="status" className="font-mono text-xs text-secondary">
+                  {selectedPercent && <span data-testid="capture-region-summary">
+                    {pixels && t("capture.region.pixels", fields)}
+                    {(!pixels || (selectedPercent.width > 0 && selectedPercent.height > 0)) &&
+                      `${pixels ? " · " : ""}${t("capture.region.selected", selectedPercent)}`}
+                  </span>}
+                </span>
               </div>
-              <p className="mt-0.5 text-xs text-muted">
+              {pixels ? (
+                <RegionCoordinates fields={fields} size={pixels} frozen={portal} onChange={changeFields}
+                  disabled={setupBusy || !!drag || sourcesLoading || capabilitiesLoading} />
+              ) : <p className="mt-0.5 text-xs text-muted">
                 {selectedPreviewUrl
                   ? t("capture.region.hint")
                   : t("capture.region.previewMissing")}
-              </p>
+              </p>}
               {/* Pointer coordinates and the overlay must share the source's full
                   content box. Letterboxing inside a 16:9 picker shifts the crop. */}
               <div
@@ -577,7 +707,7 @@ export function CaptureSetup({
                 role="group"
                 aria-label={t("capture.region.aria")}
                 data-testid="capture-region-picker"
-                tabIndex={0}
+                tabIndex={pixels ? undefined : 0}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
@@ -603,7 +733,7 @@ export function CaptureSetup({
                   <div
                     data-testid="capture-region-selection"
                     data-region={`${previewRegion.x.toFixed(4)},${previewRegion.y.toFixed(4)},${previewRegion.width.toFixed(4)},${previewRegion.height.toFixed(4)}`}
-                    className="absolute border-2 border-brand bg-selected/30"
+                    className={cn("absolute bg-selected/30", pixels ? "inset-ring-2 inset-ring-brand" : "border-2 border-brand")}
                     style={{
                       left: `${previewRegion.x * 100}%`,
                       top: `${previewRegion.y * 100}%`,
@@ -617,8 +747,8 @@ export function CaptureSetup({
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={!region || setupBusy}
-                  onClick={() => onRegionChange(null)}
+                  disabled={setupBusy || !!drag || (pixels ? !Object.keys(fields).length : !region)}
+                  onClick={() => changeFields({})}
                 >
                   {t("capture.region.clear")}
                 </Button>
@@ -627,7 +757,7 @@ export function CaptureSetup({
                 </Button>}
                 {regionError ? (
                   <span role="alert" className="text-xs text-danger">
-                    {t("capture.region.invalid")}
+                    {t(pixels ? "capture.region.emptyDrag" : "capture.region.invalid")}
                   </span>
                 ) : null}
               </div>
@@ -638,7 +768,8 @@ export function CaptureSetup({
             <Button
               variant="primary"
               size="sm"
-              disabled={setupBusy || !screenshotsAvailable || capabilitiesLoading || sourcesLoading || (portal && !selectedSource)}
+              disabled={setupBusy || !screenshotsAvailable || capabilitiesLoading || sourcesLoading || (portal && !selectedSource) ||
+                ((windowsRegion || !!pixels) && (!validSelection || !!sourcesError || !!capabilitiesError || !!drag))}
               onClick={onCapture}
               data-testid="capture-capture-button"
             >
@@ -724,7 +855,7 @@ export function CaptureSetup({
           </div>
         )}
 
-        {canRecord && capabilities && mode !== "region" && (
+        {canRecord && capabilities && (windowsPicker || mode !== "region") && (
           <div className="rounded-md border border-subtle bg-panel p-3 shadow-[var(--atrium-shadow-panel)]">
             <div className="flex flex-wrap items-center gap-2">
               <Video className="size-4 text-brand" aria-hidden="true" />
@@ -740,30 +871,42 @@ export function CaptureSetup({
               </Badge>
             </div>
             <div className="mt-2 space-y-2">
+              {windowsPicker && <p className="text-sm text-secondary">{t("capture.windows.hint")}</p>}
+              <div role="status" className="text-sm text-secondary empty:sr-only">
+                {showCancelled && videoPhase === "cancelled" && t("capture.video.cancelled")}
+              </div>
               <label className="flex items-start gap-2 text-xs text-secondary">
                 <input
+                  ref={consentRef}
                   type="checkbox"
                   checked={videoConsent}
-                  disabled={setupBusy || !selectedSource || capabilitiesLoading || sourcesLoading}
-                  onChange={(event) => onVideoConsentChange(event.target.checked)}
+                  disabled={videoDisabled}
+                  onChange={(event) => {
+                    setShowCancelled(false);
+                    onVideoConsentChange(event.target.checked);
+                  }}
                   className="mt-0.5 size-3.5 accent-[var(--atrium-brand)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                 />
-                <span>{t(portal ? "capture.portal.videoConsent" : "capture.video.consent")}</span>
+                <span>{t(windowsPicker ? "capture.windows.consent" : portal ? "capture.portal.videoConsent" : "capture.video.consent")}</span>
               </label>
               <Button
                 variant="secondary"
                 size="xs"
-                disabled={!videoConsent || setupBusy || !selectedSource || capabilitiesLoading || sourcesLoading}
+                disabled={!videoConsent || videoDisabled}
                 onClick={onStartVideo}
                 data-testid="capture-video-start"
               >
                 <Video className="size-3" aria-hidden="true" />
-                {t(portal && videoBusy ? "capture.portal.starting" : "capture.video.start")}
+                <span aria-live="polite">
+                  {videoPhase === "starting"
+                    ? t(windowsPicker ? "capture.windows.starting" : portal ? "capture.portal.starting" : "capture.video.starting")
+                    : t("capture.video.start")}
+                </span>
               </Button>
             </div>
             {videoError ? (
               <p role="alert" className="mt-2 text-xs text-danger" data-testid="capture-video-error">
-                {captureErrorLabel(t, videoError)}
+                {videoErrorLabel()}
               </p>
             ) : null}
           </div>

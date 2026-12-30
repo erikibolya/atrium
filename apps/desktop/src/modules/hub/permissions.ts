@@ -1,5 +1,6 @@
 import type { ProjectRole, ProjectStatus, SessionView } from "./types";
 import { projectSnapshotPending } from "../../lib/events/projects";
+import { isUuidV7 } from "@atrium/annotations";
 
 /**
  * UI capability view derived from the server session/principal and project role. The server
@@ -7,6 +8,13 @@ import { projectSnapshotPending } from "../../lib/events/projects";
  * use (roles, token scopes, read-only tokens and human-only session actions).
  */
 export interface HubPermissions {
+  visual?: {
+    accountId: string;
+    projectId: string;
+    scopeKey: string;
+    stop: boolean;
+    confirm: boolean;
+  };
   authenticated: boolean;
   readOnlyProject: boolean;
   canCreateProject: boolean;
@@ -60,8 +68,7 @@ export function principalHasScope(session: SessionView | null | undefined, scope
   const [resource] = scope.split(":");
   return session.principal.scopes.some((candidate) => {
     if (candidate === scope) return true;
-    const [candidateResource, action] = candidate.split(":");
-    return candidateResource === resource && action === "*";
+    return candidate === `${resource}:*`;
   });
 }
 
@@ -91,8 +98,25 @@ export function derivePermissions(
   const humanSession = session.principal.kind === "session";
   const readOnlyProject = archived || projectSnapshotPending(project);
   const mutatingAllowed = !readOnlyProject && !readOnlyToken;
+  const { account, principal } = session;
+  const grants = session.available_projects.filter(p => p.id === project?.id);
+  const anyScope = (...scopes: string[]) => scopes.some(scope => principalHasScope(session, scope));
+  const visual = project?.id && isUuidV7(project.id) && project.status === "active" &&
+    grants.length === 1 && grants[0]?.status === "active" && !readOnlyProject &&
+    isUuidV7(account.id) && principal.account_id === account.id && principal.global_role === account.global_role &&
+    (globalAdmin || account.global_role === "member") &&
+    (humanSession || (principal.kind === "pat" && principal.token_id && isUuidV7(principal.token_id) &&
+      principal.project_ids.includes(project.id))) ? {
+      accountId: account.id, projectId: project.id,
+      scopeKey: JSON.stringify([account.id, account.revision, account.global_role, role, principal.kind,
+        principal.token_id, principal.read_only, principal.project_ids, principal.scopes]),
+      stop: isMember && principal.read_only === false && anyScope("task:queue", "task:write", "run:cancel", "run:write"),
+      confirm: isMember && principal.read_only === false && anyScope("capture:write", "task:review", "run:write") &&
+        anyScope("task:read", "run:read", "capture:read"),
+    } : undefined;
 
   return {
+    visual,
     authenticated: true,
     readOnlyProject,
     canCreateProject:
