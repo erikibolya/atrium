@@ -1,0 +1,300 @@
+use super::*;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::windows::fs::{symlink_dir, symlink_file, OpenOptionsExt};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Security::{
+    Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    },
+    ACCESS_ALLOWED_ACE,
+};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("atrium-privacy-{}-{nonce}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn inspect(path: &Path) -> File {
+    File::options()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .unwrap()
+}
+
+// Give the owner full access and Everyone read access to this empty fixture.
+fn legacy(path: &Path) {
+    set_acl(path, "D:AI(A;;FA;;;OW)(A;ID;FR;;;WD)");
+    assert_legacy(path);
+}
+
+fn set_acl(path: &Path, sddl: &str) {
+    let file = inspect(path);
+    let text: Vec<_> = sddl.encode_utf16().chain([0]).collect();
+    let mut sd = null_mut();
+    unsafe {
+        assert_ne!(
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut()
+            ),
+            0
+        );
+        let ok = SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION, sd);
+        LocalFree(sd);
+        assert_ne!(ok, 0);
+    }
+}
+
+fn user_sid() -> String {
+    let user = User::current().unwrap();
+    let mut text = null_mut();
+    unsafe {
+        assert_ne!(ConvertSidToStringSidW(user.sid(), &mut text), 0);
+        let mut len = 0;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16(std::slice::from_raw_parts(text, len)).unwrap();
+        LocalFree(text.cast());
+        sid
+    }
+}
+
+fn assert_legacy(path: &Path) {
+    let security = Security::query(&inspect(path), &User::current().unwrap()).unwrap();
+    unsafe {
+        assert!(!security.acl.is_null());
+        assert_eq!((*security.acl).AceCount, 2);
+    }
+}
+
+fn assert_private(file: &File) {
+    let user = User::current().unwrap();
+    let security = Security::query(file, &user).unwrap();
+    let mut control = 0;
+    let mut revision = 0;
+    unsafe {
+        assert_ne!(
+            GetSecurityDescriptorControl(security.descriptor, &mut control, &mut revision),
+            0
+        );
+        assert_ne!(control & SE_DACL_PROTECTED, 0);
+        assert!(!security.acl.is_null());
+        assert_eq!((*security.acl).AceCount, 1);
+        let mut raw = null_mut();
+        assert_ne!(GetAce(security.acl, 0, &mut raw), 0);
+        let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+        assert_eq!((*ace).Header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
+        assert_eq!((*ace).Header.AceFlags, 0);
+        assert_eq!((*ace).Mask, FILE_ALL_ACCESS);
+        assert_ne!(EqualSid((&raw mut (*ace).SidStart).cast(), user.sid()), 0);
+    }
+}
+
+#[test]
+fn create_is_private_exclusive_and_never_replaces() {
+    let root = Scratch::new();
+    let path = root.0.join("media.bin");
+    let mut file = create_file(&path).unwrap();
+    assert_private(&file);
+    file.write_all(b"draft").unwrap();
+    assert!(File::open(&path).is_err());
+    assert_eq!(read_file(&path).unwrap_err(), InsecureStorage);
+    drop(file);
+    assert_eq!(create_file(&path).unwrap_err(), InsecureStorage);
+    let mut reader = read_file(&path).unwrap();
+    assert_private(&reader);
+    let concurrent = read_file(&path).unwrap();
+    assert_private(&concurrent);
+    assert!(File::options().write(true).open(&path).is_err());
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"draft");
+}
+
+#[test]
+fn public_acl_is_never_adopted_even_without_an_outstanding_writer() {
+    let root = Scratch::new();
+    let path = root.0.join("draft.json");
+    set_acl(
+        &root.0,
+        &format!("D:AI(A;OICI;FA;;;{})(A;OICI;FR;;;WD)", user_sid()),
+    );
+    File::create(&path).unwrap();
+    for held in [true, false] {
+        let _writer = held.then(|| inspect(&path));
+        let _directory_writer = held.then(|| inspect(&root.0));
+        assert_eq!(read_file(&path).unwrap_err(), InsecureStorage);
+        assert_eq!(protect_directory(&root.0), Err(InsecureStorage));
+        assert_legacy(&path);
+        assert_legacy(&root.0);
+    }
+}
+
+#[test]
+fn private_directory_is_protected_before_any_guard_opens_it() {
+    let root = Scratch::new();
+    set_acl(
+        &root.0,
+        &format!("D:AI(A;OICI;FA;;;{})(A;OICI;FR;;;WD)", user_sid()),
+    );
+    let path = root.0.join("drafts");
+    create_directory(&path).unwrap();
+    assert_private(&inspect(&path));
+    assert_eq!(create_directory(&path), Err(InsecureStorage));
+    assert_legacy(&root.0);
+}
+
+#[test]
+fn ancestor_allows_writers_but_blocks_rename_until_released() {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
+    let root = Scratch::new();
+    let path = root.0.join("parent");
+    let moved = root.0.join("moved");
+    fs::create_dir(&path).unwrap();
+    let guard = directory_guard(&path, false, false).unwrap();
+    let writer = File::options()
+        .access_mode(FILE_ADD_FILE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&path)
+        .unwrap();
+    drop(writer);
+    assert!(fs::rename(&path, &moved).is_err());
+    drop(guard);
+    fs::rename(&path, &moved).unwrap();
+}
+
+#[test]
+fn trusted_inheritance_is_hardened_individually_and_exclusively() {
+    let root = Scratch::new();
+    set_acl(
+        &root.0,
+        &format!(
+            "D:AI(A;OICI;FA;;;{})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            user_sid()
+        ),
+    );
+    let dir = root.0.join("drafts");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("draft.json");
+    File::create(&path).unwrap();
+    protect_directory(&dir).unwrap();
+    assert_private(&inspect(&dir));
+    let alias = dir.join("alias");
+    fs::hard_link(&path, &alias).unwrap();
+    assert_eq!(read_file(&path).unwrap_err(), InsecureStorage);
+    assert_eq!(read_file(&alias).unwrap_err(), InsecureStorage);
+    fs::remove_file(alias).unwrap();
+    let busy = File::open(&path).unwrap();
+    assert_eq!(read_file(&path).unwrap_err(), InsecureStorage);
+    drop(busy);
+    let inherited = Security::query(&inspect(&path), &User::current().unwrap()).unwrap();
+    assert!(!inherited.acl.is_null());
+    assert_eq!(unsafe { (*inherited.acl).AceCount }, 3);
+    assert_private(&read_file(&path).unwrap());
+    assert_private(&inspect(&path));
+}
+
+#[test]
+fn profile_guard_and_cleanup_leave_legacy_acls_alone() {
+    let root = Scratch::new();
+    let path = root.0.join("media.bin");
+    File::create(&path).unwrap();
+    legacy(&path);
+    legacy(&root.0);
+    let profile = directory_guard(&root.0, true, false).unwrap();
+    assert_legacy(&root.0);
+    check_cleanup_file(&path).unwrap();
+    assert_legacy(&path);
+    let link = root.0.join("other");
+    fs::hard_link(&path, &link).unwrap();
+    assert_eq!(remove_file(&path), Err(InsecureStorage));
+    assert_legacy(&path);
+    fs::remove_file(link).unwrap();
+    drop(profile);
+    assert!(directory_guard(&root.0, true, true).is_err());
+    assert_legacy(&root.0);
+    let guard = directory_guard(&root.0, true, false).unwrap();
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    assert_legacy(&path);
+    remove_file(&path).unwrap();
+    assert!(!path.exists());
+    drop(guard);
+    remove_empty_directory(&root.0).unwrap();
+    assert!(!root.0.exists());
+}
+
+#[test]
+fn rejects_aliases_and_wrong_types_before_changing_security() {
+    let root = Scratch::new();
+    let path = root.0.join("draft.json");
+    File::create(&path).unwrap();
+    legacy(&path);
+    assert_eq!(protect_directory(&path), Err(InsecureStorage));
+    assert_eq!(read_file(&root.0).unwrap_err(), InsecureStorage);
+    assert_eq!(
+        create_file(&root.0.join("draft.json:extra")).unwrap_err(),
+        InsecureStorage
+    );
+    let link = root.0.join("other");
+    fs::hard_link(&path, &link).unwrap();
+    assert_eq!(read_file(&link).unwrap_err(), InsecureStorage);
+    assert_eq!(read_file(&path).unwrap_err(), InsecureStorage);
+    assert_legacy(&path);
+}
+
+#[test]
+fn rejects_reparse_points_when_symlink_privilege_is_available() {
+    let root = Scratch::new();
+    let path = root.0.join("draft.json");
+    File::create(&path).unwrap();
+    legacy(&path);
+    let link = root.0.join("link");
+    if let Err(error) = symlink_file(&path, &link) {
+        assert_eq!(error.raw_os_error(), Some(1314)); // ERROR_PRIVILEGE_NOT_HELD
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI requires symlink privileges to verify reparse points: {error}"
+        );
+        // libtest captures eprintln! on a successful local return.
+        writeln!(
+            std::io::stderr(),
+            "SKIP: reparse point checks require symlink privileges (Windows error 1314)"
+        )
+        .unwrap();
+        return;
+    }
+    assert_eq!(read_file(&link).unwrap_err(), InsecureStorage);
+    assert_legacy(&path);
+    let dir = root.0.join("dir");
+    fs::create_dir(&dir).unwrap();
+    legacy(&dir);
+    let alias = root.0.join("alias");
+    symlink_dir(&dir, &alias).unwrap();
+    assert!(directory_guard(&alias, false, false).is_err());
+    assert!(remove_empty_directory(&alias).is_err());
+    assert_eq!(protect_directory(&alias), Err(InsecureStorage));
+    assert_legacy(&dir);
+}

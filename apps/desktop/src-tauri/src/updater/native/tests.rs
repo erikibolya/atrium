@@ -177,6 +177,45 @@ async fn hidden_windows_can_veto_and_missing_or_obsolete_responses_do_not_grant_
 }
 
 #[test]
+fn capture_activation_is_targeted_and_suppressed_during_restart_or_quit() {
+    let app = mock_builder()
+        .manage(BackendState::new(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(Uuid::new_v4().to_string()),
+            std::sync::Arc::new(crate::auth::MemoryCredentialBackend::new()),
+        ))
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let capture = WebviewWindowBuilder::new(&app, "capture", Default::default())
+        .build()
+        .unwrap();
+    let hub = WebviewWindowBuilder::new(&app, "hub", Default::default())
+        .build()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let other = tx.clone();
+    hub.listen("atrium://activate-capture", move |_| {
+        other.send("hub").unwrap()
+    });
+    capture.listen("atrium://activate-capture", move |event| {
+        assert_eq!(event.payload(), "null");
+        tx.send("capture").unwrap();
+    });
+    let state = app.state::<BackendState>();
+    let open = || crate::open_window(app.handle(), crate::windows::WindowLabel::Capture);
+    let preparation = Preparation::start(app.handle(), &state.updates).unwrap();
+    open();
+    assert!(rx.try_recv().is_err());
+    drop(preparation);
+    open();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "capture");
+    state.request_exit();
+    open();
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn restart_blocks_deep_link_delivery_even_to_an_already_open_window() {
     let app = mock_builder()
         .manage(BackendState::new(

@@ -2,9 +2,11 @@
 //!
 //! Layout: `<app data>/capture/drafts/v2-<owner hash>/<uuid>/draft.json` (revision, media digest,
 //! pending study request and redacted v1 annotations/queue state) + immutable `media.bin`. Draft ids are strict
-//! canonical UUIDs (no path components/traversal); files are bounded and never follow symlinks;
-//! directories get user-only permissions on Unix (on Windows the per-user `%APPDATA%` root ACL is
-//! inherited; explicit DACL tightening is a documented manual follow-up). Secrets are redacted
+//! canonical UUIDs (no path components/traversal); files are bounded and never follow symlinks.
+//! New Linux directories/files request 0700/0600. Existing exposed objects
+//! stay untouched until the owner repairs them. Windows can migrate a legacy
+//! DACL only on a verified, exclusively opened object owned by the current user.
+//! Shared files cannot be adopted as private drafts. Secrets are redacted
 //! before persistence and rejected when hidden in unknown top-level fields.
 
 use std::collections::HashMap;
@@ -14,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use atrium_windows_capture::privacy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -23,6 +27,9 @@ use super::error::{CaptureCommandError, CaptureResult};
 use super::limits::{MAX_DRAFTS, MAX_DRAFT_ANNOTATIONS, MAX_DRAFT_METADATA_BYTES};
 use super::redaction::redact_json_value;
 use crate::updater::sha256_hex;
+
+mod directory;
+use directory::Directory;
 
 /// Maximum metadata bytes accepted by the draft store by default.
 pub const DEFAULT_MAX_METADATA_BYTES: usize = MAX_DRAFT_METADATA_BYTES;
@@ -274,6 +281,7 @@ impl Drop for UploadGuard {
 #[derive(Debug, Clone)]
 pub struct DraftStore {
     root: PathBuf,
+    app_data: PathBuf,
     limits: DraftLimits,
     uploads: Arc<Mutex<Uploads>>,
 }
@@ -340,16 +348,16 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     }
 }
 
-fn check_not_symlink(path: &Path) -> CaptureResult<()> {
+fn check_not_symlink(path: &Path) -> CaptureResult<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if is_link(&metadata) {
                 Err(path_rejected())
             } else {
-                Ok(())
+                Ok(true)
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(storage_error()),
     }
 }
@@ -370,7 +378,6 @@ fn temporary_file(name: &str) -> bool {
 /// Never recurse into an unknown directory or delete unrecognised contents.
 /// The store lock excludes concurrent file creation by another desktop window.
 fn draft_files(dir: &Path) -> CaptureResult<Vec<PathBuf>> {
-    check_not_symlink(dir)?;
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).map_err(|_| storage_error())? {
         let entry = entry.map_err(|_| storage_error())?;
@@ -384,6 +391,9 @@ fn draft_files(dir: &Path) -> CaptureResult<Vec<PathBuf>> {
         {
             return Err(path_rejected());
         }
+        require_single_file(&meta)?;
+        #[cfg(windows)]
+        privacy::check_cleanup_file(&path).map_err(|_| storage_error())?;
         files.push(path);
     }
     Ok(files)
@@ -392,7 +402,12 @@ fn draft_files(dir: &Path) -> CaptureResult<Vec<PathBuf>> {
 /// A crash after the directory rename, or a late sharing violation, can
 /// leave a scratch directory. Retry only recognised private files on list.
 fn clean_draft_files(dir: &Path, retired: bool) {
-    let Ok(files) = draft_files(dir) else { return };
+    let Ok(directory) = Directory::child(dir, false) else {
+        return;
+    };
+    let Ok(files) = draft_files(&directory.path) else {
+        return;
+    };
     for path in files {
         if retired
             || path
@@ -400,80 +415,107 @@ fn clean_draft_files(dir: &Path, retired: bool) {
                 .and_then(|f| f.to_str())
                 .is_some_and(temporary_file)
         {
+            #[cfg(windows)]
+            let _ = privacy::remove_file(&path);
+            #[cfg(not(windows))]
             let _ = fs::remove_file(path);
         }
     }
+    drop(directory);
     if retired {
+        #[cfg(windows)]
+        let _ = privacy::remove_empty_directory(dir);
+        #[cfg(not(windows))]
         let _ = fs::remove_dir(dir);
     }
 }
 
-fn set_dir_permissions(path: &Path) -> CaptureResult<()> {
+fn require_single_file(metadata: &fs::Metadata) -> CaptureResult<()> {
+    if !metadata.is_file() || is_link(metadata) {
+        return Err(path_rejected());
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = fs::Permissions::from_mode(0o700);
-        fs::set_permissions(path, permissions).map_err(|_| storage_error())?;
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(path_rejected());
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    #[cfg(target_os = "linux")]
+    directory::private_file(metadata)?;
     Ok(())
 }
 
-fn set_file_permissions(path: &Path) -> CaptureResult<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, permissions).map_err(|_| storage_error())?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
+fn private_reader(path: &Path) -> CaptureResult<fs::File> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            CaptureCommandError::new("draft_not_found", "Local draft was not found.")
+        } else {
+            storage_error()
+        }
+    })?;
+    require_single_file(&metadata)?;
+    #[cfg(windows)]
+    let file = privacy::read_file(path).map_err(|_| storage_error())?;
+    #[cfg(target_os = "linux")]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        fs::File::from(open(path, flags, Mode::empty()).map_err(|_| storage_error())?)
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let file = fs::File::open(path).map_err(|_| storage_error())?;
+    require_single_file(&file.metadata().map_err(|_| storage_error())?)?;
+    Ok(file)
 }
 
-fn write_private_file(dir: &Path, name: &str, bytes: &[u8]) -> CaptureResult<()> {
+fn create_private_file(path: &Path) -> CaptureResult<fs::File> {
+    #[cfg(windows)]
+    return privacy::create_file(path).map_err(|_| storage_error());
+    #[cfg(not(windows))]
+    {
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .create_new(true)
+            .write(true)
+            .open(path)
+            .map_err(|_| storage_error())
+    }
+}
+
+fn write_private_file(directory: &Directory, name: &str, bytes: &[u8]) -> CaptureResult<()> {
+    let dir = &directory.path;
     let target = dir.join(name);
     check_not_symlink(&target)?;
     let temp = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)
-        .map_err(|_| storage_error())?;
+    let mut file = create_private_file(&temp)?;
     let result = (|| {
-        set_file_permissions(&temp)?;
+        require_single_file(&file.metadata().map_err(|_| storage_error())?)?;
         file.write_all(bytes).map_err(|_| storage_error())?;
         file.sync_all().map_err(|_| storage_error())?;
         drop(file);
         // A failed replace must leave the previous revision readable.
-        check_not_symlink(&target)?;
+        if check_not_symlink(&target)? {
+            drop(private_reader(&target)?);
+        }
         fs::rename(&temp, &target).map_err(|_| storage_error())
     })();
     if result.is_err() {
+        #[cfg(windows)]
+        let _ = privacy::remove_file(&temp);
+        #[cfg(not(windows))]
         let _ = fs::remove_file(&temp);
     }
     result
 }
 
-fn read_bounded(path: &Path, max_bytes: usize) -> CaptureResult<Vec<u8>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(CaptureCommandError::new(
-                "draft_not_found",
-                "Local draft was not found.",
-            ));
-        }
-        Err(_) => return Err(storage_error()),
-    };
-    if is_link(&metadata) || !metadata.is_file() {
-        return Err(path_rejected());
-    }
+fn read_bounded(file: fs::File, max_bytes: usize) -> CaptureResult<Vec<u8>> {
+    let metadata = file.metadata().map_err(|_| storage_error())?;
     if metadata.len() > max_bytes as u64 {
         return Err(CaptureCommandError::new(
             "draft_too_large",
@@ -481,9 +523,7 @@ fn read_bounded(path: &Path, max_bytes: usize) -> CaptureResult<Vec<u8>> {
         ));
     }
     let mut bytes = Vec::new();
-    fs::File::open(path)
-        .map_err(|_| storage_error())?
-        .take(max_bytes as u64 + 1)
+    file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| storage_error())?;
     if bytes.len() > max_bytes {
@@ -520,32 +560,31 @@ impl DraftStore {
     /// Creates a store at `<app_data_dir>/capture/drafts`.
     #[must_use]
     pub fn new(app_data_dir: PathBuf) -> Self {
-        Self::with_limits(
-            app_data_dir.join("capture").join("drafts"),
-            DraftLimits::default(),
-        )
+        Self {
+            root: app_data_dir.join("capture").join("drafts"),
+            app_data: app_data_dir,
+            limits: DraftLimits::default(),
+            uploads: Arc::default(),
+        }
     }
 
     /// Old UUID directories have no trustworthy account attribution. They stay
     /// untouched at the root and are never enumerated by a signed-in account.
     pub(super) fn for_owner(&self, owner: &crate::identity::AccountScope) -> CaptureResult<Self> {
-        if let Some(parent) = self.root.parent() {
-            check_not_symlink(parent)?;
-        }
-        let root = self
-            .canonical_root()?
-            .join(format!("v2-{}", owner.storage_key()));
-        check_not_symlink(&root)?;
-        Ok(Self {
-            root,
+        let _access = self.access()?;
+        let store = Self {
+            root: self.root.join(format!("v2-{}", owner.storage_key())),
             ..self.clone()
-        })
+        };
+        store.ensure_root()?;
+        Ok(store)
     }
 
     /// Creates a store at an explicit root with custom limits (tests/injection).
     #[must_use]
     pub fn with_limits(root: PathBuf, limits: DraftLimits) -> Self {
         Self {
+            app_data: root.clone(),
             root,
             limits,
             uploads: Arc::default(),
@@ -570,36 +609,17 @@ impl DraftStore {
         &self.limits
     }
 
-    fn ensure_root(&self) -> CaptureResult<()> {
-        check_not_symlink(&self.root)?;
-        fs::create_dir_all(&self.root).map_err(|_| storage_error())?;
-        let metadata = fs::symlink_metadata(&self.root).map_err(|_| storage_error())?;
-        if is_link(&metadata) || !metadata.is_dir() {
-            return Err(path_rejected());
-        }
-        set_dir_permissions(&self.root)?;
-        Ok(())
+    fn ensure_root(&self) -> CaptureResult<Directory> {
+        Directory::root(&self.app_data, &self.root)
     }
 
-    fn canonical_root(&self) -> CaptureResult<PathBuf> {
-        self.ensure_root()?;
-        fs::canonicalize(&self.root).map_err(|_| storage_error())
-    }
-
-    fn draft_dir(&self, draft_id: &str) -> CaptureResult<PathBuf> {
+    // Keep the root alive until all path operations finish. Lease keys use
+    // the logical path, never a descriptor number (which can be recycled).
+    fn draft_dir(&self, draft_id: &str) -> CaptureResult<(Directory, PathBuf, PathBuf)> {
         let id = validate_draft_id(draft_id)?;
-        let canonical_root = self.canonical_root()?;
-        let dir = canonical_root.join(&id);
-        if dir.exists() || fs::symlink_metadata(&dir).is_ok() {
-            check_not_symlink(&dir)?;
-            let canonical_dir = fs::canonicalize(&dir).map_err(|_| storage_error())?;
-            if !canonical_dir.starts_with(&canonical_root) || canonical_dir == canonical_root {
-                return Err(path_rejected());
-            }
-            Ok(dir)
-        } else {
-            Ok(dir)
-        }
+        let root = self.ensure_root()?;
+        let dir = root.path.join(&id);
+        Ok((root, dir, self.root.join(id)))
     }
 
     fn parse_media_data_url(&self, data_url: &str) -> CaptureResult<ParsedMediaDataUrl> {
@@ -732,8 +752,8 @@ impl DraftStore {
         Ok(())
     }
 
-    fn count_drafts(&self) -> CaptureResult<usize> {
-        let entries = fs::read_dir(&self.root).map_err(|_| storage_error())?;
+    fn count_drafts(&self, root: &Path) -> CaptureResult<usize> {
+        let entries = fs::read_dir(root).map_err(|_| storage_error())?;
         let mut count = 0;
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -800,8 +820,15 @@ impl DraftStore {
     }
 
     fn read_metadata(&self, dir: &Path) -> CaptureResult<StoredDraft> {
-        check_not_symlink(dir)?;
-        let bytes = read_bounded(&dir.join(DRAFT_FILE), self.limits.max_metadata_bytes)?;
+        self.open_record(dir).map(|(saved, _, _)| saved)
+    }
+
+    fn open_record(&self, dir: &Path) -> CaptureResult<(StoredDraft, fs::File, Directory)> {
+        let directory = Directory::child(dir, true)?;
+        let bytes = read_bounded(
+            private_reader(&directory.path.join(DRAFT_FILE))?,
+            self.limits.max_metadata_bytes,
+        )?;
         let saved: StoredDraft = serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
         let object = saved.draft.as_object().ok_or_else(corrupt)?;
         self.validate_draft_fields(object)?;
@@ -817,20 +844,18 @@ impl DraftStore {
         {
             return Err(corrupt());
         }
-        let media = fs::symlink_metadata(dir.join(MEDIA_FILE)).map_err(|_| corrupt())?;
-        if !media.is_file() || is_link(&media) {
-            return Err(path_rejected());
-        }
+        let file = private_reader(&directory.path.join(MEDIA_FILE))?;
+        let media = file.metadata().map_err(|_| corrupt())?;
         if Some(media.len()) != saved.draft["media"]["size_bytes"].as_u64()
             || media.len() > self.media_bound(&saved.draft) as u64
         {
             return Err(media_changed());
         }
-        Ok(saved)
+        Ok((saved, file, directory))
     }
 
     fn create_record(&self, dir: &Path, media: &[u8], metadata: &[u8]) -> CaptureResult<()> {
-        if self.count_drafts()? >= self.limits.max_drafts {
+        if self.count_drafts(dir.parent().ok_or_else(path_rejected)?)? >= self.limits.max_drafts {
             return Err(CaptureCommandError::new(
                 "draft_quota_exceeded",
                 "Local draft storage is full. Delete a draft and try again.",
@@ -838,11 +863,12 @@ impl DraftStore {
         }
         // A crash cannot expose one half of a new record or consume a draft slot.
         let staging = dir.with_file_name(format!(".creating-{}", Uuid::new_v4()));
-        fs::create_dir(&staging).map_err(|_| storage_error())?;
+        directory::create(&staging)?;
         let result = (|| {
-            set_dir_permissions(&staging)?;
-            write_private_file(&staging, MEDIA_FILE, media)?;
-            write_private_file(&staging, DRAFT_FILE, metadata)?;
+            let directory = Directory::child(&staging, true)?;
+            write_private_file(&directory, MEDIA_FILE, media)?;
+            write_private_file(&directory, DRAFT_FILE, metadata)?;
+            drop(directory);
             fs::rename(&staging, dir).map_err(|_| storage_error())
         })();
         if result.is_err() {
@@ -890,18 +916,18 @@ impl DraftStore {
         let digest = media.as_deref().map(sha256_hex);
         let draft = self.redact_metadata(object)?;
         let mut uploads = self.access()?;
-        let dir = self.draft_dir(draft["draft_id"].as_str().ok_or_else(corrupt)?)?;
+        let (_root, dir, key) = self.draft_dir(draft["draft_id"].as_str().ok_or_else(corrupt)?)?;
         let uploading = draft["upload_state"] == "uploading";
-        let media_sha256 = match (dir.try_exists().map_err(|_| storage_error())?, expected) {
+        let (media_sha256, existing) = match (check_not_symlink(&dir)?, expected) {
             (false, None) if !uploading && draft["upload_state"] != "uploaded" => {
-                digest.ok_or_else(corrupt)?
+                (digest.ok_or_else(corrupt)?, None)
             }
             (true, Some(revision)) => {
-                let previous = self.read_metadata(&dir)?;
+                let (previous, _media, directory) = self.open_record(&dir)?;
                 if previous.revision != revision || previous.draft["upload_state"] == "uploaded" {
                     return Err(changed());
                 }
-                let lease = uploads.get(&dir);
+                let lease = uploads.get(&key);
                 if lease.is_some_and(|lease| {
                     (lease.active() && lease.window != window)
                         || uploading
@@ -928,7 +954,7 @@ impl DraftStore {
                 {
                     return Err(changed());
                 }
-                previous.media_sha256
+                (previous.media_sha256, Some(directory))
             }
             _ => return Err(changed()),
         };
@@ -939,14 +965,14 @@ impl DraftStore {
             draft,
         };
         let metadata = self.encode_record(&record)?;
-        if expected.is_some() {
-            write_private_file(&dir, DRAFT_FILE, &metadata)?;
+        if let Some(directory) = existing {
+            write_private_file(&directory, DRAFT_FILE, &metadata)?;
         } else {
             self.create_record(&dir, media.as_deref().ok_or_else(corrupt)?, &metadata)?;
         }
         if uploading {
             uploads.insert(
-                dir,
+                key,
                 UploadLease {
                     window: window.to_owned(),
                     revision: record.revision.clone(),
@@ -955,7 +981,7 @@ impl DraftStore {
                 },
             );
         } else {
-            uploads.remove(&dir);
+            uploads.remove(&key);
         }
         Ok(record.summary(uploading))
     }
@@ -972,11 +998,11 @@ impl DraftStore {
         now_ms: u64,
     ) -> CaptureResult<StudyRequestView> {
         let _access = self.access()?;
-        let dir = self.draft_dir(draft_id)?;
-        if !dir.try_exists().map_err(|_| storage_error())? {
+        let (_root, dir, _) = self.draft_dir(draft_id)?;
+        if !check_not_symlink(&dir)? {
             return Err(changed());
         }
-        let mut saved = self.read_metadata(&dir)?;
+        let (mut saved, _media, directory) = self.open_record(&dir)?;
         if saved.revision != expected
             || saved.draft["upload_state"] != "uploaded"
             || saved.draft["receipt"]["capture_id"] != capture_id
@@ -1027,7 +1053,7 @@ impl DraftStore {
             }
         };
         saved.revision = Uuid::new_v4().to_string();
-        write_private_file(&dir, DRAFT_FILE, &self.encode_record(&saved)?)?;
+        write_private_file(&directory, DRAFT_FILE, &self.encode_record(&saved)?)?;
         Ok(StudyRequestView {
             revision: saved.revision,
             request_id,
@@ -1055,8 +1081,8 @@ impl DraftStore {
         envelope: &super::upload::UploadEnvelope,
     ) -> CaptureResult<UploadGuard> {
         let mut uploads = self.access()?;
-        let dir = self.draft_dir(id)?;
-        let lease = uploads.get_mut(&dir).ok_or_else(changed)?;
+        let (_root, dir, key) = self.draft_dir(id)?;
+        let lease = uploads.get_mut(&key).ok_or_else(changed)?;
         if lease.revision != revision {
             return Err(changed());
         }
@@ -1077,7 +1103,7 @@ impl DraftStore {
         lease.phase = Phase::Sending;
         Ok(UploadGuard {
             uploads: self.uploads.clone(),
-            dir,
+            dir: key,
             revision: revision.to_owned(),
             receipt: None,
         })
@@ -1088,15 +1114,15 @@ impl DraftStore {
     }
 
     pub fn load_revision(&self, draft_id: &str) -> CaptureResult<Option<SavedDraftView>> {
-        let dir = self.draft_dir(draft_id)?;
-        let (mut saved, upload_active) = {
+        let (mut saved, upload_active, media) = {
             let mut uploads = self.access()?;
-            if !dir.try_exists().map_err(|_| storage_error())? {
+            let (_root, dir, key) = self.draft_dir(draft_id)?;
+            if !check_not_symlink(&dir)? {
                 return Ok(None);
             }
-            let mut saved = self.read_metadata(&dir)?;
+            let (mut saved, media, directory) = self.open_record(&dir)?;
             let lease = uploads
-                .get(&dir)
+                .get(&key)
                 .filter(|entry| entry.revision == saved.revision);
             let active = lease.is_some_and(UploadLease::active);
             if let Some(receipt) = lease
@@ -1113,12 +1139,12 @@ impl DraftStore {
                 saved.draft["updated_at"] =
                     Value::from(super::format_unix_ms_rfc3339(super::unix_ms_now()));
                 saved.revision = Uuid::new_v4().to_string();
-                write_private_file(&dir, DRAFT_FILE, &self.encode_record(&saved)?)?;
-                uploads.remove(&dir);
+                write_private_file(&directory, DRAFT_FILE, &self.encode_record(&saved)?)?;
+                uploads.remove(&key);
             }
-            (saved, active)
+            (saved, active, media)
         };
-        let bytes = read_bounded(&dir.join(MEDIA_FILE), self.media_bound(&saved.draft))?;
+        let bytes = read_bounded(media, self.media_bound(&saved.draft))?;
         if sha256_hex(&bytes) != saved.media_sha256 {
             return Err(media_changed());
         }
@@ -1136,8 +1162,8 @@ impl DraftStore {
     /// Lists persisted draft summaries sorted by most recently updated first.
     pub fn list_drafts(&self) -> CaptureResult<Vec<DraftSummaryView>> {
         let uploads = self.access()?;
-        let canonical_root = self.canonical_root()?;
-        let entries = fs::read_dir(&self.root).map_err(|_| storage_error())?;
+        let root = self.ensure_root()?;
+        let entries = fs::read_dir(&root.path).map_err(|_| storage_error())?;
         let mut summaries = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -1149,13 +1175,13 @@ impl DraftStore {
                 .or_else(|| name.strip_prefix(".deleting-"))
                 .is_some_and(private_suffix)
             {
-                clean_draft_files(&canonical_root.join(name), true);
+                clean_draft_files(&root.path.join(name), true);
                 continue;
             }
             if validate_draft_id(name).is_err() {
                 continue;
             }
-            let dir = canonical_root.join(name);
+            let dir = root.path.join(name);
             match fs::symlink_metadata(&dir) {
                 Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => {}
                 _ => continue,
@@ -1163,7 +1189,7 @@ impl DraftStore {
             if let Ok(saved) = self.read_metadata(&dir) {
                 clean_draft_files(&dir, false);
                 let active = uploads
-                    .get(&dir)
+                    .get(&self.root.join(name))
                     .is_some_and(|lease| lease.revision == saved.revision && lease.active());
                 summaries.push(saved.summary(active));
             }
@@ -1185,27 +1211,26 @@ impl DraftStore {
         expected: Option<&str>,
     ) -> CaptureResult<()> {
         let mut uploads = self.access()?;
-        let dir = self.draft_dir(draft_id)?;
-        if !dir.try_exists().map_err(|_| storage_error())? {
+        let (_root, dir, key) = self.draft_dir(draft_id)?;
+        if !check_not_symlink(&dir)? {
             return Ok(());
         }
-        let saved = self.read_metadata(&dir)?;
+        let (saved, media, directory) = self.open_record(&dir)?;
+        drop(media);
         if Some(saved.revision.as_str()) != expected {
             return Err(changed());
         }
         if uploads
-            .get(&dir)
+            .get(&key)
             .is_some_and(|lease| lease.active() && lease.window != window)
         {
             return Err(busy());
         }
         // Never start unlinking files from a live draft. On Windows, test both
         // files for incompatible sharing modes before retiring the directory.
-        let files = draft_files(&dir)?;
+        let files = draft_files(&directory.path)?;
         #[cfg(windows)]
         for path in &files {
-            use std::os::windows::fs::OpenOptionsExt;
-            const DELETE_ACCESS: u32 = 0x0001_0000;
             if fs::symlink_metadata(path)
                 .map_err(|_| storage_error())?
                 .permissions()
@@ -1213,15 +1238,13 @@ impl DraftStore {
             {
                 return Err(storage_error());
             }
-            fs::OpenOptions::new()
-                .access_mode(DELETE_ACCESS)
-                .open(path)
-                .map_err(|_| storage_error())?;
+            privacy::check_delete(path).map_err(|_| storage_error())?;
         }
         drop(files);
+        drop(directory);
         let retired = dir.with_file_name(format!(".deleting-{}", Uuid::new_v4()));
         fs::rename(&dir, &retired).map_err(|_| storage_error())?;
-        uploads.remove(&dir);
+        uploads.remove(&key);
         clean_draft_files(&retired, true);
         Ok(())
     }
@@ -1231,6 +1254,140 @@ impl DraftStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn parent_links_and_writable_parents_are_rejected_without_chmod() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().join("real");
+        fs::create_dir(&parent).unwrap();
+        let alias = fixture.path().join("alias");
+        symlink(&parent, &alias).unwrap();
+        assert!(DraftStore::new(alias.join("app")).list_drafts().is_err());
+        assert!(!parent.join("app").exists());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(DraftStore::new(parent.clone()).list_drafts().is_err());
+        assert_eq!(parent.metadata().unwrap().mode() & 0o777, 0o777);
+        assert!(!parent.join("capture").exists());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let store = DraftStore::new(parent.clone());
+        store.list_drafts().unwrap();
+        assert_eq!(parent.metadata().unwrap().mode() & 0o777, 0o755);
+        for path in [parent.join("capture"), store.root().to_owned()] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o770)).unwrap();
+            assert!(store.list_drafts().is_err());
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o770);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn exposed_draft_objects_require_owner_repair() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fixture = tempfile::tempdir().unwrap();
+        let store = DraftStore::new(fixture.path().to_owned());
+        let id = Uuid::new_v4().to_string();
+        let draft = json!({
+            "schema_version":1,"draft_id":id,"kind":"screenshot","source":"desktop",
+            "media":{"mime":"image/png","size_bytes":8,"width":1,"height":1},
+            "media_data_url":"data:image/png;base64,iVBORw0KGgo=",
+            "annotations":[],"upload_state":"local","idempotency_key":id
+        });
+        let saved = store.save_draft(draft.clone()).unwrap();
+        let dir = store.root().join(&id);
+        for path in [dir.clone(), dir.join(DRAFT_FILE), dir.join(MEDIA_FILE)] {
+            let original = path.metadata().unwrap().permissions();
+            let exposed = original.mode() & 0o777 | 0o040;
+            fs::set_permissions(&path, fs::Permissions::from_mode(exposed)).unwrap();
+            assert!(store.list_drafts().unwrap().is_empty());
+            assert!(store.load_revision(&id).is_err());
+            assert!(store
+                .save_revision("hub", draft.clone(), Some(&saved.revision))
+                .is_err());
+            assert!(store
+                .delete_draft("hub", &id, Some(&saved.revision))
+                .is_err());
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, exposed);
+            fs::set_permissions(path, original).unwrap();
+            assert_eq!(
+                store.load_revision(&id).unwrap().unwrap().revision,
+                saved.revision
+            );
+        }
+        // Simulate a rename after opening a revision. The pinned directory
+        // and media still refer to that revision; a new lookup rejects the link.
+        let (_root, pinned, _) = store.draft_dir(&id).unwrap();
+        let (_, media, directory) = store.open_record(&pinned).unwrap();
+        let moved = fixture.path().join("moved");
+        fs::rename(&dir, &moved).unwrap();
+        let other = fixture.path().join("other");
+        directory::create(&other).unwrap();
+        std::os::unix::fs::symlink(&other, &dir).unwrap();
+        assert!(store.load_revision(&id).is_err());
+        write_private_file(&directory, DRAFT_FILE, b"updated").unwrap();
+        assert_eq!(fs::read(moved.join(DRAFT_FILE)).unwrap(), b"updated");
+        assert!(!other.join(DRAFT_FILE).exists());
+        fs::remove_file(moved.join(MEDIA_FILE)).unwrap();
+        assert_eq!(read_bounded(media, 8).unwrap(), b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn interrupted_cleanup_preserves_linked_objects_and_their_siblings() {
+        let fixture = std::env::temp_dir().join(format!("cleanup-{}", Uuid::new_v4()));
+        let store = DraftStore::new(fixture.clone());
+        store.list_drafts().unwrap();
+        let dir = store.root().join(format!(".deleting-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(DRAFT_FILE), b"keep").unwrap();
+        fs::hard_link(dir.join(DRAFT_FILE), dir.join(MEDIA_FILE)).unwrap();
+        store.list_drafts().unwrap();
+        assert_eq!(fs::read(dir.join(MEDIA_FILE)).unwrap(), b"keep");
+        assert_eq!(fs::read(dir.join(DRAFT_FILE)).unwrap(), b"keep");
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn shared_files_cannot_be_listed_reopened_replaced_or_retired_as_private_drafts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("privacy-{}", Uuid::new_v4()));
+        let store = DraftStore::with_limits(root.clone(), DraftLimits::default());
+        let id = Uuid::new_v4().to_string();
+        let draft = json!({
+            "schema_version": 1, "draft_id": id, "source":"desktop", "kind":"screenshot",
+            "project_id": Uuid::new_v4(), "annotations":[], "receipt":null,
+            "upload_state":"queued", "idempotency_key":format!("desktop-capture:{id}"),
+            "media_data_url":"data:image/png;base64,iVBORw0KGgo=",
+            "media":{"mime":"image/png", "size_bytes":8, "width":1, "height":1}
+        });
+        let revision = store.save_draft(draft.clone()).unwrap().revision;
+        let (_root, dir, _) = store.draft_dir(&id).unwrap();
+        for name in [DRAFT_FILE, MEDIA_FILE] {
+            let shared = root.join("other");
+            let original = fs::read(dir.join(name)).unwrap();
+            fs::hard_link(dir.join(name), &shared).unwrap();
+            assert!(store.list_drafts().unwrap().is_empty(), "{name}");
+            assert!(store.load_revision(&id).is_err());
+            assert!(store
+                .save_revision("hub", draft.clone(), Some(&revision))
+                .is_err());
+            assert!(store.delete_draft("hub", &id, Some(&revision)).is_err());
+            assert_eq!(fs::read(&shared).unwrap(), original);
+            assert_eq!(fs::read(dir.join(name)).unwrap(), original);
+            fs::remove_file(shared).unwrap();
+            assert_eq!(
+                store.load_revision(&id).unwrap().unwrap().revision,
+                revision
+            );
+        }
+        store.delete_draft("hub", &id, Some(&revision)).unwrap();
+        drop(_root);
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn pending_study_survives_restart_refuses_unsafe_replay_and_preserves_a_failed_write() {
@@ -1253,7 +1410,7 @@ mod tests {
                 "receipt":{"capture_id":capture, "round_id":Uuid::new_v4()},
             }),
         };
-        let dir = store.draft_dir(&id).unwrap();
+        let (_root, dir, _) = store.draft_dir(&id).unwrap();
         let encoded = store.encode_record(&original).unwrap();
         store.create_record(&dir, media, &encoded).unwrap();
         let mut constrained = store.clone();
@@ -1314,6 +1471,7 @@ mod tests {
         reopened
             .delete_draft("hub", &id, Some(&next.revision))
             .unwrap();
+        drop(_root);
         fs::remove_dir(root).unwrap();
     }
 
@@ -1341,7 +1499,7 @@ mod tests {
             "round_id":"0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e31",
             "round_number":1, "submitted_at":"2026-12-16T10:00:05.000Z",
         });
-        let dir = store.draft_dir(&id).unwrap();
+        let dir = store.root().join(&id);
         let mut guard = UploadGuard {
             uploads: store.uploads.clone(),
             dir: dir.clone(),

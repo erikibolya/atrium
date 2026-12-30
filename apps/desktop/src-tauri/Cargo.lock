@@ -255,6 +255,7 @@ name = "atrium-desktop"
 version = "0.1.8"
 dependencies = [
  "ashpd",
+ "atrium-windows-capture",
  "base64 0.23.1",
  "futures-util",
  "gstreamer",
@@ -284,6 +285,16 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "atrium-windows-capture"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+ "windows-future",
  "windows-sys 0.61.2",
 ]
 

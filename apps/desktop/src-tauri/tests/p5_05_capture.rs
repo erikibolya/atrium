@@ -165,6 +165,7 @@ fn source_fixture() -> CaptureSourceInfo {
 }
 
 struct FakeCaptureBackend {
+    preview_thread: Mutex<Option<std::thread::ThreadId>>,
     fail_sources: bool,
     invalid_source: bool,
     bad_image: bool,
@@ -178,6 +179,7 @@ struct FakeCaptureBackend {
 impl FakeCaptureBackend {
     fn ok() -> Self {
         Self {
+            preview_thread: Mutex::default(),
             fail_sources: false,
             invalid_source: false,
             bad_image: false,
@@ -254,6 +256,7 @@ impl CaptureBackend for FakeCaptureBackend {
     }
 
     fn capture_thumbnail(&self, request: &ThumbnailRequest) -> CaptureResult<CapturedThumbnail> {
+        *self.preview_thread.lock().unwrap() = Some(std::thread::current().id());
         let bytes = if self.bad_thumbnail {
             b"not-a-png".to_vec()
         } else {
@@ -284,6 +287,7 @@ impl CaptureBackend for FakeCaptureBackend {
 fn video_caps_available() -> VideoCapabilities {
     VideoCapabilities {
         available: true,
+        source_picker: None,
         max_duration_ms: 120_000,
         max_width: 1920,
         max_height: 1080,
@@ -376,6 +380,8 @@ impl VideoBackend for FakeVideoBackend {
 }
 
 struct FakeHotkeyRegistrar {
+    during_register: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    threads: Mutex<Vec<std::thread::ThreadId>>,
     registrations: Mutex<Vec<String>>,
     unregistrations: Mutex<Vec<String>>,
     conflict: Mutex<Option<String>>,
@@ -384,6 +390,8 @@ struct FakeHotkeyRegistrar {
 impl FakeHotkeyRegistrar {
     fn new() -> Self {
         Self {
+            during_register: Mutex::default(),
+            threads: Mutex::default(),
             registrations: Mutex::new(Vec::new()),
             unregistrations: Mutex::new(Vec::new()),
             conflict: Mutex::new(None),
@@ -397,6 +405,13 @@ impl HotkeyRegistrar for FakeHotkeyRegistrar {
     }
 
     fn register(&self, accelerator: &str) -> CaptureResult<()> {
+        if let Some(callback) = self.during_register.lock().unwrap().take() {
+            callback();
+        }
+        self.threads
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
         if self.conflict.lock().unwrap().as_deref() == Some(accelerator) {
             return Err(CaptureCommandError::new(
                 "hotkey_conflict",
@@ -411,6 +426,10 @@ impl HotkeyRegistrar for FakeHotkeyRegistrar {
     }
 
     fn unregister(&self, accelerator: &str) -> CaptureResult<()> {
+        self.threads
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
         self.unregistrations
             .lock()
             .unwrap()
@@ -571,8 +590,20 @@ fn hotkeys_validate_and_handle_conflicts_idempotently() {
 fn system_backend_reports_platform_capabilities_and_validates_inputs() {
     let state = CaptureState::new(temp_dir("system"));
     let caps = state.capabilities();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(windows, feature = "windows-recording"))))]
     assert!(!caps.video.available);
+    #[cfg(not(all(windows, feature = "windows-recording")))]
+    assert_eq!(caps.video.source_picker, None);
+    #[cfg(all(windows, feature = "windows-recording"))]
+    {
+        use atrium_desktop_lib::capture::media::VideoSourcePicker;
+        assert_eq!(
+            caps.video.source_picker,
+            caps.video.available.then_some(VideoSourcePicker::Windows)
+        );
+        assert_eq!(caps.video.max_bytes, 64 * 1024 * 1024);
+        assert_eq!(caps.video.max_duration_ms, 120_000);
+    }
     assert_eq!(caps.platform, std::env::consts::OS);
     #[cfg(windows)]
     {
@@ -938,6 +969,90 @@ fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, body: Value) -> Re
 }
 
 #[test]
+fn capture_ipc_runs_native_work_off_the_dispatch_thread_and_respects_exit() {
+    use atrium_desktop_lib::capture::commands;
+    let dir = temp_dir("capture-dispatch");
+    let backend = Arc::new(FakeCaptureBackend::ok());
+    let keys = Arc::new(FakeHotkeyRegistrar::new());
+    let app = mock_builder()
+        .manage(BackendState::new(
+            dir.clone(),
+            Arc::new(MemoryCredentialBackend::new()),
+        ))
+        .manage(CaptureState::with_parts(
+            backend.clone(),
+            Arc::new(UnavailableVideoBackend),
+            keys.clone(),
+            DraftStore::new(dir),
+            Arc::new(|| 1000),
+        ))
+        .invoke_handler(tauri::generate_handler![
+            commands::capture_thumbnail,
+            commands::capture_snapshot,
+            commands::capture_hotkey_register,
+            commands::capture_hotkey_unregister,
+            commands::capture_hotkey_status,
+        ])
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = WebviewWindowBuilder::new(&app, "capture", Default::default())
+        .build()
+        .unwrap();
+    let call = |cmd, args| invoke(&window, cmd, args);
+    let preview = json!({"request":{"source_id":"screen-1"}});
+    let opt_in = json!({"accelerator":"Ctrl+Shift+4"});
+    call("capture_thumbnail", preview.clone()).unwrap();
+    call("capture_hotkey_register", opt_in.clone()).unwrap();
+    call("capture_hotkey_unregister", json!({})).unwrap();
+    assert!(call("capture_hotkey_status", json!({})).unwrap()["accelerator"].is_null());
+    let ui = std::thread::current().id();
+    assert_ne!(backend.preview_thread.lock().unwrap().unwrap(), ui);
+    assert_eq!(keys.threads.lock().unwrap().len(), 2);
+    assert!(!keys.threads.lock().unwrap().contains(&ui));
+
+    let handle = app.handle().clone();
+    *keys.during_register.lock().unwrap() = Some(Box::new(move || {
+        use tauri::Emitter;
+        handle
+            .emit("atrium://auth-changed", json!({"status":"signed_out"}))
+            .unwrap();
+    }));
+    assert_eq!(
+        call("capture_hotkey_register", opt_in.clone()).unwrap_err()["code"],
+        "capture_cancelled"
+    );
+    assert!(app
+        .state::<CaptureState>()
+        .hotkey_status()
+        .accelerator
+        .is_none());
+    assert_eq!(keys.unregistrations.lock().unwrap().len(), 2);
+
+    let handle = app.handle().clone();
+    *keys.during_register.lock().unwrap() = Some(Box::new(move || {
+        handle
+            .state::<CaptureState>()
+            .video_owner_destroyed("capture");
+    }));
+    assert_eq!(
+        call("capture_hotkey_register", opt_in.clone()).unwrap_err()["code"],
+        "capture_cancelled"
+    );
+    assert!(app
+        .state::<CaptureState>()
+        .hotkey_status()
+        .accelerator
+        .is_none());
+    assert_eq!(keys.unregistrations.lock().unwrap().len(), 3);
+
+    app.state::<BackendState>().request_exit();
+    assert!(call("capture_thumbnail", preview).is_err());
+    assert!(call("capture_hotkey_register", opt_in).is_err());
+    assert!(call("capture_snapshot", json!({"request":{"mode":"screen"}})).is_err());
+    assert_eq!(keys.threads.lock().unwrap().len(), 6);
+}
+
+#[test]
 fn video_ipc_requires_the_initiating_window_and_current_recording() {
     use atrium_desktop_lib::capture::commands;
 
@@ -951,6 +1066,8 @@ fn video_ipc_requires_the_initiating_window_and_current_recording() {
         ))
         .manage(state_with_fakes(dir, now, video.clone()))
         .invoke_handler(tauri::generate_handler![
+            commands::capture_capabilities,
+            commands::capture_snapshot,
             commands::capture_video_start,
             commands::capture_video_finished,
             commands::capture_video_stop,
@@ -965,17 +1082,56 @@ fn video_ipc_requires_the_initiating_window_and_current_recording() {
         .build()
         .unwrap();
     let state = app.state::<CaptureState>();
+    let page = |window: &WebviewWindow<MockRuntime>| {
+        invoke(window, "capture_capabilities", json!({})).unwrap()["capture_page_id"].clone()
+    };
+    let previous = page(&hub);
+    let other_page = page(&other);
+    // A reload between the IPC invoke and the blocking thread taking the
+    // reservation leaves the native window visible with its original label.
+    assert!(state.video_owner_destroyed("hub").is_none());
+    let current = page(&hub);
+    for stale in [&previous, &other_page, &Value::Null] {
+        let response = invoke(
+            &hub,
+            "capture_video_start",
+            json!({"capturePageId":stale,"request":{"source_id":"screen-1","consent":true}}),
+        );
+        assert_eq!(response.unwrap_err()["code"], "video_not_recording");
+        assert!(!state.recording());
+    }
+    assert!(current.is_string());
+    assert_ne!(current, previous);
+    assert_ne!(current, other_page);
+    assert_eq!(page(&other), other_page);
+    assert_eq!(page(&hub), current);
     let start = || {
         invoke(
             &hub,
             "capture_video_start",
             json!({
+                "capturePageId": current,
                 "request": {"source_id":"screen-1","consent":true}
             }),
         )
         .unwrap()
     };
     let first = start();
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        let response = invoke(
+            &hub,
+            "capture_snapshot",
+            json!({"request": {"mode": "screen", "source_id": "screen-1"}}),
+        );
+        assert_eq!(
+            response.unwrap_err()["code"],
+            "video_already_recording",
+            "snapshot must never hide the window that owns Stop and Cancel"
+        );
+        assert!(state.keep_visible("hub"));
+        assert!(state.recording());
+    }
     let args = json!({"recordingId":first["recording_id"],"window":"hub"});
     assert_eq!(
         invoke(&hub, "capture_video_finished", args.clone()).unwrap(),
@@ -1261,7 +1417,14 @@ fn video_session_requires_consent_caps_and_cleans_up() {
     );
 
     // Unavailable backend fails closed even with consent.
-    let unavailable = CaptureState::new(temp_dir("video-unavailable"));
+    let unavailable = CaptureState::with_parts(
+        Arc::new(FakeCaptureBackend::ok()),
+        Arc::new(UnavailableVideoBackend),
+        Arc::new(FakeHotkeyRegistrar::new()),
+        DraftStore::new(temp_dir("video-unavailable")),
+        Arc::new(|| 0),
+    );
+    assert!(!unavailable.capabilities().video.available);
     assert_eq!(
         unavailable
             .video_start("hub", &start(true, None, None))

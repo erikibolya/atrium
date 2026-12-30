@@ -8,7 +8,11 @@
 //! Capabilities stay `core:default` only: custom app commands do not need plugin permissions.
 
 use serde_json::Value;
-use tauri::{AppHandle, Manager, Runtime, State, WebviewWindow};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, OnceLock,
+};
+use tauri::{AppHandle, Listener, Manager, Runtime, State, WebviewWindow};
 
 use super::drafts::{DraftSummaryView, SavedDraftView, StudyOperation, StudyRequestView};
 use super::error::{CaptureCommandError, CaptureResult};
@@ -22,8 +26,76 @@ use super::{media::CaptureVideoResultView, CaptureState};
 use crate::identity::AccountScope;
 use crate::BackendState;
 
-// Keep GTK and the async executor responsive while waiting for portal
-// consent, a frame or the WebM trailer.
+#[cfg(test)]
+mod tests;
+#[cfg(any(windows, target_os = "linux"))]
+mod visibility;
+
+#[derive(Default)]
+struct PendingCommands {
+    auth: OnceLock<Arc<AtomicU64>>,
+    hotkeys: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct Page<R: Runtime> {
+    window: WebviewWindow<R>,
+    id: String,
+    auth: Arc<AtomicU64>,
+    generation: u64,
+}
+
+impl<R: Runtime> Page<R> {
+    fn new(window: WebviewWindow<R>) -> Self {
+        if window.try_state::<PendingCommands>().is_none() {
+            window.manage(PendingCommands::default());
+        }
+        // A logout or profile switch need not reload the WebView. Install
+        // one app-wide listener without retaining the app or any windows.
+        let pending = window.state::<PendingCommands>();
+        let auth = pending
+            .auth
+            .get_or_init(|| {
+                let generation = Arc::new(AtomicU64::default());
+                let changed = generation.clone();
+                window
+                    .app_handle()
+                    .listen("atrium://auth-changed", move |_| {
+                        changed.fetch_add(1, Ordering::SeqCst);
+                    });
+                generation
+            })
+            .clone();
+        let generation = auth.load(Ordering::SeqCst);
+        let id = window.state::<CaptureState>().page_id(window.label());
+        Self {
+            window,
+            id,
+            auth,
+            generation,
+        }
+    }
+
+    fn current(&self) -> bool {
+        !self.window.state::<BackendState>().is_exit_requested()
+            && self
+                .window
+                .state::<CaptureState>()
+                .current_page(self.window.label(), &self.id)
+    }
+
+    fn check(&self) -> CaptureResult<()> {
+        if !self.current() || self.auth.load(Ordering::SeqCst) != self.generation {
+            return Err(CaptureCommandError::new(
+                "capture_cancelled",
+                "The capture page is no longer active.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// Keep the UI and async executor responsive while waiting for consent,
+// a frame or the final recording trailer.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> CaptureResult<T> + Send + 'static,
 ) -> CaptureResult<T> {
@@ -32,11 +104,26 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| CaptureCommandError::new("capture_failed", "Capture failed."))?
 }
 
+/// The page identity stays in the IPC adapter and never becomes draft data.
+#[derive(serde::Serialize)]
+pub struct WindowCapabilities {
+    #[serde(flatten)]
+    capabilities: CaptureCapabilities,
+    capture_page_id: String,
+}
+
 #[tauri::command]
 pub async fn capture_capabilities<R: Runtime>(
-    app: AppHandle<R>,
-) -> CaptureResult<CaptureCapabilities> {
-    blocking(move || Ok(app.state::<CaptureState>().capabilities())).await
+    window: WebviewWindow<R>,
+) -> CaptureResult<WindowCapabilities> {
+    let capture_page_id = window.state::<CaptureState>().page_id(window.label());
+    blocking(move || {
+        Ok(WindowCapabilities {
+            capabilities: window.state::<CaptureState>().capabilities(),
+            capture_page_id,
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -51,52 +138,118 @@ pub async fn capture_snapshot<R: Runtime>(
     window: WebviewWindow<R>,
     request: SnapshotRequest,
 ) -> CaptureResult<CaptureSnapshotView> {
-    #[cfg(target_os = "linux")]
-    let restore = window.clone();
-    let result = blocking(move || {
+    let page = Page::new(window);
+    blocking(move || {
+        let window = &page.window;
         let desktop = window.state::<BackendState>();
         let _work = desktop.updates.begin_work()?;
-        let state = window.state::<CaptureState>();
-        #[cfg(target_os = "linux")]
-        {
-            super::media::validate_snapshot_request(&request)?;
-            // Keep the requesting Capture window out of the selected screen.
-            window.hide().map_err(|_| {
-                CaptureCommandError::new("capture_failed", "Could not hide Capture.")
-            })?;
-        }
-        state.capture_snapshot(&request)
+        page.check()?;
+        #[cfg(any(windows, target_os = "linux"))]
+        let image = visibility::snapshot(&page, &request)?;
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let image = window.state::<CaptureState>().capture_snapshot(&request)?;
+        page.check()?;
+        Ok(image)
     })
-    .await;
-    #[cfg(target_os = "linux")]
-    {
-        let _ = restore.show();
-        let _ = restore.set_focus();
-    }
-    result
+    .await
 }
 
 #[tauri::command]
-pub fn capture_thumbnail(
-    state: State<'_, CaptureState>,
+pub async fn capture_thumbnail<R: Runtime>(
+    window: WebviewWindow<R>,
     request: ThumbnailRequest,
 ) -> CaptureResult<CaptureThumbnailView> {
-    state.capture_thumbnail(&request)
+    let page = Page::new(window);
+    blocking(move || {
+        page.check()?;
+        let thumbnail = page
+            .window
+            .state::<CaptureState>()
+            .capture_thumbnail(&request)?;
+        page.check()?;
+        Ok(thumbnail)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn capture_video_start<R: Runtime>(
     window: WebviewWindow<R>,
     request: VideoStartRequest,
+    capture_page_id: Option<String>,
 ) -> CaptureResult<VideoStatusView> {
     blocking(move || {
         let desktop = window.state::<BackendState>();
         let _work = desktop.updates.begin_work()?;
-        window
-            .state::<CaptureState>()
-            .video_start(window.label(), &request)
+        let state = window.state::<CaptureState>();
+        let current = || {
+            capture_page_id
+                .as_deref()
+                .is_some_and(|id| state.current_page(window.label(), id))
+        };
+        if !current() {
+            return Err(CaptureCommandError::new(
+                "video_not_recording",
+                "The capture page is no longer active.",
+            ));
+        }
+        #[cfg(all(windows, feature = "windows-recording"))]
+        let owner = super::windows_video::for_window(window.clone());
+        #[cfg(not(all(windows, feature = "windows-recording")))]
+        let owner = super::media::VideoOwner::default();
+        let result = state.video_start_owned(window.label(), &request, owner, || {
+            current() && window.is_visible().unwrap_or(false)
+        });
+        if result.is_err() {
+            if let Some(id) = state.pending_video_discard(window.label()) {
+                discard_recording(window.app_handle(), id);
+            }
+        }
+        result
     })
     .await
+}
+
+// No UI remains to collect a slow shutdown. Keep one timer per abandoned
+// session and release blocking threads between attempts, even if a driver
+// never acknowledges shutdown. The same ID is checked under the control lock.
+fn discard_recording<R: Runtime>(app: &AppHandle<R>, id: String) {
+    if !app.state::<CaptureState>().schedule_video_cleanup(&id) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let delays = [0, 100, 400, 1_000, 2_000, 4_000].into_iter();
+        for delay_ms in delays.chain(std::iter::repeat(10_000)) {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let handle = app.clone();
+            let ticket = id.clone();
+            let result = blocking(move || {
+                handle
+                    .state::<CaptureState>()
+                    .discard_abandoned_video(&ticket)
+            })
+            .await;
+            if result.is_ok() {
+                break;
+            }
+            if delay_ms == 400 {
+                tracing::warn!("Capture is still closing; desktop restart remains blocked");
+            }
+        }
+    });
+}
+
+pub(crate) fn owner_destroyed<R: Runtime>(app: &AppHandle<R>, window: &str) {
+    let Some(id) = app
+        .try_state::<CaptureState>()
+        .and_then(|state| state.video_owner_destroyed(window))
+    else {
+        return;
+    };
+    discard_recording(app, id);
 }
 
 #[tauri::command]
@@ -131,31 +284,66 @@ pub async fn capture_video_stop<R: Runtime>(
 pub async fn capture_video_cancel<R: Runtime>(
     window: WebviewWindow<R>,
     recording_id: String,
+    abandon: Option<bool>,
 ) -> CaptureResult<VideoStatusView> {
     blocking(move || {
-        window
-            .state::<CaptureState>()
-            .video_cancel(window.label(), &recording_id)
+        let state = window.state::<CaptureState>();
+        let result = state.video_cancel(window.label(), &recording_id);
+        if result.is_err() && abandon == Some(true) {
+            if let Some(ticket) = state.abandon_video(window.label(), Some(&recording_id)) {
+                discard_recording(window.app_handle(), ticket);
+            }
+        }
+        result
+    })
+    .await
+}
+
+// Queue before entering the blocking pool: its workers can otherwise run a
+// pending opt-in after a later unregister. Status takes the same manager lock.
+async fn hotkey<R: Runtime>(
+    window: WebviewWindow<R>,
+    work: impl FnOnce(&Page<R>, &CaptureState) -> CaptureResult<HotkeyStatus> + Send + 'static,
+) -> CaptureResult<HotkeyStatus> {
+    let page = Page::new(window);
+    let queue = page.window.state::<PendingCommands>().hotkeys.clone();
+    let turn = queue.lock_owned().await;
+    blocking(move || {
+        let _turn = turn;
+        work(&page, &page.window.state::<CaptureState>())
     })
     .await
 }
 
 #[tauri::command]
-pub fn capture_hotkey_status(state: State<'_, CaptureState>) -> HotkeyStatus {
-    state.hotkey_status()
+pub async fn capture_hotkey_status<R: Runtime>(
+    window: WebviewWindow<R>,
+) -> CaptureResult<HotkeyStatus> {
+    hotkey(window, |_, state| Ok(state.hotkey_status())).await
 }
 
 #[tauri::command]
-pub fn capture_hotkey_register(
-    state: State<'_, CaptureState>,
+pub async fn capture_hotkey_register<R: Runtime>(
+    window: WebviewWindow<R>,
     accelerator: String,
 ) -> CaptureResult<HotkeyStatus> {
-    state.hotkey_register(&accelerator)
+    hotkey(window, move |page, state| {
+        page.check()?;
+        let status = state.hotkey_register(&accelerator)?;
+        if let Err(stale) = page.check() {
+            state.hotkey_unregister()?;
+            return Err(stale);
+        }
+        Ok(status)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn capture_hotkey_unregister(state: State<'_, CaptureState>) -> CaptureResult<HotkeyStatus> {
-    state.hotkey_unregister()
+pub async fn capture_hotkey_unregister<R: Runtime>(
+    window: WebviewWindow<R>,
+) -> CaptureResult<HotkeyStatus> {
+    hotkey(window, |_, state| state.hotkey_unregister()).await
 }
 
 #[tauri::command(async)]
