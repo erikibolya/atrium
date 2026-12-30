@@ -4069,19 +4069,24 @@ pub async fn apply_autonomy_in_tx(
                     "stop",
                 ))
             } else if loop_state == ProjectLoopState::Stopped.as_str() {
-                let mapped = match loop_stop_reason.as_deref() {
-                    Some("budget_exhausted") => "project_budget_exhausted",
-                    Some("repeated_failure") => "repeated_failure",
-                    Some("deadline") => "supervisor_deadline",
-                    _ => "supervisor_stopped",
-                };
-                let detail = match loop_stop_reason.as_deref() {
-                    Some("budget_exhausted") => "Project budget exhausted.",
-                    Some("repeated_failure") => {
-                        "Repeated task-attributable failures stopped the project loop."
+                let (mapped, detail) = match loop_stop_reason.as_deref() {
+                    Some("budget_exhausted") => {
+                        ("project_budget_exhausted", "Project budget exhausted.")
                     }
-                    Some("deadline") => "Project loop deadline reached.",
-                    _ => "Project supervisor was stopped by a human.",
+                    Some("repeated_failure") => (
+                        "repeated_failure",
+                        "Repeated task-attributable failures stopped the project loop.",
+                    ),
+                    Some("no_progress") => (
+                        "no_progress",
+                        "The project loop stopped because it made no progress.",
+                    ),
+                    Some("deadline") => ("supervisor_deadline", "Project loop deadline reached."),
+                    Some("stopped_by_human") => (
+                        "supervisor_stopped",
+                        "Project supervisor was stopped by a human.",
+                    ),
+                    _ => ("supervisor_stopped", "Project supervisor stopped."),
                 };
                 Some(("stopped", mapped, Some(detail.to_owned()), "stop"))
             } else {
