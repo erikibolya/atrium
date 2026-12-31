@@ -55,7 +55,8 @@ import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { HubI18nProvider, useHubI18n } from "./i18n";
 import { KnowledgePanel } from "./KnowledgePanel";
 import { MetricsPanel } from "./MetricsPanel";
-import { derivePermissions } from "./permissions";
+import { derivePermissions, principalHasScope } from "./permissions";
+import type { AtriumApiClient } from "../../lib/api/client";
 import { ProjectRosterPanel } from "./ProjectRosterPanel";
 import { ReadyWaitNotice } from "./ReadyWaitNotice";
 import {
@@ -64,6 +65,7 @@ import {
 } from "./ProjectSettingsDialog";
 import { RunsPanel } from "./RunsPanel";
 import { TaskDetail } from "./TaskDetail";
+import { TeamAccess, useTeamFilter, WorkspaceTeamFilter } from "./TeamFilter";
 import { HubPreferencesProvider, useHubPreferences } from "./theme";
 import { ThemeSettingsPanel } from "./ThemeSettingsPanel";
 import type {
@@ -87,6 +89,8 @@ export type HubView =
 export interface HubModuleProps {
   /** Injectable API adapter (real transport or test fake). */
   api: HubApi;
+  /** Account-bound JSON and binary transport for on-demand visual comparisons. */
+  proofClient?: AtriumApiClient;
   /** Fallback locale before cached/server preferences are available. */
   locale?: HubLocale;
   initialProjectId?: string;
@@ -111,6 +115,7 @@ export interface HubModuleProps {
 
 export function HubModule({
   api,
+  proofClient,
   locale = "en",
   initialProjectId,
   selectedProjectId,
@@ -133,10 +138,14 @@ export function HubModule({
           queries: { retry: false, refetchOnWindowFocus: false, staleTime: 5_000 },
         },
       }),
-    [queryClient],
+    [api, queryClient],
   );
+  const [connection, setConnection] = React.useState({ api, localClient, version: 0 });
+  if (connection.api !== api || connection.localClient !== localClient) {
+    setConnection({ api, localClient, version: connection.version + 1 });
+  }
   return (
-    <QueryClientProvider client={localClient}>
+    <QueryClientProvider key={connection.version} client={localClient}>
       <HubPreferencesProvider
         api={api}
         initialLocale={locale}
@@ -147,6 +156,7 @@ export function HubModule({
           <HubShell
             key={selectedProjectId ?? "unselected"}
             api={api}
+            proofClient={proofClient}
             initialProjectId={initialProjectId}
             controlledProjectId={selectedProjectId}
             onSelectProject={onSelectProject}
@@ -170,6 +180,7 @@ function HubLocaleBridge({ children }: { children: React.ReactNode }) {
 
 function HubShell({
   api,
+  proofClient,
   initialProjectId,
   controlledProjectId,
   onSelectProject,
@@ -181,6 +192,7 @@ function HubShell({
   className,
 }: {
   api: HubApi;
+  proofClient?: AtriumApiClient;
   initialProjectId?: string;
   controlledProjectId?: string | null;
   onSelectProject?: (projectId: string) => void;
@@ -222,7 +234,7 @@ function HubShell({
       }
     });
   }, [queryClient, selectedTaskId]);
-  const [boardLocation, setBoardLocation] = React.useState<BoardLocation>();
+  const [boardLocation, setBoardLocation] = React.useState<BoardLocation & { scope: string }>();
   const [createOpen, setCreateOpen] = React.useState(false);
   const [newName, setNewName] = React.useState("");
   const [newSlug, setNewSlug] = React.useState("");
@@ -288,6 +300,12 @@ function HubShell({
   ]);
 
   const selectedProject = projects.find((project) => project.id === selectedProjectId);
+  const workspaceFilter = React.useContext(WorkspaceTeamFilter);
+  const localFilter = useTeamFilter(api, loadError ? null : session, selectedProject?.id, !workspaceFilter);
+  const teamFilter = workspaceFilter ?? localFilter;
+  // The existing read-only roster uses the server-authorized project list.
+  // The filter additionally needs a confirmed PAT project grant.
+  const showRoster = principalHasScope(session, "project:read");
   const showProjectSlug = selectedProject && projects.some(
     (project) =>
       project.id !== selectedProject.id &&
@@ -382,6 +400,7 @@ function HubShell({
       : "error";
 
   return (
+    <TeamAccess.Provider value={teamFilter.scope}>
     <div
       data-hub-module="hub"
       data-hub-state={selectedTaskId ? "task" : view}
@@ -441,7 +460,7 @@ function HubShell({
           onValueChange={handleViewChange}
           className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
         >
-          {selectedProject ? (
+          {selectedProject && showRoster ? (
             <ProjectRosterPanel
               api={api}
               project={selectedProject}
@@ -463,7 +482,7 @@ function HubShell({
                 {selectedProject?.name ?? t("hub.projects.none")}
                 {selectedProject && showProjectSlug ? ` · ${selectedProject.slug}` : null}
               </h1>
-              {selectedProject ? (
+              {selectedProject && showRoster ? (
                 <Button
                   variant="ghost"
                   size="xs"
@@ -693,8 +712,13 @@ function HubShell({
               </div>
             ) : selectedTaskId && selectedProject ? (
               <TaskDetail
-                key={`${selectedProject.id}:${selectedTaskId}`}
+                key={`${session.account.id}:${selectedProject.id}:${selectedTaskId}`}
                 api={api}
+                proofClient={permissions.authenticated && (
+                  session.principal.kind === "session" ||
+                  (session.principal.project_ids.includes(selectedProject.id) &&
+                    ["task:read", "run:read", "capture:read"].some(scope => principalHasScope(session, scope)))
+                ) ? proofClient : undefined}
                 projectId={selectedProject.id}
                 taskId={selectedTaskId}
                 permissions={permissions}
@@ -712,14 +736,15 @@ function HubShell({
               <>
                 <TabsContent value="board" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
                   <BoardView
-                    key={selectedProject.id}
+                    key={teamFilter.dataScope}
+                    teamFilter={teamFilter}
                     currentAccountId={session.account.id}
                     api={api}
                     projectId={selectedProject.id}
                     permissions={permissions}
-                    initialLocation={boardLocation?.projectId === selectedProject.id ? boardLocation : undefined}
+                    initialLocation={boardLocation?.scope === teamFilter.dataScope ? boardLocation : undefined}
                     onSelectTask={(taskId, location) => {
-                      setBoardLocation(location);
+                      setBoardLocation({ ...location, scope: teamFilter.dataScope });
                       setSelectedTaskId(taskId);
                     }}
                   />
@@ -769,6 +794,8 @@ function HubShell({
                 </TabsContent>
                 <TabsContent value="metrics" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
                   <MetricsPanel
+                    key={teamFilter.dataScope}
+                    teamFilter={teamFilter}
                     api={api}
                     projectId={selectedProject.id}
                     onOpenModule={onOpenModule}
@@ -911,5 +938,6 @@ function HubShell({
         }}
       />
     </div>
+    </TeamAccess.Provider>
   );
 }

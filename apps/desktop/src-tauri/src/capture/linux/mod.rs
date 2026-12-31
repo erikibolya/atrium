@@ -145,7 +145,7 @@ impl CaptureBackend for SystemCaptureBackend {
             return Err(invalid_source());
         }
         // Release PipeWire and the grant before compressing the frozen frame.
-        let frame = Input::open(source, false)?.first()?;
+        let frame = Input::open(source, None)?.first()?;
         snapshot(source, request, frame)
     }
 }

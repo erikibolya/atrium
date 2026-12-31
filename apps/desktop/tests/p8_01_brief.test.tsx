@@ -46,6 +46,24 @@ async function openWorkspace(
 }
 
 describe("P8-01 Atrium Brief authoring workspace", () => {
+  it("keeps submission pending until the displayed revision is confirmed", async () => {
+    const { user, api } = await openWorkspace();
+    const trigger = screen.getByRole("button", { name: "Submit for review" });
+    await user.type(screen.getByLabelText("Submission note (optional)"), "Check totals");
+    await user.click(trigger);
+    expect(api.state.briefs.get(BRIEF_ID)?.status).toBe("draft");
+    expect(api.state.reviews.get(BRIEF_ID)).toEqual([]);
+    const dialog = screen.getByRole("dialog", { name: /Submit for review/ });
+    expect(dialog).toHaveTextContent("Checkout brief");
+    expect(dialog).toHaveTextContent("revision 1");
+    expect(dialog).toHaveTextContent("Check totals");
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(screen.getByLabelText("Submission note (optional)")).toHaveValue("Check totals");
+    expect(api.state.reviews.get(BRIEF_ID)).toEqual([]);
+  });
+
   it.each(["restore", "reload"])("keeps edits made while a revision %s is in flight", async (action) => {
     const api = createFakeBriefApi();
     await api.updateBrief(PROJECT_ID, BRIEF_ID, { title: "Second revision" }, 1);
@@ -276,7 +294,16 @@ describe("P8-01 Atrium Brief authoring workspace", () => {
     );
 
     // Review flow: submit, feedback-required request changes, approve.
+    const confirm = async (name: string, revision: number, consequence: string, feedback?: string) => {
+      const dialog = screen.getByRole("dialog", { name });
+      expect(dialog).toHaveTextContent(`revision ${revision}`);
+      expect(dialog).toHaveTextContent(consequence);
+      if (feedback) expect(dialog).toHaveTextContent(feedback);
+      expect(api.state.briefs.get(BRIEF_ID)?.revision).toBe(revision);
+      await user.click(within(dialog).getByRole("button", { name }));
+    };
     await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    await confirm("Submit for review", 2, "locks editing");
     await waitFor(() =>
       expect(document.querySelector("[data-brief-status]")).toHaveAttribute("data-brief-status", "in_review"),
     );
@@ -284,6 +311,7 @@ describe("P8-01 Atrium Brief authoring workspace", () => {
     expect(await screen.findByText("Feedback is required when requesting changes.")).toBeInTheDocument();
     await user.type(screen.getByLabelText("Feedback (required to request changes)"), "Clarify scope");
     await user.click(screen.getByRole("button", { name: "Request changes" }));
+    await confirm("Request changes", 3, "returns the brief for editing", "Clarify scope");
     await waitFor(() =>
       expect(document.querySelector("[data-brief-status]")).toHaveAttribute(
         "data-brief-status",
@@ -294,11 +322,13 @@ describe("P8-01 Atrium Brief authoring workspace", () => {
       "Clarify scope",
     );
     await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    await confirm("Submit for review", 4, "locks editing");
     await waitFor(() =>
       expect(document.querySelector("[data-brief-status]")).toHaveAttribute("data-brief-status", "in_review"),
     );
     await user.type(screen.getByLabelText("Feedback (required to request changes)"), "Looks good");
     await user.click(screen.getByRole("button", { name: "Approve brief" }));
+    await confirm("Approve brief", 5, "immutable snapshot", "Looks good");
     await waitFor(() =>
       expect(document.querySelector("[data-brief-status]")).toHaveAttribute("data-brief-status", "approved"),
     );

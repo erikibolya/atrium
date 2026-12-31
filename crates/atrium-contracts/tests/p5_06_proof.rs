@@ -170,14 +170,14 @@ fn proof_upload_metadata_roundtrip_strict_validation_and_schema() {
 }
 
 #[test]
-fn proof_annotation_validation_is_capture_media_aware() {
+fn proof_annotation_validation_uses_the_proof_timeline() {
     let metadata: ProofRoundUploadMetadata =
         serde_json::from_value(valid_metadata()).expect("valid metadata");
     assert!(
         proof_annotation_issues(&metadata.annotations, CaptureKind::Screenshot, None).is_empty()
     );
 
-    // Timecodes are invalid on screenshot captures.
+    // Timecodes are invalid on screenshot proofs.
     let mut with_time = metadata.annotations[0].clone();
     with_time.time = Some(AnnotationTime::Point(AnnotationTimePoint { at_ms: 100 }));
     let issues = proof_annotation_issues(&[with_time], CaptureKind::Screenshot, None);
@@ -187,7 +187,7 @@ fn proof_annotation_validation_is_capture_media_aware() {
             .any(|issue| issue.path == "/annotations/0/time")
     );
 
-    // Video annotations require valid timecodes inside duration.
+    // Untimed round notes remain valid alongside timed annotations.
     let video_annotation = atrium_contracts::capture::Annotation {
         id: AnnotationId::parse(&uuid()).unwrap(),
         shape: AnnotationShape::Pin {
@@ -205,20 +205,32 @@ fn proof_annotation_validation_is_capture_media_aware() {
         author: None,
         created_at: None,
     };
-    let issues =
-        proof_annotation_issues(&[video_annotation.clone()], CaptureKind::Video, Some(1000));
-    assert!(
-        issues
-            .iter()
-            .any(|issue| issue.path == "/annotations/0/time")
+    let issues = proof_annotation_issues(
+        std::slice::from_ref(&video_annotation),
+        CaptureKind::Video,
+        None,
     );
-    let mut ok_video = video_annotation.clone();
+    assert!(issues.is_empty());
+    let mut zero = video_annotation.clone();
+    zero.time = Some(AnnotationTime::Point(AnnotationTimePoint { at_ms: 0 }));
+    for duration in [None, Some(0)] {
+        assert!(
+            !proof_annotation_issues(std::slice::from_ref(&zero), CaptureKind::Video, duration)
+                .is_empty()
+        );
+    }
+    let mut ok_video = video_annotation;
     ok_video.time = Some(AnnotationTime::Range(AnnotationTimeRange {
         start_ms: 100,
         end_ms: 400,
     }));
     assert!(
-        proof_annotation_issues(&[ok_video.clone()], CaptureKind::Video, Some(1000)).is_empty()
+        proof_annotation_issues(
+            std::slice::from_ref(&ok_video),
+            CaptureKind::Video,
+            Some(400)
+        )
+        .is_empty()
     );
     let mut outside = ok_video;
     outside.time = Some(AnnotationTime::Range(AnnotationTimeRange {

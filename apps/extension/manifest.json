@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "description": "Capture, annotate and send visual intake or proof to Atrium.",
   "minimum_chrome_version": "116",
-  "permissions": ["activeTab", "tabs", "storage", "sidePanel", "scripting", "debugger"],
-  "optional_permissions": ["tabCapture", "offscreen"],
+  "permissions": ["activeTab", "tabs", "storage", "sidePanel", "scripting", "debugger", "alarms", "tabCapture"],
+  "optional_permissions": ["offscreen"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "background.js",

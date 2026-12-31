@@ -61,6 +61,7 @@ export interface SessionView {
   };
   principal: {
     kind: PrincipalKind;
+    token_id?: string;
     account_id?: string;
     global_role?: GlobalRole;
     scopes: string[];
@@ -330,6 +331,24 @@ export interface TaskQueueResponse {
 export interface TaskCancelResponse {
   task: TaskView;
 }
+export interface StopTaskResponse {
+  task: TaskView;
+  cancelled_command_count: number;
+  cancelled_run_count: number;
+  replayed: boolean;
+}
+export interface ConfirmProofResponse {
+  acknowledgement_only: true;
+  confirmation: {
+    acknowledgement_only: true;
+    round_id: string;
+    project_id: string;
+    task_id: string;
+    actor_account_id: string;
+    created_at: string;
+    note?: string;
+  };
+}
 export interface UnblockRequest {
   reset_signature_streak?: boolean;
   grant_extra_attempts?: number;
@@ -363,6 +382,7 @@ export interface IntakeAttachmentInput {
 
 export interface CreateIntakeInput {
   message: string;
+  team_id?: string;
   acceptance_criteria?: string;
   role_key?: string;
   kind?: TaskKind;
@@ -2116,8 +2136,10 @@ export interface HubApi {
   getBoard(projectId: string, query: BoardQueryParams): Promise<BoardSnapshotView>;
   /** Server project-scoped needs-attention projection shared by the board and status bar. */
   getNeedsAttention(projectId: string): Promise<NeedsAttentionResult>;
-  createTask(projectId: string, input: CreateTaskInput): Promise<TaskView>;
-  createIntake(projectId: string, input: CreateIntakeInput): Promise<GoalIntakeResponse>;
+  createTask(projectId: string, input: CreateTaskInput, idempotencyKey?: string): Promise<TaskView>;
+  createIntake(projectId: string, input: CreateIntakeInput, idempotencyKey?: string): Promise<GoalIntakeResponse>;
+  replayTask?(projectId: string, input: CreateTaskInput, idempotencyKey: string): Promise<TaskView>;
+  replayIntake?(projectId: string, input: CreateIntakeInput, idempotencyKey: string): Promise<GoalIntakeResponse>;
   listProjectArtifacts(
     projectId: string,
     query?: ProjectArtifactsQuery,
@@ -2164,6 +2186,8 @@ export interface HubApi {
   getArtifactMetadata(artifactId: string): Promise<ArtifactMetadataView>;
   getArtifactPreviewDescriptor(artifactId: string): Promise<ArtifactPreviewDescriptorView>;
   queueTask(taskId: string, expectedRevision: number): Promise<TaskQueueResponse>;
+  stopTask(taskId: string, input: { reason: string; expected_revision: number }): Promise<StopTaskResponse>;
+  confirmProof(taskId: string, input: { round_id: string; note?: string }): Promise<ConfirmProofResponse>;
   cancelTask(
     taskId: string,
     input: { reason?: string; expected_revision: number },
@@ -2440,6 +2464,7 @@ export interface HubApi {
 }
 
 export interface HubTransportRequest {
+  idempotencyKey?: string;
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   path: string;
   query?: Record<string, string | string[] | number | boolean | undefined>;

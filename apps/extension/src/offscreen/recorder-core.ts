@@ -2,7 +2,7 @@
  * Bounded MediaRecorder pipeline core for tab recording (P5-04).
  *
  * The offscreen document owns the tab media stream and the MediaRecorder; this DOM-free core
- * enforces explicit start/stop/cancel, duration/size/frame/resolution/fps caps, chunked delivery
+ * enforces explicit start/stop/cancel, duration/size/resolution caps, chunked delivery
  * and early-stop warnings. Tests inject a fake MediaRecorder, stream and clock.
  */
 import {
@@ -13,6 +13,9 @@ import {
   MAX_VIDEO_FRAME_COUNT,
   type RecordingMime,
 } from "../lib/recording-drafts.ts";
+
+export const RECORDING_PROBE = "atrium.offscreen.recording.probe";
+export const TRANSFER_BYTES = 1024 * 1024;
 
 export interface RecordingConfig {
   /** Hard client-side recording duration cap (default 120 s). */
@@ -25,7 +28,7 @@ export interface RecordingConfig {
   maxHeight: number;
   /** Target/recording frame rate cap (default 30). */
   fps: number;
-  /** Maximum frame count (default fps * duration cap, capped by server frame cap). */
+  /** Duration budget at configured fps; MediaRecorder does not report encoded frame counts. */
   maxFrameCount: number;
   /** MediaRecorder timeslice for chunked delivery (default 1000 ms). */
   timesliceMs: number;
@@ -67,8 +70,6 @@ export interface RecordingResult {
   width: number;
   height: number;
   duration_ms: number;
-  fps: number;
-  frame_count: number;
   chunks: number;
   stop_reason: StopReason;
   truncated: boolean;
@@ -79,6 +80,7 @@ export type RecorderState = "idle" | "recording" | "stopping" | "stopped" | "can
 
 export interface MediaStreamTrackLike {
   kind?: string;
+  readyState?: string;
   stop(): void;
   getSettings?(): Record<string, unknown>;
 }
@@ -104,6 +106,7 @@ export interface RecorderDeps {
   nowMs?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+  streamOnly?: boolean;
   onChunk?: (chunk: Blob, cumulativeBytes: number) => void;
   onWarning?: (warning: RecordingWarning) => void;
   onState?: (state: RecorderState) => void;
@@ -172,18 +175,7 @@ export function resolveRecordingConfig(input: Partial<RecordingConfig> = {}): Re
   };
 }
 
-function trackSettings(stream: MediaStreamLike): { width: number; height: number; fps: number } {
-  const tracks = typeof stream.getVideoTracks === "function" ? stream.getVideoTracks() : stream.getTracks();
-  const video = tracks.find((track) => !track.kind || track.kind === "video") ?? tracks[0];
-  const settings = video?.getSettings?.() ?? {};
-  const positive = (value: unknown): number | null =>
-    typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
-  return {
-    width: positive(settings.width) ?? 1280,
-    height: positive(settings.height) ?? 720,
-    fps: positive(settings.frameRate) ?? 30,
-  };
-}
+const STOP_TIMEOUT_MS = 5_000;
 
 export class OffscreenRecorder {
   readonly #deps: RecorderDeps;
@@ -193,7 +185,9 @@ export class OffscreenRecorder {
   #stream: MediaStreamLike | null = null;
   #recorder: MediaRecorderLike | null = null;
   #startedAt = 0;
-  #chunks: Uint8Array[] | Blob[] = [];
+  #durationMs = 0;
+  #stopTimer: unknown = null;
+  #stopEventReceived = false;
   #blobParts: Blob[] = [];
   #bytes = 0;
   #chunkCount = 0;
@@ -201,9 +195,8 @@ export class OffscreenRecorder {
   #warningTimer: unknown = null;
   #warnings: RecordingWarning[] = [];
   #stopReason: StopReason = "user";
-  #truncated = false;
-  #stopping = false;
-  #dimensions = { width: 1280, height: 720, fps: 30 };
+  #dimensions: { width: number; height: number } | null = null;
+  #video: MediaStreamTrackLike | null = null;
   #recorderMime = "video/webm";
   #durationWarningSent = false;
   #sizeWarningSent = false;
@@ -216,8 +209,12 @@ export class OffscreenRecorder {
     return this.#state;
   }
 
+  get captureStopped(): boolean {
+    return this.#state === "stopped" || (this.#state === "stopping" && this.#stream === null);
+  }
+
   #now(): number {
-    return this.#deps.nowMs?.() ?? Date.now();
+    return this.#deps.nowMs?.() ?? performance.now();
   }
 
   #setTimer(fn: () => void, ms: number): unknown {
@@ -240,18 +237,58 @@ export class OffscreenRecorder {
     this.#deps.onWarning?.(warning);
   }
 
-  #stopTracks(): void {
-    if (!this.#stream) return;
-    for (const track of this.#stream.getTracks()) {
+  #checkGeometry() {
+    try {
+      const tracks = this.#stream!.getTracks();
+      const video = tracks[0];
+      if (tracks.length !== 1 || video?.kind !== "video" || video.readyState === "ended" ||
+          (this.#video && video !== this.#video)) {
+        return this.#fail("recording_invalid_stream", "Recording requires exactly one live video track.");
+      }
+      this.#video = video;
+      const { width, height } = video.getSettings?.() ?? {};
+      if (typeof width === "number" && Number.isInteger(width) && width > 0 &&
+          typeof height === "number" && Number.isInteger(height) && height > 0) {
+        if (width > this.#config.maxWidth || height > this.#config.maxHeight) {
+          return this.#fail("recording_resolution_exceeded", "Tab resolution exceeds the configured recording cap.");
+        }
+        // Chromium may initially report nominal tab bounds. Keep the latest live
+        // observation for the offscreen document to verify against encoded media.
+        this.#dimensions = { width, height };
+        return null;
+      }
+    } catch {
+      // Settings may be unavailable when the source disappears.
+    }
+    return this.#fail("recording_invalid_resolution", "Could not read valid video dimensions.");
+  }
+
+  #stopTracks(): boolean {
+    const tracks = new Set<MediaStreamTrackLike>();
+    let released = true;
+    if (this.#video) tracks.add(this.#video);
+    try {
+      for (const track of this.#stream?.getTracks() ?? []) tracks.add(track);
+    } catch {
+      // Still release the original track if the stream changed or disappeared.
+      released = false;
+    }
+    for (const track of tracks) {
       try {
         track.stop();
+        if (track.readyState !== undefined && track.readyState !== "ended") released = false;
       } catch {
-        // track may already be stopped
+        released = false;
       }
     }
+    this.#stream = null;
+    this.#video = null;
+    return released;
   }
 
   #clearTimers(): void {
+    this.#clearTimer(this.#stopTimer);
+    this.#stopTimer = null;
     this.#clearTimer(this.#durationTimer);
     this.#clearTimer(this.#warningTimer);
     this.#durationTimer = null;
@@ -263,33 +300,14 @@ export class OffscreenRecorder {
       return { ok: false, code: "already_recording", message: "A recording is already in progress." };
     }
     const config = resolveRecordingConfig(input.config);
-    const settings = trackSettings(input.stream);
-    if (settings.width > config.maxWidth || settings.height > config.maxHeight) {
-      for (const track of input.stream.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          // ignore
-        }
-      }
-      const code = "recording_resolution_exceeded";
-      const message = "Tab resolution exceeds the configured recording cap.";
-      this.#setState("error");
-      this.#deps.onError?.(code, message);
-      return { ok: false, code, message };
-    }
-    const fps = Math.min(settings.fps, config.fps);
     const effectiveMaxDuration = Math.min(
       config.maxDurationMs,
-      Math.max(1, Math.floor((config.maxFrameCount / Math.max(0.001, fps)) * 1000)),
+      Math.floor(config.maxFrameCount * 1000 / config.fps),
     );
-    if (effectiveMaxDuration <= 0) {
-      const code = "recording_invalid_config";
-      const message = "Recording frame cap leaves no recordable duration.";
-      this.#setState("error");
-      this.#deps.onError?.(code, message);
-      return { ok: false, code, message };
-    }
+    this.#config = { ...config, maxDurationMs: effectiveMaxDuration };
+    this.#stream = input.stream;
+    const invalid = this.#checkGeometry();
+    if (invalid) return invalid;
     const mime = this.#deps.selectMime?.(this.#deps.isTypeSupported) ?? selectRecorderMime(this.#deps.isTypeSupported);
     const createRecorder =
       this.#deps.createRecorder ??
@@ -304,39 +322,34 @@ export class OffscreenRecorder {
     try {
       recorder = createRecorder(input.stream, { mimeType: mime });
     } catch {
-      for (const track of input.stream.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          // ignore
-        }
-      }
-      const code = "recording_unavailable";
-      const message = "MediaRecorder could not start for this tab.";
-      this.#setState("error");
-      this.#deps.onError?.(code, message);
-      return { ok: false, code, message };
+      return this.#fail("recording_unavailable", "MediaRecorder could not start for this tab.");
     }
     this.#recordingId = input.recordingId;
-    this.#config = { ...config, maxDurationMs: effectiveMaxDuration };
-    this.#stream = input.stream;
     this.#recorder = recorder;
     this.#recorderMime = recorder.mimeType || mime;
-    this.#dimensions = { width: Math.round(settings.width), height: Math.round(settings.height), fps };
-    this.#startedAt = this.#now();
+    this.#durationMs = 0;
+    this.#stopEventReceived = false;
     this.#blobParts = [];
     this.#bytes = 0;
     this.#chunkCount = 0;
     this.#warnings = [];
     this.#stopReason = "user";
-    this.#truncated = false;
-    this.#stopping = false;
     this.#durationWarningSent = false;
     this.#sizeWarningSent = false;
-    recorder.ondataavailable = (event) => this.#onData(event.data);
-    recorder.onerror = () => this.#fail("recording_failed", "The browser recorder failed.");
-    recorder.onstop = () => this.#onRecorderStop();
+    recorder.ondataavailable = (event) => {
+      if (this.#recorder === recorder) this.#onData(event.data);
+    };
+    recorder.onerror = () => {
+      if (this.#recorder === recorder) this.#fail("recording_failed", "The browser recorder failed.");
+    };
+    recorder.onstop = () => {
+      if (this.#recorder !== recorder) return;
+      // Even a synchronous event cannot commit before stop() returns successfully.
+      this.#stopEventReceived = true;
+      if (this.#state !== "stopping" || !this.#stream) this.#finalize();
+    };
     try {
+      this.#startedAt = this.#now();
       recorder.start(config.timesliceMs);
     } catch {
       return this.#fail("recording_unavailable", "MediaRecorder could not start for this tab.");
@@ -344,40 +357,42 @@ export class OffscreenRecorder {
     this.#setState("recording");
     const warningDelay = Math.max(1, Math.round(effectiveMaxDuration * config.warnAtRatio));
     this.#warningTimer = this.#setTimer(() => {
-      if (this.#state !== "recording") return;
+      if (this.#recorder !== recorder || this.#state !== "recording") return;
       if (!this.#durationWarningSent) {
         this.#durationWarningSent = true;
         this.#warn("duration_warning", "Recording is approaching the duration cap.");
       }
     }, warningDelay);
+    // Leave room for normal timer jitter without ever clamping actual elapsed time.
+    const margin = Math.min(100, Math.floor(effectiveMaxDuration / 100));
     this.#durationTimer = this.#setTimer(() => {
-      if (this.#state !== "recording") return;
+      if (this.#recorder !== recorder || this.#state !== "recording") return;
       this.#warn("cap_reached", "Duration cap reached; stopping recording.");
       this.stop("duration_cap");
-    }, effectiveMaxDuration);
+    }, Math.max(0, effectiveMaxDuration - margin - (this.#now() - this.#startedAt)));
     return { ok: true };
   }
 
-  #onData(data: Blob | null | undefined): void {
-    if (!data || data.size === 0) return;
-    if (this.#state !== "recording" && this.#state !== "stopping") return;
-    if (this.#stopping && this.#state === "stopping") {
-      // Still collect final dataavailable emitted during recorder.stop() until onstop fires.
+  #checkElapsed(): boolean {
+    const elapsed = this.#now() - this.#startedAt;
+    if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > this.#config.maxDurationMs) {
+      this.#fail("recording_invalid_duration", "Recording duration is invalid or exceeds the configured cap.");
+      return false;
     }
+    this.#durationMs = Math.round(elapsed);
+    return true;
+  }
+
+  #onData(data: Blob | null | undefined): void {
+    if (this.#state !== "recording" && this.#state !== "stopping") return;
+    // The final flush is delivered after track release. Its bytes count, but
+    // elapsed time and live geometry are frozen at the stop request.
+    if (this.#state === "recording" && (this.#checkGeometry() || !this.#checkElapsed())) return;
+    if (!data || data.size === 0) return;
     const remaining = this.#config.maxSizeBytes - this.#bytes;
     if (data.size > remaining) {
-      // Keep only the bytes that fit within the hard client cap; drop the overflow chunk.
-      this.#truncated = true;
-      this.#stopReason = this.#stopReason === "user" ? "size_cap" : this.#stopReason;
-      if (remaining > 0) {
-        // A Blob slice keeps the partial prefix within the configured cap.
-        const part = data.slice(0, remaining);
-        this.#appendPart(part);
-      }
-      if (!this.#warnings.some((warning) => warning.code === "cap_reached")) {
-        this.#warn("cap_reached", "Size cap reached; stopping recording.");
-      }
-      if (this.#state === "recording") this.stop("size_cap");
+      this.#warn("cap_reached", "Size cap exceeded; discarding recording.");
+      this.#fail("recording_size_exceeded", "Recording exceeds the configured size cap.");
       return;
     }
     this.#appendPart(data);
@@ -388,45 +403,55 @@ export class OffscreenRecorder {
   }
 
   #appendPart(part: Blob): void {
-    this.#blobParts.push(part);
+    if (!this.#deps.streamOnly) this.#blobParts.push(part);
     this.#bytes += part.size;
     this.#chunkCount += 1;
-    this.#deps.onChunk?.(part, this.#bytes);
+    this.#deps.onChunk?.(part.type ? part : part.slice(0, part.size, this.#recorderMime), this.#bytes);
   }
 
   #fail(code: string, message: string): { ok: false; code: string; message: string } {
-    this.#clearTimers();
-    this.#stopTracks();
-    this.#stopReason = "error";
-    this.#recorder = null;
+    this.#discard();
     this.#setState("error");
     this.#deps.onError?.(code, message);
     return { ok: false, code, message };
   }
 
   stop(reason: StopReason = "user"): void {
-    if (this.#state !== "recording") return;
+    const recorder = this.#recorder;
+    if (!recorder || this.#state !== "recording" || this.#checkGeometry() || !this.#checkElapsed()) return;
     this.#stopReason = reason;
-    this.#stopping = true;
     this.#clearTimers();
     this.#setState("stopping");
     try {
-      this.#recorder?.stop();
+      recorder.stop();
     } catch {
-      this.#finalize();
+      if (this.#recorder === recorder) this.#fail("recording_stop_failed", "The browser recorder could not stop.");
+      return;
     }
+    if (this.#recorder !== recorder) return;
+    if (!this.#stopTracks()) {
+      this.#fail("recording_stop_failed", "The capture track could not be released.");
+      return;
+    }
+    if (this.#stopEventReceived) return this.#finalize();
+    this.#stopTimer = this.#setTimer(() => {
+      if (this.#recorder === recorder) this.#fail("recording_stop_timeout", "The browser recorder did not finish.");
+    }, STOP_TIMEOUT_MS);
   }
 
   cancel(): void {
     if (this.#state !== "recording" && this.#state !== "stopping") return;
-    this.#stopping = false;
+    this.#discard();
+    this.#setState("cancelled");
+  }
+
+  #discard(): void {
     this.#clearTimers();
     const recorder = this.#recorder;
     this.#recorder = null;
     this.#recordingId = null;
-    this.#setState("cancelled");
     try {
-      recorder?.stop();
+      if (this.#state === "recording") recorder?.stop();
     } catch {
       // recorder may already be stopped
     }
@@ -436,35 +461,17 @@ export class OffscreenRecorder {
     this.#stopTracks();
   }
 
-  #onRecorderStop(): void {
-    if (this.#state === "cancelled") return;
-    this.#finalize();
-  }
-
   #finalize(): void {
-    if (this.#state === "stopped" || this.#state === "cancelled" || this.#state === "error") return;
+    if (this.#state !== "stopping" || !this.#recordingId || !this.#dimensions || !this.#bytes || !this.#durationMs) {
+      this.#fail("recording_incomplete", "The browser stopped unexpectedly or returned an incomplete recording.");
+      return;
+    }
     this.#clearTimers();
     this.#stopTracks();
     const recordingId = this.#recordingId;
     const recorder = this.#recorder;
     this.#recorder = null;
-    if (!recordingId) {
-      this.#setState("error");
-      return;
-    }
-    const elapsed = Math.max(1, Math.round(this.#now() - this.#startedAt));
-    const durationMs = Math.min(this.#config.maxDurationMs, elapsed);
-    if (elapsed > this.#config.maxDurationMs) {
-      this.#truncated = true;
-      if (this.#stopReason === "user") this.#stopReason = "duration_cap";
-    }
-    const fps = this.#dimensions.fps;
-    let frameCount = Math.max(1, Math.round((durationMs / 1000) * fps));
-    if (frameCount > this.#config.maxFrameCount) {
-      frameCount = this.#config.maxFrameCount;
-      this.#truncated = true;
-      if (this.#stopReason === "user") this.#stopReason = "frame_cap";
-    }
+    this.#recordingId = null;
     const containerMime = normalizeContainerMime(recorder?.mimeType || this.#recorderMime);
     const result: RecordingResult = {
       recording_id: recordingId,
@@ -473,18 +480,14 @@ export class OffscreenRecorder {
       size_bytes: this.#bytes,
       width: this.#dimensions.width,
       height: this.#dimensions.height,
-      duration_ms: durationMs,
-      fps,
-      frame_count: frameCount,
+      duration_ms: this.#durationMs,
       chunks: this.#chunkCount,
       stop_reason: this.#stopReason,
-      truncated: this.#truncated,
+      truncated: false,
       warnings: [...this.#warnings],
     };
     this.#setState("stopped");
     this.#deps.onStop?.(result);
-    this.#recordingId = null;
-    this.#stream = null;
   }
 
   /** Test/inspection helper: current accumulated bytes. */

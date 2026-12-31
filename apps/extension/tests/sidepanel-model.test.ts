@@ -220,6 +220,7 @@ test("queue summary, receipt summary and task suggestion drive the intake panel 
   let queue = enqueueDraft(emptyQueueStore(), draft, {
     projectId: IDS.project,
     serverUrl: "https://atrium.test",
+    fingerprint: "a".repeat(64),
     now: BASE_TIME,
   });
   const t0 = Date.parse(BASE_TIME);
@@ -229,6 +230,11 @@ test("queue summary, receipt summary and task suggestion drive the intake panel 
   queue = recordUploadFailure(queue, draft.draft_id, { retryable: true, error: "x", now: t0 });
   const waiting = queueSummaryModel(queue, t0, "en");
   assert.match(waiting.text, /1 queued · next retry in 2s/);
+  const held = queueSummaryModel({ ...queue, items: [
+    { ...queue.items[0]!, hold: "edited", status: "failed", next_retry_at: null },
+  ] }, t0, "cs");
+  assert.equal(held.retryEnabled, false);
+  assert.match(held.text, /kontrol/i);
   const preview = backoffPreview(2, t0);
   assert.equal(preview.delayMs, 4_000);
   assert.equal(preview.retryAt, t0 + 4_000);

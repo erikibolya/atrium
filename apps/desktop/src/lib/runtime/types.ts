@@ -343,6 +343,7 @@ export const SETTINGS_EVENTS = {
   profilesChanged: "atrium://profiles-changed",
   settingsChanged: "atrium://settings-changed",
   deepLink: "atrium://deep-link",
+  activateCapture: "atrium://activate-capture",
   checkUpdates: "atrium://check-updates",
   prepareUpdate: "atrium://prepare-update",
   finishUpdate: "atrium://finish-update",

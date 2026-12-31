@@ -25,7 +25,9 @@ import { WorkspaceEmpty } from "../WorkspaceHeader";
 import { useHubI18n } from "./i18n";
 import { PushProgress } from "./PushProgress";
 import { attentionLabel } from "./attention";
-import { localizedError, isNetworkError, requireResponseMatch } from "./errors";
+import { TeamFilter, type TeamFilterState, useRecheckTeam } from "./TeamFilter";
+import { localizedError, isActionDenied, isNetworkError, requireResponseMatch } from "./errors";
+import { taskTarget } from "./taskTarget";
 import { TaskCreateDialog } from "./TaskCreateDialog";
 import { checkProjectTasks, useProjectAttention, useTaskDeployments } from "./taskData";
 import { Submission } from "./Submission";
@@ -45,6 +47,7 @@ import type {
 import type { HubPermissions } from "./permissions";
 
 const DEFAULT_TABS: BoardTab[] = ["backlog", "queued", "in_progress", "failed", "done"];
+const MAX_BOARD_SEARCH_CHARS = 200;
 
 type BoardViewTab = BoardTab | "attention" | "approvals";
 
@@ -58,6 +61,7 @@ export interface BoardLocation {
 }
 
 export interface BoardViewProps {
+  teamFilter?: TeamFilterState;
   currentAccountId?: string;
   api: HubApi;
   projectId: string;
@@ -90,10 +94,17 @@ function parsePriorityInput(raw: string): number | undefined {
   if (!trimmed) return undefined;
   if (!/^-?\d+$/.test(trimmed)) return undefined;
   const parsed = Number.parseInt(trimmed, 10);
-  return Number.isFinite(parsed) ? parsed : undefined;
+  return parsed >= -2147483648 && parsed <= 2147483647 ? parsed : undefined;
 }
 
-export function BoardView({ api, projectId, permissions, onSelectTask, currentAccountId, initialLocation }: BoardViewProps) {
+function clearFieldOnEscape(event: React.KeyboardEvent<HTMLInputElement>, setValue: (value: string) => void) {
+  if (event.key !== "Escape" || event.nativeEvent.isComposing || !event.currentTarget.value) return;
+  event.preventDefault();
+  event.stopPropagation();
+  setValue("");
+}
+
+export function BoardView({ api, projectId, permissions, onSelectTask, currentAccountId, initialLocation, teamFilter }: BoardViewProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
   const queryClient = useQueryClient();
@@ -109,18 +120,29 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
   const [pageError, setPageError] = React.useState<unknown>(null);
   const searchInputRef = React.useRef<HTMLInputElement>(null);
 
-  const [createOpen, setCreateOpen] = React.useState(false);
+  const [draft, setDraft] = React.useState<{
+    api: HubApi; projectId: string; account?: string; scope?: string;
+  }>();
   const [createdNotice, setCreatedNotice] = React.useState(false);
   const [createdHeld, setCreatedHeld] = React.useState(false);
   const [temporaryAgents, setTemporaryAgents] = React.useState(0);
 
   React.useLayoutEffect(() => {
-    setCreateOpen(false);
+    setDraft(undefined);
     setCreatedNotice(false);
-  }, [projectId, currentAccountId]);
+  }, [api, projectId, currentAccountId, teamFilter?.scope]);
 
-  const trimmedSearch = search.trim();
+  // Match BoardQuery's Unicode character limit and signed 32-bit priority.
+  const searchText = search.trim();
+  const invalidSearch = searchText.length > 2 * MAX_BOARD_SEARCH_CHARS ||
+    Array.from(searchText).length > MAX_BOARD_SEARCH_CHARS;
+  const trimmedSearch = invalidSearch ? "" : searchText;
   const priority = parsePriorityInput(priorityInput);
+  const invalidPriority = Boolean(priorityInput.trim()) && priority === undefined;
+  const projectQueue = activeTab === "attention" || activeTab === "approvals";
+  const { teamId, blocked = false, dataScope: scope = currentAccountId } = teamFilter ?? {};
+  const filterCount = Number(Boolean(trimmedSearch)) + Number(priority !== undefined) +
+    Number(!projectQueue && !!teamId);
 
   React.useEffect(() => {
     if (typeof window === "undefined") return;
@@ -146,21 +168,28 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
   const approvalsActive = activeTab === "approvals";
   const boardTab: BoardTab = activeTab === "attention" || approvalsActive ? "queued" : activeTab;
   const attentionActive = activeTab === "attention";
+  const [expandedTeam, setExpandedTeam] = React.useState(teamId);
+  if (expandedTeam !== teamId) {
+    setExpandedTeam(teamId);
+    setExpandedIds([]);
+    setExpansionTouched(false);
+  }
 
   const query: BoardQueryParams = React.useMemo(
     () => ({
       tab: boardTab,
+      ...(teamId ? { team_id: teamId } : {}),
       ...(trimmedSearch ? { q: trimmedSearch } : {}),
       ...(priority !== undefined ? { priority } : {}),
       ...(expansionTouched ? { expanded: expandedIds } : {}),
     }),
     // expandedIds array identity changes only when toggled; join keeps memo stable.
-    [boardTab, trimmedSearch, priority, expansionTouched, expandedIds.join("|")],
+    [boardTab, teamId, trimmedSearch, priority, expansionTouched, expandedIds.join("|")],
   );
 
   const queryKey = React.useMemo(
-    () => [...queryKeys.board(projectId), query] as const,
-    [projectId, query],
+    () => [...queryKeys.board(projectId), query, scope, blocked] as const,
+    [projectId, query, scope, blocked],
   );
   const querySignature = React.useMemo(() => JSON.stringify(queryKey), [queryKey]);
 
@@ -171,15 +200,23 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
   };
   const boardQuery = useQuery({
     queryKey,
-    queryFn: () => loadPage(query),
+    enabled: !blocked,
+    gcTime: 0,
+    queryFn: async ({ signal }) => {
+      const page = await loadPage(query);
+      signal.throwIfAborted();
+      return page;
+    },
     retry: false,
     placeholderData: (previous, source) =>
-      source?.state.status === "success" && previous?.project_id === projectId &&
+      !blocked && source?.state.status === "success" && source.queryKey[3] === scope &&
+        (source.queryKey[2] as BoardQueryParams).team_id === teamId && previous?.project_id === projectId &&
         queryClient.getQueryData(source.queryKey) === previous ? previous : undefined,
   });
   // React Query retains the last success on refetch errors. A denied or
   // unverified response must hide all pages, including during a manual retry.
   const error = boardQuery.error ?? pageError;
+  useRecheckTeam(teamFilter, error);
   const snapshot: BoardSnapshotView | null = error && !isNetworkError(error) ? null : boardQuery.data ?? null;
   React.useLayoutEffect(() => {
     if (!error || isNetworkError(error)) return;
@@ -204,7 +241,8 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
   const separateBacklog = typeof snapshot?.counts?.backlog === "number";
   // Include children of collapsed goals and submissions beyond the current board page.
   const approvals = useQuery({
-    queryKey: [...queryKeys.board(projectId), "approvals", currentAccountId],
+    queryKey: [...queryKeys.board(projectId), "approvals", currentAccountId, scope],
+    gcTime: 0,
     queryFn: async () => checkProjectTasks(await api.listProjectTasks(projectId, "backlog"), projectId, queryClient),
     retry: false,
     enabled: approvalsActive,
@@ -226,7 +264,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
     };
   }, [api, projectId, boardQuery.dataUpdatedAt]);
 
-  const attentionQuery = useProjectAttention(api, projectId);
+  const attentionQuery = useProjectAttention(api, projectId, scope);
   const attentionItems = React.useMemo(
     () => (attentionQuery.isError ? [] : (attentionQuery.data?.items ?? [])),
     [attentionQuery.isError, attentionQuery.data],
@@ -294,6 +332,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
 
   const handleTaskCreated = (task: TaskView) => {
     if (task.project_id !== projectId) return;
+    if (projectQueue && teamId && task.team_id !== teamId) teamFilter?.choose("");
     setCreatedHeld(Boolean(task.pending_approver_id));
     setCreatedNotice(true);
     setActiveTab(task.status === "backlog" && separateBacklog ? "backlog" : "queued");
@@ -330,11 +369,13 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
   };
   const tabs = separateBacklog ? DEFAULT_TABS : DEFAULT_TABS.filter(tab => tab !== "backlog");
   const tabItems = items.filter((item) => item.tab === boardTab);
-  const hasActiveFilter = Boolean(trimmedSearch) || priority !== undefined;
+  const hasActiveFilter = filterCount > 0;
   const legacyBacklog = !separateBacklog && boardTab === "queued" && !hasActiveFilter &&
     !hasMore && !boardQuery.isFetching && tabItems.every(item => item.status === "backlog" && !item.active_child_count);
-  const loading = boardQuery.isPending || (boardQuery.isFetching && !snapshot);
+  const loading = !blocked && (boardQuery.isPending || (boardQuery.isFetching && !snapshot));
   const canCreate = permissions.canWriteTask && !permissions.readOnlyProject;
+  const target = taskTarget(teamFilter, projectQueue);
+  if (!projectQueue && teamId && isActionDenied(error)) target.blocked = true;
   const needle = trimmedSearch.toLowerCase();
   const matchingApprovals = approvalsActive ? (approvals.data ?? []).filter(task =>
     (priority === undefined || priority === task.priority) &&
@@ -417,7 +458,16 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
             </div>
           </TabsList>
         </Tabs>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="@container/board-filters flex min-w-0 flex-wrap items-center gap-2">
+          {projectQueue ? (
+            <span data-hub-project-queue={activeTab} className="min-w-0 text-xs text-secondary @max-[50rem]/board-filters:w-full">
+              {t("teamFilter.project")}
+            </span>
+          ) : teamFilter && (
+            <div className="min-w-0 max-w-full empty:hidden @max-[50rem]/board-filters:w-full">
+              <TeamFilter filter={teamFilter} />
+            </div>
+          )}
           <div className="relative min-w-40 flex-1 sm:max-w-80">
             <Search
               aria-hidden="true"
@@ -425,13 +475,16 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
             />
             <Input
               ref={searchInputRef}
-              aria-keyshortcuts="/"
+              aria-keyshortcuts="/ Escape"
+              aria-invalid={invalidSearch}
+              aria-describedby={invalidSearch ? "hub-board-search-error" : undefined}
               title={t("board.keyboardHint")}
               aria-label={t("board.search.label")}
               placeholder={t("board.search.placeholder")}
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              className="h-7 w-full pl-7 pr-7"
+              onKeyDown={event => clearFieldOnEscape(event, setSearch)}
+              className={cn("h-7 w-full pl-7 pr-7", trimmedSearch && "border-brand")}
             />
             {search ? (
               <button
@@ -455,25 +508,34 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
             </label>
             <Input
               id="hub-board-priority"
+              aria-keyshortcuts="Escape"
+              title={t("board.priority.hint")}
+              aria-invalid={invalidPriority}
+              aria-describedby={invalidPriority ? "hub-board-priority-error" : undefined}
               aria-label={t("board.priority.label")}
               inputMode="numeric"
               placeholder={t("board.priority.any")}
               value={priorityInput}
               onChange={(event) => setPriorityInput(event.target.value)}
-              className="h-7 w-24"
+              onKeyDown={event => clearFieldOnEscape(event, setPriorityInput)}
+              className={cn("h-7 w-28", priority !== undefined && "border-brand")}
             />
           </div>
-          {hasActiveFilter ? (
+          {hasActiveFilter || invalidSearch || invalidPriority ? (
             <Button
               variant="ghost"
               size="xs"
               onClick={() => {
                 setSearch("");
                 setPriorityInput("");
+                if (!projectQueue && teamId) teamFilter?.choose("");
+                searchInputRef.current?.focus();
               }}
               className="motion-reduce:transition-none"
             >
-              {t("common.clear")}
+              {hasActiveFilter
+                ? t("board.clearActive", { count: i18n.formatNumber(filterCount) })
+                : t("board.clearFilters")}
             </Button>
           ) : null}
           {temporaryAgents > 0 ? (
@@ -485,8 +547,10 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
             <Button
               variant="primary"
               size="sm"
+              disabled={target.blocked || teamFilter?.refreshing}
+              title={target.blocked ? t("task.create.teamChanged") : undefined}
               onClick={() => {
-                setCreateOpen(true);
+                setDraft({ api, projectId, account: currentAccountId, scope: teamFilter?.scope });
               }}
               className="ml-auto motion-reduce:transition-none"
             >
@@ -495,6 +559,16 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
             </Button>
           ) : null}
         </div>
+        {invalidSearch && (
+          <p role="status" id="hub-board-search-error" className="text-xs text-danger">
+            {t("board.search.invalid", { limit: i18n.formatNumber(MAX_BOARD_SEARCH_CHARS) })}
+          </p>
+        )}
+        {invalidPriority && (
+          <p role="status" id="hub-board-priority-error" className="text-xs text-danger">
+            {t("board.priority.invalid")}
+          </p>
+        )}
         {createdNotice ? (
           <p
             role="status"
@@ -618,13 +692,17 @@ export function BoardView({ api, projectId, permissions, onSelectTask, currentAc
         )}
       </div>
 
-      {createOpen && (
+      {draft && draft.api === api && draft.projectId === projectId && draft.account === currentAccountId &&
+        draft.scope === teamFilter?.scope && (
         <TaskCreateDialog
           api={api}
           projectId={projectId}
+          target={target}
+          checkingTeam={teamFilter?.refreshing}
+          canReadProject={teamFilter?.canList}
           canWrite={canCreate}
           canQueue={permissions.canQueueTask}
-          onClose={() => setCreateOpen(false)}
+          onClose={() => setDraft(undefined)}
           onCreated={handleTaskCreated}
         />
       )}

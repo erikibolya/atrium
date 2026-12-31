@@ -228,6 +228,7 @@ export const MESSAGES = {
     "shell.toast.profileSwitched": "Profile switched",
     "shell.deepLink.opened": "Opened from link",
     "shell.module.error.title": "Module error",
+    "shell.module.loadFailed": "Could not load this part of Atrium.",
     "shell.module.error.body":
       "This module could not be displayed. Reload the module or switch to Hub. No tokens or request data are shown.",
     "shell.module.error.retry": "Reload module",
@@ -706,6 +707,7 @@ export const MESSAGES = {
     "shell.toast.profileSwitched": "Profil přepnut",
     "shell.deepLink.opened": "Otevřeno z odkazu",
     "shell.module.error.title": "Chyba modulu",
+    "shell.module.loadFailed": "Tuto část Atria se nepodařilo načíst.",
     "shell.module.error.body":
       "Tento modul se nepodařilo zobrazit. Načtěte modul znovu nebo přejděte do Hubu. Nezobrazují se žádné tokeny ani data požadavku.",
     "shell.module.error.retry": "Načíst modul znovu",

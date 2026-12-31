@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { formatTimecode } from "@atrium/annotations";
+import { t } from "../src/lib/i18n.ts";
 import {
   createVideoMarkerAnnotation,
   createVideoRangeAnnotation,
@@ -19,6 +20,17 @@ import {
 } from "../src/overlay/timeline.ts";
 
 const COLOR = "#f43f5e";
+
+test("unknown cadence uses 33 ms steps without promising frame accuracy", () => {
+  assert.equal(stepFrameTime(100, 1, undefined, 1000), 133);
+  assert.equal(timelineKeyStep(500, "ArrowLeft", undefined, 1000, true), 170);
+  assert.equal(stepFrameTime(100, 1, 25, 1000), 140);
+  for (const lang of ["en", "cs"] as const) {
+    for (const key of ["record.prevFrame", "record.nextFrame"] as const) {
+      assert.doesNotMatch(t(key, undefined, lang), /frame|snímek/i);
+    }
+  }
+});
 
 test("timeline window/zoom/pan keep playhead anchored and clamp to duration", () => {
   const base = timelineWindow(10_000, resetTimelineView());

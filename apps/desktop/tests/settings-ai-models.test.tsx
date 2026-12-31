@@ -10,6 +10,7 @@ import {
   type RoleModelDefaults,
 } from "../src/lib/models/model-defaults";
 import { createFakeRuntime, createFakeSession } from "./helpers/fake-runtime";
+import { settleWorkspaceImports } from "./helpers/workspace";
 
 function jsonResponse(
   status: number,
@@ -276,6 +277,7 @@ async function renderSettings(
       locale={options.locale}
     />,
   );
+  await settleWorkspaceImports();
   const navName = options.locale === "cs" ? /Moduly pracovního prostoru/ : "Workspace modules";
   await screen.findByRole("navigation", { name: navName });
   await user.click(

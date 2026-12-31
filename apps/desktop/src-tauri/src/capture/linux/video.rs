@@ -4,7 +4,8 @@
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use gst::prelude::*;
 use rustix::fs::{memfd_create, MemfdFlags};
 
 use super::super::media::{
-    video_capabilities_unavailable, CapturedVideo, VideoBackend, VideoCapabilities,
+    video_capabilities_unavailable, CapturedVideo, VideoBackend, VideoCapabilities, VideoOwner,
     VideoStartRequest,
 };
 use super::{
@@ -225,6 +226,35 @@ enum Control {
     Discard,
 }
 
+pub(super) struct Startup {
+    duration: Duration,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Startup {
+    fn new(duration: Duration, owner: VideoOwner) -> Self {
+        Self {
+            duration,
+            cancelled: owner.abandoned,
+        }
+    }
+
+    pub fn check(&self) -> CaptureResult<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(not_recording());
+        }
+        Ok(())
+    }
+
+    pub fn remaining(&self, granted_at: Instant) -> CaptureResult<Duration> {
+        self.check()?;
+        self.duration
+            .checked_sub(granted_at.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(failed)
+    }
+}
+
 struct Recording {
     sender: mpsc::Sender<Control>,
     thread: thread::JoinHandle<CaptureResult<CapturedVideo>>,
@@ -232,17 +262,22 @@ struct Recording {
 }
 
 impl Recording {
-    fn start(input: Input, settings: Settings) -> CaptureResult<Self> {
-        let first = input.first()?;
+    fn start(input: Input, settings: Settings, startup: &Startup) -> CaptureResult<Self> {
+        let deadline = input.granted_at + startup.duration;
+        let first = input.first_with(Some(startup))?;
         let size = (first.width, first.height);
         let mut encoder = Encoder::start(&settings, &first)?;
         let mut pixels = gst::Buffer::from_slice(first.pixels);
         let (sender, receiver) = mpsc::channel();
+        // WebM timestamps start at zero even if negotiating the first frame
+        // took time. The sharing deadline never moves with the media clock.
+        startup.remaining(input.granted_at)?;
         let start = Instant::now();
-        let deadline = start + settings.duration;
         let fps = u64::from(settings.fps);
         let frame_limit = settings.duration.as_millis() as u64 * fps / 1000;
         encoder.push(&pixels, 0)?;
+        startup.remaining(input.granted_at)?;
+        let abandoned = startup.cancelled.clone();
         let thread = thread::Builder::new()
             .name("atrium-webm".into())
             .spawn(move || {
@@ -250,6 +285,9 @@ impl Recording {
                 // Repeat only the last authorized frame on a monotonic clock.
                 let mut index = 1;
                 loop {
+                    if abandoned.load(Ordering::Acquire) {
+                        return Err(not_recording());
+                    }
                     let next =
                         (start + Duration::from_nanos(index * 1_000_000_000 / fps)).min(deadline);
                     match receiver.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -260,10 +298,19 @@ impl Recording {
                         Err(mpsc::RecvTimeoutError::Timeout) => (),
                     }
                     index = index.max(start.elapsed().as_nanos() as u64 * fps / 1_000_000_000);
+                    if abandoned.load(Ordering::Acquire) {
+                        return Err(not_recording());
+                    }
                     if index >= frame_limit || Instant::now() >= deadline {
                         break;
                     }
-                    match input.next(gst::ClockTime::ZERO) {
+                    match input.next(gst::ClockTime::ZERO, || {
+                        if Instant::now() >= deadline {
+                            Err(failed())
+                        } else {
+                            Ok(())
+                        }
+                    }) {
                         Ok(Some(frame)) if (frame.width, frame.height) == size => {
                             pixels = gst::Buffer::from_slice(frame.pixels);
                         }
@@ -271,6 +318,9 @@ impl Recording {
                         // The user revoked access, the source ended or it resized.
                         // Finalize only the frames already received.
                         Ok(Some(_)) | Err(_) => break,
+                    }
+                    if Instant::now() >= deadline {
+                        break;
                     }
                     encoder.push(&pixels, index)?;
                     index += 1;
@@ -293,7 +343,13 @@ impl Recording {
 }
 
 #[derive(Default)]
-pub(in crate::capture) struct Recorder(Mutex<Option<Recording>>);
+struct State {
+    starting: Option<Arc<Startup>>,
+    recording: Option<Recording>,
+}
+
+#[derive(Default)]
+pub(in crate::capture) struct Recorder(Mutex<State>);
 
 impl VideoBackend for Recorder {
     fn backend_name(&self) -> &str {
@@ -309,6 +365,10 @@ impl VideoBackend for Recorder {
     }
 
     fn start(&self, request: &VideoStartRequest) -> CaptureResult<()> {
+        self.start_owned(request, VideoOwner::default())
+    }
+
+    fn start_owned(&self, request: &VideoStartRequest, owner: VideoOwner) -> CaptureResult<()> {
         if !request.consent {
             return Err(CaptureCommandError::new(
                 "consent_required",
@@ -320,15 +380,9 @@ impl VideoBackend for Recorder {
         if !plugins(VIDEO_PLUGINS) {
             return Err(unavailable());
         }
-        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if slot.is_some() {
-            return Err(CaptureCommandError::new(
-                "video_already_recording",
-                "A recording is active.",
-            ));
-        }
-        *slot = Some(Recording::start(Input::open(source, true)?, settings)?);
-        Ok(())
+        self.start_with(settings.duration, owner, |startup| {
+            Recording::start(Input::open(source, Some(startup))?, settings, startup)
+        })
     }
 
     fn stop(&self) -> CaptureResult<CapturedVideo> {
@@ -336,6 +390,7 @@ impl VideoBackend for Recorder {
             .0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .recording
             .take()
             .ok_or_else(not_recording)?;
         recording
@@ -344,7 +399,15 @@ impl VideoBackend for Recorder {
     }
 
     fn cancel(&self) -> CaptureResult<()> {
-        if let Some(recording) = self.0.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(startup) = &state.starting {
+            startup.cancelled.store(true, Ordering::Release);
+            return Err(
+                CaptureCommandError::new("capture_busy", "Recording is still closing.")
+                    .with_retryable(true),
+            );
+        }
+        if let Some(recording) = state.recording.take() {
             let _ = recording.end(Control::Discard);
         }
         Ok(())
@@ -354,8 +417,52 @@ impl VideoBackend for Recorder {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .recording
             .as_ref()
             .is_some_and(|job| job.thread.is_finished() || Instant::now() >= job.deadline)
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recording
+            .as_ref()
+            .map(|job| job.deadline.saturating_duration_since(Instant::now()))
+    }
+}
+
+impl Recorder {
+    fn start_with(
+        &self,
+        duration: Duration,
+        owner: VideoOwner,
+        open: impl FnOnce(&Startup) -> CaptureResult<Recording>,
+    ) -> CaptureResult<()> {
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.starting.is_some() || slot.recording.is_some() {
+            return Err(CaptureCommandError::new(
+                "video_already_recording",
+                "A recording is active.",
+            ));
+        }
+        let startup = Arc::new(Startup::new(duration, owner));
+        startup.check()?;
+        slot.starting = Some(startup.clone());
+        drop(slot);
+        // Clear this reservation even if a driver panics while configuring
+        // the stream. The outer capture state still owns its restart veto.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(&startup)))
+            .unwrap_or_else(|_| Err(failed()));
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        slot.starting = None;
+        let recording = result?;
+        if startup.check().is_err() || Instant::now() >= recording.deadline {
+            let _ = recording.end(Control::Discard);
+            return Err(not_recording());
+        }
+        slot.recording = Some(recording);
+        Ok(())
     }
 }
 
@@ -374,6 +481,10 @@ mod tests {
     }
 
     fn test_recording(ms: u64) -> Recording {
+        delayed_recording(ms, 0).unwrap()
+    }
+
+    fn delayed_recording(ms: u64, delay: u64) -> CaptureResult<Recording> {
         assert!(
             plugins(VIDEO_PLUGINS),
             "Install GStreamer base and good for Linux media tests"
@@ -388,7 +499,129 @@ mod tests {
             fps: 10,
             duration: Duration::from_millis(ms),
         };
-        Recording::start(Input::from_element(source).unwrap(), settings).unwrap()
+        source
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                thread::sleep(Duration::from_millis(delay));
+                gst::PadProbeReturn::Remove
+            });
+        let startup = Startup::new(settings.duration, VideoOwner::default());
+        Recording::start(Input::from_element(source).unwrap(), settings, &startup)
+    }
+
+    #[test]
+    fn a_failed_portal_thread_does_not_reserve_all_future_recordings() {
+        let backend = Recorder::default();
+        let duration = Duration::from_secs(2);
+        let failed = backend.start_with(duration, VideoOwner::default(), |_| {
+            panic!("portal unavailable")
+        });
+        assert_eq!(failed.unwrap_err().code, "capture_failed");
+        backend.cancel().unwrap();
+        assert_eq!(
+            backend
+                .start_with(duration, VideoOwner::default(), |_| Err(not_recording()))
+                .unwrap_err()
+                .code,
+            "video_not_recording"
+        );
+    }
+
+    #[test]
+    fn cancel_during_selection_rejects_late_start() {
+        let backend = Recorder::default();
+        let (entered, waiting) = mpsc::channel();
+        let (release, selection) = mpsc::channel();
+        thread::scope(|scope| {
+            let recorder = &backend;
+            let start = scope.spawn(move || {
+                recorder.start_with(Duration::from_secs(2), VideoOwner::default(), |_| {
+                    entered.send(()).unwrap();
+                    let _ = selection.recv_timeout(Duration::from_secs(2));
+                    delayed_recording(2000, 0)
+                })
+            });
+            waiting.recv().unwrap();
+            assert_eq!(backend.cancel().unwrap_err().code, "capture_busy");
+            let _ = release.send(());
+            assert!(start.join().unwrap().is_err());
+            assert!(backend.remaining().is_none());
+            assert_eq!(backend.stop().unwrap_err().code, "video_not_recording");
+        });
+    }
+
+    #[test]
+    fn owner_loss_interrupts_a_pending_picker_without_a_reply() {
+        let backend = Recorder::default();
+        let owner = VideoOwner::default();
+        let lost = owner.abandoned.clone();
+        let result = backend.start_with(Duration::from_secs(2), owner, |startup| {
+            tauri::async_runtime::block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    super::super::portal::while_owned(Some(startup), async {
+                        // CaptureState marks owner loss on the window thread;
+                        // no separate cancel command can be sent by this page.
+                        lost.store(true, Ordering::Release);
+                        std::future::pending().await
+                    }),
+                )
+                .await
+                .expect("picker was left waiting for a reply")
+            })
+        });
+        assert_eq!(result.unwrap_err().code, "video_not_recording");
+        assert!(backend.0.lock().unwrap().starting.is_none());
+    }
+
+    #[test]
+    fn cancellation_releases_a_live_input_without_a_first_frame() {
+        gst::init().unwrap();
+        let source = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let (entered, waiting) = mpsc::channel();
+        source
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let _ = entered.send(());
+                gst::PadProbeReturn::Drop
+            });
+        let backend = Recorder::default();
+        thread::scope(|scope| {
+            let start = scope.spawn(|| {
+                backend.start_with(Duration::from_secs(20), VideoOwner::default(), |startup| {
+                    let input = Input::from_element(source.clone())?;
+                    let _ = input.first_with(Some(startup))?;
+                    panic!("unexpected frame")
+                })
+            });
+            waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(backend.cancel().unwrap_err().code, "capture_busy");
+            assert_eq!(
+                start.join().unwrap().unwrap_err().code,
+                "video_not_recording"
+            );
+        });
+        assert_eq!(source.current_state(), gst::State::Null);
+        assert!(backend.remaining().is_none());
+    }
+
+    #[test]
+    fn first_frame_after_deadline_never_starts_a_recording() {
+        assert!(delayed_recording(100, 250).is_err());
+    }
+
+    #[test]
+    fn remaining_charges_first_frame_wait() {
+        let backend = Recorder::default();
+        backend.0.lock().unwrap().recording = Some(delayed_recording(2000, 250).unwrap());
+        let remaining = backend.remaining().unwrap();
+        backend.cancel().unwrap();
+        assert!(remaining <= Duration::from_millis(1800), "{remaining:?}");
     }
 
     #[test]
@@ -434,12 +667,13 @@ mod tests {
 
     #[test]
     fn manual_stop_collects_once_and_cancel_discards_every_frame() {
-        let backend = Recorder(Mutex::new(Some(test_recording(120_000))));
+        let backend = Recorder::default();
+        backend.0.lock().unwrap().recording = Some(test_recording(120_000));
         assert!(!backend.finished());
         let first = backend.stop().unwrap();
         assert!(first.duration_ms < 120_000);
         assert_eq!(backend.stop().unwrap_err().code, "video_not_recording");
-        *backend.0.lock().unwrap() = Some(test_recording(120_000));
+        backend.0.lock().unwrap().recording = Some(test_recording(120_000));
         backend.cancel().unwrap();
         assert_eq!(backend.stop().unwrap_err().code, "video_not_recording");
         backend.cancel().unwrap();

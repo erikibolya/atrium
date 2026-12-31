@@ -23,6 +23,11 @@ pub const MAX_TASK_TITLE_CHARS: usize = 200;
 pub const MAX_TASK_DEPENDENCIES: usize = 100;
 /// Maximum task description/acceptance/retry-guidance length.
 pub const MAX_TASK_TEXT_CHARS: usize = 16_000;
+/// JSON body limit for task creation, receipt lookup and editing. Allows up to
+/// 12 bytes per escaped Unicode scalar in the three full-length text fields.
+pub const MAX_TASK_JSON_BODY_BYTES: usize = 640 * 1024;
+/// JSON body limit for goal intake and its receipt lookup, including base64 overhead.
+pub const MAX_INTAKE_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum intake message length.
 pub const MAX_INTAKE_MESSAGE_CHARS: usize = 8_000;
 /// Maximum attachments per intake request.
@@ -57,10 +62,14 @@ impl Validate for IntakeAttachmentInput {
 pub struct GoalIntakeRequest {
     /// Free-form request text (becomes the task/goal description).
     pub message: String,
+    /// Target team. Team-restricted PATs must specify it; otherwise omission uses the project default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
     /// Optional acceptance criteria shown in Advanced mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance_criteria: Option<String>,
-    /// Optional role key; empty/omitted means the orchestrator plans and splits the request.
+    /// Implementation requests default to the orchestrator. Custom roles must be
+    /// active in the target team or shared across the project at creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
     /// Optional task kind; defaults to `implementation`.
@@ -260,7 +269,7 @@ pub struct CreateTaskRequest {
     /// Parent goal task id in the same project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<TaskId>,
-    /// Optional team scope in the same project; defaults to the project default team.
+    /// Target team. Team-restricted PATs must specify it; otherwise omission uses the project default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_id: Option<TeamId>,
     /// Optional worker capability tags required for this task.
@@ -272,7 +281,8 @@ pub struct CreateTaskRequest {
     /// Retry guidance text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_guidance: Option<String>,
-    /// Optional role key.
+    /// Optional role key. Custom roles must be active in the target team or
+    /// shared across the project at creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
     /// Task ids in the same project that must be `done` before this task can be claimed.

@@ -293,6 +293,7 @@ export function createStudioApi(
   }
 
   const api: StudioApi = {
+    allowLiveFrame: transport.allowLiveFrame !== false,
     ...(transport.loadPreview && !preview.baseUrl && !preview.previewPath && !preview.screenshotPath
       ? { loadPreview: transport.loadPreview } : {}),
     async getSession(): Promise<StudioSessionView> {

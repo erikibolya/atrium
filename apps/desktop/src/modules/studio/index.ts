@@ -1,4 +1,5 @@
 export { StudioModule } from "./StudioModule";
+export { StudioTaskProof } from "./VisualProofPanel";
 export type { StudioModuleProps } from "./StudioModule";
 export {
   studioRouteDescriptor,

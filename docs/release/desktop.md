@@ -472,10 +472,18 @@ test-only and must never be configured in CI or a release build.
   (`dev`/`stable`), `dry_run`, `publish` (default false) and `release_tag` (existing owner-created
   release tag only when publishing);
 - top-level `permissions: contents: read`; all actions pinned to full commit SHAs;
-- `validate`: runs `check.mjs` and the Node release-script tests;
+- `validate`: runs `check.mjs` and the Node release-script tests. For `publish=true`
+  with `dry_run=false`, this Linux job also runs `bash scripts/ci/desktop-notices.sh`
+  without signing secrets. It fetches the locked Windows MSVC desktop dependencies,
+  installs the locked desktop, Ops and shared npm dependencies, then generates and
+  checks the [asset](asset-notices.md), [Windows desktop Rust](rust-notices.md)
+  and [web](web-notices.md) inventories. Any failure or unresolved notice blocks
+  packaging, signing and publication. Private builds and dry runs skip this gate;
 - `windows-tauri-check`: builds tokens, annotations, UI and desktop frontend; runs desktop UI
   tests, rustfmt, Clippy, tests and checks in `apps/desktop/src-tauri`. The loopback HTTPS test
-  needs Node 24, project-local Tauri CLI and OpenSSL;
+  needs Node 24, project-local Tauri CLI and OpenSSL. At least one Tauri
+  `capture::windows_video::` unit test must pass with `windows-recording` enabled.
+  The distributed build keeps that feature disabled;
 - `package-windows` (environment `desktop-release`): builds/signs the NSIS installer + updater
   artifacts with `build.mjs --mode release --channel <channel>`, using repository variables for
   public key/endpoints and secrets only in the build and signing steps; verifies the staged

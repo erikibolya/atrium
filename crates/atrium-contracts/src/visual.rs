@@ -544,6 +544,10 @@ pub struct DerivedArtifactView {
     /// Derived height when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// Actual frame times for a 2×2 video contact sheet, strictly increasing in row-major
+    /// order, from zero through the capture's `duration_ms` inclusive (at most 10,000 ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamps_ms: Option<[u32; 4]>,
     /// Derivation status.
     pub status: DerivationStatus,
     /// Creation timestamp.

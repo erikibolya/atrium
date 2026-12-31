@@ -17,20 +17,23 @@ The name **Atrium** is the umbrella brand:
 - **Atrium Ops** — technical admin dashboard served at `/ops`: workers, queues, runs, logs,
   metrics, alerts, storage, token/session administration and audited operations actions.
 
-## Status (overnight build snapshot)
+## Status
 
-P0–P7 vertical slices are implemented and covered by automated tests; P8-01/02 Brief authoring,
-links and review plus P8-03 sanitized legacy export tooling and P8-06 mobile API spike are also
-in place. CI on `dev` is green (Rust workspace with PostgreSQL 17, Ops UI, shared UI + desktop
-shell, Capture extension, annotations, design tokens). Remaining owner/environment-gated items
-(live WSL real-OpenCode smoke, real Windows capture backend/clean-profile smoke, real
-bubblewrap/Docker containment, updater key ceremony, derived media jobs, live legacy DB import,
-burn-in/cutover) are tracked honestly in [`docs/tasks/BLOCKERS.md`](docs/tasks/BLOCKERS.md) and
-[`docs/PROGRESS.md`](docs/PROGRESS.md).
+[Desktop 0.1.8 on Linux](docs/release/0.1.8.md) supports screen and window recording.
+Windows remains on 0.1.6. The [Windows recording backend](docs/runbooks/windows-capture.md)
+is disabled by default pending native verification. The [Capture extension](apps/extension/README.md)
+is available for private tests. Review its permissions before installation.
+
+The current development tree adds [optional media previews](docs/runbooks/visual-decoder.md),
+team filters, submission recovery, visual comparisons in Hub and Studio, Brief review,
+[signed worker updates](deploy/wsl/P3-09-UPDATES.md) and
+[history migration tools](scripts/legacy-import/README.md).
+See [local checks](docs/TESTING.md) and [remaining acceptance steps](docs/tasks/BLOCKERS.md)
+for the distinction between local results, deployment and release approval.
 
 ## Start here
 
-- [docs/PROGRESS.md](docs/PROGRESS.md) — rolling build checkpoint, verification and honest blockers.
+- [docs/PROGRESS.md](docs/PROGRESS.md) — development checkpoints and verification.
 - [docs/PLAN.md](docs/PLAN.md) — phased long-term plan and task checklist.
 - [docs/SPEC.md](docs/SPEC.md) — product specification and behaviour.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components, crates, data flow, security boundaries.
@@ -38,7 +41,7 @@ burn-in/cutover) are tracked honestly in [`docs/tasks/BLOCKERS.md`](docs/tasks/B
 - [docs/SECURITY.md](docs/SECURITY.md) — threat model, secret handling, sandbox/upload/desktop rules.
 - [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) — design language, tokens and themes.
 - [docs/TESTING.md](docs/TESTING.md) — testing policy and current suite inventory.
-- [docs/tasks/](docs/tasks/) — phase task specs (`P0.md`…`P8.md`) and `BLOCKERS.md`.
+- [docs/tasks/](docs/tasks/) — phase task specs (`P0.md`…`P9.md`) and `BLOCKERS.md`.
 - [docs/cutover/CUTOVER.md](docs/cutover/CUTOVER.md) — owner cutover runbook.
 - [docs/runbooks/backup-restore.md](docs/runbooks/backup-restore.md) — backup/restore drill runbook.
 - [docs/release/desktop.md](docs/release/desktop.md) — Windows packaging, updater signing, release.
@@ -92,17 +95,20 @@ workstation used for the overnight build:
 ```bash
 export PATH="/c/Users/eriki/.cargo/bin:$PATH"                  # Rust (1.100+)
 export PATH="/d/dev/Atrium/.tools/win-x64/node:$PATH"         # Node 24.24.0 (project-local)
-export TEST_DATABASE_URL='postgres://atrium:atrium@localhost:55432/atrium_test'
-export DATABASE_URL="$TEST_DATABASE_URL"
 ```
 
 ### Database
 
 ```bash
 docker compose up -d --wait postgres     # Postgres 17 (see .env.example; port via ATRIUM_DB_PORT)
+export DATABASE_URL='postgres://atrium:atrium@127.0.0.1:5432/atrium_dev'
+export TEST_DATABASE_URL='postgres://atrium:atrium@127.0.0.1:5432/postgres'
 ```
 
-The test fixture creates/drops an isolated database per server test.
+The development database persists in a Compose volume. The test fixture uses the maintenance
+database to create and drop an isolated database per server test. When changing the local port,
+update both URLs. Run `bash scripts/check-dev-postgres.sh` to verify health and persistence
+with a disposable Compose project on a local Docker socket.
 
 ### Rust workspace
 

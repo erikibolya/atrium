@@ -14,9 +14,24 @@ export const IDS = {
   task: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03",
   capture: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e30",
   round: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e31",
+  taskRound: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e34",
   draft: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e50",
   draft2: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e51",
 } as const;
+
+export const intakeSource = {
+  project_id: IDS.project, capture_id: IDS.capture, round_id: IDS.round, account_id: IDS.user,
+};
+
+export function intakeResponse(title = "Fix overlap", captureId: string = IDS.capture, taskId: string = IDS.task) {
+  const refs = { project_id: IDS.project, capture_id: captureId, task_id: taskId };
+  return {
+    task: { id: taskId, title, project_id: IDS.project, created_by: IDS.user, kind: "visual_task", status: "backlog" },
+    round: { ...refs, schema_version: 1, id: IDS.taskRound, round_number: 1, previous_round_id: null,
+      run_id: null, status: "submitted", kind: "intake" },
+    link: { ...refs, kind: "created_task", round_id: IDS.taskRound, created_at: BASE_TIME },
+  };
+}
 
 export function makePngBytes(width: number, height: number, extraBytes = 13): Uint8Array {
   const bytes = new Uint8Array(33 + extraBytes);

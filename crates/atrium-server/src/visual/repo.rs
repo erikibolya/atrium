@@ -548,37 +548,35 @@ fn parse_derived_kind(raw: &str) -> ApiResult<DerivedArtifactKind> {
     }
 }
 
-async fn load_derived_summary(
+pub(super) async fn load_derived_summary(
     connection: &mut PgConnection,
     capture_id: Option<Uuid>,
     round_id: Option<Uuid>,
 ) -> ApiResult<DerivationSummaryView> {
-    let sql = if capture_id.is_some() {
-        "SELECT d.artifact_id, d.kind, d.source_artifact_id, d.status, d.metadata, a.sha256, \
-         a.mime, a.size_bytes, d.created_at FROM visual_derived_artifacts d \
-         JOIN artifacts a ON a.id = d.artifact_id \
-         WHERE d.capture_id = $1 AND d.status = 'ready' ORDER BY d.created_at ASC, d.id ASC"
-    } else {
-        "SELECT d.artifact_id, d.kind, d.source_artifact_id, d.status, d.metadata, a.sha256, \
-         a.mime, a.size_bytes, d.created_at FROM visual_derived_artifacts d \
-         JOIN artifacts a ON a.id = d.artifact_id \
-         WHERE d.round_id = $1 AND d.status = 'ready' ORDER BY d.created_at ASC, d.id ASC"
-    };
-    let bind_id = capture_id.or(round_id);
-    let Some(bind_id) = bind_id else {
-        return Ok(DerivationSummaryView::unavailable(
-            "derivation_not_configured",
-        ));
-    };
+    // Apply the same source, scope, kind and retention rules as direct reads.
+    let sql = format!(
+        "SELECT d.artifact_id, d.kind, d.source_artifact_id, d.metadata, artifacts.sha256,
+         artifacts.mime, artifacts.size_bytes, d.created_at FROM visual_derived_artifacts d
+         JOIN artifacts ON artifacts.id=d.id AND artifacts.id=d.artifact_id
+         {} WHERE (d.capture_id=$1 OR d.round_id=$2) AND origin.parent_key IS NOT NULL
+         ORDER BY d.created_at ASC, d.id ASC",
+        crate::artifacts::service::DERIVATION_ORIGIN
+    );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(bind_id)
+        .bind(capture_id)
+        .bind(round_id)
         .fetch_all(&mut *connection)
         .await
         .map_err(|error| database_error(&error))?;
     if rows.is_empty() {
-        return Ok(DerivationSummaryView::unavailable(
-            "derivation_not_configured",
-        ));
+        let config = super::media::visual_config();
+        return Ok(
+            if config.png_thumbnails || config.png_annotated || config.webm_contact_sheets {
+                DerivationSummaryView::unavailable("preview_unavailable")
+            } else {
+                DerivationSummaryView::default()
+            },
+        );
     }
     let mut artifacts = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -594,12 +592,26 @@ async fn load_derived_summary(
         let metadata: Value = row
             .try_get("metadata")
             .map_err(|_| ApiError::internal_error())?;
+        let kind = parse_derived_kind(&kind_raw)?;
+        let timestamps_ms = if kind == DerivedArtifactKind::ContactSheet {
+            let Ok(times) = serde_json::from_value::<[u32; 4]>(metadata["timestamps_ms"].clone())
+            else {
+                continue;
+            };
+            if times[3] > 10_000 || !times.windows(2).all(|pair| pair[0] < pair[1]) {
+                continue;
+            }
+            Some(times)
+        } else {
+            None
+        };
         artifacts.push(DerivedArtifactView {
             artifact_id: ArtifactId::from_uuid(
                 row.try_get("artifact_id")
                     .map_err(|_| ApiError::internal_error())?,
             ),
-            kind: parse_derived_kind(&kind_raw)?,
+            kind,
+            timestamps_ms,
             source_artifact_id: ArtifactId::from_uuid(
                 row.try_get("source_artifact_id")
                     .map_err(|_| ApiError::internal_error())?,
@@ -623,6 +635,9 @@ async fn load_derived_summary(
                     .map_err(|_| ApiError::internal_error())?,
             )?,
         });
+    }
+    if artifacts.is_empty() {
+        return Ok(DerivationSummaryView::unavailable("preview_unavailable"));
     }
     Ok(DerivationSummaryView {
         status: DerivationStatus::Ready,
@@ -1462,6 +1477,26 @@ pub(super) async fn load_task_link(
     }))
 }
 
+/// `CaptureRow.task_id` also includes the first link by any author. Only the
+/// original upload's `task_id` consumes the extension action for all authors.
+pub(super) async fn has_extension_intake(
+    connection: &mut PgConnection,
+    capture_id: Uuid,
+    account_id: Uuid,
+) -> ApiResult<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM visual_captures WHERE id=$1 AND task_id IS NOT NULL)
+             OR EXISTS(SELECT FROM visual_task_links
+                       WHERE capture_id=$1 AND created_by_account_id=$2
+                         AND kind IN ('created_task','attached'))",
+    )
+    .bind(capture_id)
+    .bind(account_id)
+    .fetch_one(connection)
+    .await
+    .map_err(|error| database_error(&error))
+}
+
 /// A soft-deleted task still counts as a previous intake. Attachments and
 /// other authors' links do not consume this account's one-step action.
 pub(super) async fn has_created_task(
@@ -1490,10 +1525,14 @@ pub enum IdempotencyBegin {
         status: i32,
         /// Cached JSON body.
         body: Value,
+        /// Original claim time. Verification of files can cross the replay deadline.
+        created_at: OffsetDateTime,
     },
     /// Key was reused with a different request hash.
     Conflict,
 }
+
+pub(crate) const IDEMPOTENCY_TTL: time::Duration = time::Duration::hours(24);
 
 /// Starts an idempotency record inside the mutation transaction.
 ///
@@ -1515,7 +1554,7 @@ pub async fn begin_idempotency_in_tx(
     .bind(actor_key)
     .bind(route)
     .bind(idempotency_key)
-    .bind(now - time::Duration::hours(24))
+    .bind(now - IDEMPOTENCY_TTL)
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -1536,24 +1575,40 @@ pub async fn begin_idempotency_in_tx(
     if inserted.is_some() {
         return Ok(IdempotencyBegin::New);
     }
+    lookup_idempotency_in_tx(tx, actor_key, route, idempotency_key, request_hash, now)
+        .await?
+        .ok_or_else(ApiError::internal_error)
+}
+
+/// Read a live receipt without reserving the key, even temporarily. Callers
+/// that only want to check a submission must never enter the creation path.
+pub(crate) async fn lookup_idempotency_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor_key: &str,
+    route: &str,
+    idempotency_key: &str,
+    request_hash: &str,
+    now: OffsetDateTime,
+) -> ApiResult<Option<IdempotencyBegin>> {
     let row = sqlx::query(
-        "SELECT request_hash, response_status, response_body FROM visual_idempotency_keys \
-         WHERE actor_key = $1 AND route = $2 AND idempotency_key = $3 FOR UPDATE",
+        "SELECT request_hash, response_status, response_body, created_at FROM visual_idempotency_keys \
+         WHERE actor_key = $1 AND route = $2 AND idempotency_key = $3 AND created_at > $4 FOR UPDATE",
     )
     .bind(actor_key)
     .bind(route)
     .bind(idempotency_key)
+    .bind(now - IDEMPOTENCY_TTL)
     .fetch_optional(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
     let Some(row) = row else {
-        return Err(ApiError::internal_error());
+        return Ok(None);
     };
     let stored_hash: String = row
         .try_get("request_hash")
         .map_err(|_| ApiError::internal_error())?;
     if stored_hash != request_hash {
-        return Ok(IdempotencyBegin::Conflict);
+        return Ok(Some(IdempotencyBegin::Conflict));
     }
     let status: Option<i32> = row
         .try_get("response_status")
@@ -1562,7 +1617,13 @@ pub async fn begin_idempotency_in_tx(
         .try_get("response_body")
         .map_err(|_| ApiError::internal_error())?;
     match (status, body) {
-        (Some(status), Some(body)) => Ok(IdempotencyBegin::Replay { status, body }),
+        (Some(status), Some(body)) => Ok(Some(IdempotencyBegin::Replay {
+            status,
+            body,
+            created_at: row
+                .try_get("created_at")
+                .map_err(|_| ApiError::internal_error())?,
+        })),
         _ => Err(ApiError::new(
             crate::error::ErrorCode::Conflict,
             "A request with this idempotency key is already in progress.",
@@ -1587,18 +1648,21 @@ pub async fn complete_idempotency_in_tx(
     if encoded.len() > 900_000 {
         return Err(ApiError::internal_error());
     }
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE visual_idempotency_keys SET response_status = $1, response_body = $2 \
-         WHERE actor_key = $3 AND route = $4 AND idempotency_key = $5",
+         WHERE actor_key = $3 AND route = $4 AND idempotency_key = $5 AND response_status IS NULL",
     )
     .bind(status)
-    .bind(Json(body.clone()))
+    .bind(Json(body))
     .bind(actor_key)
     .bind(route)
     .bind(idempotency_key)
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
+    if updated.rows_affected() != 1 {
+        return Err(ApiError::internal_error());
+    }
     Ok(())
 }
 
@@ -1791,6 +1855,24 @@ pub async fn load_comment_row(
     .await
     .map_err(|error| database_error(&error))?;
     row.as_ref().map(map_comment_row).transpose()
+}
+
+pub(super) async fn lock_comment(
+    connection: &mut PgConnection,
+    project_id: Uuid,
+    comment_id: Uuid,
+) -> ApiResult<CommentRow> {
+    let row = sqlx::query(
+        "SELECT id, project_id, target_kind, target_id, parent_id, author_account_id, deleted,
+                revision FROM visual_comments WHERE id=$1 AND project_id=$2 FOR NO KEY UPDATE",
+    )
+    .bind(comment_id)
+    .bind(project_id)
+    .fetch_optional(connection)
+    .await
+    .map_err(|error| database_error(&error))?
+    .ok_or_else(ApiError::not_found)?;
+    map_comment_row(&row)
 }
 
 fn map_comment_view(row: &PgRow) -> ApiResult<CommentView> {

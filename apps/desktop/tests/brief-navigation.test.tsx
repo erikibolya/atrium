@@ -1,8 +1,9 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { flushSync } from "react-dom";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../src/app/App";
+import { settleWorkspaceImports } from "./helpers/workspace";
 import * as brief from "../src/modules/brief";
 import { createRuntimeForTest, RUNTIME_PROJECT_ID } from "./p6_05_runtime_fakes";
 import { BRIEF_ID, CAPTURE_ID, createFakeBriefApi } from "./p8_01_brief_fakes";
@@ -19,8 +20,15 @@ async function openBrief(seed: Partial<brief.BriefDocumentView> = {}) {
   const { fake, runtime } = createRuntimeForTest();
   const ready = vi.spyOn(fake.bridge, "updaterReady");
   const { unmount } = render(<App runtime={runtime} initialSettings={fake.state.settings} initialLabel="brief" />);
+  await settleWorkspaceImports();
   await screen.findByText("Live updates");
   const click = (name: string) => user.click(screen.getByRole("button", { name }));
+  const review = async (name: string) => {
+    await click(name);
+    const dialog = within(screen.getByRole("dialog"));
+    expect(api.state.reviews.get(BRIEF_ID)).toHaveLength(0);
+    await user.click(dialog.getByRole("button", { name }));
+  };
   await user.click(await screen.findByRole("button", { name: "Open brief: Checkout brief" }));
 
   const checkHidden = async (id: string, allowed: boolean, deepLink = false) => {
@@ -38,11 +46,11 @@ async function openBrief(seed: Partial<brief.BriefDocumentView> = {}) {
     visibility.mockRestore();
     expect(document.querySelector('[data-brief-module] [data-update-pending="true"]') !== null).toBe(!allowed);
   };
-  return { api, user, click, checkHidden, unmount };
+  return { api, user, click, review, checkHidden, unmount };
 }
 
 it("keeps hidden feedback when a Brief deep link arrives before restart preparation", async () => {
-  const { api, user, click, checkHidden } = await openBrief({ status: "in_review" });
+  const { api, user, click, review, checkHidden } = await openBrief({ status: "in_review" });
   const feedback = "Recheck the invoice";
   await user.type(await screen.findByLabelText(/Feedback \(required/), feedback);
   await user.tab();
@@ -54,7 +62,7 @@ it("keeps hidden feedback when a Brief deep link arrives before restart preparat
   await click("Keep editing");
   expect(screen.getByDisplayValue(feedback)).toBeVisible();
   expect(api.state.reviews.get(BRIEF_ID)).toHaveLength(0);
-  await click("Request changes");
+  await review("Request changes");
   await waitFor(() => expect(document.querySelector("[data-review-action]")).toHaveTextContent(feedback));
   expect(api.state.reviews.get(BRIEF_ID)).toEqual([expect.objectContaining({ feedback })]);
   await checkHidden("sent", true);
@@ -95,7 +103,7 @@ function journeyFile() {
 }
 
 it("prevents a delayed creation from replacing review feedback while opening a document", async () => {
-  const { api, user, click } = await openBrief({ status: "in_review" });
+  const { api, user, click, review } = await openBrief({ status: "in_review" });
   api.listBriefIndex = async () => ({ items: [{ ...api.state.briefs.get(BRIEF_ID)!,
     is_primary: false, is_reference: false, has_journeys: false }], has_more: false });
   await click("Project contents");
@@ -133,7 +141,7 @@ it("prevents a delayed creation from replacing review feedback while opening a d
   expect(screen.getByDisplayValue("Check the refund")).toBeVisible();
   expect(blocked).toBe(true);
   expect(api.state.createInputs).toHaveLength(0);
-  await click("Request changes");
+  await review("Request changes");
   await waitFor(() => expect(api.state.reviews.get(BRIEF_ID)?.[0]?.feedback).toBe("Check the refund"));
   await click("Project contents");
   await user.click(screen.getByText("Create or import a document"));
@@ -204,7 +212,7 @@ it("discards a new title without deleting another document's unopened recovery c
 });
 
 it("stays on Project contents when a review finishes after confirmed Back", async () => {
-  const { api, user, click, checkHidden } = await openBrief();
+  const { api, user, click, review, checkHidden } = await openBrief();
   let release!: () => void;
   const pending = new Promise<void>(resolve => { release = resolve; });
   const submit = api.submitReview;
@@ -213,7 +221,8 @@ it("stays on Project contents when a review finishes after confirmed Back", asyn
     return submit(...args);
   });
   await user.type(screen.getByLabelText("Submission note (optional)"), "Check totals");
-  await click("Submit for review");
+  await review("Submit for review");
+  await waitFor(() => expect(api.submitReview).toHaveBeenCalledOnce());
   await click("Project contents");
   await click("Discard changes");
   await act(async () => release());
@@ -241,7 +250,7 @@ it("preserves edited conversion inputs when a deep link targets the same Brief w
 });
 
 it("keeps link and review drafts separate from document saves and from each other", async () => {
-  const { api, user, click, checkHidden } = await openBrief({ workspace: { overview: { summary: "Order" } } });
+  const { api, user, click, review, checkHidden } = await openBrief({ workspace: { overview: { summary: "Order" } } });
   await click("Classic graph editor");
   await user.selectOptions(screen.getByLabelText("Link target kind"), "capture");
   await user.type(screen.getByLabelText("Target id"), CAPTURE_ID);
@@ -265,7 +274,7 @@ it("keeps link and review drafts separate from document saves and from each othe
   await checkHidden("note", false);
   await click("Project contents");
   await click("Keep editing");
-  await click("Submit for review");
+  await review("Submit for review");
   expect(await screen.findByLabelText(/Feedback \(required/)).toBeVisible();
   expect(api.state.reviews.get(BRIEF_ID)?.[0]?.feedback).toBe("Check totals");
   await checkHidden("submitted", true);

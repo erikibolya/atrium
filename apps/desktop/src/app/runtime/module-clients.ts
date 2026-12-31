@@ -13,7 +13,7 @@ import type { ConnectionState } from "../../lib/events/client";
 import {
   createTauriCaptureModuleDefaults,
   type CaptureModuleDefaults,
-} from "../../modules/capture";
+} from "../../modules/capture/tauri-native";
 import { CaptureApiError } from "../../modules/capture/errors";
 import { createMemoryDraftStorage } from "../../modules/capture/storage";
 import { createUnavailableCaptureProvider } from "../../modules/capture/provider";
@@ -104,7 +104,7 @@ async function requestThroughProxy(
 }
 
 /**
- * Hub API transport over the Rust proxy. Only numeric revisions cross the bridge.
+ * Hub requests can carry a numeric revision and an optional submission key.
  */
 export function createHubBridgeTransport(apiClient: AtriumApiClient): HubTransport {
   return async (request: HubTransportRequest): Promise<HubTransportResponse> => {
@@ -114,6 +114,7 @@ export function createHubBridgeTransport(apiClient: AtriumApiClient): HubTranspo
       query: request.query as Record<string, QueryValue> | undefined,
       body: request.body,
       ifMatch: request.ifMatch,
+      idempotencyKey: request.idempotencyKey,
     });
     return response;
   };
@@ -134,6 +135,9 @@ export function createStudioBridgeTransport(apiClient: AtriumApiClient): StudioT
   };
   transport.loadPreview = (path, mode, artifacts) =>
     protectedPreview((url) => apiClient.raw("GET", url), path, mode, artifacts);
+  // The packaged WebView restricts frame-src to local media and Brief prototypes.
+  // Never send a signed URL to a blocked frame or include it in a CSP report.
+  transport.allowLiveFrame = false;
   return transport;
 }
 

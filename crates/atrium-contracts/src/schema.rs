@@ -25,6 +25,7 @@
 //! are stable (`https://contracts.atrium.local/schemas/v1/<file>`), object properties and
 //! `required` arrays are sorted, and no host paths or timestamps appear.
 
+mod captures;
 mod studio;
 
 use std::path::Path;
@@ -890,10 +891,265 @@ fn pagination_params() -> Vec<(&'static str, Value)> {
     ]
 }
 
-fn signed_update_paths(doc: &mut OpenApiDoc) {
+fn json_body_limit(op: &mut Value, bytes: usize) {
+    op["requestBody"]["x-atrium-max-bytes"] = json!(bytes);
+    op["requestBody"]["description"] = json!(format!(
+        "UTF-8 JSON, at most {bytes} bytes including escaping and whitespace."
+    ));
+    op["responses"]["413"] = json!({"$ref":"#/components/responses/ApiError"});
+}
+
+fn task_submission_paths(doc: &mut OpenApiDoc) {
+    use crate::tasks::{
+        GoalIntakeRequest, GoalIntakeResponse, MAX_INTAKE_JSON_BODY_BYTES, MAX_TASK_JSON_BODY_BYTES,
+    };
+
+    let tasks = "/api/v1/projects/{project_id}/tasks";
+    let intake = "/api/v1/projects/{project_id}/intake";
+    doc.add_post::<CreateTaskRequest, TaskView>(
+        tasks,
+        "tasks_create",
+        "tasks",
+        "Create a task",
+        "200",
+    );
+    doc.add_post::<GoalIntakeRequest, GoalIntakeResponse>(
+        intake,
+        "create_goal_intake",
+        "tasks",
+        "Submit a goal and its attachments for approval or queueing",
+        "201",
+    );
+    for (path, status, lookup_id, bytes, policy) in [
+        (
+            tasks,
+            "200",
+            "tasks_replay",
+            MAX_TASK_JSON_BODY_BYTES,
+            "Requires task:write. The new task stays in the backlog.",
+        ),
+        (
+            intake,
+            "201",
+            "goal_intake_replay",
+            MAX_INTAKE_JSON_BODY_BYTES,
+            "Requires task:write and task:queue. Attach at most 5 files \
+            (5 MiB each, 10 MiB total after base64 decoding). A pending approver keeps \
+            the task in the backlog.",
+        ),
+    ] {
+        let op = &mut doc.paths[path]["post"];
+        json_body_limit(op, bytes);
+        op["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
+        op["parameters"][0]["schema"]["format"] = json!("uuid");
+        op["parameters"]
+            .as_array_mut()
+            .expect("project path parameter")
+            .push(json!({
+                "name":"Idempotency-Key","in":"header","required":false,
+                "description":"Supply once, with visible ASCII characters excluding comma.",
+                "schema":{"type":"string","minLength":1,"maxLength":200,"pattern":"^[!-+\\--~]+$"}
+            }));
+        let description = format!(
+            "{policy} Sessions require CSRF protection. A writable PAT with a team allowlist \
+             must supply an allowed team_id; omission or an excluded team returns 404. \
+             For other callers omission uses the project default team. A receipt is valid for \
+             24 hours per account, project, operation and key. An exact replay requires current \
+             access and available evidence and returns the original response and ETag. \
+             Changing the payload under the same key returns 409 idempotency_conflict."
+        );
+        op["description"] = json!(format!(
+            "{description} Without a key, or after expiry, each successful POST creates a new task. \
+             New submissions require an active custom role in the target team or shared across \
+             the project. Unavailable custom roles return 422 validation_failed at /role_key \
+             (invalid_reference). Built-in roles retain their defaults. Exact replays do not \
+             revalidate role availability."
+        ));
+        op["responses"][status]["headers"]["ETag"] = json!({
+            "description":"Revision of the submitted task.",
+            "schema":{"type":"string","example":"W/\"1\""}
+        });
+        op["responses"][status]["headers"]["X-Atrium-Idempotent-Replay"] = json!({
+            "description":"True on an exact replay.","schema":{"type":"boolean"}
+        });
+        for code in ["400", "401", "403", "404", "409", "415", "422"] {
+            op["responses"][code] = json!({"$ref":"#/components/responses/ApiError"});
+        }
+        let mut lookup = op.clone();
+        lookup["operationId"] = json!(lookup_id);
+        lookup["summary"] = json!("Check a previous submission");
+        lookup["description"] = json!(format!(
+            "Send the original JSON and Idempotency-Key. This lookup never creates or queues work. \
+             Missing key: 422. Absent or expired receipt: 404. {description}"
+        ));
+        lookup["parameters"][1]["required"] = json!(true);
+        doc.insert("post", &format!("{path}/replay"), lookup);
+    }
+}
+
+fn team_and_metrics_paths(doc: &mut OpenApiDoc) {
+    use crate::metrics::{MAX_METRICS_BUCKETS, ProjectMetricsResponse, ProjectMetricsView};
+
+    let teams = "/api/v1/projects/{project_id}/teams";
+    let metrics = "/api/v1/projects/{project_id}/metrics";
+    let uuid = json!({
+        "type":"string", "format":"uuid",
+        "pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    });
+    doc.add_get::<crate::teams::TeamPage>(
+        teams,
+        "list_project_teams",
+        "teams",
+        "List visible project teams, including archived teams",
+        &pagination_params(),
+    );
+    let timestamp = json!({
+        "type":"string", "format":"date-time", "pattern":crate::time::TIMESTAMP_PATTERN
+    });
+    // Flattening the snapshot into the HTTP response would otherwise hide the base schema.
+    let _ = doc.schemas.reference::<ProjectMetricsView>();
+    doc.add_get::<ProjectMetricsResponse>(
+        metrics,
+        "get_project_metrics",
+        "metrics",
+        "Read project or team metrics with a per-role breakdown",
+        &[
+            ("from", timestamp.clone()),
+            ("to", timestamp),
+            (
+                "bucket",
+                json!({"type":"string","enum":["hour","day"],"default":"hour"}),
+            ),
+            ("team_id", uuid.clone()),
+            (
+                "role_key",
+                json!({"type":"string","minLength":1,"maxLength":64,"pattern":r"\S"}),
+            ),
+        ],
+    );
+    for (path, details) in [
+        (teams, "PAT scope: project:read. The team allowlist applies before pagination. \
+            Teams are ordered by created_at then id, both descending. When has_more is true, \
+            pass next_cursor as cursor for this project's next page. Otherwise next_cursor is omitted. \
+            A malformed or mismatched cursor returns 400 invalid_cursor. A limit that cannot be parsed \
+            as u32 returns 400 malformed_request; an out-of-range u32 returns 422 validation_failed.".to_owned()),
+        (metrics, format!("PAT scope: project:read or run:read. A PAT with a team allowlist must \
+            specify an allowed team_id; omission or a team outside the allowlist returns 404. \
+            Otherwise omitting team_id selects the whole project. A malformed team_id returns 400 \
+            malformed_request. The UTC window [from, to) must have from < to and intersect at most \
+            {MAX_METRICS_BUCKETS} buckets. The default to is the next UTC bucket boundary; from defaults \
+            to 24 hours or 7 days before to for hour or day respectively. Timestamps require millisecond \
+            precision and Z. The server trims timestamps, bucket and role_key. The trimmed role_key \
+            (1–64 characters) filters only role_metrics by exact match and is echoed as role_filter \
+            only when supplied. Invalid timestamps, window, bucket or role_key return 422 validation_failed.")),
+    ] {
+        let op = &mut doc.paths[path]["get"];
+        op["parameters"][0]["schema"] = uuid.clone();
+        op["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
+        op["description"] = json!(format!(
+            "Requires project access via session or PAT (read-only allowed). Project allowlist \
+             restrictions apply; missing or inaccessible projects return 404. Agent tokens and \
+             insufficient scopes return 403. Unknown or repeated parameters return 400 malformed_request. \
+             {details}"
+        ));
+        for code in ["400", "401", "403", "404", "422"] {
+            op["responses"][code] = json!({"$ref":"#/components/responses/ApiError"});
+        }
+    }
+}
+
+fn migration_paths(doc: &mut OpenApiDoc) {
+    use crate::migration::{export::ProjectExport, import::ImportReport};
+
+    let project = "/api/v1/ops/exports/projects/{project_id}";
+    let artifact = "/api/v1/ops/exports/projects/{project_id}/artifacts/{artifact_id}";
+    let imports = "/api/v1/ops/imports";
+    let access = "Requires a global owner or admin using a session or an unrestricted writable PAT with ops:admin or ops:action (no project or team restrictions).";
+    doc.add_get::<ProjectExport>(
+        project,
+        "ops_export_project",
+        "ops",
+        "Export a project manifest and JSON Lines files",
+        &[],
+    );
+    doc.insert(
+        "get",
+        artifact,
+        build_operation(
+            artifact,
+            "ops_export_artifact",
+            "ops",
+            "Download verified artifact bytes listed in a project export",
+            None,
+            None,
+            "200",
+            Some((
+                "application/octet-stream",
+                json!({"type":"string","format":"binary"}),
+            )),
+            &[],
+        ),
+    );
+    for path in [project, artifact] {
+        let op = &mut doc.paths[path]["get"];
+        op["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
+        op["description"] = json!(format!("{access} Send no query parameters."));
+        for param in op["parameters"].as_array_mut().expect("export path IDs") {
+            param["schema"]["format"] = json!("uuid");
+        }
+        op["responses"]["200"]["headers"]["Cache-Control"] =
+            json!({"schema":{"type":"string","const":"no-store"}});
+    }
+    let headers = &mut doc.paths[artifact]["get"]["responses"]["200"]["headers"];
+    headers["Content-Disposition"] = json!({"schema":{"type":"string","const":"attachment"}});
+    headers["X-Content-Type-Options"] = json!({"schema":{"type":"string","const":"nosniff"}});
+
+    let file = json!({"type":"string","format":"binary","description":"Exact converter JSON bytes, up to 8 MiB."});
+    let body = json!({
+        "type":"object",
+        "description":"Send parts once, in order: mode, plan_sha256 (required for commit, optional for dry_run), import-plan.json, import-payload.json, artifact-manifest.json, then one blob-<lowercase SHA-256 hex> part per distinct manifest blob. Preserve original bytes including final newlines. Media limit: 64 MiB total; request limit: 89 MiB.",
+        "required":["mode","import-plan.json","import-payload.json","artifact-manifest.json"],
+        "properties":{
+            "mode":{"type":"string","enum":["dry_run","commit"]},
+            "plan_sha256":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$","description":"Digest of the reviewed import-plan.json bytes returned by dry_run."},
+            "import-plan.json":file,
+            "import-payload.json":file,
+            "artifact-manifest.json":file
+        },
+        "if":{"properties":{"mode":{"const":"commit"}}},
+        "then":{"required":["plan_sha256"]},
+        "patternProperties":{"^blob-[0-9a-f]{64}$":{"type":"string","format":"binary"}},
+        "additionalProperties":false
+    });
+    let mut import = build_operation(
+        imports,
+        "ops_import_history",
+        "ops",
+        "Validate or commit a normalized legacy history bundle",
+        Some(body),
+        Some("multipart/form-data"),
+        "200",
+        Some(("application/json", doc.schemas.reference::<ImportReport>())),
+        &[],
+    );
+    let multipart = &mut import["requestBody"]["content"]["multipart/form-data"];
+    for name in [
+        "import-plan.json",
+        "import-payload.json",
+        "artifact-manifest.json",
+    ] {
+        multipart["encoding"][name] = json!({"contentType":"application/json"});
+    }
+    import["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
+    import["description"] = json!(format!(
+        "{access} Sessions require X-CSRF-Token and the atrium_csrf cookie for both modes. dry_run validates without writes. Repeat commits of the same plan return a replay report."
+    ));
+    doc.insert("post", imports, import);
+}
+
+fn worker_update_paths(doc: &mut OpenApiDoc) {
     use crate::updates::{
-        ScheduleUpdateRequest, ScheduleUpdateResponse, StaleBuildSnapshot, UpdateJobListResponse,
-        UpdateJobView, WorkerUpdateClaimRequest, WorkerUpdateJobResponse, WorkerUpdateStateReport,
+        WorkerUpdateClaimRequest, WorkerUpdateJobResponse, WorkerUpdateStateReport,
         WorkerUpdateStateResponse,
     };
     let claim = "/api/v1/worker/update-jobs/claim";
@@ -906,6 +1162,14 @@ fn signed_update_paths(doc: &mut OpenApiDoc) {
         "200",
     );
     doc.paths[claim]["post"]["responses"]["204"] = json!({"description":"No eligible job"});
+    doc.paths[claim]["post"]["description"] = json!(
+        "A managed launcher supplies expected_job_id. An eligible job with a different id \
+         returns 409 conflict without incrementing its attempt. Omit the field for an unpinned claim."
+    );
+    for code in ["400", "409", "422"] {
+        doc.paths[claim]["post"]["responses"][code] =
+            json!({"$ref":"#/components/responses/ApiError"});
+    }
     doc.add_post::<WorkerUpdateStateReport, WorkerUpdateStateResponse>(
         state,
         "update_job_state",
@@ -916,8 +1180,60 @@ fn signed_update_paths(doc: &mut OpenApiDoc) {
     for path in [claim, state] {
         doc.paths[path]["post"]["security"] = json!([{"bearerAgentToken":[]}]);
     }
+    replay_header(doc, state);
+}
+
+fn replay_header(doc: &mut OpenApiDoc, path: &str) {
+    doc.paths[path]["post"]["responses"]["200"]["headers"] = json!({
+        "X-Atrium-Idempotent-Replay":{"description":"Present on an exact replay","schema":{"type":"boolean"}}
+    });
+}
+
+fn ops_worker_paths(doc: &mut OpenApiDoc) {
+    let workers = "/api/v1/ops/workers";
+    let detail = "/api/v1/ops/workers/{worker_id}";
+    doc.add_get::<crate::metrics::OpsWorkersView>(
+        workers,
+        "ops_worker_list",
+        "ops",
+        "List worker health and capacity",
+        &[],
+    );
+    doc.add_get::<crate::ops::OpsWorkerDetailView>(
+        detail,
+        "ops_worker_detail",
+        "ops",
+        "Inspect a worker and its active update",
+        &[],
+    );
+    let access = "Global owner or admin with a session or a PAT with ops:read or ops:admin. \
+                  Read-only tokens are accepted. No query parameters.";
+    for path in [workers, detail] {
+        let op = &mut doc.paths[path]["get"];
+        op["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
+        op["description"] = json!(access);
+        for code in ["401", "403", "422"] {
+            op["responses"][code] = json!({"$ref":"#/components/responses/ApiError"});
+        }
+    }
+    let op = &mut doc.paths[detail]["get"];
+    op["responses"]["404"] = json!({"$ref":"#/components/responses/ApiError"});
+    op["description"] = json!(format!(
+        "{access} Use active_update_job_id to inspect a job outside the recent update history. \
+         Only an explicit update_recovery_available=true indicates the worker met the offline \
+         and lease checks at as_of. This grants no permission. Abandon rechecks them under lock."
+    ));
+}
+
+fn signed_update_paths(doc: &mut OpenApiDoc) {
+    use crate::updates::{
+        AbandonUpdateRequest, ScheduleUpdateRequest, ScheduleUpdateResponse, StaleBuildSnapshot,
+        UpdateJobListResponse, UpdateJobView,
+    };
+    worker_update_paths(doc);
     let updates = "/api/v1/ops/updates";
     let detail = "/api/v1/ops/updates/{job_id}";
+    let abandon = "/api/v1/ops/updates/{job_id}/abandon";
     let builds = "/api/v1/ops/updates/stale-builds";
     let refresh = "/api/v1/ops/updates/stale-builds/refresh";
     doc.add_get::<UpdateJobListResponse>(
@@ -937,6 +1253,24 @@ fn signed_update_paths(doc: &mut OpenApiDoc) {
         "Inspect one worker update and its recorded evidence",
         &[],
     );
+    doc.add_post::<AbandonUpdateRequest, UpdateJobView>(
+        abandon,
+        "update_job_abandon",
+        "ops",
+        "Mark one interrupted update on a stopped worker as failed",
+        "200",
+    );
+    let op = &mut doc.paths[abandon]["post"];
+    op["description"] = json!(
+        "Global owner or admin with session and CSRF or a writable ops:admin PAT. \
+         Confirm the service is stopped and the local installation has been inspected. \
+         Requires an offline worker with no fresh registration, heartbeat or live lease. \
+         A changed job or repeated request returns 409. Reload the job before deciding again. \
+         This releases the server update hold; it cannot restart or roll back the worker."
+    );
+    for code in ["400", "401", "403", "404", "409", "422"] {
+        op["responses"][code] = json!({"$ref":"#/components/responses/ApiError"});
+    }
     doc.add_post::<ScheduleUpdateRequest, ScheduleUpdateResponse>(
         updates,
         "update_job_schedule",
@@ -948,11 +1282,7 @@ fn signed_update_paths(doc: &mut OpenApiDoc) {
         "name":"Idempotency-Key","in":"header","required":false,
         "schema":{"type":"string","minLength":1,"maxLength":200}
     }]);
-    for path in [state, updates] {
-        doc.paths[path]["post"]["responses"]["200"]["headers"] = json!({
-            "X-Atrium-Idempotent-Replay":{"description":"Present on an exact replay","schema":{"type":"boolean"}}
-        });
-    }
+    replay_header(doc, updates);
     doc.add_get::<StaleBuildSnapshot>(
         builds,
         "stale_builds",
@@ -980,6 +1310,7 @@ fn signed_update_paths(doc: &mut OpenApiDoc) {
         (updates, "get"),
         (updates, "post"),
         (detail, "get"),
+        (abandon, "post"),
         (builds, "get"),
         (refresh, "post"),
     ] {
@@ -1316,8 +1647,122 @@ fn capture_discussion_paths(doc: &mut OpenApiDoc) {
     );
 }
 
+fn visual_proof_paths(doc: &mut OpenApiDoc) {
+    use crate::proof::{VisualProofCompareView, VisualProofProjectView};
+    use crate::visual::{ConfirmProofRequest, ConfirmProofResponse};
+
+    let task = "/api/v1/tasks/{task_id}/visual-proof";
+    let project = "/api/v1/projects/{project_id}/visual-proof";
+    let confirm = "/api/v1/tasks/{task_id}/confirm";
+    doc.add_get::<VisualProofCompareView>(
+        task,
+        "get_task_visual_proof",
+        "capture",
+        "Compare intake and proof rounds, annotations, artifacts and review status",
+        &[],
+    );
+    doc.add_get::<VisualProofProjectView>(
+        project,
+        "get_project_visual_proof",
+        "capture",
+        "List bounded task summaries with visual rounds and reasons for attention",
+        &[],
+    );
+    doc.add_post::<ConfirmProofRequest, ConfirmProofResponse>(
+        confirm,
+        "confirm_proof",
+        "capture",
+        "Acknowledge the latest proof round",
+        "200",
+    );
+    for (path, method) in [(task, "get"), (project, "get"), (confirm, "post")] {
+        let op = &mut doc.paths[path][method];
+        op["parameters"][0]["schema"]["format"] = json!("uuid");
+        op["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
+    }
+    for path in [task, project] {
+        doc.paths[path]["get"]["description"] = json!(concat!(
+            "Requires project RunRead access. PATs need task:read, run:read or capture:read. ",
+            "Archived projects remain readable. Proof is evidence only and never bypasses ",
+            "verification or explicit review."
+        ));
+    }
+    doc.paths[task]["get"]["responses"]["200"]["headers"]["ETag"] = json!({
+        "description":"Task revision.", "schema":{"type":"string","example":"W/\"3\""}
+    });
+    doc.paths[confirm]["post"]["description"] = json!(concat!(
+        "Requires project RunAction access. Sessions require X-CSRF-Token; writable PATs ",
+        "need capture:write, task:review or run:write. Acknowledgement does not approve ",
+        "review or merge. A stale round or incomplete chain returns 409."
+    ));
+}
+
+fn worker_proof_upload(doc: &mut OpenApiDoc) {
+    use crate::proof::{
+        MAX_PROOF_ARTIFACTS, MAX_PROOF_METADATA_BYTES, ProofRoundUploadMetadata,
+        ProofRoundUploadResponse,
+    };
+
+    let path = "/api/v1/worker/runs/{run_id}/proof-rounds";
+    let metadata = doc.schemas.reference::<ProofRoundUploadMetadata>();
+    let response = doc.schemas.reference::<ProofRoundUploadResponse>();
+    let form = json!({
+        "type":"object",
+        "description":format!(
+            "Send JSON metadata before artifact files (metadata limit: {MAX_PROOF_METADATA_BYTES} bytes). \
+             Supply one binary part per manifest part_name, with no duplicates or undeclared files."
+        ),
+        "required":["command_id","lease_id","lease_token","metadata"],
+        "properties":{
+            "command_id":{"type":"string","format":"uuid"},
+            "lease_id":{"type":"string","format":"uuid"},
+            "lease_token":{"type":"string","minLength":1,"writeOnly":true},
+            "metadata":metadata
+        },
+        "minProperties":5,
+        "maxProperties":4 + MAX_PROOF_ARTIFACTS,
+        "additionalProperties":{"type":"string","format":"binary"}
+    });
+    let mut op = build_operation(
+        path,
+        "upload_proof_round",
+        "worker",
+        "Upload a visual proof round for a leased run",
+        Some(form),
+        Some("multipart/form-data"),
+        "200",
+        Some(("application/json", response)),
+        &[],
+    );
+    op["description"] = json!(concat!(
+        "Requires worker:execute or worker:result and an active command lease for this run. ",
+        "Reusing an Idempotency-Key with a different payload returns 409. ",
+        "Timed annotations require exactly one visual artifact, a video with a known positive ",
+        "duration. The entire point or interval must fit that video's own timeline. ",
+        "Proof does not change verification, review or merge state."
+    ));
+    op["security"] = json!([{"bearerAgentToken":[]}]);
+    op["parameters"][0]["schema"]["format"] = json!("uuid");
+    if let Some(params) = op["parameters"].as_array_mut() {
+        params.push(json!({
+            "in":"header","name":crate::HEADER_IDEMPOTENCY_KEY,"required":false,
+            "schema":{"type":"string","minLength":1,"maxLength":200}
+        }));
+    }
+    op["requestBody"]["content"]["multipart/form-data"]["encoding"]["metadata"] =
+        json!({"contentType":"application/json"});
+    op["responses"]["200"]["headers"]["X-Atrium-Idempotent-Replay"] = json!({
+        "description":"Present on replay of the same proof upload.",
+        "schema":{"type":"boolean","const":true}
+    });
+    doc.insert("post", path, op);
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_openapi_paths(doc: &mut OpenApiDoc) {
+    team_and_metrics_paths(doc);
+    visual_proof_paths(doc);
+    worker_proof_upload(doc);
     capture_discussion_paths(doc);
     // Authentication.
     doc.add_post::<LoginRequest, AuthSessionView>(
@@ -1830,13 +2275,7 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "List project tasks",
         &pagination_params(),
     );
-    doc.add_post::<CreateTaskRequest, TaskView>(
-        "/api/v1/projects/{project_id}/tasks",
-        "tasks_create",
-        "tasks",
-        "Create a task",
-        "200",
-    );
+    task_submission_paths(doc);
     doc.add_get::<TaskView>(
         "/api/v1/tasks/{task_id}",
         "tasks_get",
@@ -1849,6 +2288,10 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "tasks_update",
         "tasks",
         "Update a task",
+    );
+    json_body_limit(
+        &mut doc.paths["/api/v1/tasks/{task_id}"]["patch"],
+        crate::tasks::MAX_TASK_JSON_BODY_BYTES,
     );
     doc.add_delete::<crate::lifecycle::DeleteTaskResponse>(
         "/api/v1/tasks/{task_id}",
@@ -2137,8 +2580,13 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "Get a registered worker",
         &[],
     );
+    migration_paths(doc);
+    ops_worker_paths(doc);
     signed_update_paths(doc);
     checkout_sync_paths(doc);
     environment_paths(doc);
     studio::paths(doc);
+    // Schemars numbers generic CursorPage definitions in registration order.
+    // Append new page types to keep the existing generated client models stable.
+    captures::paths(doc);
 }

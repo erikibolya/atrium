@@ -33,14 +33,14 @@ import { newIdempotencyKey } from "../../lib/api/idempotency";
 import { useStudioI18n } from "./i18n";
 import { localizedError } from "./errors";
 import { PreviewFrame } from "./PreviewFrame";
-import { livePreviewSandbox, sanitizePreviewUrl } from "./preview";
-import type { StudioMessageKey } from "./catalog";
+import { PreviewViewport, VIEWPORT_BOUNDS, type ZoomValue } from "./PreviewViewport";
+import { livePreviewSandbox } from "./preview";
+import { useLivePreview } from "./useLivePreview";
 import type {
   DesignRoundView,
   DesignStudyDetailView,
   DesignVariantDetailView,
   StudioApi,
-  StudioLivePreviewStatusView,
   StudioPreviewDescriptor,
   StudioRebuildResponse,
 } from "./types";
@@ -49,7 +49,6 @@ import type { StudioPermissions } from "./permissions";
 type ViewMode = "single" | "grid";
 type MediaMode = "preview" | "screenshot";
 type ViewportPreset = "variant" | "desktop" | "tablet" | "phone" | "custom";
-type ZoomValue = "fit" | "100" | "75" | "50";
 
 const VIEWPORT_PRESETS: Record<
   Exclude<ViewportPreset, "variant" | "custom">,
@@ -66,7 +65,7 @@ export const VIEWPORT_OPTIONS = [
   { id: "phone", width: 390, height: 844 },
 ] as const;
 
-export const VIEWPORT_BOUNDS = { min: 240, max: 7680 };
+export { VIEWPORT_BOUNDS };
 
 export interface VariantStageProps {
   api: StudioApi;
@@ -89,6 +88,51 @@ export interface VariantStageProps {
 function clampWidth(value: number): number {
   if (!Number.isFinite(value)) return VIEWPORT_BOUNDS.min;
   return Math.min(VIEWPORT_BOUNDS.max, Math.max(VIEWPORT_BOUNDS.min, Math.round(value)));
+}
+
+function PreviewWidthInput({ width, onWidth }: { width: number; onWidth: (value: number) => void }) {
+  const { t } = useStudioI18n();
+  // Keep incomplete digits local to this toolbar (inline or fullscreen).
+  const [draft, setDraft] = React.useState<string | null>(null);
+  React.useLayoutEffect(() => {
+    setDraft(null);
+  }, [width]);
+  const commit = () => {
+    if (draft) onWidth(clampWidth(Number(draft)));
+    setDraft(null);
+  };
+  return (
+    <Input
+      type="number"
+      inputSize="sm"
+      min={VIEWPORT_BOUNDS.min}
+      max={VIEWPORT_BOUNDS.max}
+      step={1}
+      value={draft ?? width}
+      aria-label={t("studio.viewport.widthLabel")}
+      data-viewport-width-input="true"
+      data-width-draft={draft !== null || undefined}
+      onChange={({ currentTarget }) => {
+        const next = currentTarget.valueAsNumber;
+        if (next === clampWidth(next)) {
+          setDraft(null);
+          onWidth(next);
+        } else {
+          setDraft(currentTarget.value);
+        }
+      }}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") commit();
+        if (event.key === "Escape" && draft !== null) {
+          event.preventDefault();
+          event.stopPropagation();
+          setDraft(null);
+        }
+      }}
+      className="w-20 font-mono"
+    />
+  );
 }
 
 export function VariantStage({
@@ -122,11 +166,6 @@ export function VariantStage({
   >({});
   const [descriptorRefresh, setDescriptorRefresh] = React.useState(0);
   const [failedChecks, setFailedChecks] = React.useState<string[]>([]);
-  const [livePreview, setLivePreview] = React.useState<
-    (StudioLivePreviewStatusView & { observedRevision: number }) | null
-  >(null);
-  const [livePreviewBusy, setLivePreviewBusy] = React.useState(false);
-  const [livePreviewError, setLivePreviewError] = React.useState<unknown>(null);
 
   const sortedRounds = React.useMemo(
     () => [...rounds].sort((a, b) => a.round_number - b.round_number),
@@ -197,103 +236,22 @@ export function VariantStage({
     };
   }, [api, projectId, studyId, roundVariants, study.revision, descriptorRefresh]);
 
-  const liveRequest = React.useRef(0);
-  const sessionRevisions = React.useRef(new Map<string, number>());
-  const acceptLive = React.useCallback((status: StudioLivePreviewStatusView) => {
-    const id = status.session?.id;
-    const observedRevision = (id && sessionRevisions.current.get(id)) || study.revision;
-    if (id) sessionRevisions.current.set(id, observedRevision);
-    setLivePreview({ ...status, observedRevision });
-  }, [study.revision]);
+  const live = useLivePreview(
+    api, projectId, studyId, study, selectedVariant,
+    selectedVariant ? descriptors[selectedVariant.id]?.preview_origin : undefined,
+  );
 
-  React.useLayoutEffect(() => {
-    const sequence = ++liveRequest.current;
-    setLivePreview(null);
-    setLivePreviewBusy(false);
-    setLivePreviewError(null);
-    const probe = api.getLivePreview;
-    if (!probe) return;
-    probe
-      .call(api, projectId, studyId)
-      .then((status) => {
-        if (sequence === liveRequest.current) acceptLive(status);
-      })
-      .catch((caught: unknown) => {
-        if (sequence === liveRequest.current) setLivePreviewError(caught);
-      });
-    return () => {
-      liveRequest.current++;
-    };
-  }, [api, projectId, studyId, selectedVariant?.id, selectedVariant?.updated_at, acceptLive]);
-
-  const handleStartLivePreview = async () => {
-    const start = api.startLivePreview;
-    if (!start || !selectedVariant || livePreviewBusy) return;
-    const sequence = ++liveRequest.current;
-    setLivePreviewBusy(true);
-    setLivePreviewError(null);
-    try {
-      const status = await start.call(api, projectId, studyId, selectedVariant.id);
-      if (sequence === liveRequest.current) acceptLive(status);
-    } catch (caught) {
-      if (sequence === liveRequest.current) setLivePreviewError(caught);
-    } finally {
-      if (sequence === liveRequest.current) setLivePreviewBusy(false);
-    }
-  };
-
-  const handleStopLivePreview = async () => {
-    const stop = api.stopLivePreview;
-    if (!stop || livePreviewBusy) return;
-    const sequence = ++liveRequest.current;
-    setLivePreviewBusy(true);
-    setLivePreviewError(null);
-    try {
-      const status = await stop.call(api, projectId, studyId);
-      if (sequence === liveRequest.current) acceptLive(status);
-    } catch (caught) {
-      if (sequence === liveRequest.current) setLivePreviewError(caught);
-    } finally {
-      if (sequence === liveRequest.current) setLivePreviewBusy(false);
-    }
-  };
-
-  const candidate = livePreview?.enabled && livePreview.session?.study_id === studyId
-    ? livePreview.session : undefined;
-  const liveSession = candidate && selectedVariant &&
-    livePreview?.observedRevision === study.revision && selectedVariant.study_id === studyId &&
-    candidate.variant_id === selectedVariant.id &&
-    Date.parse(candidate.started_at) >= Math.max(Date.parse(study.updated_at), Date.parse(selectedVariant.updated_at))
-    ? candidate : undefined;
-  const liveActive =
-    candidate !== undefined && !candidate.stopped_at &&
-    ((Date.parse(candidate.expires_at) > Date.now() &&
-      (candidate.status === "ready" || candidate.status === "starting")) ||
-      candidate.status === "stop_failed");
-  const liveFrameUrl =
-    liveSession?.status === "ready" && liveSession.preview_url &&
-    (selectedVariant?.state === "ready" || selectedVariant?.state === "approved") &&
-    !liveSession.stopped_at && Date.parse(liveSession.expires_at) > Date.now()
-      ? sanitizePreviewUrl(liveSession.preview_url)
-      : null;
-  const liveVariantRendered =
-    selectedVariant?.state === "ready" || selectedVariant?.state === "approved";
-
-  const variantRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
-  const presetRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
+  const controlsId = React.useId();
   const fullscreenTriggerRef = React.useRef<HTMLButtonElement | null>(null);
-  const dragRef = React.useRef<{ startX: number; startWidth: number } | null>(null);
-
-  const selectVariantByIndex = (index: number, focus = true) => {
-    const target = roundVariants[index];
-    if (!target) return;
-    onSelectVariant(target.id);
-    if (focus) {
-      requestAnimationFrame(() => variantRefs.current[target.id]?.focus());
-    }
-  };
 
   const handleVariantKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    // Both strips stay mounted during fullscreen. Move within this strip only.
+    const selectVariantByIndex = (next: number) => {
+      const target = roundVariants[next];
+      if (!target) return;
+      event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="option"]')[next]?.focus();
+      onSelectVariant(target.id);
+    };
     if (event.key === "ArrowRight" || event.key === "ArrowDown") {
       event.preventDefault();
       selectVariantByIndex((index + 1) % roundVariants.length);
@@ -343,8 +301,8 @@ export function VariantStage({
       event.preventDefault();
       const next = presetOrder[nextIndex];
       if (!next) return;
+      event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIndex]?.focus();
       choosePreset(next);
-      requestAnimationFrame(() => presetRefs.current[next]?.focus());
     }
   };
 
@@ -354,51 +312,6 @@ export function VariantStage({
       width: clampWidth(nextWidth),
       height: previous.height,
     }));
-  };
-
-  const commitResize = (delta: number) => {
-    setViewport((previous) => ({
-      kind: "custom",
-      width: clampWidth(previous.width + delta),
-      height: previous.height,
-    }));
-  };
-
-  const handleResizeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    const step = event.shiftKey ? 100 : 20;
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      commitResize(-step);
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      commitResize(step);
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      setViewport((previous) => ({ ...previous, kind: "custom", width: VIEWPORT_BOUNDS.min }));
-    } else if (event.key === "End") {
-      event.preventDefault();
-      setViewport((previous) => ({ ...previous, kind: "custom", width: VIEWPORT_BOUNDS.max }));
-    }
-  };
-
-  const handleResizePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    dragRef.current = { startX: event.clientX, startWidth: viewport.width };
-    const handleMove = (moveEvent: PointerEvent) => {
-      const drag = dragRef.current;
-      if (!drag) return;
-      setCustomWidth(drag.startWidth + (moveEvent.clientX - drag.startX));
-    };
-    const stop = () => {
-      dragRef.current = null;
-      window.removeEventListener("pointermove", handleMove);
-      window.removeEventListener("pointerup", stop);
-      window.removeEventListener("pointercancel", stop);
-    };
-    window.addEventListener("pointermove", handleMove);
-    window.addEventListener("pointerup", stop);
-    window.addEventListener("pointercancel", stop);
   };
 
   const handleRebuild = async (variantId: string) => {
@@ -444,9 +357,8 @@ export function VariantStage({
         : {}),
     });
 
-  const zoomScale = zoom === "fit" ? 1 : Number(zoom) / 100;
-  const scaledWidth = Math.max(1, Math.round(viewport.width * zoomScale));
-  const scaledHeight = Math.max(1, Math.round(viewport.height * zoomScale));
+  const sizeFor = (variant: DesignVariantDetailView) =>
+    viewport.kind === "variant" ? variant.viewport : viewport;
 
   const renderFrame = (
     variant: DesignVariantDetailView,
@@ -522,6 +434,10 @@ export function VariantStage({
       >
         <PreviewFrame
           key={`${projectId}:${studyId}:${variant.id}:${media}:${variant.updated_at}:${descriptorRefresh}`}
+          viewport={{
+            width: sizeFor(variant).width, height: sizeFor(variant).height,
+            preset: viewport.kind, zoom, onWidth: options.grid ? undefined : setCustomWidth,
+          }}
           loadPreview={api.loadPreview}
           artifacts={variant.metadata?.artifacts}
           mode={media}
@@ -625,59 +541,62 @@ export function VariantStage({
             className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-subtle bg-panel px-2 py-1 text-xs text-secondary"
           >
             <span className="font-medium text-primary">{t("studio.livePreview.title")}</span>
-            {livePreviewError ? (
+            {live.error ? (
               <span role="alert" className="text-danger">
-                {t("studio.livePreview.error")} {localizedError(i18n, livePreviewError)}
+                {t("studio.livePreview.error")} {localizedError(i18n, live.error)}
               </span>
             ) : null}
-            {!livePreview ? (
-              <span>{t("studio.livePreview.loading")}</span>
-            ) : !livePreview.enabled ? (
+            {!live.preview ? (
+              live.error ? null : <span>{t("studio.livePreview.loading")}</span>
+            ) : !live.preview.enabled ? (
               <span data-live-preview-state="disabled">
                 {t("studio.livePreview.disabled")}
               </span>
             ) : (
               <>
-                <span data-live-preview-state={liveSession?.status ?? (liveActive ? "other" : "idle")}>
-                  {liveSession
-                    ? t(
-                        `studio.livePreview.status.${liveSession.status}` as StudioMessageKey,
-                      )
-                    : t(liveActive ? "studio.livePreview.other" : "studio.livePreview.idle")}
+                <span role="status" data-live-preview-state={live.status ?? (live.active ? "other" : "idle")}>
+                  {live.status
+                    ? t(`studio.livePreview.status.${live.status}` as const)
+                    : t(live.active ? "studio.livePreview.other" : "studio.livePreview.idle")}
                 </span>
-                {liveSession ? (
+                {live.session && (live.status === "ready" || live.status === "starting") ? (
                   <span data-live-preview-expires="true">
                     {t("studio.livePreview.expires", {
-                      time: i18n.formatDate(liveSession.expires_at),
+                      time: i18n.formatDate(live.session.expires_at),
                     })}
                   </span>
                 ) : null}
-                {permissions.canWriteDesign && liveVariantRendered && !liveActive ? (
+                {api.allowLiveFrame === false ? (
+                  <span>{t("studio.livePreview.desktop")}</span>
+                ) : live.status === "ready" && !live.frameUrl && media === "preview" ? (
+                  <span className="text-warning">{t("studio.livePreview.unavailable")}</span>
+                ) : null}
+                {permissions.canWriteDesign && api.startLivePreview && live.rendered && !live.active ? (
                   <Button
                     type="button"
                     variant="secondary"
                     size="xs"
-                    disabled={livePreviewBusy}
-                    onClick={() => void handleStartLivePreview()}
+                    disabled={live.busy}
+                    onClick={() => void live.change("start")}
                     data-live-preview-start="true"
                   >
                     <Play className="size-3" aria-hidden="true" />
-                    {livePreviewBusy
+                    {live.busy
                       ? t("studio.livePreview.startingAction")
                       : t("studio.livePreview.start")}
                   </Button>
                 ) : null}
-                {permissions.canWriteDesign && liveActive ? (
+                {permissions.canWriteDesign && api.stopLivePreview && live.active ? (
                   <Button
                     type="button"
                     variant="ghost"
                     size="xs"
-                    disabled={livePreviewBusy}
-                    onClick={() => void handleStopLivePreview()}
+                    disabled={live.busy}
+                    onClick={() => void live.change("stop")}
                     data-live-preview-stop="true"
                   >
                     <Square className="size-3" aria-hidden="true" />
-                    {livePreviewBusy
+                    {live.busy
                       ? t("studio.livePreview.stopping")
                       : t("studio.livePreview.stop")}
                   </Button>
@@ -701,68 +620,33 @@ export function VariantStage({
             {warnings.join(" · ")}
           </div>
         ) : null}
-        <div className="flex min-h-0 flex-1 justify-center overflow-auto bg-canvas p-3">
-          {liveFrameUrl ? (
-            <div
-              data-live-preview-frame="true"
-              className="relative inline-block w-full max-w-[1280px] self-start align-top"
-            >
-              <iframe
-                data-live-preview-iframe="true"
-                src={liveFrameUrl}
-                title={t("studio.livePreview.frameTitle", { name: selectedVariant.name })}
-                sandbox={livePreviewSandbox(liveFrameUrl)}
-                referrerPolicy="no-referrer"
-                className="h-[70vh] min-h-80 w-full rounded-sm border border-default bg-panel"
-              />
+        <div className="flex min-h-0 flex-1 justify-center overflow-auto bg-canvas">
+          {media === "preview" && live.frameUrl ? (
+            <div data-live-preview-frame="true" className="h-full w-full overflow-hidden">
+              <PreviewViewport
+                width={sizeFor(selectedVariant).width}
+                height={sizeFor(selectedVariant).height}
+                preset={viewport.kind}
+                zoom={zoom}
+                onWidth={setCustomWidth}
+              >
+                <iframe
+                  key={live.session?.id}
+                  data-live-preview-iframe="true"
+                  src={live.frameUrl}
+                  title={t("studio.livePreview.frameTitle", { name: selectedVariant.name })}
+                  sandbox={livePreviewSandbox(live.frameUrl)}
+                  referrerPolicy="no-referrer"
+                  className="h-full w-full border-0 bg-panel"
+                />
+              </PreviewViewport>
             </div>
           ) : selectedVariant.state === "pending" ? (
             <div className="w-full max-w-md">
               {renderFrame(selectedVariant, { grid: false, lazy: false })}
             </div>
           ) : (
-            <div className="relative inline-block max-w-full align-top">
-              <div
-                data-preview-frame-wrap="true"
-                style={{
-                  width: zoom === "fit" ? undefined : `${scaledWidth}px`,
-                  height: zoom === "fit" ? undefined : `${scaledHeight}px`,
-                  maxWidth: zoom === "fit" ? "100%" : undefined,
-                }}
-                className={cn(zoom === "fit" ? "max-h-full" : "")}
-              >
-                <div
-                  data-preview-viewport="true"
-                  data-preview-width={viewport.width}
-                  data-preview-height={viewport.height}
-                  data-viewport-preset={viewport.kind}
-                  data-zoom={zoom}
-                  style={{
-                    width: `${viewport.width}px`,
-                    height: `${viewport.height}px`,
-                    ...(zoomScale === 1
-                      ? {}
-                      : { transform: `scale(${zoomScale})`, transformOrigin: "top left" }),
-                  }}
-                  className="overflow-hidden rounded-sm border border-default bg-canvas shadow-[var(--atrium-shadow-panel)]"
-                >
-                  {renderFrame(selectedVariant, { grid: false, lazy: false })}
-                </div>
-              </div>
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                aria-label={t("studio.viewport.resize")}
-                aria-valuemin={VIEWPORT_BOUNDS.min}
-                aria-valuemax={VIEWPORT_BOUNDS.max}
-                aria-valuenow={viewport.width}
-                tabIndex={0}
-                data-preview-resizer="true"
-                onKeyDown={handleResizeKeyDown}
-                onPointerDown={handleResizePointerDown}
-                className="absolute -right-1 top-0 h-full w-2 cursor-col-resize touch-none select-none rounded-sm bg-subtle outline-none transition-colors hover:bg-strong focus-visible:bg-strong focus-visible:ring-2 focus-visible:ring-focus-ring motion-reduce:transition-none"
-              />
-            </div>
+            renderFrame(selectedVariant, { grid: false, lazy: false })
           )}
         </div>
       </div>
@@ -802,12 +686,12 @@ export function VariantStage({
               >
                 <span className="truncate font-medium">{variant.name}</span>
                 <span className="shrink-0 font-mono text-xs text-muted">
-                  {viewportSummary(variant.viewport)}
+                  {viewportSummary(sizeFor(variant))}
                 </span>
               </button>
               <div
-                data-grid-preview-width={viewport.width}
-                data-grid-preview-height={viewport.height}
+                data-grid-preview-width={sizeFor(variant).width}
+                data-grid-preview-height={sizeFor(variant).height}
                 className="relative h-[220px] w-full overflow-hidden bg-canvas"
               >
                 {renderFrame(variant, { grid: true, lazy: true })}
@@ -844,11 +728,11 @@ export function VariantStage({
         className="flex shrink-0 flex-wrap items-center gap-1.5 px-2 py-1"
       >
         <div className="flex items-center gap-1">
-          <label htmlFor="studio-round-select" className="sr-only">
+          <label htmlFor={`${controlsId}-round-${inFullscreen}`} className="sr-only">
             {t("studio.round.selectLabel")}
           </label>
           <Select
-            id="studio-round-select"
+            id={`${controlsId}-round-${inFullscreen}`}
             aria-label={t("studio.round.selectLabel")}
             value={selectedRound?.id ?? ""}
             onChange={(event) => onSelectRound(event.target.value)}
@@ -920,11 +804,11 @@ export function VariantStage({
           </Button>
         </div>
         <div className="ml-auto flex items-center gap-1.5">
-          <label htmlFor="studio-zoom-select" className="sr-only">
+          <label htmlFor={`${controlsId}-zoom-${inFullscreen}`} className="sr-only">
             {t("studio.zoom.label")}
           </label>
           <Select
-            id="studio-zoom-select"
+            id={`${controlsId}-zoom-${inFullscreen}`}
             aria-label={t("studio.zoom.label")}
             value={zoom}
             onChange={(event) => setZoom(event.target.value as ZoomValue)}
@@ -960,7 +844,7 @@ export function VariantStage({
         <div
           role="radiogroup"
           aria-label={t("studio.viewport.aria")}
-          className="inline-flex items-center gap-0.5"
+          className="inline-flex flex-wrap items-center gap-0.5"
         >
           {presetOrder.map((preset) => {
             const checked = viewport.kind === preset;
@@ -973,9 +857,6 @@ export function VariantStage({
             return (
               <button
                 key={preset}
-                ref={(node) => {
-                  presetRefs.current[preset] = node;
-                }}
                 type="button"
                 role="radio"
                 aria-checked={checked}
@@ -1009,21 +890,7 @@ export function VariantStage({
         </span>
         <label className="ml-1 inline-flex items-center gap-1 text-xs text-muted">
           <span>{t("studio.viewport.widthLabel")}</span>
-          <Input
-            type="number"
-            inputSize="sm"
-            min={VIEWPORT_BOUNDS.min}
-            max={VIEWPORT_BOUNDS.max}
-            step={10}
-            value={viewport.width}
-            aria-label={t("studio.viewport.widthLabel")}
-            data-viewport-width-input="true"
-            onChange={(event) => {
-              const next = Number(event.target.value);
-              if (Number.isFinite(next)) setCustomWidth(next);
-            }}
-            className="w-20 font-mono"
-          />
+          <PreviewWidthInput width={viewport.width} onWidth={setCustomWidth} />
         </label>
         <span className="text-xs text-muted">
           {t("studio.viewport.heightLabel")}:{" "}
@@ -1053,9 +920,6 @@ export function VariantStage({
           return (
             <button
               key={variant.id}
-              ref={(node) => {
-                variantRefs.current[variant.id] = node;
-              }}
               type="button"
               role="option"
               aria-selected={selected}
@@ -1142,13 +1006,19 @@ export function VariantStage({
     >
       {renderToolbar()}
       {renderVariantStrip()}
-      {renderStage()}
+      {!fullscreen && renderStage()}
 
       <Dialog open={fullscreen} onOpenChange={setFullscreen}>
         <DialogContent
           showCloseButton={false}
           className="left-0 top-0 h-screen w-screen max-w-none translate-x-0 translate-y-0 gap-0 rounded-none border-0 bg-window p-0"
           data-studio-fullscreen="true"
+          onEscapeKeyDown={(event) => {
+            // Radix handles Escape in capture, before the input can cancel its draft.
+            if (event.target instanceof HTMLInputElement && event.target.dataset.widthDraft) {
+              event.preventDefault();
+            }
+          }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             fullscreenTriggerRef.current?.focus();
@@ -1183,7 +1053,7 @@ export function VariantStage({
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               {renderToolbar(true)}
               {renderVariantStrip()}
-              {renderStage()}
+              {fullscreen && renderStage()}
             </div>
           </div>
         </DialogContent>

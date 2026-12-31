@@ -12,8 +12,12 @@ import {
   Textarea,
 } from "@atrium/ui";
 import { ChevronDown, ChevronUp, Paperclip, X } from "lucide-react";
-import { blocksResubmission, localizedError, requireResponseMatch } from "./errors";
+import { verifiedRaster } from "../../lib/api/raster";
+import { blocksResubmission, localizedError } from "./errors";
+import { taskSubmission } from "./taskSubmission";
 import { useHubI18n } from "./i18n";
+import { targetRoles, type TaskTarget } from "./taskTarget";
+import { HubApiError } from "./types";
 import type {
   CreateIntakeInput,
   HubApi,
@@ -65,14 +69,47 @@ function readFileAsBase64(file: File, signal: AbortSignal): Promise<string> {
 
 interface PendingAttachment {
   id: string;
+  file: File;
   filename: string;
   size: number;
   /** undefined while reading, null after a failed read. */
   data?: string | null;
 }
 
+// Decode only bounded static rasters matching the original local file. A file
+// without preview support still participates in the normal attachment flow.
+function AttachmentPreview({ file, data, label }: { file: File; data: string; label: string }) {
+  const [url, setUrl] = React.useState<string>();
+  React.useEffect(() => {
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) return;
+    let disposed = false;
+    let preview: string | undefined;
+    async function prepare() {
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer()));
+      if (disposed) return;
+      const hash = Array.from(digest, value => value.toString(16).padStart(2, "0")).join("");
+      const blob = await verifiedRaster(data, {
+        size_bytes: file.size, mime: file.type, sha256: `sha256:${hash}`,
+      }, MAX_ATTACHMENT_BYTES);
+      if (disposed) return;
+      preview = URL.createObjectURL(blob);
+      setUrl(preview);
+    }
+    void prepare().catch(() => undefined);
+    return () => {
+      disposed = true;
+      if (preview) URL.revokeObjectURL(preview);
+    };
+  }, [file, data]);
+  return url ? <img src={url} alt={label} className="size-10 shrink-0 rounded-sm object-contain"
+    onError={() => setUrl(undefined)} /> : null;
+}
+
 export interface TaskCreateDialogProps {
   api: HubApi;
+  target?: TaskTarget;
+  checkingTeam?: boolean;
+  canReadProject?: boolean;
   projectId: string;
   canWrite: boolean;
   canQueue: boolean;
@@ -94,6 +131,9 @@ export interface TaskCreateDialogProps {
  */
 export function TaskCreateDialog({
   api,
+  target = { mode: "implicit" },
+  checkingTeam,
+  canReadProject,
   projectId,
   canWrite,
   canQueue,
@@ -105,13 +145,27 @@ export function TaskCreateDialog({
 }: TaskCreateDialogProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
+  // Capture the route before accepting any text or files. Directory refreshes
+  // may suspend this draft, but can never change its destination.
+  const [origin] = React.useState({ api, projectId, route: target.mode, lockKind });
+  const { route } = origin;
+  const [team, setTeam] = React.useState(target.team);
+  const teamId = team?.id;
+  const choosing = route === "choose" && !team;
+  const changed = origin.api !== api || origin.projectId !== projectId || origin.lockKind !== lockKind ||
+    target.blocked || route !== target.mode ||
+    (route === "choose" ? !!team && !target.choices?.some(item => item.id === teamId)
+      : target.team?.id !== teamId);
+  const ready = !changed && !choosing;
   const initialKind = lockKind ?? defaultKind;
   const [message, setMessage] = React.useState("");
   const [acceptance, setAcceptance] = React.useState("");
   const [kind, setKind] = React.useState<TaskKind>(initialKind);
   const [priority, setPriority] = React.useState("0");
-  const [roleKey, setRoleKey] = React.useState("");
-  const [roles, setRoles] = React.useState<RoleView[]>([]);
+  // Empty string selects the default. Null requires a deliberate new choice.
+  const [roleKey, setRoleKey] = React.useState<string | null>("");
+  const [roles, setRoles] = React.useState<RoleView[]>();
+  const [roleRevision, refreshRoles] = React.useReducer(n => n + 1, 0);
   const [advanced, setAdvanced] = React.useState(false);
   const [attachments, setAttachments] = React.useState<PendingAttachment[]>([]);
   const [localError, setLocalError] = React.useState<string | null>(null);
@@ -120,33 +174,97 @@ export function TaskCreateDialog({
   const nextAttachmentId = React.useRef(1);
   const readers = React.useRef(new Map<string, AbortController>());
   const active = React.useRef(false);
-  const denied = blocksResubmission(createError);
-  const canAttach = canWrite && canQueue && !denied && !creating;
+  const busy = React.useRef(false);
+  const [attempt, setAttempt] = React.useState<{
+    submission: ReturnType<typeof taskSubmission>;
+    canQueue: boolean;
+    canReadProject?: boolean;
+  }>();
+  const [checkFailed, setCheckFailed] = React.useState(false);
+  const [invalidated, setInvalidated] = React.useState(false);
+  const current = React.useRef<ReturnType<typeof taskSubmission> | undefined>(undefined);
+  const discard = React.useCallback(() => {
+    current.current?.discard();
+    current.current = undefined;
+    setAttempt(undefined);
+  }, []);
+  const invalidate = React.useCallback(() => {
+    discard();
+    setInvalidated(true);
+    setCreating(false);
+    setMessage("");
+    setAcceptance("");
+    setRoleKey("");
+    setPriority("");
+    setAttachments([]);
+  }, [discard]);
+  const scopeChanged = !!attempt && (!ready || !canWrite || attempt.canQueue !== canQueue ||
+    attempt.canReadProject !== canReadProject);
+  React.useLayoutEffect(() => {
+    if (scopeChanged) invalidate();
+  }, [scopeChanged, invalidate]);
+  React.useEffect(() => {
+    if (!attempt) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const checkDeadline = () => {
+      clearTimeout(timer);
+      if (current.current !== attempt.submission) return;
+      const remaining = attempt.submission.remaining();
+      if (remaining <= 0) invalidate();
+      else timer = setTimeout(checkDeadline, Math.ceil(remaining));
+    };
+    checkDeadline();
+    window.addEventListener("focus", checkDeadline);
+    document.addEventListener("visibilitychange", checkDeadline);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("focus", checkDeadline);
+      document.removeEventListener("visibilitychange", checkDeadline);
+    };
+  }, [attempt, invalidate]);
+  const frozen = creating || !!attempt || invalidated;
+  const denied = !!attempt || invalidated || blocksResubmission(createError);
+  const canAttach = ready && canWrite && canQueue && !denied && !creating;
 
   React.useLayoutEffect(() => {
     active.current = true;
     const pending = readers.current;
     return () => {
       active.current = false;
+      current.current?.discard();
+      current.current = undefined;
       for (const reader of pending.values()) reader.abort();
       pending.clear();
     };
   }, []);
 
   React.useEffect(() => {
+    if (canReadProject === false || !ready || !canWrite || invalidated) {
+      setRoles([]);
+      return;
+    }
     let cancelled = false;
-    api
-      .listRoles(projectId)
-      .then((items) => {
-        if (!cancelled) setRoles(items.filter((role) => role.status === "active"));
+    // Standalone callers predate the Board filter. Resolve their implicit
+    // default for role visibility without changing the legacy POST shape.
+    const roleTeam = canReadProject === undefined && !teamId
+      ? api.listTeams?.(projectId)?.then(teams => {
+          const defaults = teams.filter(item => item.project_id === projectId && item.is_default && !item.archived_at);
+          return defaults.length === 1 ? defaults[0]?.id : undefined;
+        }).catch(() => undefined)
+      : teamId;
+    Promise.all([api.listRoles(projectId), roleTeam])
+      .then(([items, id]) => {
+        if (!cancelled) setRoles(targetRoles(items, projectId, id));
       })
-      .catch(() => {
-        if (!cancelled) setRoles([]);
+      .catch(error => {
+        if (cancelled) return;
+        setRoles([]);
+        if (roleRevision && blocksResubmission(error)) setCreateError(error);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, projectId]);
+  }, [api, projectId, teamId, ready, canReadProject, canWrite, invalidated, roleRevision]);
 
   const addFiles = (files: File[]) => {
     if (!canAttach || files.length === 0) return;
@@ -174,7 +292,7 @@ export function TaskCreateDialog({
       // removed file or a closed form can never be appended on completion.
       const reader = new AbortController();
       readers.current.set(id, reader);
-      setAttachments(previous => [...previous, { id, filename, size: file.size }]);
+      setAttachments(previous => [...previous, { id, file, filename, size: file.size }]);
       const finish = (data: string | null) => {
         if (!readers.current.delete(id)) return;
         setAttachments(previous => previous.map(item => item.id === id ? { ...item, data } : item));
@@ -184,17 +302,16 @@ export function TaskCreateDialog({
   };
 
   const removeAttachment = (id: string) => {
-    if (creating) return;
+    if (frozen) return;
     readers.current.get(id)?.abort();
     readers.current.delete(id);
     setAttachments((previous) => previous.filter((item) => item.id !== id));
     setLocalError(null);
   };
 
-  const effectiveRole = roleKey.trim().toLowerCase();
-  const ariaMode =
-    (effectiveRole === "" || effectiveRole === "orchestrator") &&
-    (lockKind ?? kind) === "implementation";
+  const needsRole = roleKey !== "" && !roles?.some(role => role.key === roleKey);
+  const ariaDefault = (lockKind ?? kind) === "implementation";
+  const ariaMode = roleKey === "" && ariaDefault;
 
   const parsedPriority = parsePriorityInput(priority);
   const invalidPriority = priority.trim() !== "" && parsedPriority === undefined;
@@ -202,62 +319,89 @@ export function TaskCreateDialog({
   const messageTooLong = Array.from(message.trim()).length > MAX_MESSAGE_CHARS;
   const criteriaTooLong = Array.from(acceptance.trim()).length > MAX_CRITERIA_CHARS;
   const failed = attachments.find(item => item.data === null);
-  const invalidFields = !canWrite ? t("common.error.forbidden") :
+  const invalidFields = changed ? t("task.create.teamChanged") :
+    !canWrite ? t("common.error.forbidden") :
+    needsRole ? t("task.create.roleUnavailable") :
     messageTooLong ? t("task.create.messageTooLong", { max: MAX_MESSAGE_CHARS }) :
     criteriaTooLong ? t("task.create.criteriaTooLong", { max: MAX_CRITERIA_CHARS }) :
     invalidPriority ? t("task.create.invalidPriority") :
     failed ? t("task.create.readError", { name: failed.filename }) : null;
   const validation = invalidFields ?? localError;
-  const canSave = !creating && !denied && !invalidFields && Boolean(message.trim());
+  const canSave = ready && !checkingTeam && !creating && !denied && !invalidFields && Boolean(message.trim());
   const canSend = canSave && canQueue && attachments.every(item => item.data);
+  const canCheck = !!attempt?.submission.check && !scopeChanged && !invalidated &&
+    !checkingTeam && !creating;
+  const run = React.useCallback(async (submission: ReturnType<typeof taskSubmission>, checking: boolean) => {
+    if (!active.current || busy.current || current.current !== submission) return;
+    const send = checking ? submission.check : submission.create;
+    if (!send) return;
+    const live = () => {
+      if (!active.current || current.current !== submission) return false;
+      if (submission.remaining() > 0) return true;
+      invalidate();
+      return false;
+    };
+    if (!live()) return;
+    busy.current = true;
+    setCreating(true);
+    setLocalError(null);
+    setCreateError(null);
+    try {
+      const task = await send();
+      if (!live() || !task) return;
+      submission.discard();
+      onClose();
+      onCreated?.(task);
+    } catch (caught) {
+      if (!live()) return;
+      if (caught instanceof HubApiError && (caught.status === 401 || caught.status === 403)) {
+        if (checking) invalidate();
+        else {
+          discard();
+          setAttachments([]);
+          setCreateError(caught);
+        }
+      } else if (checking) {
+        // A 404 may precede the original commit. Only a manual lookup can retry.
+        setCheckFailed(true);
+      } else if (caught instanceof HubApiError && caught.status >= 400 && caught.status < 500 &&
+        caught.status !== 408 && caught.code !== "network_error" && caught.code !== "idempotency_conflict") {
+        discard();
+        if (roleKey && caught.status === 422 && caught.code === "validation_failed" &&
+          Array.isArray(caught.issues) && caught.issues.some(issue => issue?.location === "body" &&
+            issue.path === "/role_key" && issue.code === "invalid_reference")) {
+          setRoleKey(null);
+          setRoles(undefined);
+          setAdvanced(true);
+          refreshRoles();
+        } else setCreateError(caught);
+      }
+    } finally {
+      busy.current = false;
+      if (active.current) setCreating(false);
+    }
+  }, [discard, invalidate, onClose, onCreated, roleKey]);
   const handleCreate = (backlog = false) => {
-    if (!active.current || !canSave || readers.current.size > 0) return;
+    if (!active.current || busy.current || !canSave || readers.current.size > 0) return;
     if (backlog ? attachments.length > 0 || lockKind : !canSend) return;
     const files: IntakeAttachmentInput[] = [];
     for (const { filename, data } of attachments) {
       if (!data) return;
       files.push({ filename, data_base64: data });
     }
-    setCreating(true);
-    setCreateError(null);
-    setLocalError(null);
     const input: CreateIntakeInput = {
       message: message.trim(),
+      ...(teamId ? { team_id: teamId } : {}),
       ...(acceptance.trim() ? { acceptance_criteria: acceptance.trim() } : {}),
-      ...(roleKey.trim() ? { role_key: roleKey.trim() } : {}),
+      ...(roleKey?.trim() ? { role_key: roleKey.trim() } : {}),
       ...(lockKind || kind !== "implementation" ? { kind: lockKind ?? kind } : {}),
       ...(parsedPriority ? { priority: parsedPriority } : {}),
       ...(files.length > 0 ? { attachments: files } : {}),
     };
-    const [first, ...rest] = input.message.split(/\r?\n/);
-    const headline = first?.trim() ?? "";
-    const title = Array.from(headline).slice(0, 200).join("");
-    const result = backlog
-      ? api.createTask(projectId, {
-          title,
-          description: title === headline ? rest.join("\n").trim() || title : input.message,
-          kind: input.kind ?? "implementation",
-          priority: input.priority,
-          acceptance_criteria: input.acceptance_criteria,
-          role_key: input.role_key ?? ((input.kind ?? "implementation") === "implementation" ? "orchestrator" : undefined),
-        })
-      : api.createIntake(projectId, input).then(response => {
-          const artifacts = response?.artifacts;
-          requireResponseMatch(Array.isArray(artifacts) && artifacts.length === files.length &&
-            artifacts.every(item => Boolean(item?.id) && item.project_id === projectId && item.task_id === response.task?.id) &&
-            new Set(artifacts.map(item => item.id)).size === files.length);
-          return response.task;
-        });
-    result
-      .then((task) => {
-        if (!active.current) return;
-        requireResponseMatch(Boolean(task?.id) && task.project_id === projectId &&
-          task.kind === (input.kind ?? "implementation") && (!backlog || task.status === "backlog"));
-        onClose();
-        onCreated?.(task);
-      })
-      .catch((caught: unknown) => setCreateError(caught))
-      .finally(() => setCreating(false));
+    const submission = taskSubmission(api, projectId, input, backlog);
+    current.current = submission;
+    setAttempt({ submission, canQueue, canReadProject });
+    void run(submission, false);
   };
 
   return (
@@ -270,6 +414,22 @@ export function TaskCreateDialog({
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-2">
+          {choosing ? (
+            <label className="grid gap-1 text-xs text-secondary">
+              {t("task.create.team")}
+              <Select value="" disabled={changed || checkingTeam} aria-label={t("task.create.team")}
+                onChange={event => setTeam(target.choices?.find(item => item.id === event.target.value))}>
+                <option disabled value="">{t("task.create.chooseTeam")}</option>
+                {target.choices?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </Select>
+            </label>
+          ) : (
+            <p className="text-sm font-medium text-primary [overflow-wrap:anywhere]" data-task-target="true">
+              {t("task.create.team")}: {team
+                ? route === "default" ? t("task.create.defaultTeam", { name: team.name }) : team.name
+                : t("task.create.implicit")}
+            </p>
+          )}
           <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-task-message">
             {t("task.create.message")}
             <Textarea
@@ -277,7 +437,7 @@ export function TaskCreateDialog({
               data-testid="hub-new-task-message"
               rows={6}
               aria-invalid={messageTooLong}
-              disabled={creating}
+              disabled={frozen || choosing}
               placeholder={t("task.create.messagePlaceholder")}
               value={message}
               onChange={(event) => setMessage(event.target.value)}
@@ -300,6 +460,8 @@ export function TaskCreateDialog({
                   className="flex max-w-full items-center gap-2 rounded-md border border-subtle bg-panel-raised px-2 py-1 text-xs"
                 >
                   <Paperclip className="size-3 text-muted" aria-hidden="true" />
+                  {attachment.data && <AttachmentPreview file={attachment.file} data={attachment.data}
+                    label={t("task.create.preview", { name: attachment.filename })} />}
                   <span className="max-w-52 truncate text-primary">{attachment.filename}</span>
                   <span className="text-xs text-muted" aria-live="polite">
                     {attachment.data === undefined ? t("task.create.reading")
@@ -307,7 +469,7 @@ export function TaskCreateDialog({
                   </span>
                   <button
                     type="button"
-                    disabled={creating}
+                    disabled={frozen}
                     aria-label={t("task.create.removeAttachment", { name: attachment.filename })}
                     onClick={() => removeAttachment(attachment.id)}
                     className="rounded-sm text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
@@ -355,7 +517,7 @@ export function TaskCreateDialog({
               className="ml-auto"
               data-testid="hub-new-task-advanced-toggle"
               aria-expanded={advanced}
-              disabled={creating}
+              disabled={creating || choosing}
               onClick={() => setAdvanced((value) => !value)}
             >
               {advanced ? (
@@ -381,7 +543,7 @@ export function TaskCreateDialog({
                   id="hub-new-task-acceptance"
                   value={acceptance}
                   aria-invalid={criteriaTooLong}
-                  disabled={creating}
+                  disabled={frozen}
                   onChange={(event) => setAcceptance(event.target.value)}
                 />
               </label>
@@ -390,18 +552,20 @@ export function TaskCreateDialog({
                   {t("task.field.role")}
                   <Select
                     id="hub-new-task-role"
-                    value={roleKey}
-                    disabled={creating}
-                    onChange={(event) => setRoleKey(event.target.value)}
+                    value={needsRole ? ":choose:" : roleKey ?? ""}
+                    aria-invalid={needsRole}
+                    disabled={creating || denied || !ready || !canWrite || checkingTeam || !roles}
+                    onChange={({ target: { value } }) => {
+                      if (value === "" || roles?.some(role => role.key === value)) setRoleKey(value);
+                    }}
                   >
-                    <option value="">{t("task.create.roleAria")}</option>
-                    {roles
-                      .filter((role) => role.key !== "orchestrator")
-                      .map((role) => (
-                        <option key={role.key} value={role.key}>
-                          {role.name} ({role.key})
-                        </option>
-                      ))}
+                    {needsRole && <option disabled value=":choose:">{t("task.create.chooseRole")}</option>}
+                    <option value="">{t(ariaDefault ? "task.create.roleAria" : "task.create.roleDefault")}</option>
+                    {roles?.map((role) => (
+                      <option key={role.key} value={role.key}>
+                        {role.name} ({role.key})
+                      </option>
+                    ))}
                   </Select>
                 </label>
                 <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-task-kind">
@@ -409,7 +573,7 @@ export function TaskCreateDialog({
                   <Select
                     id="hub-new-task-kind"
                     value={lockKind ?? kind}
-                    disabled={creating || Boolean(lockKind)}
+                    disabled={frozen || Boolean(lockKind)}
                     onChange={(event) => setKind(event.target.value as TaskKind)}
                   >
                     {TASK_KINDS.map((item) => (
@@ -426,7 +590,7 @@ export function TaskCreateDialog({
                     inputMode="numeric"
                     value={priority}
                     aria-invalid={invalidPriority}
-                    disabled={creating}
+                    disabled={frozen}
                     onChange={(event) => setPriority(event.target.value)}
                   />
                 </label>
@@ -434,6 +598,7 @@ export function TaskCreateDialog({
             </div>
           ) : null}
 
+          {checkingTeam && <span role="status" className="text-xs text-muted">{t("common.loading")}</span>}
           {validation ? (
             <p
               role="alert"
@@ -443,6 +608,11 @@ export function TaskCreateDialog({
               {validation}
             </p>
           ) : null}
+          {(attempt || invalidated) && !creating && (
+            <p role="alert" className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger">
+              {t(invalidated ? "task.create.checkUnavailable" : checkFailed ? "task.create.checkFailed" : "task.create.uncertain")}
+            </p>
+          )}
           {createError ? (
             <p
               role="alert"
@@ -452,10 +622,17 @@ export function TaskCreateDialog({
             </p>
           ) : null}
         </div>
-        <DialogFooter>
+        <DialogFooter className="flex-wrap">
           <Button variant="secondary" onClick={onClose} disabled={creating}>
             {t("common.cancel")}
           </Button>
+          {(attempt?.submission.check || invalidated) && !creating && (
+            <Button variant="primary" disabled={!canCheck} onClick={() => {
+              if (canCheck && attempt) void run(attempt.submission, true);
+            }}>
+              {t("task.create.check")}
+            </Button>
+          )}
           {!lockKind && !attachments.length && (
             <Button variant="secondary" disabled={!canSave}
               onClick={() => handleCreate(true)}>

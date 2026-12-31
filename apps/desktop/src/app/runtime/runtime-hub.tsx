@@ -38,7 +38,6 @@ export function RuntimeHub({
 }: RuntimeHubProps) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
-  void apiClient;
 
   const handleOpenModule = React.useCallback<NonNullable<HubModuleProps["onOpenModule"]>>(
     (module, context) => {
@@ -66,6 +65,7 @@ export function RuntimeHub({
         <HubModule
           key={`hub-module:${locale}:${selectedProjectId ?? "none"}:${initialTaskId ?? ""}`}
           api={hubApi}
+          proofClient={apiClient}
           locale={locale}
           queryClient={queryClient}
           selectedProjectId={selectedProjectId}

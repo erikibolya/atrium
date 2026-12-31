@@ -110,19 +110,12 @@ async fn get_project_metrics(
         .load_project_role_metrics_in_tx(&mut tx, project_id, &query, role_key.as_deref(), now)
         .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
-    let mut value = serde_json::to_value(&view).map_err(|_| ApiError::internal_error())?;
-    if let Some(object) = value.as_object_mut() {
-        object.insert(
-            "role_metrics".to_owned(),
-            serde_json::to_value(&role_metrics).map_err(|_| ApiError::internal_error())?,
-        );
-        if let Some(role_key) = role_key.as_deref() {
-            object.insert(
-                "role_filter".to_owned(),
-                serde_json::Value::String(role_key.to_owned()),
-            );
-        }
-    }
+    let value = serde_json::to_value(atrium_contracts::metrics::ProjectMetricsResponse {
+        snapshot: view,
+        role_metrics,
+        role_filter: role_key,
+    })
+    .map_err(|_| ApiError::internal_error())?;
     json_ok(&value, None)
 }
 

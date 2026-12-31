@@ -16,3 +16,22 @@ scripts/legacy-import/fixtures/artifacts/agentatrium/verify.log text eol=lf
 crates/atrium-worker/src/opencode/client/openai/login.mjs text eol=lf
 # Linux integration tests execute the embedded Python fixture via its shebang.
 crates/atrium-worker/tests/openai/serve.py text eol=lf
+# CI scripts run on Linux even when archived on Windows.
+scripts/ci/*.sh text eol=lf
+# Release inventories compare the exact lock, upstream notice and asset bytes.
+Cargo.lock text eol=lf
+scripts/notices/licenses/** -text
+# The pinned SDK license has a trailing space in the original distribution.
+scripts/notices/licenses/rust-webview2-1.0.3800.47/LICENSE.txt whitespace=-blank-at-eol
+apps/desktop/src/modules/brief/BriefModule.tsx text eol=lf
+apps/desktop/src/modules/capture/CaptureEditor.tsx text eol=lf
+apps/extension/scripts/generate-icons.mjs text eol=lf
+apps/extension/src/overlay/overlay.html text eol=lf
+apps/extension/src/sidepanel/sidepanel.html text eol=lf
+apps/ops/src/app/views/MetricsView.tsx text eol=lf
+packages/annotations/src/test/fixtures.ts text eol=lf
+packages/annotations/src/test/validation.test.ts text eol=lf
+packages/ui/src/visual-proof/VisualProofCompare.tsx text eol=lf
+crates/atrium-renderer/adapters/*/fixtures/**/*.svg text eol=lf
+crates/atrium-renderer/adapters/*/fixtures/**/*.css text eol=lf
+crates/atrium-renderer/adapters/*/fixtures/**/*.html text eol=lf

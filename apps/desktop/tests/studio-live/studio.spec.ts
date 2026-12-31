@@ -1,14 +1,19 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 async function withStudioServer(
-  page: Page, scenario: "1" | "capture" | "handoff" | "backlog" | "review" | "delivery", perform: (url: string) => Promise<void>,
+  page: Page, scenario: "1" | "capture" | "handoff" | "backlog" | "review" | "delivery" |
+    "proof" | "video" | "confirm" | "stop" | "stop-uncertain",
+  perform: (url: string) => Promise<void>,
 ) {
-  const binary = process.env.ATRIUM_STUDIO_TEST_BINARY;
+  const proof = ["proof", "video", "confirm", "stop", "stop-uncertain"].includes(scenario);
+  const binary = proof ? process.env.ATRIUM_PROOF_TEST_BINARY : process.env.ATRIUM_STUDIO_TEST_BINARY;
   if (!binary) throw new Error("Studio fixture was not built");
-  const server = spawn(binary, ["studio_worker_uploads", "--nocapture", "--test-threads=1"], {
+  const filters = scenario === "video" ? ["studio_video_browser", "--include-ignored"] :
+    [proof ? "studio_proof_browser" : "studio_worker_uploads"];
+  const server = spawn(binary, [...filters, "--nocapture", "--test-threads=1"], {
     cwd: fileURLToPath(new URL("../../../../crates/atrium-server/", import.meta.url)),
     env: { ...process.env, ATRIUM_STUDIO_BROWSER: scenario },
     stdio: ["ignore", "pipe", "inherit"],
@@ -19,7 +24,10 @@ async function withStudioServer(
   });
   const lines = createInterface({ input: server.stdout });
   let url: string | undefined;
+  let proofPath: string | undefined;
   for await (const line of lines) {
+    const ids = /^STUDIO_PROOF_IDS=([0-9a-f-]{36}),([0-9a-f-]{36})$/.exec(line);
+    if (ids) proofPath = `/?project=${ids[1]}&proof=${ids[2]}`;
     url = /^STUDIO_TEST_URL=(http:\/\/127\.0\.0\.87:\d+)$/.exec(line)?.[1];
     if (url) break;
   }
@@ -31,7 +39,8 @@ async function withStudioServer(
   });
   let completed = false;
   try {
-    await perform(url);
+    if (proof && !proofPath) throw new Error("Missing proof task");
+    await perform(proof ? `${url}${proofPath}` : url);
     completed = true;
   } finally {
     const response = await page.request.post(`${url}/finish`, { headers: { "X-Studio-Fixture": "1" } });
@@ -270,6 +279,13 @@ test("A member approves the displayed variant, reopens it and follows its held t
     await expect(preview).toHaveText("Guided checkout");
     await decisions.click();
     await check();
+    await page.locator('[data-tab="proof"]').click();
+    const evidence = page.locator(`[data-task-proof="${task}"]`);
+    await expect(evidence).toContainText("This task has no original capture yet.");
+    await expect(evidence.getByRole("button", { name: "Open task" })).toBeVisible();
+    expect(await evidence.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await decisions.click();
+    await check();
     await handoff.getByRole("button", { name: "Open task" }).click();
     const detail = page.locator(`[data-task-id="${task}"]`);
     await expect(detail.locator("[data-task-status]")).toHaveAttribute("data-task-status", "backlog");
@@ -278,6 +294,356 @@ test("A member approves the displayed variant, reopens it and follows its held t
     await page.getByRole("tab", { name: "Backlog: 1" }).click();
     await expect(page.locator(`[data-board-card="${task}"]`)).toBeVisible();
     await expect(page.getByRole("tab", { name: "Queued: 0" })).toBeVisible();
+  });
+});
+
+async function comparisonBounds(dialog: Locator, part: "image" | "pane") {
+  await expect(dialog.getByTestId(`original-${part}`)).toBeVisible();
+  await expect(dialog.getByTestId(`proof-${part}`)).toBeVisible();
+  // Two Playwright round trips can span different frames of the opening zoom.
+  return dialog.evaluate(async (root, part) => {
+    await Promise.all(root.getAnimations().map(animation => animation.finished));
+    const bounds = (side: string) => {
+      const element = root.querySelector(`[data-testid="${side}-${part}"]`)!;
+      const { left, right, top, bottom, width } = element.getBoundingClientRect();
+      return { left, right, top, bottom, width };
+    };
+    return [bounds("original"), bounds("proof")] as const;
+  }, part);
+}
+
+test("Hub compares the original capture with a worker proof without changing review or merge", async ({ page }) => {
+  await withStudioServer(page, "proof", async url => {
+    const task = new URL(url).searchParams.get("proof")!;
+    const calls: string[] = [];
+    page.on("request", r => {
+      const { pathname } = new URL(r.url());
+      if (/\/visual-proof$|\/artifacts\/[^/]+\/preview|\/confirm$|\/review$|\/merge$/.test(pathname)) {
+        calls.push(`${r.method()} ${pathname}`);
+      }
+    });
+    await page.goto(url);
+    const detail = page.locator(`[data-task-id="${task}"]`);
+    const show = detail.getByRole("button", { name: "Show visual proof" });
+    await expect(show).toBeVisible();
+    expect(calls).toEqual([]);
+    await show.click();
+    const panel = detail.locator(`[data-task-proof="${task}"]`);
+    await expect(panel.getByTestId("notes-panel")).toContainText("Move button to the left");
+    await expect(panel.getByTestId("notes-panel")).toContainText("Button moved");
+    await expect(panel.getByTestId("proof-status-panel")).toContainText("Proof never permits automatic merge.");
+    await expect(panel.getByTestId("confirm-proof-button")).toHaveCount(0);
+    await expect(panel.locator("a")).toHaveCount(0);
+    for (const side of ["original", "proof"]) {
+      const image = panel.getByTestId(`${side}-image`);
+      await expect(image).toBeVisible();
+      expect(await image.evaluate(async (element: HTMLImageElement) => {
+        await element.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = element.naturalWidth;
+        canvas.height = element.naturalHeight;
+        const ctx = canvas.getContext("2d")!;
+        ctx.drawImage(element, 0, 0);
+        const pixel = (x: number) => ctx.getImageData(x, 70, 1, 1).data[0];
+        return [element.src.startsWith("blob:"), canvas.width, canvas.height, pixel(40), pixel(130)];
+      })).toEqual(side === "original" ? [true, 320, 200, 240, 48] : [true, 320, 200, 48, 240]);
+      await expect(panel.getByTestId(`${side}-overlay`)).toBeVisible();
+    }
+    expect(calls[0]).toBe(`GET /api/v1/tasks/${task}/visual-proof`);
+    expect(calls.filter(call => call.endsWith("/preview/descriptor"))).toHaveLength(2);
+    expect(calls.filter(call => call.endsWith("/preview"))).toHaveLength(2);
+    const expand = panel.getByRole("button", { name: "Expand comparison" });
+    await expand.click();
+    const dialog = page.getByRole("dialog");
+    const [left, right] = await comparisonBounds(dialog, "image");
+    expect(left.width).toBeGreaterThan(300);
+    expect(right.width).toBeGreaterThan(300);
+    expect(left.right).toBeLessThan(right.left);
+    expect(Math.abs(left.top - right.top)).toBeLessThan(2);
+    await dialog.getByRole("button", { name: "Slider" }).click();
+    const slider = dialog.getByRole("slider", { name: "Overlay position" });
+    await slider.press("ArrowRight");
+    await expect(slider).toHaveValue("51");
+    await expect(dialog.getByTestId("slider-proof-layer")).toHaveCSS("clip-path", "inset(0px 0px 0px 51%)");
+    await dialog.getByRole("checkbox", { name: "Show annotations" }).uncheck();
+    await expect(dialog.getByTestId("proof-overlay")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(expand).toBeFocused();
+    expect(calls).toHaveLength(5);
+    await switchToCzech(page);
+    await detail.getByRole("button", { name: "Zobrazit vizuální důkazy" }).click();
+    await expect(panel.getByTestId("proof-image")).toBeVisible();
+    await page.setViewportSize({ width: 540, height: 680 });
+    const history = panel.getByRole("combobox", { name: "Historie kol" });
+    await history.selectOption({ index: 0 });
+    const intakeRound = await history.inputValue();
+    await expect(panel.getByTestId("proof-pane")).toContainText("Vybrané kolo");
+    await expect(panel.getByTestId("notes-panel")).not.toContainText("Button moved");
+    await panel.getByRole("button", { name: "Zvětšit porovnání" }).click();
+    await expect(dialog.getByRole("combobox")).toHaveValue(intakeRound);
+    const [small, below] = await comparisonBounds(dialog, "pane");
+    expect(small.bottom).toBeLessThan(below.top);
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth &&
+      [...el.querySelectorAll("[data-slot=visual-proof-compare], section")].every(child => child.scrollWidth <= child.clientWidth)))
+      .toBe(true);
+    await dialog.getByRole("button", { name: "Zavřít porovnání" }).click();
+    await detail.getByRole("button", { name: "Skrýt vizuální důkazy" }).click();
+    await expect(panel).toHaveCount(0);
+    expect(calls).toHaveLength(10);
+    expect(calls.every(call => call.startsWith("GET "))).toBe(true);
+  });
+});
+
+test("Hub posts a reply and confirms only the latest displayed worker proof", async ({ page }) => {
+  await withStudioServer(page, "confirm", async url => {
+    const task = new URL(url).searchParams.get("proof")!;
+    const mutations: string[] = [];
+    page.on("request", r => {
+      if (r.method() === "POST") mutations.push(new URL(r.url()).pathname);
+    });
+    await page.goto(url);
+    const detail = page.locator(`[data-task-id="${task}"]`);
+    const comments = detail.locator("[data-hub-comments]");
+    const composer = comments.getByRole("textbox");
+    await composer.fill("Review <b>position</b> before sign-off.");
+    await comments.getByRole("button", { name: "Post comment" }).click();
+    const rows = comments.locator("[data-comment-id]");
+    await expect(rows).toHaveCount(1);
+    await composer.fill("Keep my next draft separate");
+    await rows.getByRole("button", { name: "Reply", exact: true }).press("Enter");
+    await expect(composer).toBeFocused();
+    await expect(composer).toHaveValue("");
+    await composer.fill("Compared <em>both</em> images.");
+    await comments.getByRole("button", { name: "Post reply" }).click();
+    await expect(rows).toHaveCount(2);
+    await expect(composer).toHaveValue("Keep my next draft separate");
+    await composer.fill("");
+    const parent = rows.filter({ hasText: "<b>position</b>" });
+    const child = rows.filter({ hasText: "<em>both</em>" });
+    await expect(comments.locator("b, em")).toHaveCount(0);
+    await child.getByRole("button", { name: /^Reply to / }).press("Enter");
+    await expect(parent).toBeFocused();
+    const confirm = detail.getByRole("button", { name: "Confirm proof", exact: true });
+    await expect(confirm).toHaveCount(0);
+    const path = `/api/v1/tasks/${task}`;
+    const [snapshot] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith(`${path}/visual-proof`)),
+      detail.getByRole("button", { name: "Show visual proof" }).click(),
+    ]);
+    const proof = await snapshot.json();
+    const round = proof.latest_proof_round.id;
+    await expect(detail.getByTestId("proof-image")).toBeVisible();
+    await expect(confirm).toBeEnabled();
+    const history = detail.getByRole("combobox", { name: "Round history" });
+    await history.selectOption(proof.original_round.id);
+    await expect(confirm).toHaveCount(0);
+    await history.selectOption(round);
+    await confirm.press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Confirm the latest proof?" });
+    await expect(dialog).toContainText(round);
+    await expect(dialog).toContainText("appearance only");
+    await dialog.getByLabel("Note (optional)").fill("Layout checked at 360 px.");
+    const [ack, refresh] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith(`${path}/confirm`)),
+      page.waitForResponse(r => r.url().endsWith(`${path}/visual-proof`)),
+      dialog.getByRole("button", { name: "Confirm proof" }).click(),
+    ]);
+    expect(ack.status()).toBe(200);
+    expect(ack.request().postDataJSON()).toEqual({ round_id: round, note: "Layout checked at 360 px." });
+    expect(await ack.json()).toMatchObject({ acknowledgement_only: true, confirmation: {
+      round_id: round, task_id: task, acknowledgement_only: true,
+    } });
+    expect(await refresh.json()).toMatchObject({
+      latest_proof_confirmed: true, needs_confirmation: false,
+      automerge_permitted: false, proof_is_evidence_only: true, requires_explicit_review_decision: true,
+      task: { status: proof.task.status, revision: proof.task.revision },
+    });
+    await expect(detail.getByText(`Visual proof confirmed for round ${round}. Review and merge are unchanged.`)).toBeVisible();
+    await expect(confirm).toHaveCount(0);
+    await switchToCzech(page);
+    await expect(rows).toHaveCount(2);
+    await child.getByRole("button", { name: /^Odpověď na komentář:/ }).press("Enter");
+    await expect(parent).toBeFocused();
+    await detail.getByRole("button", { name: "Zobrazit vizuální důkazy" }).click();
+    await expect(detail.getByTestId("proof-image")).toBeVisible();
+    await expect(detail.getByRole("button", { name: "Potvrdit důkaz" })).toHaveCount(0);
+    expect(mutations).toEqual([`${path}/comments`, `${path}/comments`, `${path}/confirm`]);
+  });
+});
+
+for (const mode of ["stop", "stop-uncertain"] as const) {
+  test(`Hub STOP cancels one active worker command and preserves proof: ${mode}`, async ({ page }) => {
+    await withStudioServer(page, mode, async url => {
+      const task = new URL(url).searchParams.get("proof")!;
+      const path = `/api/v1/tasks/${task}`;
+      const requests: string[] = [];
+      page.on("request", r => {
+        if (r.method() === "POST") requests.push(new URL(r.url()).pathname);
+      });
+      const [initial] = await Promise.all([
+        page.waitForResponse(r => r.url().endsWith(path)), page.goto(url),
+      ]);
+      const { revision } = await initial.json();
+      const detail = page.locator(`[data-task-id="${task}"]`);
+      const stop = detail.getByRole("button", { name: "STOP", exact: true });
+      const uncertain = mode === "stop-uncertain";
+      if (uncertain) {
+        await switchToCzech(page);
+        await page.setViewportSize({ width: 360, height: 480 });
+      }
+      await stop.press("Enter");
+      const dialog = page.getByRole("dialog", { name: uncertain ? "Zastavit úkol?" : "Stop task?" });
+      await expect(dialog).toHaveAttribute("data-tone", "destructive");
+      await expect(dialog.getByRole("button", { name: uncertain ? "Zpět" : "Cancel" })).toBeFocused();
+      await expect(dialog).toContainText(task);
+      expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      const submit = dialog.getByRole("button", { name: uncertain ? "Zastavit úkol" : "Stop task" });
+      await expect(submit).toBeDisabled();
+      await dialog.getByRole("textbox").fill("   ");
+      await expect(submit).toBeDisabled();
+      await page.keyboard.press("Escape");
+      await expect(stop).toBeFocused();
+      await stop.press("Enter");
+      await expect(dialog.getByRole("textbox")).toHaveValue("");
+      const reason = "Pause for a manual check.";
+      await dialog.getByRole("textbox").fill(reason);
+      let committed = false;
+      await page.route(`**${path}/stop`, async route => {
+        const request = route.request();
+        expect(request.postDataJSON()).toEqual({ reason, expected_revision: revision });
+        expect(await request.headerValue("if-match")).toBe(`W/"${revision}"`);
+        const response = await route.fetch();
+        expect(response.status()).toBe(200);
+        expect(await response.json()).toMatchObject({
+          task: { id: task, status: "cancelled", revision: revision + 1 },
+          cancelled_command_count: 1, cancelled_run_count: 1, replayed: false,
+        });
+        committed = true;
+        if (uncertain) await route.abort("connectionreset");
+        else await route.fulfill({ response });
+      });
+      const [refetched] = await Promise.all([
+        page.waitForResponse(r => committed && r.url().endsWith(path)),
+        submit.click(),
+      ]);
+      expect(await refetched.json()).toMatchObject({ status: "cancelled", revision: revision + 1 });
+      await expect(stop).toHaveCount(0);
+      if (uncertain) {
+        await expect(detail.getByRole("alert").first()).toBeVisible();
+        await expect(detail.getByText("Úkol zrušen", { exact: true })).toHaveCount(0);
+      } else {
+        await expect(detail.getByText("Task cancelled", { exact: true })).toBeVisible();
+      }
+      await page.reload();
+      await detail.getByRole("button", { name: uncertain ? "Zobrazit vizuální důkazy" : "Show visual proof" }).click();
+      await expect(detail.getByTestId("proof-image")).toBeVisible();
+      await expect(detail.getByTestId("notes-panel")).toContainText("Button moved");
+      await expect(stop).toHaveCount(0);
+      expect(requests).toEqual([`${path}/stop`]);
+    });
+  });
+}
+
+test("Hub seeks the two authenticated proof videos to different annotated frames", async ({ page }) => {
+  await withStudioServer(page, "video", async url => {
+    const task = new URL(url).searchParams.get("proof")!;
+    const requests: string[] = [];
+    page.on("request", r => {
+      const { pathname } = new URL(r.url());
+      if (/\/visual-proof$|\/artifacts\/[^/]+|\/confirm$|\/review$|\/merge$/.test(pathname)) {
+        requests.push(`${r.method()} ${pathname}`);
+      }
+    });
+    await page.goto(url);
+    const detail = page.locator(`[data-task-id="${task}"]`);
+    const panel = detail.locator(`[data-task-proof="${task}"]`);
+    const open = detail.getByRole("button", { name: "Show visual proof" });
+    await expect(open).toBeVisible();
+    expect(requests).toEqual([]);
+    const [comparison] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith(`/tasks/${task}/visual-proof`)),
+      open.click(),
+    ]);
+    const view = await comparison.json();
+    const proofPath = `/api/v1/artifacts/${view.proof_artifacts[0].artifact_id}`;
+    const intakePath = `/api/v1/artifacts/${view.original_artifacts[0].artifact_id}`;
+    await expect(panel.getByTestId("notes-panel")).toContainText("Move the lime frame later");
+    await expect(panel.getByTestId("notes-panel")).toContainText("Lime frame moved later");
+    await expect(panel.getByRole("button", { name: "Slider" })).toBeDisabled();
+    await expect(panel.getByTestId("confirm-proof-button")).toHaveCount(0);
+    await expect(panel.locator("a")).toHaveCount(0);
+    const blobs = new Set<string>();
+    for (const [side, time] of [["original", 375], ["proof", 625]] as const) {
+      const video = panel.getByTestId(`${side}-video`);
+      await expect(video).toBeVisible();
+      await expect.poll(() => video.evaluate((v: HTMLVideoElement) => [v.videoWidth, v.videoHeight, v.duration,
+        v.controls, v.autoplay, v.paused, v.preload])).toEqual([320, 180, 1, true, false, true, "metadata"]);
+      const src = await video.evaluate((v: HTMLVideoElement) => v.currentSrc);
+      expect(src).toMatch(/^blob:/);
+      blobs.add(src);
+      const pin = panel.getByTestId(`${side}-overlay`).locator('[data-shape-type="pin"]');
+      await expect(pin).toHaveCount(0);
+      const seek = panel.getByRole("button", { name: new RegExp(`Go to time ${time} ms`) });
+      await seek.press("Enter");
+      await expect(seek).toBeFocused();
+      await expect(pin).toBeVisible();
+      // The lime pixels are a quarter second apart in the two recordings.
+      // Reading decoded pixels catches an overlay that changes before the frame.
+      await expect.poll(() => video.evaluate((v: HTMLVideoElement) => {
+        if (v.readyState < 2 || v.seeking) return null;
+        const ctx = document.createElement("canvas").getContext("2d")!;
+        ctx.drawImage(v, 0, 0, 1, 1);
+        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+        return [v.paused, Math.round(v.currentTime * 1000), r! < 10 && g! > 245 && b! < 10];
+      })).toEqual([true, time, true]);
+      const frame = (await video.boundingBox())!;
+      const mark = (await pin.boundingBox())!;
+      expect(Math.abs(frame.width / frame.height - 16 / 9)).toBeLessThan(0.02);
+      expect(Math.abs(frame.x + frame.width / 2 - mark.x - mark.width / 2)).toBeLessThan(2);
+      expect(Math.abs(frame.y + frame.height / 2 - mark.y - mark.height / 2)).toBeLessThan(2);
+      await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 0; });
+      await expect(pin).toHaveCount(0);
+    }
+    expect(blobs.size).toBe(2);
+    expect(requests[0]).toBe(`GET /api/v1/tasks/${task}/visual-proof`);
+    for (const path of [intakePath, proofPath]) {
+      expect(requests.filter(req => req.includes(path))).toEqual([`GET ${path}/metadata`, `GET ${path}`]);
+    }
+    expect(requests).toHaveLength(5);
+    // Corrupt only the delivered worker bytes. Refresh must drop the old URLs,
+    // keep the intact intake and allow a fresh, authorized read on retry.
+    await page.route(`**${proofPath}`, async route => {
+      const response = await route.fetch();
+      const body = await response.body();
+      body[body.length - 1] = body[body.length - 1]! ^ 1;
+      await route.fulfill({ response, body });
+    }, { times: 1 });
+    const refresh = panel.getByRole("button", { name: "Refresh evidence" });
+    await refresh.click();
+    await expect(panel.getByTestId("proof-pane")).toContainText("Preview unavailable");
+    await expect(panel.getByTestId("proof-video")).toHaveCount(0);
+    await expect(panel.getByTestId("original-video")).toBeVisible();
+    for (const src of blobs) expect(await page.evaluate(async src =>
+      fetch(src).then(() => true, () => false), src)).toBe(false);
+    await refresh.click();
+    await expect(panel.getByTestId("proof-video")).toBeVisible();
+    await switchToCzech(page);
+    await page.setViewportSize({ width: 540, height: 680 });
+    await detail.getByRole("button", { name: "Zobrazit vizuální důkazy" }).click();
+    await panel.getByRole("button", { name: "Zvětšit porovnání" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("button", { name: /Přejít na čas 625 ms/ }).press("Space");
+    await expect(dialog.getByTestId("proof-overlay")).toBeVisible();
+    await dialog.getByRole("combobox", { name: "Historie kol" }).selectOption({ index: 0 });
+    await expect(dialog.getByTestId("proof-overlay")).toHaveCount(0);
+    await expect(dialog.getByTestId("proof-video")).toHaveJSProperty("currentTime", 0);
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth &&
+      [...el.querySelectorAll("video, section")].every(child => child.scrollWidth <= child.clientWidth))).toBe(true);
+    await page.keyboard.press("Escape");
+    await detail.getByRole("button", { name: "Skrýt vizuální důkazy" }).click();
+    await expect(panel).toHaveCount(0);
+    expect(requests).toHaveLength(20);
+    expect(requests.every(req => req.startsWith("GET "))).toBe(true);
   });
 });
 

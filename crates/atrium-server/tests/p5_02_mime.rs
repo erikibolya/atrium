@@ -149,3 +149,48 @@ fn sniff_and_validate_images_and_videos() {
         ErrorCode::ValidationFailed
     );
 }
+
+#[test]
+fn jpeg_dimensions_may_follow_many_segments_but_truncated_frames_are_rejected() {
+    let mut bytes = vec![0xff, 0xd8];
+    for _ in 0..8 {
+        bytes.extend([0xff, 0xe1, 0xff, 0xff]);
+        // Embedded marker bytes inside an APP segment are data.
+        bytes.resize(bytes.len() + 65533, 0xff);
+    }
+    bytes.extend_from_slice(&jpeg(640, 480)[2..]);
+    let config = VisualConfig::default();
+    let check =
+        |data: &[u8]| detect_and_validate_media(CaptureKind::Screenshot, 640, 480, data, &config);
+    check(&bytes).unwrap();
+    assert_eq!(
+        check(&bytes[..bytes.len() - 1]).unwrap_err().code(),
+        ErrorCode::UnsupportedMediaType
+    );
+    assert_eq!(
+        check(&bytes[..8192]).unwrap_err().code(),
+        ErrorCode::UnsupportedMediaType
+    );
+    bytes[4..6].copy_from_slice(&[0, 1]);
+    assert_eq!(
+        check(&bytes).unwrap_err().code(),
+        ErrorCode::UnsupportedMediaType
+    );
+}
+
+#[test]
+fn incomplete_mp4_metadata_cannot_supply_a_duration_or_geometry() {
+    let config = VisualConfig::default();
+    // A movie header alone is not evidence of a video track.
+    let mut bytes = b"\0\0\0\x10ftypmp42\0\0\0\0\0\0\0\x74moov\0\0\0\x6cmvhd".to_vec();
+    let mut header = [0; 100];
+    header[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+    header[16..20].copy_from_slice(&9_000_000_u32.to_be_bytes());
+    bytes.extend(header);
+    let check =
+        |data: &[u8]| detect_and_validate_media(CaptureKind::Video, 320, 180, data, &config);
+    check(&bytes).unwrap();
+    bytes.extend(b"\0\0\0\x01mdat");
+    bytes.extend(u64::MAX.to_be_bytes());
+    check(&bytes).unwrap();
+}

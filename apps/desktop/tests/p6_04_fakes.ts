@@ -1422,17 +1422,18 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
         throw conflictError("The design variant is not rendered yet.");
       }
       const startedAt = nowIso();
+      const sessionId = fakeId("lp");
       state.livePreview = {
         enabled: true,
         session: {
-          id: fakeId("lp"),
+          id: sessionId,
           study_id: studyId,
           variant_id: variantId,
           status: "ready",
           started_at: startedAt,
           expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
           preview_url:
-            "https://preview.example.test/api/v1/preview/live/lp-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            `https://preview.example.test/api/v1/preview/live/${sessionId}/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`,
         },
       };
       return clone(state.livePreview);
@@ -1482,6 +1483,9 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
 
   if (options.disableRebuild) {
     delete (api as { requestRebuild?: unknown }).requestRebuild;
+  }
+  if (state.livePreview.enabled) {
+    api.getPreviewDescriptor = async () => ({ preview_origin: "https://preview.example.test" });
   }
 
   return api;

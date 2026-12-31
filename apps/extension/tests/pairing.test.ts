@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { locks } from "node:worker_threads";
 import {
   CONFIG_STORAGE_KEY,
   ConfigError,
+  disconnectConfig,
   loadConfig,
+  originPattern,
+  type ConnectionConfig,
   type PermissionsLike,
 } from "../src/lib/config.ts";
 import { createMemoryStorage } from "../src/lib/storage.ts";
@@ -16,6 +20,115 @@ import {
 import { renderPairingScreen } from "../src/sidepanel/pairing/pairing-screen.ts";
 import { FakeDocument, FakeElement } from "./fake-dom.ts";
 import { VALID_PAT, OTHER_PAT } from "./helpers.ts";
+
+function pairingHarness() {
+  const storage = createMemoryStorage();
+  const grants = new Set<string>();
+  const removals: string[] = [];
+  const permissions: PermissionsLike = {
+    async contains({ origins }) { return origins.every(origin => grants.has(origin)); },
+    async request({ origins }) {
+      for (const origin of origins) grants.add(origin);
+      return true;
+    },
+    async remove({ origins }) {
+      removals.push(...origins);
+      for (const origin of origins) grants.delete(origin);
+      return true;
+    },
+  };
+  const pair = (serverUrl: string, expected?: ConnectionConfig) =>
+    acceptPairingConfig({ serverUrl, token: VALID_PAT, expected }, { permissions, storage });
+  return { storage, grants, permissions, removals, pair };
+}
+
+test("switch releases only a different origin, after the new config is durable", async () => {
+  const h = pairingHarness();
+  const first = await h.pair("https://first.test/a");
+  const second = await h.pair("https://FIRST.test:443/b", first.config);
+  assert.deepEqual(h.removals, []);
+  const remove = h.permissions.remove!;
+  let savedAtRemoval;
+  h.permissions.remove = async query => {
+    savedAtRemoval = await loadConfig(h.storage);
+    return remove(query);
+  };
+  const third = await h.pair("https://next.test/a", second.config);
+  assert.deepEqual(savedAtRemoval, third.config);
+  assert.deepEqual(h.removals, ["https://first.test/*"]);
+  assert.deepEqual([...h.grants], ["https://next.test/*"]);
+});
+
+test("denial and failed writes retain the previous pairing and release only unused grants", async () => {
+  const h = pairingHarness();
+  const { config } = await h.pair("https://first.test/a");
+  const request = h.permissions.request;
+  h.permissions.request = async () => false;
+  await assert.rejects(h.pair("https://denied.test", config), { code: "host_permission_required" });
+  h.permissions.request = request;
+  h.storage.set = async () => { throw new Error("quota"); };
+  await assert.rejects(h.pair("https://first.test/b", config), /quota/);
+  await assert.rejects(h.pair("https://other.test", config), /quota/);
+  assert.deepEqual(await loadConfig(h.storage), config);
+  assert.deepEqual(h.removals, ["https://other.test/*"]);
+  assert.deepEqual([...h.grants], ["https://first.test/*"]);
+});
+
+test("a late gesture cannot overwrite another panel or revoke its shared origin", async () => {
+  for (const winner of ["https://late.test/b", "https://winner.test"]) {
+    const h = pairingHarness();
+    const { config } = await h.pair("https://first.test");
+    const request = h.permissions.request;
+    let resume!: () => void;
+    h.permissions.request = query => new Promise(resolve => {
+      resume = () => resolve(request(query));
+    });
+    const late = h.pair("https://late.test/a", config);
+    assert.equal(typeof resume, "function", "request must run synchronously in the gesture");
+    h.permissions.request = request;
+    const current = await h.pair(winner, config);
+    resume();
+    await assert.rejects(late, { code: "connection_changed" });
+    assert.deepEqual(await loadConfig(h.storage), current.config);
+    assert.deepEqual([...h.grants], [originPattern(winner)]);
+  }
+});
+
+test("re-pair waits for disconnect cleanup and refuses a grant lost while waiting", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
+  Object.defineProperty(navigator, "locks", { configurable: true, value: locks });
+  try {
+    const h = pairingHarness();
+    const { config } = await h.pair("https://first.test/a");
+    const remove = h.permissions.remove!;
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    let locked = false;
+    h.permissions.remove = async query => {
+      locked = (await locks.query()).held.some(lock => lock.name === CONFIG_STORAGE_KEY);
+      entered();
+      await blocked;
+      return remove(query);
+    };
+    const disconnect = disconnectConfig(h.storage, config, h.permissions);
+    await Promise.race([started, disconnect.then(() => assert.fail("cleanup was skipped"))]);
+    const cleared = await loadConfig(h.storage);
+    const retry = h.pair("https://first.test/b", cleared);
+    release();
+    await disconnect;
+    assert.ok(locked);
+    await assert.rejects(retry, { code: "host_permission_required" });
+    assert.deepEqual(await loadConfig(h.storage), cleared);
+    assert.equal(h.grants.size, 0);
+    await h.pair("https://first.test/b", cleared);
+    assert.deepEqual([...h.grants], ["https://first.test/*"]);
+  } finally {
+    if (descriptor) Object.defineProperty(navigator, "locks", descriptor);
+    else Reflect.deleteProperty(navigator, "locks");
+  }
+});
 
 test("acceptPairingConfig requests host permission only for the server origin and stores the token only in local storage", async () => {
   const storage = createMemoryStorage();

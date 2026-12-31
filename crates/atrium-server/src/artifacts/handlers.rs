@@ -15,7 +15,7 @@ use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool, Row};
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt as _;
@@ -38,8 +38,9 @@ use crate::artifacts::model::{
     IngestInput, WorkerIngestInput, map_artifact_row,
 };
 use crate::artifacts::service::{
-    ARTIFACT_LIST_DEFAULT_LIMIT, ARTIFACT_LIST_MAX_LIMIT, ArtifactService, Mutation, PendingBlob,
-    lock_artifact_in_tx, parse_kind_field, require_unexpired, validate_links_in_tx,
+    ARTIFACT_LIST_DEFAULT_LIMIT, ARTIFACT_LIST_MAX_LIMIT, ArtifactService, DERIVATION_ORIGIN,
+    DerivedFiles, Mutation, PendingBlob, lock_artifact_in_tx, parse_kind_field, require_unexpired,
+    validate_links_in_tx,
 };
 use crate::artifacts::storage::{
     ArtifactStoreError, StagedUpload, ascii_filename_fallback, detect_upload_mime,
@@ -778,7 +779,8 @@ async fn download_worker_attachment(
     let Some(record) = load_artifact_record(state.pool(), artifact_id).await? else {
         return Err(ApiError::not_found());
     };
-    if record.kind.as_deref() != Some("intake_attachment")
+    if record.source == "visual"
+        || record.kind.as_deref() != Some("intake_attachment")
         || !principal
             .project_ids
             .iter()
@@ -850,8 +852,9 @@ async fn load_artifact_record(
     row.as_ref().map(map_artifact_row).transpose()
 }
 
-/// Preview routes also accept Design credentials. For Brief content enforce
-/// the same pair of policies as the original and preview download routes.
+/// Shared by downloads, metadata, previews and variant references. A Design
+/// credential alone cannot read a capture. Brief protection also covers the
+/// preview's original content, even when re-uploaded under another id.
 pub(crate) async fn authorize_brief_blobs(
     state: &AppState,
     actor: &Actor<'_>,
@@ -862,15 +865,34 @@ pub(crate) async fn authorize_brief_blobs(
         return Ok(());
     }
     let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM artifacts WHERE project_id=$1 AND id=ANY($2) AND {})",
+        "SELECT id,project_id,source,storage_key,sha256,size_bytes,origin.*,{} AS protected FROM artifacts {DERIVATION_ORIGIN}
+         WHERE (project_id=$1 OR source='visual') AND id=ANY($2)",
         super::service::BRIEF_BLOB
     );
-    let protected: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
         .bind(ids)
-        .fetch_one(state.pool())
+        .fetch_all(state.pool())
         .await
         .map_err(|error| database_error(&error))?;
+    let mut protected = false;
+    let mut previews = Vec::new();
+    for row in &rows {
+        protected |= row
+            .try_get::<bool, _>("protected")
+            .map_err(|e| database_error(&e))?;
+        if row
+            .try_get::<&str, _>("source")
+            .map_err(|e| database_error(&e))?
+            == "visual"
+        {
+            let files = DerivedFiles::from_row(row).map_err(|e| database_error(&e))?;
+            if files.project_id != project_id {
+                return Err(ApiError::not_found());
+            }
+            previews.push(files);
+        }
+    }
     if protected {
         authorize_project(
             state,
@@ -880,6 +902,8 @@ pub(crate) async fn authorize_brief_blobs(
             crate::brief::READ_SCOPES,
         )
         .await?;
+    }
+    if protected || !previews.is_empty() {
         authorize_project(
             state,
             actor,
@@ -888,6 +912,18 @@ pub(crate) async fn authorize_brief_blobs(
             &["artifact:read"],
         )
         .await?;
+    }
+    // Bound a multi-reference descriptor independently of variant metadata size.
+    if previews.len() > 8 {
+        return Err(ApiError::not_found());
+    }
+    for files in previews {
+        if !files
+            .verify(state.artifact_store(), state.auth().now())
+            .await
+        {
+            return Err(ApiError::not_found());
+        }
     }
     Ok(())
 }
@@ -1234,7 +1270,7 @@ pub(crate) async fn list_artifacts_for_run(
 ) -> ApiResult<Vec<ArtifactView>> {
     let sql = format!(
         "SELECT {ARTIFACT_COLUMNS} FROM artifacts \
-         WHERE run_id = $1 AND deleted_at IS NULL AND purged_at IS NULL \
+         WHERE run_id = $1 AND deleted_at IS NULL AND purged_at IS NULL AND source<>'visual' \
          ORDER BY created_at DESC, id DESC LIMIT 100"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))

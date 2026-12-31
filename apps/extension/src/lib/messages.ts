@@ -24,11 +24,16 @@ export const MSG = {
   draftExportBundle: "atrium.draft.exportBundle",
   draftImportBundle: "atrium.draft.importBundle",
   receiptList: "atrium.receipt.list",
+  /** Explicit panel request for a verified preview of the current upload. */
+  contactSheet: "atrium.receipt.contactSheet",
   /** API operations executed in the background service worker (Bearer never in pages) */
   apiTestConnection: "atrium.api.testConnection",
   apiSubmitCapture: "atrium.api.submitCapture",
   apiProcessQueue: "atrium.api.processQueue",
+  cancelUpload: "atrium.api.cancelUpload",
+  uploadsChanged: "atrium.uploads.changed",
   apiListTasks: "atrium.api.listTasks",
+  apiReceiptComments: "atrium.api.receiptComments",
   apiConversation: "atrium.api.conversation",
   apiCreateTaskFromCapture: "atrium.api.createTaskFromCapture",
   apiAttachCapture: "atrium.api.attachCapture",
@@ -36,6 +41,9 @@ export const MSG = {
   recordingStart: "atrium.recording.start",
   recordingStop: "atrium.recording.stop",
   recordingCancel: "atrium.recording.cancel",
+  /** Worker -> open panels: restore disconnect notifications after MV3 restart. */
+  recordingReconnect: "atrium.recording.reconnect",
+  recordingReleaseUnused: "atrium.recording.releaseUnused",
   recordingStatusGet: "atrium.recording.status",
   recordingList: "atrium.recording.list",
   recordingGet: "atrium.recording.get",
@@ -62,6 +70,12 @@ export const MSG = {
   recordingErrorEvent: "atrium.recording.error",
   recordingStateEvent: "atrium.recording.stateEvent",
 } as const;
+
+export interface UploadProgress {
+  draftId: string;
+  attemptId: string;
+  phase: "preparing" | "sending" | "confirming";
+}
 
 export interface RuntimeMessage {
   type: string;

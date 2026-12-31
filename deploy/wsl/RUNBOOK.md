@@ -363,8 +363,8 @@ retrievable later.
      "project_ids": ["<project_id>"]
    }
    ```
-   (`worker:*` wildcard is also valid; prefer granular scopes. `worker:update` is future signed
-   self-update scope, P3-09.) Response `token` (`atr_agt_...`) is shown once. Write it directly to
+   Prefer granular scopes. Add `worker:update` for managed update claims and reports;
+   this scope cannot schedule or approve releases. Response `token` is shown once. Write it directly to
    `/etc/atrium-worker/worker.token` owned by `atrium-worker` mode 0600 (no echo to terminal/logs;
    never put it in `worker.env`). Rotate with `POST /api/v1/agent-tokens/{id}/rotate`; revoke with
    `DELETE /api/v1/agent-tokens/{id}`. Agent tokens are accepted **only** on `/api/v1/worker/*`;
@@ -414,10 +414,11 @@ loader (keep `worker.env.example`, `smoke.sh`, and this runbook synchronized):
   spawned per run; there is deliberately no persistent `atrium-opencode.service` unit. The
   deterministic fake runtime (`ATRIUM_WORKER_RUNTIME=fake`) advertises `opencode.version=fake`
   and is for CI/smoke only, never real OpenCode evidence.
-- Worker update-job polling (`/api/v1/worker/update-jobs/claim` + `/{job_id}/state`) and
-  `worker.update` command routing are wired through the P3-09 update module. Production signature
-  verification and artifact fetch still fail closed until a real release verifier/fetcher is
-  injected (see `P3-09-UPDATES.md`); a failed verification is reported as job state `failed`.
+- Ordinary startup can poll update jobs but cannot install a signed release. Stop the
+  worker before scheduling. Follow [P3-09](P3-09-UPDATES.md) for the Linux launcher,
+  Ed25519 verification, HTTPS source, exact job and separate release/restart approvals.
+  Use `--launch-managed --check-config` for managed preflight. Approval variables
+  on an ordinary start or incomplete managed settings cause exit 3.
 
 ### 5.2 Registration/heartbeat/claim (P2-02 protocol)
 
@@ -447,9 +448,13 @@ journalctl -u atrium-worker.service -f
 What the unit does:
 - Runs as non-root `atrium-worker` with `WorkingDirectory=/var/lib/atrium-worker`,
   `EnvironmentFile=/etc/atrium-worker/worker.env` (non-secret), `ExecStart=/opt/atrium/bin/atrium-worker`.
-- `Restart=always`, `RestartSec=5`, bounded by `StartLimitIntervalSec=120`/`StartLimitBurst=10`
-  so misconfiguration (e.g. token mode rejected) fails visibly instead of spinning. `systemctl
-  stop` is a normal stop (not auto-restarted).
+- `Restart=always`, `RestartSec=5`, bounded by `StartLimitIntervalSec=120`/`StartLimitBurst=10`.
+  `RestartPreventExitStatus=3` leaves the service stopped on configuration, permanent
+  authentication, revocation, protocol or update receipt errors. Resolve the cause and
+  inspect any pending installation before starting manually. Exit 4 signals a runtime
+  transport failure. Exit 75 requests restart after the terminal ACK, successful
+  control heartbeat and local commit. Confirm the new registration separately.
+  `systemctl stop` leaves the service stopped.
 - Resource limits `MemoryMax=4G`, `MemoryHigh=3G`, `CPUQuota=200%`, `TasksMax=512`,
   `LimitNOFILE=65536` (adjust to `.wslconfig` and workload).
 - Hardening `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`, `ProtectHome=yes`,
@@ -523,16 +528,20 @@ server writes or accept a documented window) into the 0700 backup dir, record fi
 and verify hashes on restore; full content-addressed backup/restore drill is P4-01/P7 scope. Do
 not back up worker worktrees/repos as durable state.
 
-**Worker:** workers are disposable. Only owner-managed config/token files and `/var/lib/atrium-worker/data` (`worker_key`) are worth preserving; after reinstall/restore recreate directories, restore `worker.token` mode 0600, restart and confirm re-registration/heartbeat. If the token is lost, rotate/reissue via `/api/v1/agent-tokens` rather than reusing old backups.
+**Worker:** preserve owner-managed configuration and `worker_key`. Restore the current
+token with mode 0600 or reissue a lost token via `/api/v1/agent-tokens`. For a managed
+installation preserve the entire update root, including receipts. Never restore an
+older selection to reuse an approval. Follow [activation and recovery](P3-09-UPDATES.md#activation-and-recovery)
+before restarting and confirming registration and heartbeat.
 
 ---
 
 ## 7. Upgrade and self-update policy
 
-- **P2 is manual, owner-controlled upgrades only.** Signed `worker.update` self-update is P3-09;
-  P2 only reports build/commit/version and stale-build status via heartbeat/events. Workers must
-  never download/install unsigned or unverified binaries, and must never change host/WSL config,
-  PATH, registry or systemd units themselves.
+- **Manual upgrade is the default.** For one owner-approved Linux worker release use
+  [P3-09](P3-09-UPDATES.md) instead of replacing the fixed launcher during delivery.
+  Adapter and dependency files are verified and retained; provisioning compatible
+  tools remains an owner action. The steps below cover manual upgrades.
 - **Pre-upgrade:** pause/drain project loops (`/api/v1/projects/{id}/loop/pause` or `/drain`),
   wait for active runs to finish (or accept lease recovery), gracefully stop worker
   (`systemctl stop atrium-worker`), stop server after backup (§6), record the current build
@@ -543,9 +552,8 @@ not back up worker worktrees/repos as durable state.
   (`install` to temp file in `/opt/atrium/bin` then `mv`), updates unit/env templates only when
   changed and reviewed (`systemctl daemon-reload`), reloads migrations by starting the server
   (embedded migrations are forward-only), validates `/health/ready`, restarts worker, verifies
-  registration/heartbeat and that `stale_build` clears. Update expected-commit config once
-  P2-02/P2-03 expose its key (`ATRIUM_EXPECTED_COMMIT` or server config equivalent; not yet
-  finalized).
+  registration/heartbeat and that `stale_build` clears. Set `ATRIUM_EXPECTED_COMMIT`
+  on the server to the full reviewed commit before starting it.
 - **OpenCode pin:** worker advertises the OpenCode version; version mismatch/offline is a typed
   infrastructure failure (never consumes task attempts). Upgrade OpenCode intentionally and
   rerun the adapter smoke; never silently mix binary versions.
@@ -593,7 +601,7 @@ not back up worker worktrees/repos as durable state.
 | Worker service fails to start: `EnvironmentFile` error / `200/CHDIR` | Wrong path/user/permission or missing dirs | `systemctl status`/`journalctl -u atrium-worker`; ensure `/etc/atrium-worker/worker.env` 0640 root:atrium-worker, `/var/lib/atrium-worker` exists owned by `atrium-worker`, `User=` exists; `systemd-analyze verify`. |
 | Worker can't find `atrium-worker`/`opencode` after enabling `ProtectHome=yes` | Binary/config placed under `/home` | Install binaries in `/opt/atrium/bin`; configs in `/etc/atrium-worker`; roots in `/var/lib/atrium-worker`. |
 | Worker not registering / claim loop empty / 401/403/426 | Server URL wrong (WSL->Windows loopback differs from same-distro loopback), token revoked/expired, project not in allowlist, loop paused/draining, protocol mismatch (426) | Keep server+worker in same WSL distro on `127.0.0.1:8080`; verify token allowlist/project, rotate if revoked; `POST /api/v1/projects/{id}/loop/resume`; check worker version/protocol v1 in journald (no token output). |
-| Worker `stale_build` reported | Binary/build commit behind expected commit | Drain/stop/replace worker binary from reviewed build, restart, confirm heartbeat clears; do not auto-update in P2 (signed `worker.update` is P3-09). |
+| Worker `stale_build` reported | Build differs from server policy | Check version and commit, follow §7, confirm registration and heartbeat. A `restarted` job alone cannot establish the running build. |
 | OpenCode offline / version mismatch / provider auth missing | Owner-provided binary missing under `/opt/atrium/bin/opencode`, `ProtectHome` hidden config, wrong version, or auth dir unreadable | Check binary version and config dir perms (0700/0600 owned by worker user); P2-05 pins version; failure is infrastructure (no task attempt consumed). Real smoke requires owner-provided auth; never commit credentials. |
 | Run fails with worktree/git errors | Git missing, repository URL unreachable/local base branch missing, dirty or conflicting worktree, root ownership | Verify `git` on worker toolchain path; check project `repository_url` has `dev` branch; dirty/conflicting worktrees are preserved intentionally — inspect under worktree root as owner; never force/reset/delete builder work automatically. |
 | Worker/OpenCode container or bubblewrap errors | P4-02 sandbox not implemented in P2; Docker/bwrap optional/future | P2 uses `DirectProcessSandbox` (process containment only, not FS/network boundary). Do not expect bwrap/Docker isolation; renderer sandbox is P4-02. Do not mount Docker socket into worker. |

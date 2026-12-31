@@ -475,6 +475,29 @@ mod tests {
             Some(sketch_id.as_str())
         );
 
+        // Worst-case URL encoding: a 64-character screen made entirely of colons (encoded as
+        // `%3A` by the desktop builder) and the largest signed 64-bit Brief revision still fit
+        // inside the native bound alongside the full selection.
+        let colon_screen = ":".repeat(64);
+        let encoded_screen = "%3A".repeat(64);
+        let widest = format!(
+            "atrium://open?window=brief&project_id={}&brief_id={}&brief_revision=9223372036854775807&node_id={}&screen={encoded_screen}&study_id={}&variant_id={}&selected_node_ids={encoded_ids}&selected_sketch_id={sketch_id}",
+            uuid(21),
+            uuid(22),
+            node_ids[0],
+            uuid(23),
+            uuid(24),
+        );
+        assert!(widest.len() > raw.len());
+        assert!(widest.len() <= MAX_DEEP_LINK_LEN);
+        let action = parse_deep_link(&widest).expect("widest persisted selection must parse");
+        assert_eq!(action.screen.as_deref(), Some(colon_screen.as_str()));
+        assert_eq!(action.brief_revision, Some(i64::MAX as u64));
+        assert_eq!(
+            action.selected_node_ids.as_deref(),
+            Some(node_ids.as_slice())
+        );
+
         // A single valid 64-char sketch-only selection also reopens.
         let sketch_only = format!("atrium://open?window=brief&selected_sketch_id={sketch_id}");
         let action = parse_deep_link(&sketch_only).expect("sketch-only selection parses");

@@ -4,6 +4,7 @@
  * or rendered back into the UI. Additional non-secret profile/project metadata is cached so the
  * side panel can offer a bounded project/role picker while offline.
  */
+import { isUuidV7 } from "@atrium/annotations";
 import { defaultLocalStorage, type StorageAreaLike } from "./storage.ts";
 
 export const CONFIG_STORAGE_KEY = "atrium.config.v1";
@@ -16,7 +17,7 @@ export const MAX_CACHED_PROJECTS = 100;
 export const PAT_PATTERN = /^atr_pat_[A-Za-z0-9_-]{43}$/;
 
 /** Admin-level scopes that must never be stored in the extension (least-privilege PAT). */
-export const FORBIDDEN_EXTENSION_SCOPES = ["ops:admin", "ops:read", "token:manage", "audit:read"] as const;
+export const FORBIDDEN_EXTENSION_SCOPES = ["ops:admin", "ops:action", "ops:read", "token:manage", "audit:read"] as const;
 /** Minimum scope needed to upload captures from the extension. */
 export const REQUIRED_CAPTURE_SCOPE = "capture:write";
 /** Recommended least scopes shown in the connect hint/README. */
@@ -32,6 +33,9 @@ export const RECOMMENDED_SCOPES = [
 
 export interface ConnectionProfile {
   account_id: string | null;
+  /** Public identifier from /auth/me, omitted in profiles paired before this field existed. */
+  token_id?: string;
+  global_role?: "owner" | "admin" | "member";
   display_name: string | null;
   email: string | null;
   scopes: string[];
@@ -148,6 +152,34 @@ function effectiveScope(scopes: readonly string[], scope: string): boolean {
   return scopes.includes(scope) || scopes.includes(`${resource}:*`);
 }
 
+/** A local preflight based on the last verified pairing. The server rechecks
+ * the current account, project and token for each request. */
+export function intakeAccess(config: ConnectionConfig) {
+  const { profile } = config;
+  const project = config.projects.find(p => p.id === config.project_id);
+  const available = !!(config.connected && config.token && profile?.account_id && project);
+  const scope = (name: string) => available && effectiveScope(profile?.scopes ?? [], name);
+  const archived = project?.status === "archived";
+  const active = project?.status == null || project.status === "active";
+  const capture = active && !profile?.read_only && scope("capture:write");
+  const privileged = profile?.global_role === "owner" || profile?.global_role === "admin";
+  const writer = privileged || project?.role === "manager" || project?.role === "member";
+  const create = capture && writer && scope("task:write");
+  const readTasks = scope("task:read");
+  const attach = create && readTasks;
+  const readComments = ["project:read", "task:read", "capture:read", "run:read"].some(scope);
+  const discuss = create && scope("capture:read");
+  const hint = !available ? null : archived ? "destination.archived" :
+    !capture ? "destination.captureDenied" : !writer ? "destination.roleDenied" :
+      !create ? "destination.writeScope" : !readTasks ? "destination.readScope" : null;
+  return { archived, capture, create, readTasks, attach, readComments, discuss, hint } as const;
+}
+
+export function canUploadTo(config: ConnectionConfig, taskId?: string | null): boolean {
+  const access = intakeAccess(config);
+  return taskId ? access.attach : access.capture;
+}
+
 export interface PatProfileInput {
   kind?: string | null;
   read_only?: boolean | null;
@@ -188,7 +220,7 @@ export function validatePatProfile(profile: PatProfileInput): void {
     ) {
       throw new ConfigError(
         "admin_token",
-        "Use a least-privilege PAT without admin scopes (ops:admin, token:manage, audit:read).",
+        "Use a least-privilege PAT without administrative, token management or audit scopes.",
       );
     }
   }
@@ -208,6 +240,9 @@ function sanitizeProfile(raw: unknown): ConnectionProfile | null {
     : [];
   return {
     account_id: typeof record.account_id === "string" && record.account_id.trim() ? record.account_id.trim() : null,
+    ...(isUuidV7(record.token_id) && { token_id: record.token_id }),
+    ...((record.global_role === "admin" || record.global_role === "owner" || record.global_role === "member") &&
+      { global_role: record.global_role }),
     display_name:
       typeof record.display_name === "string" && record.display_name.trim()
         ? record.display_name.trim().slice(0, 200)
@@ -284,16 +319,99 @@ export async function loadConfig(storage?: StorageAreaLike): Promise<ConnectionC
   return sanitizeConfig(stored[CONFIG_STORAGE_KEY]);
 }
 
+// Include grant changes even when two verifications share a timestamp. The
+// opaque bearer credential stays in local storage and out of panel messages.
+function grantReference(config: ConnectionConfig) {
+  const project = config.projects?.find(p => p.id === config.project_id);
+  const { profile } = config;
+  return JSON.stringify([config.connected, profile?.token_id, profile?.global_role, profile?.read_only,
+    profile?.scopes, project?.id, project?.status, project?.role]);
+}
+
+// Passed with panel actions so a delayed click cannot use a new pairing.
+// In particular, two server installations can have identical project IDs.
+export function connectionReference(config: ConnectionConfig) {
+  return {
+    server: config.server_url,
+    account: config.profile?.account_id ?? null,
+    project: config.project_id,
+    verified: config.connected_at,
+    grant: grantReference(config),
+  };
+}
+
+export function requireExpectedConnection(config: ConnectionConfig, expected: unknown): void {
+  if (expected === undefined) return; // worker-initiated retry or local command
+  const actual = connectionReference(config);
+  if (!expected || typeof expected !== "object" || Object.entries(actual).some(
+    ([key, value]) => (expected as Record<string, unknown>)[key] !== value,
+  )) throw new ConfigError("connection_changed", "Check the current pairing and project.");
+}
+
+export function sameConnection(a: ConnectionConfig, b: ConnectionConfig): boolean {
+  return a.server_url === b.server_url && a.token === b.token && a.connected_at === b.connected_at &&
+    a.project_id === b.project_id && a.profile?.account_id === b.profile?.account_id &&
+    grantReference(a) === grantReference(b);
+}
+
 async function persist(config: ConnectionConfig, storage?: StorageAreaLike): Promise<ConnectionConfig> {
   const area = storage ?? defaultLocalStorage();
   await area.set({ [CONFIG_STORAGE_KEY]: config });
   return config;
 }
 
+interface GrantChange {
+  permissions?: PermissionsLike;
+  requestedUrl?: string;
+  recheck?: boolean;
+}
+
+function usesOrigin(config: ConnectionConfig, url: string): boolean {
+  return Boolean(config.token) && originPattern(config.server_url) === originPattern(url);
+}
+
+// Keep the comparison, write and grant cleanup together across panels and the
+// worker. The native prompt must run before acquiring this lock (user gesture).
+async function changeConfig(
+  storage: StorageAreaLike | undefined,
+  update: (current: ConnectionConfig) => ConnectionConfig,
+  expected?: ConnectionConfig,
+  grant?: GrantChange,
+): Promise<ConnectionConfig> {
+  const action = async () => {
+    const current = await loadConfig(storage);
+    let next: ConnectionConfig;
+    try {
+      if (expected && !sameConnection(current, expected)) {
+        throw new ConfigError("connection_changed", "Pairing changed. Check the current connection.");
+      }
+      // Another panel may have released this grant while we waited for the lock.
+      if (grant?.requestedUrl && grant.recheck &&
+          !await hasOriginPermission(grant.requestedUrl, grant.permissions).catch(() => false)) {
+        throw new ConfigError("host_permission_required", "Confirm server access again.");
+      }
+      next = await persist(update(current), storage);
+    } catch (error) {
+      if (grant?.requestedUrl && !usesOrigin(current, grant.requestedUrl)) {
+        await removeOriginPermission(grant.requestedUrl, grant.permissions);
+      }
+      throw error;
+    }
+    if (grant && current.token && !usesOrigin(next, current.server_url)) {
+      await removeOriginPermission(current.server_url, grant.permissions);
+    }
+    return next;
+  };
+  if (globalThis.navigator?.locks) return await navigator.locks.request(CONFIG_STORAGE_KEY, action);
+  return action();
+}
+
 /** Validate and store server URL + PAT. `connected` starts false until a connection test passes. */
 export async function saveConfig(
   input: SaveConfigInput,
   storage?: StorageAreaLike,
+  expected?: ConnectionConfig,
+  grant?: Pick<GrantChange, "permissions" | "recheck">,
 ): Promise<ConnectionConfig> {
   const serverUrl = normalizeServerUrl(input.server_url);
   const token = validatePat(input.token);
@@ -308,7 +426,7 @@ export async function saveConfig(
     profile: connected ? sanitizeProfile(input.profile ?? null) : null,
     projects: connected ? sanitizeProjects(input.projects ?? []) : [],
   };
-  return persist(config, storage);
+  return changeConfig(storage, () => config, expected, grant && { ...grant, requestedUrl: serverUrl });
 }
 
 /** Update connection state after a connection test; keeps server URL + token. */
@@ -321,8 +439,12 @@ export async function setConnectionState(
     projects?: ProjectOption[];
   },
   storage?: StorageAreaLike,
+  expected?: ConnectionConfig,
 ): Promise<ConnectionConfig> {
-  const current = await loadConfig(storage);
+  return changeConfig(storage, current => connectedConfig(current, state), expected);
+}
+
+function connectedConfig(current: ConnectionConfig, state: Parameters<typeof setConnectionState>[0]): ConnectionConfig {
   const connected = state.connected === true && current.token !== "";
   const projects = connected ? sanitizeProjects(state.projects ?? current.projects) : [];
   let projectId = connected && typeof state.project_id === "string" ? state.project_id : null;
@@ -338,15 +460,19 @@ export async function setConnectionState(
     profile: connected ? sanitizeProfile(state.profile ?? current.profile) : null,
     projects,
   };
-  return persist(next, storage);
+  return next;
 }
 
 /** Update only the selected project (must be in the cached allowlist when projects exist). */
 export async function setSelectedProject(
   projectId: string | null,
   storage?: StorageAreaLike,
+  expected?: ConnectionConfig,
 ): Promise<ConnectionConfig> {
-  const current = await loadConfig(storage);
+  return changeConfig(storage, current => selectedConfig(current, projectId), expected);
+}
+
+function selectedConfig(current: ConnectionConfig, projectId: string | null): ConnectionConfig {
   let nextId = projectId;
   if (nextId !== null) {
     if (typeof nextId !== "string" || !nextId.trim()) {
@@ -360,13 +486,14 @@ export async function setSelectedProject(
       throw new ConfigError("validation_failed", "Project is not available to this connection.");
     }
   }
-  return persist({ ...current, project_id: nextId }, storage);
+  return { ...current, project_id: nextId };
 }
 
 /** Clear token and connection state; keep the server URL for convenience. */
-export async function disconnectConfig(storage?: StorageAreaLike): Promise<ConnectionConfig> {
-  const current = await loadConfig(storage);
-  const next: ConnectionConfig = {
+export async function disconnectConfig(
+  storage?: StorageAreaLike, expected?: ConnectionConfig, permissions?: PermissionsLike,
+): Promise<ConnectionConfig> {
+  return changeConfig(storage, current => ({
     schema_version: CONFIG_SCHEMA_VERSION,
     server_url: current.server_url,
     token: "",
@@ -375,8 +502,7 @@ export async function disconnectConfig(storage?: StorageAreaLike): Promise<Conne
     project_id: null,
     profile: null,
     projects: [],
-  };
-  return persist(next, storage);
+  }), expected, { permissions });
 }
 
 /** Safe view for UI/tests: never includes token material. */
@@ -428,13 +554,14 @@ export async function requestOriginPermission(
   return permissions.request({ origins: [originPattern(serverUrl)] });
 }
 
-/** Best-effort removal of the origin permission on disconnect. */
+/** A permission API failure must never turn a committed config change into a failed save. */
 export async function removeOriginPermission(
   serverUrl: string,
-  permissions: PermissionsLike = defaultPermissions(),
+  permissions?: PermissionsLike,
 ): Promise<boolean> {
-  if (!permissions.remove) return false;
   try {
+    permissions ??= defaultPermissions();
+    if (!permissions.remove) return false;
     return await permissions.remove({ origins: [originPattern(serverUrl)] });
   } catch {
     return false;

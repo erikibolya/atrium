@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 
 import { App } from "../src/app/App";
 import { createFakeRuntime } from "./helpers/fake-runtime";
+import { settleWorkspaceImports } from "./helpers/workspace";
 import type { ApiResponse, ProxyRequest } from "../src/lib/runtime/types";
 
 const TASK_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01";
@@ -198,6 +199,7 @@ function notificationsHandler(options: {
 }
 
 async function waitForShell() {
+  await settleWorkspaceImports();
   await screen.findByRole("navigation", { name: "Workspace modules" });
 }
 

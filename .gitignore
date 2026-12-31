@@ -17,6 +17,7 @@ apps/desktop/test-results/
 # Local config and secrets
 .env
 .env.*
+!/.env.example
 *.local
 *.log
 !scripts/legacy-import/fixtures/artifacts/agentatrium/verify.log

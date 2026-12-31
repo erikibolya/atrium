@@ -6020,6 +6020,11 @@
       "additionalProperties": false,
       "description": "Worker claim request for a pending update job.",
       "properties": {
+        "expected_job_id": {
+          "description": "Only claim this job. A different eligible job returns 409 without a new attempt.",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "type": "string"
+        },
         "worker_id": {
           "$ref": "#/$defs/WorkerId",
           "description": "Bound worker id (must match the agent token binding)."

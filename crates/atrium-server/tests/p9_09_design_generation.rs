@@ -2202,6 +2202,18 @@ async fn request_generation_from_variants_ready_creates_new_round_without_varian
     .await
     .expect("new ready variants");
     assert_eq!(new_ready_variants, 3);
+    let notified_rounds: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT r.id FROM design_rounds r JOIN design_studies s ON s.id=r.study_id
+         JOIN notifications n ON n.account_id=s.created_by AND n.project_id=s.project_id
+           AND n.dedupe_key='design_decision_pending:' || s.id || ':' || r.id
+         WHERE s.id=$1 AND n.kind='design_decision_pending' AND n.round_id IS NULL
+           AND n.task_id IS NULL ORDER BY r.round_number",
+    )
+    .bind(study)
+    .fetch_all(&app.pool)
+    .await
+    .expect("one creator notification per generation round");
+    assert_eq!(notified_rounds, [first_job.1, second_round_id]);
     let study_state: String = sqlx::query_scalar("SELECT state FROM design_studies WHERE id = $1")
         .bind(study)
         .fetch_one(&app.pool)

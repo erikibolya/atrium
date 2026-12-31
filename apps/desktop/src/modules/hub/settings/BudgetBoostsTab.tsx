@@ -54,6 +54,26 @@ function parseTokens(raw: string): { ok: boolean; value: number | null } {
   return Number.isFinite(parsed) ? { ok: true, value: parsed } : { ok: false, value: null };
 }
 
+// Start resolves omitted teams and claimable tasks again, so pin the reviewed recipients.
+function reviewedInput(input: TemporaryAgentBoostStartInput, preview: TemporaryAgentBoostPreviewView) {
+  const team_id = preview.team_id ?? input.team_id;
+  if (!team_id || (input.team_id && team_id !== input.team_id) || preview.mode !== input.mode) {
+    return null;
+  }
+  if (input.mode !== "taskset") return { ...input, team_id };
+
+  const tasks = preview.task_ids;
+  if (!tasks?.length || tasks.some(id => !id?.trim())) return null;
+  if (input.task_ids && (
+    input.task_ids.length !== tasks.length ||
+    input.task_ids.some((id, index) => id.toLowerCase() !== tasks[index]?.toLowerCase())
+  )) return null;
+
+  const approved = { ...input, team_id, task_ids: [...tasks] };
+  delete approved.snapshot_claimable_tasks;
+  return approved;
+}
+
 export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
@@ -86,8 +106,14 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
   const [revokeError, setRevokeError] = React.useState<string | null>(null);
 
   const [agentBoosts, setAgentBoosts] = React.useState<TemporaryAgentBoostView[]>([]);
-  const [agentBoostPreview, setAgentBoostPreview] =
-    React.useState<TemporaryAgentBoostPreviewView | null>(null);
+  const previewVersion = React.useRef(0);
+  const [review, setReview] = React.useState<{
+    version: number;
+    preview: TemporaryAgentBoostPreviewView;
+    input: TemporaryAgentBoostStartInput;
+  } | null>(null);
+  const agentBoostPreview = review?.preview;
+  const [agentTeam, setAgentTeam] = React.useState("");
   const [agentBoostError, setAgentBoostError] = React.useState<unknown>(null);
   const [agentMode, setAgentMode] = React.useState<TemporaryAgentBoostMode>("duration");
   const [agentRole, setAgentRole] = React.useState("programmer");
@@ -95,6 +121,21 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
   const [agentDuration, setAgentDuration] = React.useState("30");
   const [agentCeiling, setAgentCeiling] = React.useState("2");
   const [agentTaskIds, setAgentTaskIds] = React.useState("");
+
+  const invalidatePreview = React.useCallback(() => {
+    // Invalidate synchronously, including a second click before React commits.
+    previewVersion.current++;
+    setReview(null);
+    setAgentBoostError(null);
+    setPending(current => current === "preview-agent-boost" ? null : current);
+  }, []);
+
+  // ProjectSettingsDialog also remounts this tab on account/principal changes.
+  React.useLayoutEffect(() => {
+    invalidatePreview();
+    setAgentTeam("");
+    setAgentTaskIds("");
+  }, [api, projectId, canManage, invalidatePreview]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -161,6 +202,7 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
       return;
     }
     setBudgetError(null);
+    invalidatePreview();
     setPending("save-budgets");
     setActionError(null);
     setNotice(null);
@@ -304,29 +346,47 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
 
   const handlePreviewAgentBoost = () => {
     if (!canManage || pending) return;
-    setAgentBoostError(null);
+    invalidatePreview();
+    const version = previewVersion.current;
+    const input = agentBoostInput();
+    const teamId = agentTeam || teams.find(team => team.is_default && !team.archived_at)?.id;
+    if (teamId) input.team_id = teamId;
     setNotice(null);
     setPending("preview-agent-boost");
     api
-      .previewTemporaryAgentBoost(projectId, agentBoostInput())
-      .then((preview) => setAgentBoostPreview(preview))
-      .catch((caught: unknown) => setAgentBoostError(caught))
-      .finally(() => setPending(null));
+      .previewTemporaryAgentBoost(projectId, input)
+      .then((preview) => {
+        if (version !== previewVersion.current) return;
+        const approved = reviewedInput(input, preview);
+        if (preview.can_start && !approved) {
+          const error = i18n.locale === "cs"
+            ? "Nelze ověřit tým nebo úkoly. Zkontrolujte výběr a zopakujte náhled."
+            : "Could not verify the team or tasks. Check the selection and preview again.";
+          setReview({ version, input, preview: { ...preview, can_start: false, error } });
+          return;
+        }
+        setReview({ version, preview, input: approved ?? input });
+      })
+      .catch((caught: unknown) => {
+        if (version === previewVersion.current) setAgentBoostError(caught);
+      })
+      .finally(() => {
+        if (version === previewVersion.current) setPending(null);
+      });
   };
 
   const handleStartAgentBoost = () => {
-    if (!canManage || pending || !agentBoostPreview?.can_start) return;
-    setAgentBoostError(null);
+    if (!canManage || pending || !review?.preview.can_start || review.version !== previewVersion.current) return;
+    invalidatePreview();
     setNotice(null);
     setPending("start-agent-boost");
     api
-      .startTemporaryAgentBoost(projectId, agentBoostInput())
+      .startTemporaryAgentBoost(projectId, review.input)
       .then((response) => {
         setAgentBoosts((previous) => [
           response.boost,
           ...previous.filter((boost) => boost.id !== response.boost.id),
         ]);
-        setAgentBoostPreview(null);
         setNotice("agentBoosts.started");
       })
       .catch((caught: unknown) => setAgentBoostError(caught))
@@ -335,14 +395,13 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
 
   const handleStopAllAgentBoosts = () => {
     if (!canManage || pending) return;
-    setAgentBoostError(null);
+    invalidatePreview();
     setNotice(null);
     setPending("stop-agent-boosts");
     api
       .stopAllTemporaryAgentBoosts(projectId)
       .then((response) => {
         setAgentBoosts(response.boosts);
-        setAgentBoostPreview(null);
         setNotice("agentBoosts.stopped");
       })
       .catch((caught: unknown) => setAgentBoostError(caught))
@@ -402,7 +461,10 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
               variant="ghost"
               size="xs"
               className="ml-auto"
-              onClick={() => setReloadKey((key) => key + 1)}
+              onClick={() => {
+                invalidatePreview();
+                setReloadKey((key) => key + 1);
+              }}
               disabled={loading}
             >
               <RefreshCw className="size-3" aria-hidden="true" />
@@ -583,21 +645,29 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
             </Button>
           ) : null}
         </div>
-        <div className="grid gap-2 rounded-md border border-subtle bg-panel p-2 sm:grid-cols-3">
+        <div className="grid gap-2 rounded-md border border-subtle bg-panel p-2 sm:grid-cols-3"
+          onChangeCapture={invalidatePreview}>
           <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-boost-mode">
             {t("agentBoosts.mode")}
             <Select
               id="hub-agent-boost-mode"
               value={agentMode}
               disabled={!canManage}
-              onChange={(event) => {
-                setAgentMode(event.target.value as TemporaryAgentBoostMode);
-                setAgentBoostPreview(null);
-              }}
+              onChange={(event) => setAgentMode(event.target.value as TemporaryAgentBoostMode)}
             >
               <option value="duration">{t("agentBoosts.mode.duration")}</option>
               <option value="taskset">{t("agentBoosts.mode.taskset")}</option>
               <option value="auto">{t("agentBoosts.mode.auto")}</option>
+            </Select>
+          </label>
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-boost-team">
+            {t("agents.team")}
+            <Select id="hub-agent-boost-team" value={agentTeam} disabled={!canManage}
+              onChange={(event) => setAgentTeam(event.target.value)}>
+              <option value="">{t("teams.default")}</option>
+              {teams.filter(team => !team.archived_at).map(team => (
+                <option key={team.id} value={team.id}>{team.name}</option>
+              ))}
             </Select>
           </label>
           {agentMode !== "auto" ? (
@@ -664,10 +734,10 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
                   variant="secondary"
                   size="xs"
                   data-agent-boost-action="preview"
-                  disabled={pending !== null}
+                  disabled={loading || pending !== null}
                   onClick={handlePreviewAgentBoost}
                 >
-                  {t("agentBoosts.preview")}
+                  {pending === "preview-agent-boost" ? t("common.working") : t("agentBoosts.preview")}
                 </Button>
                 <Button
                   variant="primary"
@@ -676,13 +746,20 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
                   disabled={pending !== null || !agentBoostPreview?.can_start}
                   onClick={handleStartAgentBoost}
                 >
-                  {t("agentBoosts.start")}
+                  {pending === "start-agent-boost" ? t("common.working") : t("agentBoosts.start")}
                 </Button>
               </>
             ) : null}
             {agentBoostError ? (
               <p role="alert" className="text-xs text-danger">
                 {localizedError(i18n, agentBoostError)}
+              </p>
+            ) : null}
+            {canManage && !pending && !agentBoostPreview && !agentBoostError ? (
+              <p className="text-xs text-muted">
+                {i18n.locale === "cs"
+                  ? "Před spuštěním zkontrolujte náhled aktuálního nastavení."
+                  : "Preview the current settings before starting."}
               </p>
             ) : null}
           </div>
@@ -699,6 +776,12 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
                   available: i18n.formatNumber(agentBoostPreview.worker_available_slots),
                 })}
               </p>
+              {review?.input.team_id ? <p>{t("agents.team")}: {teamLabel(review.input.team_id)}</p> : null}
+              {agentBoostPreview.task_ids?.length ? (
+                <p className="max-h-24 overflow-auto break-all">
+                  {t("agentBoosts.taskIds")}: {agentBoostPreview.task_ids.join(", ")}
+                </p>
+              ) : null}
               {agentBoostPreview.fair_share_limit !== undefined ? (
                 <p>
                   {t("agentBoosts.fairShare", {
@@ -717,7 +800,7 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
                 <p className="text-warning">{agentBoostPreview.warning}</p>
               ) : null}
               {agentBoostPreview.error ? (
-                <p className="text-danger">{agentBoostPreview.error}</p>
+                <p role="alert" className="text-danger">{agentBoostPreview.error}</p>
               ) : null}
             </div>
           ) : null}

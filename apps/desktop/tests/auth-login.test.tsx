@@ -4,11 +4,13 @@ import userEvent from "@testing-library/user-event";
 
 import { App } from "../src/app/App";
 import { createFakeRuntime } from "./helpers/fake-runtime";
+import { settleWorkspaceImports } from "./helpers/workspace";
 import { makeRuntimeServer } from "./p6_05_runtime_fakes";
 
 const PAT = "atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz";
 
 async function waitForShell() {
+  await settleWorkspaceImports();
   await screen.findByRole("navigation", { name: /Workspace modules|Moduly pracovního prostoru/ });
 }
 

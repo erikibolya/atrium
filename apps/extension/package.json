@@ -1,7 +1,7 @@
 {
   "name": "@atrium/extension",
   "version": "0.1.0",
-  "description": "Atrium Capture — MV3 screenshot/annotation extension skeleton (successor to Redline).",
+  "description": "Atrium Capture — annotate screenshots and recordings, export offline reviews and submit evidence to Atrium.",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -10,18 +10,22 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "package": "node scripts/build.mjs && node scripts/package.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node scripts/build.mjs && node scripts/test.mjs",
     "test:unit": "node scripts/test.mjs",
+    "test:browser": "node scripts/build.mjs && node tests/browser/run.mjs",
     "icons": "node scripts/generate-icons.mjs"
   },
   "dependencies": {
-    "@atrium/annotations": "file:../../packages/annotations"
+    "@atrium/annotations": "file:../../packages/annotations",
+    "@noble/hashes": "2.5.1"
   },
   "devDependencies": {
     "@types/chrome": "0.3.10",
     "@types/node": "24.19.5",
     "esbuild": "0.28.2",
+    "playwright": "1.66.0",
     "typescript": "5.9.3"
   }
 }

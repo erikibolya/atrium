@@ -1601,3 +1601,105 @@ async fn autonomy_mid_session_failure_streak_and_review_mode_stop() {
     .unwrap();
     assert!(mode_event >= 1);
 }
+
+#[tokio::test]
+async fn stopped_loop_preserves_no_progress_and_only_attributes_explicit_human_stops() {
+    let Some(db) = migrated_test_db_or_skip("autonomy_loop_stop_reason").await else {
+        return;
+    };
+    let app = TestApp::new(&db, dt("2026-03-28T09:50:00.000Z"));
+    let email = "p906-loop-owner@example.test";
+    let owner = seed_account(&app.pool, email, "owner").await;
+    let session = login(&app, email).await;
+    let start = "2026-03-28T10:05:00.000Z";
+    for (slug, loop_reason, reason, detail) in [
+        (
+            "stall",
+            Some("no_progress"),
+            "no_progress",
+            "The project loop stopped because it made no progress.",
+        ),
+        (
+            "manual",
+            Some("stopped_by_human"),
+            "supervisor_stopped",
+            "Project supervisor was stopped by a human.",
+        ),
+        (
+            "legacy",
+            None,
+            "supervisor_stopped",
+            "Project supervisor stopped.",
+        ),
+        (
+            "other",
+            Some("unexpected_error"),
+            "supervisor_stopped",
+            "Project supervisor stopped.",
+        ),
+    ] {
+        let project = seed_project(&app.pool, slug, "Loop stop", owner).await;
+        create_once_schedule(&app, &session, project, "Loop window", start, 30, 0).await;
+        autonomy::tick(&app.pool, dt(start)).await.unwrap();
+        let id: Uuid = sqlx::query_scalar(
+            "UPDATE project_loops SET state = 'stopped', stop_reason = $2, \
+             stopped_at = '2026-03-28T10:09:00Z' WHERE project_id = $1 \
+             RETURNING active_autonomy_session_id",
+        )
+        .bind(project)
+        .bind(loop_reason)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        let url = format!("/api/v1/projects/{project}/autonomy/sessions/{id}");
+        for time in ["2026-03-28T10:10:00.000Z", "2026-03-28T10:11:00.000Z"] {
+            autonomy::tick(&app.pool, dt(time)).await.unwrap();
+            let result = send(&app, Method::GET, &url, session.read_headers(), None).await;
+            assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+            assert_eq!(result.body["state"], "stopped");
+            assert_eq!(result.body["stop_reason"], reason, "{slug}");
+            assert_eq!(result.body["stop_detail"], detail, "{slug}");
+            assert_eq!(result.body["report_version"], 1);
+            let report = send(
+                &app,
+                Method::GET,
+                &format!("{url}/report"),
+                session.read_headers(),
+                None,
+            )
+            .await;
+            assert_eq!(report.status, StatusCode::OK, "{}", report.text);
+            assert_eq!(report.body["report"]["state"], "stopped");
+            assert_eq!(report.body["report"]["stop_reason"], reason);
+
+            let decisions: Vec<(String, String)> = sqlx::query_as(
+                "SELECT payload->>'reason', feedback FROM autonomy_decisions \
+                 WHERE session_id = $1 AND kind = 'session.stopped'",
+            )
+            .bind(id)
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+            assert_eq!(decisions, [(reason.to_owned(), detail.to_owned())]);
+            let audits: Vec<String> = sqlx::query_scalar(
+                "SELECT metadata->>'reason' FROM audit_events \
+                 WHERE project_id = $1 AND action = 'autonomy.session.stopped'",
+            )
+            .bind(project)
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+            assert_eq!(audits, [reason]);
+            let events: Vec<(Uuid, String)> = sqlx::query_as(
+                "SELECT (payload->>'session_id')::uuid, payload->>'stop_reason' FROM events \
+                 WHERE project_id = $1 AND type = 'autonomy.session_stopped'",
+            )
+            .bind(project)
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+            assert_eq!(events, [(id, reason.to_owned())]);
+        }
+    }
+    db.cleanup().await.unwrap();
+}

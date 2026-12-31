@@ -111,11 +111,49 @@ TypeScript types.
   deletion checks the original confirmed revisions, including the replacement's
   revision **before** activation. Receipts predating these checks cannot prove
   a revision they did not store.
-- Unsafe non-idempotent requests accept an `Idempotency-Key` header (UUIDv7 recommended); the
+- Routes supporting retries accept an `Idempotency-Key` header (UUIDv7 recommended); the
   server caches the first response for 24 h per actor+route+key and returns it verbatim on replay
   (with `X-Atrium-Idempotent-Replay: true`). Same key with a different request body returns
   `409 idempotency_conflict`. Studio creation is a resource replay (see below); worker command
   results and uploads have their own idempotency rules (§6.3, §7).
+- `POST /api/v1/projects/{project_id}/tasks` (200 `TaskView`) and `/intake`
+  (201 `GoalIntakeResponse`) accept one optional key, 1–200 visible ASCII characters
+  excluding commas. The receipt is scoped to the account, project and operation.
+  The server hashes the key and the full parsed request, including the target team,
+  role and ordered attachments. It stores a compact receipt in the same transaction
+  as the task, files and queue changes. The receipt omits message text, attachment
+  names and bytes. A new request without a key or after 24 hours can create new work.
+- To check a lost response use **POST** to `/tasks/replay` or `/intake/replay`
+  under the same project with the original key and JSON. These paths only look up
+  a receipt. A missing or malformed key returns 422, an absent or expired receipt
+  returns 404, and a different valid request under a live key returns
+  `409 idempotency_conflict`. A match returns the original status, body and ETag
+  with `X-Atrium-Idempotent-Replay: true`, including after approval or edits.
+  Refresh the board for the current revision. A missing receipt cannot establish
+  whether an earlier submission succeeded.
+- Both paths require session plus CSRF or a writable PAT with `task:write`
+  (also `task:queue` for intake). A team-scoped PAT must supply an allowed `team_id`;
+  other callers can omit it to use the project default. Before replay, verify
+  current grants, the original task and team, parent and dependency access, the
+  retained attachment bytes and the reconstructed response hash. Unavailable
+  evidence blocks replay. Desktop keeps the request in the open dialog for up to
+  23 hours and uses only the lookup path to check an uncertain result.
+- JSON request bodies for task creation, `/tasks/replay` and `PATCH /tasks/{task_id}`
+  have a **640 KiB** ceiling. `/intake` and `/intake/replay` accept **16 MiB**,
+  including Base64 attachments. These are byte limits on the encoded request.
+  Exceeding one returns 413; field lengths and attachment limits still apply.
+  See `requestBody.x-atrium-max-bytes` in [OpenAPI](api/openapi.json).
+- New submissions resolve an explicit custom `role_key` against active roles
+  for the selected or default team, then shared project roles. An unavailable,
+  disabled or unrelated custom role returns `422 validation_failed`, path
+  `/role_key`, code `invalid_reference`, before attachment staging. Implicit
+  selection and built-in role fallbacks remain available. Checking an existing
+  receipt precedes this validation: retiring a role does not rewrite history.
+- The project team directory requires `project:read` for PATs. Board accepts
+  `project:read` or `task:read`; metrics accepts `project:read` or `run:read`.
+  A `team_id` narrows these reads within the current grants. For restricted
+  PATs, metrics requires an explicit permitted team. Never reuse pagination
+  cursors after a team change.
 - `POST /api/v1/captures/{capture_id}/task` accepts the single-task key
   `desktop-task:<capture_id>`. Within the cache window the server verifies the
   original task and intake round and resolves the exact link, including on older
@@ -123,6 +161,15 @@ TypeScript types.
   the presence of a `created_task` link for that capture and account returns
   `409 idempotency_conflict`. Check the project before taking further action.
   Attachments, other authors and independently keyed requests keep their usual semantics.
+- MV3 uses `extension-task:<capture_id>` for both `/task` and `/attach` on
+  that capture. The request fingerprint includes the public PAT ID. Once a
+  link exists for this account, the other route, another token, different
+  input or a cache miss after expiry returns `409 idempotency_conflict`.
+  An exact retry during the receipt window must resolve the same link.
+  Keep the original upload `round_id` and the linked `task_round_id` separately.
+  Both writes require `capture:write` and `task:write`; the panel also needs
+  `task:read` to select an existing task. The extension creates `visual_task`
+  in Backlog. Replaying a queued capture never starts a task request.
 
 ## 2. REST error envelope and typed codes
 
@@ -790,7 +837,12 @@ The worker's bound agent token needs `worker:update`:
 
 1. `POST /api/v1/worker/update-jobs/claim` returns 204 while live command or
    checkout leases remain. A delivered job contains the signed manifest, current
-   state and `attempt`. Redelivery increments that number.
+   state and `attempt`. Redelivery increments that number. A managed claim binds
+   `worker_id` to `expected_job_id` (canonical UUIDv7). If the eligible job
+   differs, return 409 before issuing any attempt. An omitted pin retains the
+   ordinary v1 claim. Reject `null` or a malformed ID. After an uncertain
+   transition, request redelivery of that exact job and verify its identity,
+   payload, signature and strictly increasing attempt before proceeding.
 2. `POST /api/v1/worker/update-jobs/{job_id}/state` echoes the attempt. Omitting it
    denotes the first delivery. Reports follow `requested → verified → draining →
    installed → restarted` or end at `failed`. A replay must describe identical
@@ -803,6 +855,29 @@ The worker's bound agent token needs `worker:update`:
    with `restart_scheduled: true` after the handoff. Both transitions require the
    explicit flag on every delivery, including a retry after a lost response. The
    next registration identifies the running binary.
+
+`GET /api/v1/ops/workers` and `GET /api/v1/ops/workers/{worker_id}` require a
+global owner or admin. A PAT needs `ops:read` or `ops:admin`. The detail's
+`active_update_job_id` identifies a job even outside the recent history.
+`status` and `wire_status` reflect effective health. Only an explicit
+`update_recovery_available: true` indicates that the stored worker state and
+lease checks passed for the active job at the snapshot time. Check permissions
+separately. Treat an absent flag as false.
+
+If the worker can no longer report an interrupted update, an operator with
+the scheduling grant can close that one job. Stop the service and inspect the
+installation first. Use `GET /api/v1/ops/updates/{job_id}` to check its state.
+`POST /api/v1/ops/updates/{job_id}/abandon` requires `worker_id`, `expected_status`,
+`attempt` and `sha256` (the worker binary digest) from this response and explicit
+`worker_stopped: true`.
+The worker must be offline and unrevoked, with no recent registration or
+heartbeat and no live command or checkout lease. The server locks both rows,
+checks the observed state and records `failed` / `operator_abandoned` with the
+operator's identity, preserving installation evidence. A race or repeat returns
+409. Refresh after any uncertain result. Ops expires the confirmation after 60 s.
+This only releases the server hold; inspect local `pending` state separately
+before restarting. `operator_abandoned` and `worker_revoked` are reserved for
+the server. See [the recovery procedure](../deploy/wsl/P3-09-UPDATES.md).
 
 The server records build and renderer compatibility at registration, heartbeat
 and `POST /api/v1/ops/updates/stale-builds/refresh`. The refresh is atomic under the
@@ -1075,6 +1150,19 @@ record this transition. A worker log with the same label has no such effect.
 - Video: `duration_ms` required, integer `timecodes_ms` are from media start; viewport/media
   dimensions are those of the recorded video frames. Contact sheets and annotated frames are
   derived artifacts, never the source of truth.
+- Capture uses the finite player duration or, for supported streaming WebM,
+  the last video presentation timestamp as the annotation endpoint. If no
+  positive span can be measured, the local draft flags the recorder time as
+  an estimate. `capture_elapsed_ms`, `timeline_estimated` and the largest
+  observed `frame_gap` of at least one second belong to local drafts and
+  offline exports only. New browser recordings omit unmeasured
+  `fps` and `frame_count`. Stored numeric values on older drafts survive retry.
+- The server checks supported WebM/MP4 headers against the declared geometry
+  and known duration. A streaming WebM can omit its duration. This bounded
+  header check cannot attest every decoded frame, cadence or final timestamp.
+  Preview generation has separate [opt-in limits](runbooks/visual-decoder.md).
+  The four `timestamps_ms` in a WebM contact sheet are actual frame times in
+  strictly increasing order, from zero through `duration_ms` inclusive.
 
 ### 8.2 Annotations, shapes, panel notes and timecodes
 
@@ -1143,6 +1231,56 @@ Shape types:
   A comparison marks individual unavailable files with `available: false`.
   Confirmation is an acknowledgement only. Worker replay verifies the
   request, proof metadata and current files before returning a receipt.
+- Timecodes in a proof round refer to that round's own video. A v1 note has no
+  artifact selector: count every `video`, `screenshot`, `annotated_png` and
+  `contact_sheet` reference, including unavailable files. A new timed submission
+  requires exactly one such reference, a video with a known positive duration.
+  Points must fall within the duration; ranges require
+  `0 <= start_ms < end_ms <= duration_ms`. The server validates new submissions
+  before staging files. Existing receipts still follow the verified replay path.
+  In a comparison, show timed overlays and enable seeking only for the matching
+  artifact ID and SHA-256. Keep historical text and timecodes readable when the
+  file is ambiguous or unavailable. Untimed notes belong to the round.
+
+### 8.4 Visual decisions, comments and attention
+
+- `POST /api/v1/tasks/{task_id}/confirm` checks `RunAction`, the requested
+  proof round and the current evidence. The response has
+  `acknowledgement_only: true`. `proof.confirmed` changes the visual
+  acknowledgement; verification, review and merge retain their own gates.
+- Hub submits `POST /api/v1/tasks/{task_id}/stop` with a reason, the displayed
+  task's `expected_revision` and the matching `If-Match`. The server uses
+  `RunAction` and the normal cancellation service. Refresh after conflicts or
+  an uncertain reply before acting again. `task.stop_requested` leaves the
+  original media, proof metadata and annotations available.
+- Task and round `/comments` accept plain text up to 4,000 characters and
+  an optional `parent_id` on the same target. Use the returned cursor to
+  read another page. After an uncertain write, refresh before resubmitting.
+  Discard displayed threads on loss of access. Proof rounds have their own
+  metadata and can receive replies.
+- `notification.created` travels on the recipient's account stream. Active
+  authors with access receive `proof_ready` for new evidence and
+  `agent_finished` for a transition to `succeeded`. Eligible authors and
+  project managers receive `needs_attention` on entry to Blocked (including
+  a parent) and `review_ready` on `waiting_for_approval`. Submission approvers
+  govern queueing. Reply notifications exclude self-replies. The active
+  creator with `DesignDecide` receives `design_decision_pending` once per
+  study and design round. A design round ID never fills the visual `round_id`.
+- The board, needs-attention list and metrics use the same authorized task
+  facts. Counts cover matching tasks before the 200-item attention limit.
+  A merge in progress can keep the task in Review without a human decision
+  pending. Design studies have a separate decision flow.
+
+### 8.5 Archived project transfer
+
+`POST /api/v1/ops/imports` validates a reviewed bundle. A commit requires
+the exact `plan_sha256`; an identical replay checks the stored mappings,
+history and files. Projects remain archived with stopped loops. The project
+snapshot at `GET /api/v1/ops/exports/projects/{project_id}` separates `runs`
+and `legacy_runs`. A v1 `artifact_refs` row may include `legacy_run_id` for
+an imported run belonging to the same project and task. In that case
+`run_id` is null. Other rows omit the field. See the [transfer procedure](cutover/LEGACY_IMPORT.md)
+for authorization, limits, binary exclusions and verification.
 
 ## 9. MCP / tool surface conventions
 

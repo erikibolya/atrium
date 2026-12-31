@@ -162,7 +162,7 @@ pub struct ProxyRequest {
     /// Return binary response bytes base64-encoded in `body_base64`.
     #[serde(default)]
     pub response_binary: bool,
-    /// A bounded Studio retry key. The WebView cannot specify arbitrary HTTP headers.
+    /// A bounded Hub or Studio retry key. The WebView cannot specify arbitrary HTTP headers.
     #[serde(default, deserialize_with = "deserialize_idempotency_key")]
     pub idempotency_key: Option<String>,
     /// Only a numeric revision can be supplied. Rust builds the conditional header.

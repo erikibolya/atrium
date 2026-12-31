@@ -90,6 +90,20 @@ export function isSafePreviewUrl(raw: string | null | undefined): boolean {
   return sanitizePreviewUrl(raw) !== null;
 }
 
+/** Only the signed root for this session on the descriptor's dedicated origin
+ * can run scripts. The proxy verifies the signature and expiry on every request. */
+export function livePreviewUrl(
+  raw: string | undefined, sessionId: string, origin: string | undefined,
+): string | null {
+  if (!origin || origin.length > 256 || !/^https?:\/\/[^/?#@\\]+$/.test(origin)) return null;
+  if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(sessionId)) return null;
+  const prefix = `${origin}/api/v1/preview/live/${sessionId}/`;
+  if (typeof raw !== "string" || !raw.startsWith(prefix) || !/^[\da-f]{64}$/.test(raw.slice(prefix.length))) {
+    return null;
+  }
+  return sanitizePreviewUrl(raw);
+}
+
 /** Validates an external documentation link before it can be opened in the system browser. */
 export function sanitizeExternalUrl(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;

@@ -1551,6 +1551,39 @@ async fn session_repository_create_lookup_extend_rotate_and_revoke() {
         .await
         .expect("touched");
     assert_eq!(touched.last_seen_at, now + Duration::minutes(5));
+    // An older request may finish authentication after a newer request.
+    assert!(
+        !repository
+            .mark_seen(session_one.id, now + Duration::minutes(3))
+            .await
+            .expect("stale touch")
+    );
+    let mut revoke = app.pool.begin().await.expect("begin pending revocation");
+    sqlx::query("UPDATE sessions SET revoked_at = $2 WHERE id = $1")
+        .bind(session_one.id)
+        .bind(now + Duration::minutes(6))
+        .execute(revoke.as_mut())
+        .await
+        .unwrap();
+    let touch = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        repository.mark_seen(session_one.id, now + Duration::minutes(7)),
+    )
+    .await
+    .expect("activity must not wait on a pending session writer")
+    .expect("contended touch");
+    assert!(!touch);
+    revoke
+        .rollback()
+        .await
+        .expect("rollback pending revocation");
+    assert_eq!(
+        stored_session_by_token(&app.pool, raw_one)
+            .await
+            .expect("same activity")
+            .last_seen_at,
+        touched.last_seen_at
+    );
     let new_csrf = "TEST_repository_csrf_one_rotated";
     assert!(
         repository

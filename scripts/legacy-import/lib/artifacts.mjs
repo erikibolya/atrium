@@ -1,6 +1,9 @@
 // Read-only artifact ingestion, content-addressed staging and manifest generation.
 // Never follows symlinks, never emits absolute host paths and never writes to the input tree.
 
+import { readRegular, checkedPath } from "./files.mjs";
+import { parseJson } from "./json.mjs";
+import { unsafeJson } from "./redaction.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -10,40 +13,70 @@ import {
   compareStrings,
 } from "./util.mjs";
 
-const ALLOWED_MIMES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-  "image/svg+xml",
-  "video/mp4",
-  "video/webm",
-  "application/json",
-  "application/pdf",
-  "text/html",
-  "text/css",
-  "text/plain",
-]);
-
-const TEXT_MIMES = new Set([
-  "text/plain",
-  "text/html",
-  "text/css",
-  "application/json",
-  "image/svg+xml",
-]);
-
+// migration/import/scan.rs accepts a subset of the general upload types.
+// The CLI and server cap unique blobs together below the store's video cap.
+export const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
+const TEXT_MIMES = new Set(["text/plain", "application/json"]);
 const CAPS_BY_MIME = {
-  "video/mp4": 500 * 1024 * 1024,
-  "video/webm": 500 * 1024 * 1024,
+  "image/png": 25 * 1024 * 1024,
+  "image/jpeg": 25 * 1024 * 1024,
+  "image/gif": 25 * 1024 * 1024,
+  "image/webp": 25 * 1024 * 1024,
+  "video/mp4": MAX_BUNDLE_BYTES,
+  "video/webm": MAX_BUNDLE_BYTES,
   "application/json": 5 * 1024 * 1024,
   "text/plain": 5 * 1024 * 1024,
-  "text/html": 25 * 1024 * 1024,
-  "text/css": 5 * 1024 * 1024,
-  "image/svg+xml": 25 * 1024 * 1024,
 };
 
-const DEFAULT_CAP = 25 * 1024 * 1024;
+export function mimeCap(mime) {
+  return typeof mime === "string" && Object.hasOwn(CAPS_BY_MIME, mime) ? CAPS_BY_MIME[mime] : 0;
+}
+
+const invalidPlainText = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+
+// Match migration/import/scan.rs structure_limit before recursive redaction
+// or parsing with a reviver. JSON syntax is still checked separately.
+function withinJsonLimits(text) {
+  let depth = 0, budget = 500_000, quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted && ch === "\\") i++;
+    else if (ch === '"') quoted = !quoted;
+    else if (!quoted) {
+      if (ch === "[" || ch === "{") {
+        depth++;
+        budget--;
+      } else if (ch === "]" || ch === "}") depth--;
+      else if (ch === "," || ch === ":") budget--;
+      if (depth > 32 || budget < 0) return false;
+    }
+  }
+  return true;
+}
+
+export function storedArtifactIssue(bytes, mime) {
+  if (!bytes.length) return "artifact_empty";
+  if (!mimeCap(mime)) return "unsupported_artifact_mime";
+  if (bytes.length > mimeCap(mime)) return "artifact_too_large";
+  const detected = sniffMagicMime(bytes);
+  if ((detected ?? "text/plain") !== mime) return "artifact_mime_mismatch";
+  if (TEXT_MIMES.has(mime)) {
+    try {
+      const text = decodeUtf8Strict(bytes);
+      if (mime === "application/json") {
+        if (!withinJsonLimits(text)) return "invalid_artifact_json";
+        const parsed = parseJson(text);
+        if (unsafeJson(parsed)) return "secret_detected";
+        // Reject shadowed duplicate keys and alternate encodings in staged JSON.
+        if (!bytes.equals(Buffer.from(`${JSON.stringify(parsed, null, 2)}\n`))) return "invalid_artifact_json";
+      } else {
+        if (invalidPlainText.test(text)) return "invalid_artifact_text";
+        if (unsafeJson(text)) return "secret_detected";
+      }
+    } catch { return "invalid_artifact_text"; }
+  }
+  return null;
+}
 
 function normalizeSha256(value) {
   if (value === undefined || value === null) return null;
@@ -76,7 +109,7 @@ export function validateRelativeArtifactPath(relativePath, pathLabel, ctx) {
 function safeDisplayFilename(name, fallback) {
   let base = String(name ?? "").replace(/\\/g, "/").split("/").pop() ?? "";
   base = base.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "").slice(0, 120);
-  if (!base) base = fallback;
+  if (!base) base = fallback.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "") || "artifact.bin";
   return base;
 }
 
@@ -84,24 +117,31 @@ function sniffMagicMime(bytes) {
   if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
   if (bytes.length >= 6) {
-    const head = bytes.subarray(0, 6).toString("ascii");
+    const head = bytes.subarray(0, 6).toString("latin1");
     if (head === "GIF87a" || head === "GIF89a") return "image/gif";
   }
-  if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
-  if (bytes.length >= 5 && bytes.subarray(0, 5).toString("ascii") === "%PDF-") return "application/pdf";
-  if (bytes.length >= 12 && bytes.subarray(4, 8).toString("ascii") === "ftyp") return "video/mp4";
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString("latin1") === "RIFF" && bytes.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+  if (bytes.length >= 5 && bytes.subarray(0, 5).toString("latin1") === "%PDF-") return "application/pdf";
+  if (bytes.length >= 12 && bytes.subarray(4, 8).toString("latin1") === "ftyp") return "video/mp4";
   if (bytes.length >= 4 && bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return "video/webm";
-  const trimmed = bytes.subarray(0, Math.min(bytes.length, 512)).toString("utf8").trimStart();
+  if (bytes.length > CAPS_BY_MIME["text/plain"]) return null;
+  const text = bytes.toString("utf8");
+  const trimmed = text.replace(/^[\p{White_Space}\ufeff]+/u, "");
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     try {
-      JSON.parse(bytes.toString("utf8"));
+      JSON.parse(text);
       return "application/json";
     } catch {
       // fall through to text detection
     }
   }
-  if (trimmed.toLowerCase().startsWith("<svg")) return "image/svg+xml";
-  if (trimmed.startsWith("<!doctype html") || trimmed.startsWith("<!DOCTYPE html")) return "text/html";
+  // Match detect_upload_mime even when active content is labelled plain text.
+  // 2048 Unicode scalars can occupy up to 4096 UTF-16 code units.
+  const lower = [...trimmed.slice(0, 4096)].slice(0, 2048).join("").toLowerCase();
+  if (lower.startsWith("<svg") || (lower.startsWith("<?xml") && lower.includes("<svg"))) return "image/svg+xml";
+  if (/^<(?:!doctype html|html|head|body)/.test(lower)) return "text/html";
+  if (!lower.startsWith("{") && lower.includes("{") && lower.includes("}") && lower.includes(":") &&
+      !trimmed.includes("<")) return "text/css";
   return null;
 }
 
@@ -110,19 +150,18 @@ function decodeUtf8Strict(bytes) {
   return decoder.decode(bytes);
 }
 
-function redactJsonStructure(value, redactor, depth = 0) {
-  if (depth > 64) return null;
+function redactJsonStructure(value, redactor) {
   if (value === null || typeof value === "boolean" || typeof value === "number") return value;
   if (typeof value === "string") return redactor.redactText(value);
-  if (Array.isArray(value)) return value.map((item) => redactJsonStructure(item, redactor, depth + 1));
+  if (Array.isArray(value)) return value.map((item) => redactJsonStructure(item, redactor));
   if (value && typeof value === "object") {
-    const out = {};
+    const out = Object.create(null);
     for (const key of Object.keys(value)) {
       if (redactor.isSecretFieldName(key)) {
         redactor.noteDroppedSecretField();
         continue;
       }
-      out[key] = redactJsonStructure(value[key], redactor, depth + 1);
+      out[key] = redactJsonStructure(value[key], redactor);
     }
     return out;
   }
@@ -148,8 +187,8 @@ function classifyMime(bytes, declared, ctx, pathLabel) {
       return null;
     }
   }
-  if (!ALLOWED_MIMES.has(mime)) {
-    ctx.addError("unsupported_artifact_mime", pathLabel, "Artifact MIME is not in the Atrium allowlist.");
+  if (!mimeCap(mime) || (!detected && !TEXT_MIMES.has(mime))) {
+    ctx.addError("unsupported_artifact_mime", pathLabel, "Artifact MIME is unsupported for legacy import.");
     return null;
   }
   return mime;
@@ -159,10 +198,12 @@ export function createArtifactStore({ artifactRoot, ctx }) {
   const entries = new Map();
   const blobs = new Map();
   let resolvedRoot = null;
+  let totalBytes = 0;
 
   function ensureRoot(pathLabel) {
     if (resolvedRoot) return resolvedRoot;
     try {
+      artifactRoot = checkedPath(artifactRoot);
       const stat = fs.lstatSync(artifactRoot);
       if (!stat.isDirectory() || stat.isSymbolicLink()) {
         ctx.addError("artifact_root_invalid", pathLabel, "Artifact root must be a real directory.");
@@ -220,9 +261,19 @@ export function createArtifactStore({ artifactRoot, ctx }) {
       ctx.addError("duplicate_artifact_id", "", "Duplicate legacy artifact identifier.");
       return null;
     }
+    const issue = storedArtifactIssue(bytes, mime);
+    if (issue) {
+      ctx.addError(issue, "/artifacts", "Stored artifact failed content validation.");
+      return null;
+    }
     const hex = sha256Hex(bytes);
     const storageKey = storageKeyForSha256Hex(hex);
     if (!blobs.has(storageKey)) {
+      totalBytes += bytes.length;
+      if (totalBytes > MAX_BUNDLE_BYTES) {
+        ctx.addError("artifact_too_large", "/artifacts", "Bundle exceeds the aggregate artifact limit.");
+        return null;
+      }
       blobs.set(storageKey, bytes);
     }
     const entry = {
@@ -252,8 +303,13 @@ export function createArtifactStore({ artifactRoot, ctx }) {
       if (!loaded) return null;
       let raw;
       try {
-        raw = fs.readFileSync(loaded.realPath);
-      } catch {
+        const declared = typeof spec.mime === "string" ? spec.mime.trim().toLowerCase() : "";
+        raw = readRegular(loaded.realPath, mimeCap(declared) || MAX_BUNDLE_BYTES);
+      } catch (error) {
+        if (error instanceof RangeError) {
+          ctx.addError("artifact_too_large", pathLabel, "Referenced artifact exceeds the Atrium size cap.");
+          return null;
+        }
         ctx.addError("artifact_unreadable", pathLabel, "Referenced artifact could not be read.");
         return null;
       }
@@ -263,7 +319,7 @@ export function createArtifactStore({ artifactRoot, ctx }) {
       }
       const mime = classifyMime(raw, spec.mime, ctx, pathLabel);
       if (!mime) return null;
-      const cap = CAPS_BY_MIME[mime] ?? DEFAULT_CAP;
+      const cap = mimeCap(mime);
       if (raw.length > cap) {
         ctx.addError("artifact_too_large", pathLabel, "Referenced artifact exceeds the Atrium size cap.");
         return null;
@@ -292,16 +348,24 @@ export function createArtifactStore({ artifactRoot, ctx }) {
         }
         let redacted;
         if (mime === "application/json") {
+          if (!withinJsonLimits(text)) {
+            ctx.addError("invalid_artifact_json", pathLabel, "JSON artifact exceeds migration structure limits.");
+            return null;
+          }
           let parsed;
           try {
-            parsed = JSON.parse(text);
+            parsed = parseJson(text);
           } catch {
-            ctx.addError("invalid_artifact_json", pathLabel, "JSON artifact is not valid JSON.");
+            ctx.addError("invalid_artifact_json", pathLabel, "Artifact contains invalid JSON or an unsupported number.");
             return null;
           }
           const sanitized = redactJsonStructure(parsed, ctx.redactor);
           redacted = `${JSON.stringify(sanitized, null, 2)}\n`;
         } else {
+          if (invalidPlainText.test(text)) {
+            ctx.addError("invalid_artifact_text", pathLabel, "Text artifact contains unsupported control characters.");
+            return null;
+          }
           redacted = ctx.redactor.redactText(text);
         }
         if (redacted !== text) {
@@ -322,9 +386,19 @@ export function createArtifactStore({ artifactRoot, ctx }) {
     },
 
     addInlineText(spec) {
+      if (spec.text === "") {
+        ctx.addWarning("empty_inline_artifact_skipped", {
+          entity: "artifact", legacy_id: spec.legacyId, path: spec.pathLabel,
+        });
+        return null;
+      }
+      if (invalidPlainText.test(spec.text)) {
+        ctx.addError("invalid_artifact_text", spec.pathLabel, "Inline text contains unsupported control characters.");
+        return null;
+      }
       const redacted = ctx.redactor.redactText(spec.text ?? "");
       const bytes = Buffer.from(redacted, "utf8");
-      if (bytes.length > 5 * 1024 * 1024) {
+      if (bytes.length > mimeCap("text/plain")) {
         ctx.addError("artifact_too_large", spec.pathLabel ?? "", "Inline text artifact exceeds the size cap.");
         return null;
       }

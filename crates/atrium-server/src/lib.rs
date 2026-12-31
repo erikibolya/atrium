@@ -35,6 +35,7 @@ pub mod knowledge;
 pub mod lifecycle;
 pub mod mcp;
 pub mod metrics;
+mod migration;
 pub mod model_defaults;
 pub mod observability;
 mod openai_signin;
@@ -271,6 +272,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(ops_api::router())
         .merge(ops_actions::router())
         .merge(ops_admin::router())
+        .merge(migration::router())
         .merge(ops_ui::router())
         .fallback(fallback_not_found)
         // P1-05 token policy enforcement: bearer PAT/agent-token restrictions are applied ahead

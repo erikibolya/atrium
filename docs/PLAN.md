@@ -1,7 +1,8 @@
 # Atrium v2 — Long-Term Plan
 
-Status: P0 ready to start. Owner: Erik. Old repos `D:\dev\AgentAtrium` and `Z:\repos\redline` are
-read-only references until cutover. Repository: local `D:\dev\Atrium` (remote added later).
+Owner: Erik. Old repos `D:\dev\AgentAtrium` and `Z:\repos\redline` are read-only
+references until cutover. [Local checks](TESTING.md) and [deployment and release
+requirements](tasks/BLOCKERS.md) are tracked separately.
 
 ## Working model
 
@@ -53,9 +54,11 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
 - [x] **Design availability (local)**: check the worker build on registration,
   heartbeat, refresh and claim. Withhold an incompatible manual preview while
   keeping independent static generation available.
-- [ ] **Worker release delivery**: provide the production verifier and artifact
-  transport, exercise the service handoff with owner approval and verify the
-  commit and adapters of the running replacement.
+- [x] **Worker release delivery (local)**: verify signed files and pinned HTTPS
+  downloads, retry a lost acknowledgement with the same attempt and supervise a
+  single Linux restart. Check the replacement registration and heartbeat.
+- [ ] **Worker deployment**: provision the approved publisher, keys and service.
+  Exercise the systemd handoff and check the running replacement and its adapters.
 - [ ] **Deployment verification**: check namespace isolation on the intended
   renderer host and verify a preview with the configured Designer provider.
 - [x] **[One Design preview](tasks/Design-previews.md) (local)**: recover the
@@ -138,8 +141,8 @@ Tasks:
   `atrium-cli`), `apps/desktop`, `apps/extension` placeholders, `.editorconfig`, license/readme.
 - [x] **P0-02 Tooling policy**: project-local/shared Rust toolchain setup (do not write host
   registry/global config), cargo cache layout, dev scripts, WSL/Linux build notes.
-- [ ] **P0-03 Dev infrastructure**: `compose.yaml` with Postgres 17 + persistent test DB,
-  healthchecks, `.env.example`, test fixture strategy for real Postgres.
+- [x] **P0-03 Dev infrastructure**: loopback PostgreSQL 17 with persistent volume, TCP
+  health check, `.env.example` and isolated databases per test. See [P0-03](tasks/P0.md).
 - [x] **P0-04 CI**: lint/format/clippy/tests matrix (Rust, extension Node tests, desktop check),
   Postgres service, caching, required checks documented.
 - [x] **P0-05 Contracts conventions**: OpenAPI/JSON Schema generation, versioning/compat rules,
@@ -194,6 +197,8 @@ Tasks:
   env allowlist, PATH/global-tool guards, shell/sandbox abstractions; tests.
 - [ ] **P2-05 OpenCode adapter**: session create/prompt/SSE/abort/stats through worker; fake
   server for CI; real WSL smoke; prompt rendering with byte caps and no secrets.
+  - [x] Confirm usage, cancellation, interruption and disconnect with OpenCode
+    2.5.1 and a loopback provider on isolated Linux. The WSL check is still open.
 - [x] **P2-06 Run executor/verify/review gate**: run lifecycle transitions, verify command,
   dirty-tree check, reviewer agent, policy full autonomy vs human approval, merge to `dev`
   (never `main`/force), events/evidence.
@@ -226,8 +231,10 @@ Tasks:
   proposals/tools; contract tests.
 - [x] **P3-08 Metrics & Ops read models**: runs/throughput/cost/failures projections, worker/
   queue health snapshots for Ops.
-- [x] **P3-09 Checkout sync/self-update policy**: reviewed commits sync to `origin/dev`, platform
-  update from expected commit, renderer/dependency sync, stale-build reporting.
+- [x] **P3-09 Checkout sync/self-update policy**: reviewed commits sync to `origin/dev`,
+  worker updates require the expected commit, and Ops reports stale builds.
+  The managed launcher verifies renderer and dependency files. Operators still
+  provision these tools and check their registration. See [P3-09](tasks/P3.md#p3-09-checkout-syncself-update-policy).
 
 ### P4 — Generic renderer, artifact store, Design Studio backend
 Acceptance: shared artifact blob store with permissions/retention; adapter protocol v1; adapters
@@ -261,13 +268,19 @@ compares original vs proof; drafts/offline export work; security/redaction tests
 Tasks:
 - [x] **P5-01 Visual domain/data model**: `VisualCapture`, `VisualRound`, `Annotation`, media
   metadata, normalized schema, links to task/run; migrations + validation tests.
-- [x] **P5-02 Visual API + artifact integration**: multipart/streaming uploads with caps,
-  thumbnail/contact-sheet jobs, download/preview auth, round creation/listing; contract tests.
+- [x] **P5-02 Visual API + artifact integration**: stream media to private staging,
+  authorize downloads, create rounds and optionally generate a thumbnail,
+  annotated PNG or [isolated WebM contact sheet](runbooks/visual-decoder.md).
+  Check bounded server memory, responsiveness and rollback with PostgreSQL.
 - [x] **P5-03 Extension port**: move Redline MV3 extension into `apps/extension`, rebrand to
   Atrium Capture, connect to Atrium API/PAT with origin-scoped permission, preserve overlay
   screenshots/annotations/drafts/offline export.
 - [x] **P5-04 Extension recording/video**: tabCapture/offscreen/debugger trace/redaction caps,
   video annotation timeline/contact sheet; tests/e2e in Chromium.
+  - [x] Verify two-minute static and moving recordings, offline playback and
+    interval navigation, quota failure and 500 MiB storage, export and upload.
+  - [ ] Approve the [permission and privacy notice](../apps/extension/PRIVACY.md)
+    and test the packaged extension on the intended Chrome and Edge versions.
 - [x] **P5-05 Desktop capture module**: Windows and Linux screenshots, annotation
   editor, private versioned drafts, offline queue, verified upload and intake receipts.
   - [x] Linux screen, window and region screenshots via the ScreenCast portal and
@@ -281,13 +294,25 @@ Tasks:
   - [x] Recover a lost study creation response from the original draft and open
     the saved variants. Local Chrome and PostgreSQL checks include an approval hold
     on the separate task. Native tests cover restart, expiry and account isolation.
-  - [ ] Windows recording backend and clean-profile smoke for tray, hotkey, recording and
-    reconnect. Native recording remains unavailable on Windows.
+  - [x] Test the Windows recording state machine, picker cancellation, MP4 editor,
+    keyboard region selection and hotkey controls on synthetic sources. Check
+    the platform adapter against the MSVC target.
+  - [ ] Verify `windows-recording` in a [native Windows build](runbooks/windows-capture.md)
+    on clean profiles: system picker, H.264, WebView2, tray, hotkey, DPI, draft
+    permissions and reconnect. Keep recording disabled by default.
 - [x] **P5-06 Visual proof in runs/review**: agent prompt receives annotations; worker uploads
   proof artifacts/events; review UI/API compares original annotations and latest proof; no
   automerge bypass.
+  Hub and Studio verify the chosen round, media and access. Timed proof notes
+  require a single video with a known duration in that proof round.
 - [x] **P5-07 Task intake & handoff UX**: create task from capture, attach capture to existing
   task, notifications/needs-attention, comments/thread, STOP/confirm semantics.
+  - [x] Verify separate capture destinations, editable Backlog fields, scoped
+    receipt replay after a lost response, plain-text replies and tester access
+    in Chromium against the server and PostgreSQL.
+  - [x] Check private notifications and matching Board, needs-attention and
+    Metrics counts with role and team limits. Keep human decisions separate
+    from automatic merge and Design Studio.
 
 ### P6 — Atrium Desktop suite (Tauri v2)
 Acceptance: Atrium Desktop connects/auths, shows live board/tasks/runs, opens Studio, Capture
@@ -301,13 +326,20 @@ Tasks:
   notifications, needs-attention badge, shared contracts with server.
 - [x] **P6-03 Hub/Board UI**: projects, board tabs, task detail, needs-attention, run evidence,
   metrics summary; responsive/keyboard accessible; i18n EN/CS.
+  Active filters show a count. Each field can be cleared with Escape. Invalid
+  priorities or searches show localized explanations and leave other filters active.
+  Check an uncertain task or intake submission using the original receipt key.
+  The lookup cannot create a task. Preserve team selection across Board and
+  Metrics and require reselection of a role that became unavailable.
 - [x] **P6-04 Studio UI**: variant compare/preview, viewports/resizer/fullscreen, brief/comment/
   decision panels, annotations/visual proof comparison; keyboard/focus tests.
 - [x] **P6-05 Capture UI integration**: desktop capture window + extension pairing/connection,
   upload/draft status.
 - [x] **P6-06 Brief shell**: placeholder/initial Brief window integrated with auth/navigation.
 - [x] **P6-07 Packaging/release**: Windows installer (NSIS), dev/stable update manifests,
-  version/build info, smoke test on clean profile.
+  version/build info and automated signing checks with test keys.
+  - [ ] Complete the [Windows clean-profile test](release/desktop.md#6-clean-profile-windows-smoke-checklist-manual-owner-gated)
+    and resolve the distribution checks before publishing a new build.
 
 ### P7 — Atrium Ops dashboard and observability
 Acceptance: web admin dashboard (served by server, separate from product UI) shows service/
@@ -333,20 +365,32 @@ Tasks:
   Edits made during a restore or a conflict reload stay in the draft. Only a
   successful restore by this editor advances the draft's base revision.
 - [x] **P8-02 Knowledge/visual links**: briefs link to project/role knowledge and captures;
-  review/approve flow.
+  inspect the linked revision, submit, approve or request changes. Remove stale
+  previews on conflict or loss of access. Knowledge approval stays separate.
 - [ ] **P8-03 History import/export**: export/import tools from old AgentAtrium Postgres and
   Redline sessions into Atrium domain + artifact store (optional migration; verified counts/
   hashes).
+  - [x] [Fixture roundtrip](../scripts/legacy-import/README.md): read isolated
+    sources, verify a reviewed plan, dry-run, import archived projects, replay,
+    export and verify. Check counts, legacy mappings and stored artifacts.
+    Preserve original task states and Redline dates in history. Keep artifact
+    references to historical runs separate from executable runs.
+  - [ ] Verify actual source schemas, approvals, media and history before cutover.
 - [ ] **P8-04 Dogfooding rollout**: switch Atrium development to Atrium v2 loop/workers; parity
-  burn-in; fix blockers; keep fallback.
+  burn-in; fix blockers; keep fallback. Follow the [evidence checklist](runbooks/dogfooding.md).
 - [ ] **P8-05 Rebrand & release**: app ids/icons/domains, docs/website, archive old repos,
   mark Redline retired, publish v1/v2 notes.
+  - [x] Check [identity](release/identity.md), [web](release/web-notices.md),
+    [Rust](release/rust-notices.md) and [asset](release/asset-notices.md)
+    inventories locally. Open reviews block publication.
 - [x] **P8-06 Mobile thin client design spike**: API compatibility review for iOS/Android later.
 
 ### P9 — Parity, multi-team runtime and operational hardening
 Full task specs and waves live in `docs/tasks/P9.md`. Wave 1 (safe parallel autonomy):
 - [x] **P9-01 Task dependencies & work-scope serialization**
-- [x] **P9-02 Supervisor loop safety gates & stopped lifecycle** (no-progress gate documented as not yet ported)
+- [x] **P9-02 Supervisor loop safety gates & stopped lifecycle**
+- [ ] **[P9-02b No-progress policy](tasks/P9-02b.md)**: off pending an owner
+  decision on mode, window, qualifying progress and team scope.
 - [x] **P9-03 Checkout sync worker wiring**
 - [x] **P9-04 Output language directive**
 Wave 2 (teams/routing): [x] P9-05 teams as runtime scope + worker capability routing; [x] P9-05b
@@ -615,9 +659,9 @@ Tasks:
 - [x] **Linux x86_64 desktop updates (local)**: build a native ELF, check a
   separate signed channel at Hub startup, and exercise consent, same-PID
   restart and recovery with a disposable installation and test key.
-- [ ] **Linux release check**: verify the published manifest and binary with
-  the owner-approved key, then confirm the live build, sign-in and profile
-  recovery on the workstation. Preserve the Windows channel.
+- [x] **Linux release check, [0.1.8](release/0.1.8.md)**: verified the signed
+  manifest and binary, the workstation upgrade, sign-in and profile preservation.
+  The Windows channel stayed on 0.1.6.
 - [x] **Restart protection (local)**: preserve model defaults across Settings tabs, veto
   restart with pending inline edits or a missing reply, and block deep links while frozen.
 - [x] **Incomplete updates (local)**: recover a lost install reply using the native result

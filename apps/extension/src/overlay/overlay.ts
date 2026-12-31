@@ -10,6 +10,7 @@ import {
   buildRenderPlan,
   dragRect,
   hitTestAnnotations,
+  isUuidV7,
   normalizedRectToNatural,
   simplifyPolyline,
   translateAnnotation,
@@ -156,16 +157,23 @@ function errorMessage(error: unknown): string {
 }
 
 function showStatus(text: string, tone?: "error"): void {
-  statusEl.textContent = text;
+  statusEl.textContent = access && text.includes(access.grant) ? t("overlay.statusDraftUnavailable") : text;
   if (tone) statusEl.dataset.tone = tone;
   else delete statusEl.dataset.tone;
 }
 
+const access = readAccess();
+
 async function send<T extends object>(message: RuntimeMessage): Promise<MessageResponse<T>> {
+  const unavailable = { ok: false as const, error: {
+    code: "extension_error", message: t("overlay.statusDraftUnavailable"),
+  } };
+  if (!access || message.draftId !== access.draftId) return unavailable;
   try {
-    return (await chrome.runtime.sendMessage(message)) as MessageResponse<T>;
-  } catch (error) {
-    return { ok: false, error: { code: "extension_error", message: errorMessage(error) } };
+    const response = await chrome.runtime.sendMessage({ ...message, grant: access.grant });
+    return response ?? unavailable;
+  } catch {
+    return unavailable;
   }
 }
 
@@ -186,10 +194,14 @@ function themeColors(): ThemeColors {
   };
 }
 
-function draftIdFromHash(): string | null {
-  const raw = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
-  const id = new URLSearchParams(raw).get("draft");
-  return id && id.trim() ? id.trim() : null;
+function readAccess(): { draftId: string; grant: string } | null {
+  if (!location.hash) return null;
+  const params = new URLSearchParams(location.hash.slice(1));
+  // Keep the capability in this module only, not in history or links.
+  history.replaceState(null, "", location.pathname);
+  const draftId = params.get("draft");
+  const grant = params.get("grant");
+  return isUuidV7(draftId) && isUuidV7(grant) ? { draftId, grant } : null;
 }
 
 // ------------------------------------------------------------------ i18n
@@ -447,19 +459,38 @@ function pushUndo(previous: Annotation[]): void {
   if (state.undoStack.length > MAX_HISTORY) state.undoStack.shift();
 }
 
-async function persistAnnotations(annotations: Annotation[]): Promise<void> {
-  const draft = state.draft;
-  if (!draft) return;
-  const response = await send<{ draft: CaptureDraft }>({
-    type: MSG.draftSetAnnotations,
-    draftId: draft.draft_id,
-    annotations,
-  });
-  if (!response.ok) {
-    showStatus(t("overlay.savedError", { message: response.error.message }), "error");
-    return;
+let closing = false;
+let pending: Annotation[] | null = null;
+let saving: Promise<boolean> | null = null;
+
+// Each save replaces the entire list. Keep only the newest waiting snapshot;
+// never let a slow earlier request write after a later edit or Close.
+async function drainSaves(): Promise<boolean> {
+  try {
+    while (pending && state.draft) {
+      const annotations = pending;
+      pending = null;
+      const response = await send<{ draft: CaptureDraft }>({
+        type: MSG.draftSetAnnotations, draftId: state.draft.draft_id, annotations,
+      });
+      if (!response.ok || response.draft?.draft_id !== state.draft.draft_id) {
+        if (pending) continue;
+        pending = annotations;
+        const message = response.ok ? t("overlay.statusDraftUnavailable") : response.error.message;
+        showStatus(t("overlay.savedError", { message }), "error");
+        return false;
+      }
+      state.draft = response.draft;
+    }
+    return true;
+  } finally {
+    saving = null;
   }
-  state.draft = response.draft;
+}
+
+function persistAnnotations(annotations: Annotation[]): Promise<boolean> {
+  pending = annotations;
+  return saving ??= drainSaves();
 }
 
 function commitAnnotations(next: Annotation[], history: boolean): void {
@@ -474,6 +505,8 @@ function commitAnnotations(next: Annotation[], history: boolean): void {
 }
 
 function undo(): void {
+  if (closing) return;
+  cancelGesture();
   const previous = state.undoStack.pop();
   if (!previous) return;
   state.redoStack.push(state.annotations);
@@ -485,6 +518,8 @@ function undo(): void {
 }
 
 function redo(): void {
+  if (closing) return;
+  cancelGesture();
   const next = state.redoStack.pop();
   if (!next) return;
   state.undoStack.push(state.annotations);
@@ -496,6 +531,8 @@ function redo(): void {
 }
 
 function deleteSelected(): void {
+  if (closing) return;
+  cancelGesture();
   if (!state.selectedId) return;
   const next = state.annotations.filter((annotation) => annotation.id !== state.selectedId);
   if (next.length === state.annotations.length) return;
@@ -504,6 +541,8 @@ function deleteSelected(): void {
 }
 
 function clearAll(): void {
+  if (closing) return;
+  cancelGesture();
   if (state.annotations.length === 0) return;
   state.selectedId = null;
   commitAnnotations([], true);
@@ -513,8 +552,8 @@ function clearAll(): void {
 // ------------------------------------------------------------------ pointer + keyboard
 
 function setTool(tool: ToolName): void {
+  cancelGesture();
   state.tool = tool;
-  state.gesture = null;
   updateToolbar();
   render();
 }
@@ -530,7 +569,8 @@ function cancelGesture(): void {
 }
 
 function onPointerDown(event: PointerEvent): void {
-  if (!state.draft) return;
+  if (!state.draft || closing || state.gesture || event.isPrimary === false) return;
+  canvas.focus({ preventScroll: true });
   const wantsPan = event.button === 1 || state.spaceDown;
   if (wantsPan) {
     event.preventDefault();
@@ -565,7 +605,7 @@ function onPointerDown(event: PointerEvent): void {
   if (state.tool === "pin") {
     try {
       const annotation = createAnnotationForDraft(
-        state.draft,
+        { ...state.draft, annotations: state.annotations },
         { type: "pin", point },
         { color: currentColor() },
       );
@@ -591,6 +631,7 @@ function onPointerDown(event: PointerEvent): void {
 }
 
 function onPointerMove(event: PointerEvent): void {
+  if (event.isPrimary === false) return;
   const gesture = state.gesture;
   const draft = state.draft;
   if (!gesture || !draft) return;
@@ -627,6 +668,7 @@ function onPointerMove(event: PointerEvent): void {
 }
 
 function finishPointer(event: PointerEvent, cancelled: boolean): void {
+  if (event.isPrimary === false) return;
   const gesture = state.gesture;
   if (!gesture) return;
   state.gesture = null;
@@ -704,6 +746,19 @@ function finishPointer(event: PointerEvent, cancelled: boolean): void {
 function onKeyDown(event: KeyboardEvent): void {
   if (event.altKey) return;
   const key = event.key.toLowerCase();
+  if (key === "tab" && !event.ctrlKey && !event.metaKey) {
+    const controls = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).filter(b => !b.disabled);
+    const last = controls.at(-1) ?? canvas;
+    if (event.shiftKey && document.activeElement === canvas) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      canvas.focus();
+    }
+    return;
+  }
+  if (closing) return;
   if (key === " " || event.code === "Space") {
     if ((event.target as HTMLElement | null)?.tagName === "BUTTON") return;
     if (!event.repeat) state.spaceDown = true;
@@ -725,13 +780,10 @@ function onKeyDown(event: KeyboardEvent): void {
     return;
   }
   if (key === "escape") {
+    event.preventDefault();
     if (state.gesture) {
       cancelGesture();
-    } else if (state.selectedId) {
-      state.selectedId = null;
-      render();
-      updateToolbar();
-    }
+    } else if (!event.repeat) void closeOverlay();
     return;
   }
   if (key === "delete" || key === "backspace") {
@@ -768,20 +820,27 @@ function onKeyUp(event: KeyboardEvent): void {
 }
 
 async function closeOverlay(): Promise<void> {
-  const draft = state.draft;
-  if (!draft) {
+  if (closing) return;
+  if (!access) {
     showStatus(t("overlay.noDraft"), "error");
     return;
   }
-  const response = await send<{ closed: boolean }>({
-    type: MSG.overlayClose,
-    draftId: draft.draft_id,
-  });
-  if (!response.ok) {
-    showStatus(response.error.message, "error");
-    return;
+  cancelGesture();
+  closing = closeButton.disabled = true;
+  try {
+    const flush = saving ?? (pending && persistAnnotations(pending));
+    if (flush && !(await flush)) return;
+    const response = await send<{ closed: boolean }>({
+      type: MSG.overlayClose, draftId: access.draftId,
+    });
+    if (!response.ok || !response.closed) {
+      showStatus(response.ok ? t("overlay.statusDraftUnavailable") : response.error.message, "error");
+      return;
+    }
+    showStatus(t("overlay.closing"));
+  } finally {
+    closing = closeButton.disabled = false;
   }
-  showStatus(t("overlay.closing"));
 }
 
 // ------------------------------------------------------------------ toolbar wiring
@@ -875,6 +934,11 @@ function bindUi(): void {
   );
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("keyup", onKeyUp);
+  window.addEventListener("blur", () => {
+    state.spaceDown = false;
+    cancelGesture();
+    updateToolbar();
+  });
   window.addEventListener("resize", () => {
     resizeCanvas();
     if (state.draft) state.view = clampPan(baseLayout(state.draft), containerSize(), state.view);
@@ -911,14 +975,14 @@ async function boot(): Promise<void> {
   applyStaticTranslations();
   bindUi();
   updateToolbar();
-  const draftId = draftIdFromHash();
+  const draftId = access?.draftId;
   if (!draftId) {
     showStatus(t("overlay.missingDraft"), "error");
     return;
   }
   const response = await send<{ draft: CaptureDraft }>({ type: MSG.draftGet, draftId });
-  if (!response.ok) {
-    showStatus(response.error.message || t("overlay.statusDraftUnavailable"), "error");
+  if (!response.ok || response.draft?.draft_id !== draftId) {
+    showStatus(response.ok ? t("overlay.statusDraftUnavailable") : response.error.message, "error");
     return;
   }
   state.draftId = draftId;

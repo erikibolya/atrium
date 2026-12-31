@@ -91,12 +91,12 @@ export function panTimeline(view: TimelineView, deltaMs: number, durationMs: num
 export function stepFrameTime(
   currentMs: number,
   direction: -1 | 1,
-  fps: number,
+  fps: number | undefined,
   durationMs: number,
   frames: number = 1,
 ): number {
   const duration = normalizeDuration(durationMs);
-  const safeFps = Number.isFinite(fps) && fps > 0 ? Math.min(fps, 240) : 30;
+  const safeFps = fps !== undefined && Number.isFinite(fps) && fps > 0 ? Math.min(fps, 240) : 30;
   const frameMs = Math.max(1, Math.round(1000 / safeFps));
   return clampTimecode(currentMs + direction * frameMs * Math.max(1, Math.trunc(frames)), duration);
 }
@@ -110,7 +110,7 @@ export function playbackAdvance(currentMs: number, elapsedMs: number, durationMs
 export function timelineKeyStep(
   currentMs: number,
   key: string,
-  fps: number,
+  fps: number | undefined,
   durationMs: number,
   shiftKey = false,
 ): number {

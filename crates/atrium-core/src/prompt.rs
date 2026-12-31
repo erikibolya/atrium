@@ -1159,6 +1159,7 @@ fn render_verdict_contract() -> String {
         "Return exactly one JSON object and nothing else:",
         "{\"verdict\":\"approve\"|\"reject\",\"summary\":\"one short paragraph\",\"findings\":[{\"file\":\"relative/path\",\"line\":1,\"severity\":\"blocker\"|\"major\"|\"minor\"|\"nit\",\"message\":\"what is wrong and what must change\"}],\"feedback\":\"actionable feedback for the next attempt; required when verdict is reject\"}",
         "Rules:",
+        "- Return only the raw JSON object: no Markdown fences, code blocks, headings, commentary, or any text before or after the JSON.",
         "- Approve only when the acceptance criteria are met, the change is in scope and verification passed.",
         "- Reject when the work is incomplete, out of scope, unsafe, unverified or the evidence is insufficient.",
         "- When bounded evidence is truncated, inspect the changed files and tests read-only in the prepared worktree before rejecting.",

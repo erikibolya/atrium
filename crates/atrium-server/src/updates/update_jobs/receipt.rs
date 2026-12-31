@@ -79,7 +79,10 @@ impl UpdateJobRow {
         } else if status == UpdateJobStatus::Failed {
             let redaction = RedactionConfig::default().with_max_chars(1000);
             let code = report.error_code.as_deref().unwrap_or("update_failed");
-            if redaction.redact_text(code) != code {
+            // These codes require the corresponding system or user action.
+            if matches!(code, "operator_abandoned" | "worker_revoked")
+                || redaction.redact_text(code) != code
+            {
                 return Err(UpdateError::Conflict("Invalid update failure code."));
             }
             evidence.error_code = Some(code.to_owned());

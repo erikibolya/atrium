@@ -27,6 +27,7 @@ use crate::api::http::{
 use crate::error::ApiResult;
 use crate::queue::TaskRecord;
 use crate::queue::rows::{TASK_AUTHOR_JOIN, TASK_COLUMNS, map_task_row};
+use crate::visual::service::attention;
 
 // Both queries use $3 for the caller's allowed teams. Count prerequisites in the
 // snapshot, independent of pagination, search, and the optional team filter.
@@ -49,8 +50,11 @@ fn board_records<T>(
 ) -> ApiResult<(Vec<T>, HashMap<Uuid, CardDetails>)> {
     let mut tasks = Vec::with_capacity(rows.len());
     let mut submissions = HashMap::with_capacity(rows.len());
+    let redaction = atrium_core::redaction::RedactionConfig::default();
     for row in rows {
-        let record = map_task_row(row).map_err(map_queue_error)?;
+        let mut record = map_task_row(row).map_err(map_queue_error)?;
+        record.needs_attention_reason =
+            attention::project(&record, row, &redaction)?.board_reason()?;
         submissions.insert(
             record.id,
             CardDetails {
@@ -135,10 +139,12 @@ pub(super) async fn scoped_board_in_tx(
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
 
     let sql = format!(
-        "SELECT {TASK_COLUMNS}, created_by_name, {PENDING_DEPENDENCIES} FROM tasks {TASK_AUTHOR_JOIN} \
+        "SELECT {TASK_COLUMNS}, created_by_name, {PENDING_DEPENDENCIES}, {} FROM tasks {TASK_AUTHOR_JOIN} {} \
          WHERE project_id = $1 AND deleted_at IS NULL AND kind <> 'design_study' \
            AND ($2::uuid IS NULL OR team_id=$2) \
-           AND ($3::uuid[] IS NULL OR team_id=ANY($3)) ORDER BY id ASC"
+           AND ($3::uuid[] IS NULL OR team_id=ANY($3)) ORDER BY id ASC",
+        attention::COLUMNS,
+        attention::joins("$3")
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
@@ -223,10 +229,12 @@ pub(super) async fn scoped_children_in_tx(
         .transpose()?;
 
     let sql = format!(
-        "SELECT {TASK_COLUMNS}, created_by_name, {PENDING_DEPENDENCIES} FROM tasks {TASK_AUTHOR_JOIN} \
+        "SELECT {TASK_COLUMNS}, created_by_name, {PENDING_DEPENDENCIES}, {} FROM tasks {TASK_AUTHOR_JOIN} {} \
          WHERE project_id = $1 AND parent_id = $2 \
          AND ($3::uuid[] IS NULL OR team_id=ANY($3)) \
-         AND deleted_at IS NULL AND kind <> 'design_study' ORDER BY id ASC"
+         AND deleted_at IS NULL AND kind <> 'design_study' ORDER BY id ASC",
+        attention::COLUMNS,
+        attention::joins("$3")
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)

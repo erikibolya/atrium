@@ -4,24 +4,26 @@
 //! the pixels with `GetDIBits`; window capture uses `PrintWindow` with a `BitBlt` fallback.
 //! Bitmaps are converted from BGRA to RGBA and encoded as bounded PNGs (`capture::image`).
 //! Global hotkeys use `RegisterHotKey`/`UnregisterHotKey` on a dedicated message-pump thread
-//! (conflict-safe; `hotkey_conflict` on `ERROR_HOTKEY_ALREADY_REGISTERED`). Video remains fail
-//! closed in `UnavailableVideoBackend`. All errors are static, bounded and value-free.
+//! (conflict-safe; `hotkey_conflict` on `ERROR_HOTKEY_ALREADY_REGISTERED`). The optional
+//! recording backend selects its own source through Windows. It never uses GDI identifiers.
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_HOTKEY_ALREADY_REGISTERED, ERROR_HOTKEY_NOT_REGISTERED, HWND, LPARAM, RECT,
 };
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetWindowDC, ReleaseDC, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-    HMONITOR, MONITORENUMPROC, MONITORINFO, MONITORINFOEXW, SRCCOPY,
+    EnumDisplayDevicesW, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetWindowDC,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
+    DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORENUMPROC,
+    MONITORINFO, MONITORINFOEXW, SRCCOPY,
 };
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -29,26 +31,31 @@ use windows_sys::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_DELETE, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT,
-    VK_NEXT, VK_PRIOR, VK_SNAPSHOT, VK_SPACE, VK_TAB,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_DELETE, VK_END, VK_ESCAPE, VK_F1, VK_HOME,
+    VK_INSERT, VK_NEXT, VK_PRIOR, VK_SNAPSHOT, VK_SPACE, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-    IsWindow, IsWindowVisible, PeekMessageW, PostThreadMessageW, MONITORINFOF_PRIMARY, MSG,
-    PM_NOREMOVE, PW_RENDERFULLCONTENT, WM_APP, WM_HOTKEY,
+    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostThreadMessageW, EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY, MSG,
+    MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE, PW_RENDERFULLCONTENT, QS_ALLINPUT, WM_APP,
+    WM_HOTKEY, WM_QUIT,
 };
 
 use super::error::{CaptureCommandError, CaptureResult};
 use super::geometry::{self, RectF};
-use super::hotkey::{validate_hotkey, HotkeyRegistrar};
+use super::hotkey::{validate_hotkey, Binding, HotkeyRegistrar, Registration};
 use super::image;
 use super::media::{
     validate_snapshot_request, validate_source_info, validate_thumbnail_request,
     video_capabilities_unavailable, CaptureBackend, CaptureCapabilities, CaptureSourceInfo,
     CapturedImage, CapturedThumbnail, SnapshotRequest, ThumbnailRequest,
 };
-use super::plan::{build_plan, PixelRect};
+use super::plan::{build_plan, CapturePlan, PixelRect};
+
+#[path = "windows/sources.rs"]
+mod sources;
 
 /// Maximum number of enumerated sources returned to the WebView.
 pub const MAX_CAPTURE_SOURCES: usize = 512;
@@ -68,6 +75,12 @@ pub struct RawBitmap {
 pub trait WindowsCaptureDriver: Send + Sync {
     fn backend_name(&self) -> &str;
     fn list_sources(&self) -> CaptureResult<Vec<CaptureSourceInfo>>;
+    fn sources_for_read(
+        &self,
+        _source: &CaptureSourceInfo,
+    ) -> CaptureResult<Vec<CaptureSourceInfo>> {
+        self.list_sources()
+    }
     fn capture_rect(&self, rect: PixelRect) -> CaptureResult<RawBitmap>;
     fn capture_window(
         &self,
@@ -78,6 +91,16 @@ pub trait WindowsCaptureDriver: Send + Sync {
 
 fn capture_failed(message: &'static str) -> CaptureCommandError {
     CaptureCommandError::new("capture_failed", message)
+}
+
+/// Wait for the hidden capture window to leave the composed desktop.
+/// Called only on the blocking worker, outside the UI message pump.
+pub(super) fn flush_compositor() -> CaptureResult<()> {
+    // SAFETY: DwmFlush has no arguments or handles and returns an HRESULT.
+    if unsafe { DwmFlush() } < 0 {
+        return Err(capture_failed("Could not hide Capture."));
+    }
+    Ok(())
 }
 
 fn clamp_scale(dpi: u32) -> f64 {
@@ -120,6 +143,38 @@ struct MonitorCollector {
     sources: Vec<CaptureSourceInfo>,
 }
 
+fn monitor_id(info: &MONITORINFOEXW, scale: f64) -> Option<String> {
+    let adapter = sources::device_name(&info.szDevice)?;
+    let rect = info.monitorInfo.rcMonitor;
+    let mut interfaces = Vec::new();
+    for index in 0..MAX_CAPTURE_SOURCES as u32 {
+        let mut device = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if unsafe {
+            EnumDisplayDevicesW(
+                info.szDevice.as_ptr(),
+                index,
+                &mut device,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        } == 0
+        {
+            return sources::screen_id(
+                adapter,
+                &mut interfaces,
+                [rect.left, rect.top, rect.right, rect.bottom],
+                scale,
+            );
+        }
+        if device.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 {
+            interfaces.push(sources::device_name(&device.DeviceID)?.to_vec());
+        }
+    }
+    None
+}
+
 unsafe extern "system" fn enum_monitor_proc(
     monitor: HMONITOR,
     _hdc: HDC,
@@ -154,9 +209,12 @@ unsafe extern "system" fn enum_monitor_proc(
     if geometry::validate_rect(bounds, "Monitor bounds").is_err() {
         return 1;
     }
+    let Some(id) = monitor_id(&info, scale) else {
+        return 1;
+    };
     let index = collector.sources.len();
     collector.sources.push(CaptureSourceInfo {
-        id: format!("screen:{index}"),
+        id,
         kind: "screen".to_string(),
         title: format!("Display {}", index + 1),
         bounds,
@@ -196,7 +254,7 @@ fn window_title(hwnd: HWND) -> Option<String> {
 }
 
 struct WindowCollector {
-    sources: Vec<CaptureSourceInfo>,
+    sources: Vec<(HWND, CaptureSourceInfo)>,
 }
 
 unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
@@ -232,20 +290,38 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> window
     if geometry::validate_rect(bounds, "Window bounds").is_err() {
         return 1;
     }
-    let handle = hwnd as usize;
-    collector.sources.push(CaptureSourceInfo {
-        id: format!("window:{handle:x}"),
+    let mut process = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
+    let mut class = [0u16; 257];
+    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    if len <= 0 || len as usize >= class.len() - 1 {
+        return 1;
+    }
+    let Some(id) = sources::window_id(
+        hwnd as usize,
+        process,
+        thread,
+        &class[..len as usize],
+        &title,
+        [rect.left, rect.top, rect.right, rect.bottom],
+        scale,
+    ) else {
+        return 1;
+    };
+    let source = CaptureSourceInfo {
+        id,
         kind: "window".to_string(),
         title,
         bounds,
         scale_factor: scale,
         primary: false,
         preview_data_url: None,
-    });
+    };
+    collector.sources.push((hwnd, source));
     1
 }
 
-fn list_system_sources() -> CaptureResult<Vec<CaptureSourceInfo>> {
+fn list_monitors() -> CaptureResult<Vec<CaptureSourceInfo>> {
     let mut monitors = MonitorCollector {
         sources: Vec::new(),
     };
@@ -258,14 +334,16 @@ fn list_system_sources() -> CaptureResult<Vec<CaptureSourceInfo>> {
             "Screen capture is unavailable in this session.",
         ));
     }
+    Ok(monitors.sources)
+}
+
+fn list_windows() -> Vec<(HWND, CaptureSourceInfo)> {
     let mut windows = WindowCollector {
         sources: Vec::new(),
     };
     let window_param = (&mut windows as *mut WindowCollector) as LPARAM;
     let _ = unsafe { EnumWindows(Some(enum_window_proc), window_param) };
-    let mut sources = monitors.sources;
-    sources.extend(windows.sources);
-    Ok(sources)
+    windows.sources
 }
 
 struct ScreenDc(HDC);
@@ -496,21 +574,10 @@ fn capture_window_bitmap(hwnd: HWND, width: u32, height: u32) -> CaptureResult<R
 }
 
 fn window_hwnd_from_source(source: &CaptureSourceInfo) -> CaptureResult<HWND> {
-    let Some(hex) = source.id.strip_prefix("window:") else {
-        return Err(CaptureCommandError::new(
-            "invalid_source",
-            "Capture source was not found.",
-        ));
-    };
-    let raw = u64::from_str_radix(hex, 16)
-        .map_err(|_| CaptureCommandError::new("invalid_source", "Capture source was not found."))?;
-    if raw == 0 || raw > usize::MAX as u64 {
-        return Err(CaptureCommandError::new(
-            "invalid_source",
-            "Capture source was not found.",
-        ));
-    }
-    Ok(raw as usize as HWND)
+    list_windows()
+        .into_iter()
+        .find_map(|(hwnd, current)| (&current == source).then_some(hwnd))
+        .ok_or_else(sources::unavailable)
 }
 
 /// Production Windows GDI driver.
@@ -522,7 +589,23 @@ impl WindowsCaptureDriver for WindowsGdiDriver {
     }
 
     fn list_sources(&self) -> CaptureResult<Vec<CaptureSourceInfo>> {
-        list_system_sources()
+        let mut sources = list_monitors()?;
+        sources.extend(list_windows().into_iter().map(|(_, source)| source));
+        Ok(sources)
+    }
+
+    fn sources_for_read(
+        &self,
+        source: &CaptureSourceInfo,
+    ) -> CaptureResult<Vec<CaptureSourceInfo>> {
+        if source.kind == "screen" {
+            list_monitors()
+        } else {
+            Ok(list_windows()
+                .into_iter()
+                .map(|(_, source)| source)
+                .collect())
+        }
     }
 
     fn capture_rect(&self, rect: PixelRect) -> CaptureResult<RawBitmap> {
@@ -565,6 +648,25 @@ impl<D: WindowsCaptureDriver> WindowsCaptureBackend<D> {
     pub fn with_driver(driver: D) -> Self {
         Self { driver }
     }
+
+    fn read_plan(&self, plan: &CapturePlan) -> CaptureResult<RawBitmap> {
+        sources::validate_target(&plan.source, plan.target)?;
+        let raw = sources::checked_read(
+            &plan.source,
+            || self.driver.sources_for_read(&plan.source),
+            || {
+                if plan.mode == "window" {
+                    self.driver.capture_window(&plan.source, plan.target)
+                } else {
+                    self.driver.capture_rect(plan.target)
+                }
+            },
+        )?;
+        if raw.width != plan.target.width || raw.height != plan.target.height {
+            return Err(capture_failed("Capture returned unexpected dimensions."));
+        }
+        Ok(raw)
+    }
 }
 
 impl<D: WindowsCaptureDriver> CaptureBackend for WindowsCaptureBackend<D> {
@@ -606,14 +708,7 @@ impl<D: WindowsCaptureDriver> CaptureBackend for WindowsCaptureBackend<D> {
         validate_snapshot_request(request)?;
         let sources = self.list_sources()?;
         let plan = build_plan(request, &sources)?;
-        let raw = if plan.mode == "window" {
-            self.driver.capture_window(&plan.source, plan.target)?
-        } else {
-            self.driver.capture_rect(plan.target)?
-        };
-        if raw.width != plan.target.width || raw.height != plan.target.height {
-            return Err(capture_failed("Capture returned unexpected dimensions."));
-        }
+        let raw = self.read_plan(&plan)?;
         let bgra = match plan.crop {
             Some(crop) => image::crop_bgra(
                 raw.width,
@@ -664,14 +759,7 @@ impl<D: WindowsCaptureDriver> CaptureBackend for WindowsCaptureBackend<D> {
             region: None,
         };
         let plan = build_plan(&snapshot_request, &sources)?;
-        let raw = if plan.mode == "window" {
-            self.driver.capture_window(&plan.source, plan.target)?
-        } else {
-            self.driver.capture_rect(plan.target)?
-        };
-        if raw.width != plan.target.width || raw.height != plan.target.height {
-            return Err(capture_failed("Capture returned unexpected dimensions."));
-        }
+        let raw = self.read_plan(&plan)?;
         let (width, height, bytes) =
             image::encode_thumbnail_bgra(raw.width, raw.height, &raw.bgra)?;
         Ok(CapturedThumbnail {
@@ -786,29 +874,39 @@ fn hotkey_unavailable() -> CaptureCommandError {
     )
 }
 
+// MSG.time uses the same wrapping millisecond clock. The desktop's windows-sys
+// feature set omits SystemInformation.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetTickCount() -> u32;
+}
+
+type Active = HashMap<i32, (String, Binding)>;
+
 fn register_on_worker(
     accelerator: &str,
-    active: &mut HashMap<i32, String>,
+    registration: Registration,
+    active: &mut Active,
     next_id: &mut i32,
 ) -> CaptureResult<()> {
     let canonical = validate_hotkey(accelerator)?;
-    if active.values().any(|value| value == &canonical) {
-        return Ok(());
+    if active.values().any(|(value, _)| value == &canonical) {
+        // The existing binding carries another Registration. Never report
+        // success for a new identity until cleanup has been acknowledged.
+        return Err(hotkey_unavailable());
     }
     let (modifiers, vk) = parse_canonical_accelerator(&canonical)?;
-    let mut id = *next_id;
-    let mut attempts = 0;
-    while active.contains_key(&id) {
-        id += 1;
-        if id > 0xBFFF {
-            id = 0x4154;
-        }
-        attempts += 1;
-        if attempts > 4096 {
-            return Err(hotkey_unavailable());
-        }
+    // Never recycle an ID on this thread: delayed WM_HOTKEY messages carry
+    // only the integer ID and chord, even across a same-key rebind.
+    let id = *next_id;
+    if id > 0xBFFF {
+        return Err(hotkey_unavailable());
     }
-    *next_id = if id >= 0xBFFF { 0x4154 } else { id + 1 };
+    // MOD_NOREPEAT covers a held chord within a registration. Don't arm a
+    // new registration mid-press (including a rebind of the same chord).
+    if unsafe { GetAsyncKeyState(vk as i32) } < 0 {
+        return Err(hotkey_unavailable());
+    }
     let registered = unsafe { RegisterHotKey(null_mut(), id, modifiers, vk) };
     if registered == 0 {
         let error = unsafe { GetLastError() };
@@ -820,15 +918,22 @@ fn register_on_worker(
         }
         return Err(hotkey_unavailable());
     }
-    active.insert(id, canonical);
+    *next_id += 1;
+    active.insert(
+        id,
+        (
+            canonical,
+            Binding::new(id, modifiers & !MOD_NOREPEAT, vk, registration),
+        ),
+    );
     Ok(())
 }
 
-fn unregister_on_worker(accelerator: &str, active: &mut HashMap<i32, String>) -> CaptureResult<()> {
+fn unregister_on_worker(accelerator: &str, active: &mut Active) -> CaptureResult<()> {
     let canonical = validate_hotkey(accelerator)?;
     let Some(id) = active
         .iter()
-        .find(|(_, value)| **value == canonical)
+        .find(|(_, (value, _))| *value == canonical)
         .map(|(id, _)| *id)
     else {
         return Ok(());
@@ -847,60 +952,88 @@ fn unregister_on_worker(accelerator: &str, active: &mut HashMap<i32, String>) ->
 enum HotkeyCommand {
     Register {
         accelerator: String,
-        reply: mpsc::Sender<CaptureResult<()>>,
+        registration: Registration,
+        reply: mpsc::SyncSender<CaptureResult<()>>,
     },
     Unregister {
         accelerator: String,
-        reply: mpsc::Sender<CaptureResult<()>>,
+        reply: mpsc::SyncSender<CaptureResult<()>>,
     },
-    Shutdown,
 }
 
-fn hotkey_thread(queue: Arc<Mutex<VecDeque<HotkeyCommand>>>, ready: mpsc::SyncSender<u32>) {
+fn hotkey_thread(
+    queue: std::sync::Weak<Mutex<VecDeque<HotkeyCommand>>>,
+    ready: mpsc::SyncSender<u32>,
+    handler: impl Fn(&Registration),
+) {
     let mut message: MSG = unsafe { std::mem::zeroed() };
     unsafe {
         PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
     }
     let thread_id = unsafe { GetCurrentThreadId() };
-    let _ = ready.send(thread_id);
-    let mut active: HashMap<i32, String> = HashMap::new();
+    if ready.send(thread_id).is_err() {
+        return;
+    }
+    let mut active = Active::new();
     let mut next_id: i32 = 0x4154;
-    loop {
-        let mut message: MSG = unsafe { std::mem::zeroed() };
-        let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
-        if result <= 0 {
+    while queue.strong_count() > 0 {
+        // A failed post or timed-out startup must not strand the thread.
+        // No strong queue reference is held while sleeping or invoking UI.
+        if unsafe { MsgWaitForMultipleObjectsEx(0, null(), 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
+            == u32::MAX
+        {
             break;
         }
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } == 0 {
+            continue;
+        }
         match message.message {
+            WM_QUIT => break,
             WM_APP => loop {
+                let Some(queue) = queue.upgrade() else { break };
                 let command = queue.lock().ok().and_then(|mut guard| guard.pop_front());
                 let Some(command) = command else {
                     break;
                 };
                 match command {
-                    HotkeyCommand::Register { accelerator, reply } => {
-                        let outcome = register_on_worker(&accelerator, &mut active, &mut next_id);
-                        let _ = reply.send(outcome);
+                    HotkeyCommand::Register {
+                        accelerator,
+                        registration,
+                        reply,
+                    } => {
+                        let outcome = register_on_worker(
+                            &accelerator,
+                            registration,
+                            &mut active,
+                            &mut next_id,
+                        );
+                        if let Err(mpsc::SendError(Ok(()))) = reply.send(outcome) {
+                            let _ = unregister_on_worker(&accelerator, &mut active);
+                        }
                     }
                     HotkeyCommand::Unregister { accelerator, reply } => {
                         let outcome = unregister_on_worker(&accelerator, &mut active);
                         let _ = reply.send(outcome);
                     }
-                    HotkeyCommand::Shutdown => {
-                        let ids: Vec<i32> = active.keys().copied().collect();
-                        for id in ids {
-                            unsafe {
-                                UnregisterHotKey(null_mut(), id);
-                            }
-                        }
-                        return;
-                    }
                 }
             },
-            WM_HOTKEY => {
-                // The registration is live and consumed by this message pump.
+            WM_HOTKEY if message.hwnd.is_null() => {
+                let Ok(id) = i32::try_from(message.wParam) else {
+                    continue;
+                };
+                let Some((_, binding)) = active.get(&id) else {
+                    continue;
+                };
+                let age = unsafe { GetTickCount() }.wrapping_sub(message.time);
+                binding.dispatch(message.wParam, message.lParam, age, &handler);
             }
             _ => {}
+        }
+    }
+    for id in active.into_keys() {
+        unsafe {
+            UnregisterHotKey(null_mut(), id);
         }
     }
 }
@@ -908,7 +1041,6 @@ fn hotkey_thread(queue: Arc<Mutex<VecDeque<HotkeyCommand>>>, ready: mpsc::SyncSe
 struct HotkeyWorker {
     queue: Arc<Mutex<VecDeque<HotkeyCommand>>>,
     thread_id: u32,
-    join: Option<JoinHandle<()>>,
 }
 
 /// Production Windows global hotkey registrar.
@@ -919,30 +1051,29 @@ pub struct WindowsHotkeyRegistrar {
 impl WindowsHotkeyRegistrar {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_handler(|_| {})
+    }
+
+    pub fn with_handler(handler: impl Fn(&Registration) + Send + 'static) -> Self {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let queue_for_thread = Arc::clone(&queue);
+        let queue_for_thread = Arc::downgrade(&queue);
         let (ready_sender, ready_receiver) = mpsc::sync_channel::<u32>(1);
         match thread::Builder::new()
             .name("atrium-capture-hotkey".to_string())
-            .spawn(move || hotkey_thread(queue_for_thread, ready_sender))
+            .spawn(move || hotkey_thread(queue_for_thread, ready_sender, handler))
         {
-            Ok(join) => {
+            Ok(_) => {
                 let thread_id = ready_receiver
                     .recv_timeout(HOTKEY_HELLO_TIMEOUT)
                     .unwrap_or(0);
                 Self {
-                    worker: Mutex::new(HotkeyWorker {
-                        queue,
-                        thread_id,
-                        join: Some(join),
-                    }),
+                    worker: Mutex::new(HotkeyWorker { queue, thread_id }),
                 }
             }
             Err(_) => Self {
                 worker: Mutex::new(HotkeyWorker {
                     queue,
                     thread_id: 0,
-                    join: None,
                 }),
             },
         }
@@ -950,20 +1081,23 @@ impl WindowsHotkeyRegistrar {
 
     fn dispatch(
         &self,
-        make_command: impl FnOnce(mpsc::Sender<CaptureResult<()>>) -> HotkeyCommand,
+        make_command: impl FnOnce(mpsc::SyncSender<CaptureResult<()>>) -> HotkeyCommand,
     ) -> CaptureResult<()> {
         let worker = self.worker.lock().map_err(|_| hotkey_unavailable())?;
         if worker.thread_id == 0 {
             return Err(hotkey_unavailable());
         }
-        let (reply_sender, reply_receiver) = mpsc::channel();
+        // Rendezvous: a successful send means the caller took this reply.
+        // If it timed out, the pump rolls back a late registration before
+        // processing any retry. The caller drops the receiver on return.
+        let (reply_sender, reply_receiver) = mpsc::sync_channel(0);
         {
             let mut queue = worker.queue.lock().map_err(|_| hotkey_unavailable())?;
             queue.push_back(make_command(reply_sender));
-        }
-        let posted = unsafe { PostThreadMessageW(worker.thread_id, WM_APP, 0, 0) };
-        if posted == 0 {
-            return Err(hotkey_unavailable());
+            if unsafe { PostThreadMessageW(worker.thread_id, WM_APP, 0, 0) } == 0 {
+                queue.pop_back();
+                return Err(hotkey_unavailable());
+            }
         }
         match reply_receiver.recv_timeout(HOTKEY_COMMAND_TIMEOUT) {
             Ok(result) => result,
@@ -980,20 +1114,16 @@ impl Default for WindowsHotkeyRegistrar {
 
 impl Drop for WindowsHotkeyRegistrar {
     fn drop(&mut self) {
-        let Ok(mut worker) = self.worker.lock() else {
+        let Ok(worker) = self.worker.get_mut() else {
             return;
         };
         if worker.thread_id != 0 {
-            if let Ok(mut queue) = worker.queue.lock() {
-                queue.push_back(HotkeyCommand::Shutdown);
-            }
+            // Drop the sole owner before waking the pump. Never join from
+            // the UI (or from a final AppHandle release on the pump itself).
+            worker.queue = Arc::default();
             unsafe {
                 PostThreadMessageW(worker.thread_id, WM_APP, 0, 0);
             }
-            if let Some(join) = worker.join.take() {
-                let _ = join.join();
-            }
-            worker.thread_id = 0;
         }
     }
 }
@@ -1008,7 +1138,12 @@ impl HotkeyRegistrar for WindowsHotkeyRegistrar {
     }
 
     fn register(&self, accelerator: &str) -> CaptureResult<()> {
+        self.register_bound(accelerator, Registration::default())
+    }
+
+    fn register_bound(&self, accelerator: &str, registration: Registration) -> CaptureResult<()> {
         self.dispatch(|reply| HotkeyCommand::Register {
+            registration,
             accelerator: accelerator.to_string(),
             reply,
         })

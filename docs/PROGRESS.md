@@ -3,6 +3,27 @@
 Rolling checkpoint for the autonomous build (updated by the orchestrator). Detailed task specs
 live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local/CI verification.
 
+## 2026-12-30 — Integration and handoff
+
+- The worker can verify a pinned update and recover lost acknowledgements.
+  Ops shows active jobs and requires a fresh, explicit decision before
+  abandoning a stopped worker's job. Managed updates remain opt-in.
+- Capture handles large uploads, recording recovery and separate destinations.
+  The extension and Hub retain receipts after connection loss. Proof, replies,
+  notifications and attention use server-side checks. Confirming a proof leaves
+  review and merge unchanged.
+- Board and Metrics share team selection. Hub can look up an uncertain task
+  submission. Studio and Brief verify preview identity and decision revisions.
+  The reviewer correction requires a single raw JSON verdict and read-only work.
+- Migration 0101 adds the import ledger, historical records and identity map.
+  Installing it leaves old projects untouched. A transfer requires separate
+  authorization. [Verification](TESTING.md) and [remaining acceptance work](tasks/BLOCKERS.md)
+  cover the release and operational limits.
+- Continue work in Atrium from the project's saved queue and existing task
+  branches. Preserve stopped and paused loops until their owners resume them.
+  Check [dogfooding evidence](runbooks/dogfooding.md) before retiring fallback
+  workspaces. The last signed Linux package is [0.1.8](release/0.1.8.md).
+
 ## 2026-12-16 — Final overnight state (branch `dev`)
 
 - **CI green on final tip `5f64ca3`** (feature code `7084a8d` + README/Tauri tidy + CI flake

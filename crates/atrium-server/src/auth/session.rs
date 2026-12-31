@@ -350,7 +350,22 @@ impl SessionRepository {
         row.as_ref().map(map_account).transpose()
     }
 
-    /// Updates `last_seen_at` for an unrevoked session.
+    /// Wait only for an in-flight activity write before the final credential
+    /// check. Revocation and CSRF changes never take this advisory lock: the
+    /// caller still checks and locks the actual session row with NOWAIT.
+    pub(crate) async fn finish_activity(
+        conn: &mut PgConnection,
+        session_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+            .bind(format!("session.activity:{session_id}"))
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
+    /// Advances `last_seen_at` for an unrevoked session. An older request
+    /// cannot rewind activity. Return false for a stale or contended touch.
     ///
     /// # Errors
     ///
@@ -360,11 +375,21 @@ impl SessionRepository {
         session_id: Uuid,
         seen_at: OffsetDateTime,
     ) -> Result<bool, SessionError> {
+        // This is a standalone, best-effort write. Do not wait on a session
+        // writer while holding the activity lock: it could itself be waiting
+        // on a project or task locked by a publishing transaction.
         let result = sqlx::query(
-            "UPDATE sessions SET last_seen_at = $2 WHERE id = $1 AND revoked_at IS NULL",
+            "UPDATE sessions SET last_seen_at = $2
+             WHERE id = (
+                 SELECT id FROM sessions
+                 WHERE id = $1 AND revoked_at IS NULL AND last_seen_at < $2 AND expires_at > $2
+                   AND pg_try_advisory_xact_lock(hashtextextended($3, 0))
+                 FOR NO KEY UPDATE SKIP LOCKED
+             )",
         )
         .bind(session_id)
         .bind(seen_at)
+        .bind(format!("session.activity:{session_id}"))
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)

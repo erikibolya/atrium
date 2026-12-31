@@ -20,6 +20,7 @@ pub(crate) mod live_preview;
 pub(crate) mod live_preview_host;
 pub(crate) mod model;
 pub(crate) mod mutation;
+mod notifications;
 mod retry;
 pub(crate) mod service;
 pub(crate) mod worker;

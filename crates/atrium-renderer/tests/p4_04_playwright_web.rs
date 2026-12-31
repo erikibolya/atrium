@@ -174,9 +174,11 @@ fn find_node_24() -> Option<(PathBuf, String)> {
             }
         }
     }
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    candidates.push(repo.join(".tools/win-x64/node/node.exe"));
-    candidates.push(repo.join(".tools/linux-x64/node/bin/node"));
+    if std::env::var_os("CI").is_none() {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        candidates.push(repo.join(".tools/win-x64/node/node.exe"));
+        candidates.push(repo.join(".tools/linux-x64/node/bin/node"));
+    }
     for candidate in candidates {
         if !candidate.is_file() {
             continue;
@@ -200,6 +202,15 @@ fn find_node_24() -> Option<(PathBuf, String)> {
             return Some((candidate, version));
         }
     }
+    missing_tool("Node 24")
+}
+
+fn missing_tool<T>(name: &str) -> Option<T> {
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "playwright-web requires {name} in CI"
+    );
+    eprintln!("SKIP: playwright-web requires {name}");
     None
 }
 
@@ -210,6 +221,9 @@ fn find_browser() -> Option<PathBuf> {
         let path = PathBuf::from(raw);
         if path.is_file() && headless_browser_usable(&path) {
             return Some(path);
+        }
+        if std::env::var_os("CI").is_some() {
+            return missing_tool("a usable configured Chrome/Chromium/Edge");
         }
     }
     let names: &[&str] = if cfg!(windows) {
@@ -258,12 +272,10 @@ fn find_browser() -> Option<PathBuf> {
     candidates
         .into_iter()
         .find(|candidate| candidate.is_file() && headless_browser_usable(candidate))
+        .or_else(|| missing_tool("headless Chrome/Chromium/Edge"))
 }
 
 /// Probes whether the discovered browser can actually launch headless in this environment.
-///
-/// CI images may ship a browser stub/wrapper or lack runtime libraries; in that case the real
-/// render tests skip explicitly instead of reporting a fake render or failing the workspace.
 fn headless_browser_usable(browser: &Path) -> bool {
     let profile = std::env::temp_dir().join(format!(
         "atrium-browser-probe-{}-{}",
@@ -670,20 +682,45 @@ fn playwright_web_missing_toolchain_errors_are_honest() {
             }
             other => panic!("unexpected {other:?}"),
         }
-    } else {
-        eprintln!("SKIP: browser_missing toolchain test skipped because Node 24 is unavailable");
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ci_cannot_silently_skip_real_render() {
+    let root = unique_temp("missing-render-tools");
+    let empty = empty_dir(&root);
+    let assert_failure = |path: &Path, reason: &str| {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "playwright_web_renders_static_fixture_offline_in_real_headless_chrome",
+            ])
+            .env("CI", "true")
+            .env("PATH", path)
+            .env("ATRIUM_RENDERER_BROWSER_BIN", empty.join("missing"))
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && report.contains(reason) && report.contains("in CI"),
+            "{report}"
+        );
+    };
+    assert_failure(&empty, "Node 24");
+    if let Some((node, _)) = find_node_24() {
+        assert_failure(node.parent().unwrap(), "Chrome");
+    }
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn playwright_web_renders_static_fixture_offline_in_real_headless_chrome() {
     let Some((node, node_version)) = find_node_24() else {
-        eprintln!("SKIP: playwright-web real render skipped: Node 24 is unavailable");
         return;
     };
     let Some(browser) = find_browser() else {
-        eprintln!("SKIP: playwright-web real render skipped: Chrome/Chromium/Edge is unavailable");
         return;
     };
     let root = browser_temp();
@@ -984,13 +1021,9 @@ async fn playwright_web_renders_static_fixture_offline_in_real_headless_chrome()
 #[tokio::test]
 async fn playwright_web_rebuilds_tailwind_from_source_and_ignores_stale_css() {
     let Some((node, node_version)) = find_node_24() else {
-        eprintln!("SKIP: playwright-web Tailwind render skipped: Node 24 is unavailable");
         return;
     };
     let Some(browser) = find_browser() else {
-        eprintln!(
-            "SKIP: playwright-web Tailwind render skipped: Chrome/Chromium/Edge is unavailable"
-        );
         return;
     };
     let root = browser_temp();
@@ -1114,13 +1147,9 @@ async fn playwright_web_rebuilds_tailwind_from_source_and_ignores_stale_css() {
 #[tokio::test]
 async fn playwright_web_build_failures_and_timeouts_are_classified() {
     let Some((node, _node_version)) = find_node_24() else {
-        eprintln!("SKIP: playwright-web build error tests skipped: Node 24 is unavailable");
         return;
     };
     let Some(browser) = find_browser() else {
-        eprintln!(
-            "SKIP: playwright-web build error tests skipped: Chrome/Chromium/Edge is unavailable"
-        );
         return;
     };
     let toolchain_dirs = vec![

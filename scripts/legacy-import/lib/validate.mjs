@@ -1,5 +1,6 @@
 // Strict structural validation helpers for legacy export fixtures.
 
+import { scanTextForSecrets } from "./redaction.mjs";
 import { isPlainObject } from "./util.mjs";
 
 const LEGACY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,159}$/;
@@ -130,7 +131,7 @@ export function checkRecordFields(object, allowed, path, ctx, entity, legacyId) 
 }
 
 export function safeFieldName(key) {
-  return /^[A-Za-z0-9_.-]{1,64}$/.test(key) ? key : "(field)";
+  return /^[A-Za-z0-9_.-]{1,64}$/.test(key) && !scanTextForSecrets(key).length ? key : "(field)";
 }
 
 export function validateSchema(value, path, errors, expected) {

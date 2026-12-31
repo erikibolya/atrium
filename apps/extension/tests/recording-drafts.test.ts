@@ -6,12 +6,14 @@ import {
   RECORDINGS_STORAGE_KEY,
   RECORDING_STATE_STORAGE_KEY,
   MAX_RECORDING_DRAFTS,
+  MAX_TRACE_DRAFTS,
   clearRecordingStore,
   emptyRecordingStore,
   loadRecordingItem,
   loadRecordingStatus,
   loadRecordingStore,
   normalizeRecordingStatus,
+  normalizeRecordingSession,
   normalizeRecordingStore,
   recordingItemBlob,
   recordingItemToUploadMetadata,
@@ -67,7 +69,7 @@ function videoDraft(overrides: Partial<RecordingDraft> = {}): RecordingDraft {
     viewport: validViewport(),
     media: {
       mime: "video/webm",
-      size_bytes: 12,
+      size_bytes: 11,
       width: 1280,
       height: 720,
       duration_ms: 4_000,
@@ -119,6 +121,90 @@ function traceDraft(overrides: Partial<TraceDraft> = {}): TraceDraft {
     ...overrides,
   };
 }
+
+test("recorded blob references reject an invalid revision or a replacement during the read", async () => {
+  const store = new MemoryRecordingMediaStore();
+  const draft = videoDraft();
+  await store.put(draft.draft_id, new Blob(["hello world"], { type: draft.media.mime }));
+  draft.media_revision = (await store.revision(draft.draft_id))!;
+  assert.equal(await (await recordingItemBlob(draft, store))?.text(), "hello world");
+  const read = store.get.bind(store);
+  store.get = async id => {
+    const previous = await read(id);
+    await store.put(id, new Blob(["other bytes"], { type: draft.media.mime }));
+    return previous;
+  };
+  assert.equal(await recordingItemBlob(draft, store), null);
+  for (const media_revision of ["", "legacy", null, 2]) {
+    assert.throws(() => validateRecordingDraft({ ...draft, media_revision }), CaptureValidationError);
+  }
+  const bundle = buildOfflineBundle([], { recordings: [draft] });
+  assert.doesNotMatch(serializeOfflineBundle(bundle), /media_revision/);
+  const forged = { ...bundle, recordings: [{ ...draft, media_revision: IDS.task }] };
+  await assert.rejects(importOfflineBundle(JSON.stringify(forged), createMemoryStorage()));
+});
+
+test("unknown frame statistics stay absent across upload, export and import", async () => {
+  const media = { mime: "video/webm" as const, size_bytes: 3, width: 640, height: 480, duration_ms: 1000 };
+  const draft = videoDraft({ media, media_data_url: "data:video/webm;base64,YWJj" });
+  assert.deepEqual(recordingItemToUploadMetadata(draft).media, { width: 640, height: 480, duration_ms: 1000 });
+  const bundle = buildOfflineBundle([], { now: BASE_TIME, recordings: [draft] });
+  const json = serializeOfflineBundle(bundle);
+  assert.doesNotMatch(json, /undefined|fps|frame_count|frames=/);
+  const storage = createMemoryStorage();
+  await importOfflineBundle(json, storage);
+  assert.deepEqual((await loadRecordingStore(storage)).recordings[0]!.media, media);
+});
+
+test("offline review retains elapsed time and identifies estimates while the wire format stays stable", async () => {
+  const media = { mime: "video/webm" as const, size_bytes: 3, width: 640, height: 480, duration_ms: 1000 };
+  const draft = videoDraft({ media, media_data_url: "data:video/webm;base64,YWJj" });
+  for (const timing of [{ capture_elapsed_ms: 2_500 }, { capture_elapsed_ms: 1_000, timeline_estimated: true }] as const) {
+    const saved = { ...draft, ...timing };
+    const bundle = buildOfflineBundle([], { now: BASE_TIME, recordings: [saved] });
+    const json = serializeOfflineBundle(bundle);
+    const storage = createMemoryStorage();
+    await importOfflineBundle(json, storage);
+    const restored = (await loadRecordingStore(storage)).recordings[0]!;
+    assert.equal(restored.capture_elapsed_ms, timing.capture_elapsed_ms);
+    assert.equal(restored.timeline_estimated, saved.timeline_estimated);
+    assert.deepEqual(recordingItemToUploadMetadata(restored), recordingItemToUploadMetadata(draft));
+    assert.match(bundle.files["review.md"], new RegExp(`recording time: ${timing.capture_elapsed_ms} ms`));
+    assert.match(bundle.files["AI-PROMPT.md"], new RegExp(`capture_elapsed_ms=${timing.capture_elapsed_ms}`));
+    assert.equal(bundle.files["review.md"].includes("(estimated)"), !!saved.timeline_estimated);
+    assert.equal(bundle.files["AI-PROMPT.md"].includes("timeline_estimated=true"), !!saved.timeline_estimated);
+  }
+  for (const timing of [
+    { capture_elapsed_ms: 0 }, { capture_elapsed_ms: 3_600_001 }, { capture_elapsed_ms: 1.5 },
+    { timeline_estimated: true }, { timeline_estimated: "yes", capture_elapsed_ms: 1000 },
+    { timeline_estimated: true, capture_elapsed_ms: 1001 },
+  ]) assert.throws(() => validateRecordingDraft({ ...draft, ...timing }), CaptureValidationError);
+});
+
+test("a gap must be a measured interval within the video and survives an offline bundle", async () => {
+  const frame_gap = { start_ms: 1_000, end_ms: 3_200 };
+  const draft = videoDraft({ capture_elapsed_ms: 4_000, frame_gap });
+  for (const invalid of [
+    { frame_gap: { ...frame_gap, end_ms: 4_001 } }, { frame_gap: { ...frame_gap, start_ms: -1 } },
+    { frame_gap: { ...frame_gap, start_ms: 1.5 } }, { frame_gap: { start_ms: 0, end_ms: 999 } },
+    { frame_gap: { ...frame_gap, note: "extra" } }, { timeline_estimated: true }, { frame_gap: [] },
+    { frame_gap: null }, { media: { ...draft.media, mime: "video/mp4" } },
+  ]) assert.throws(() => validateRecordingDraft({ ...draft, ...invalid }), CaptureValidationError);
+  const bundle = buildOfflineBundle([], { now: BASE_TIME, recordings: [draft] });
+  const storage = createMemoryStorage();
+  await importOfflineBundle(serializeOfflineBundle(bundle), storage);
+  assert.deepEqual((await loadRecordingStore(storage)).recordings[0]?.frame_gap, frame_gap);
+  assert.match(bundle.files["review.md"], /interval between frames: 1000–3200 ms/);
+  assert.match(bundle.files["AI-PROMPT.md"], /frame_gap_ms=1000–3200/);
+});
+
+test("present recording statistics must be valid numbers", () => {
+  for (const key of ["fps", "frame_count"]) {
+    for (const value of [undefined, null, "30", 0, -1, NaN, Infinity, key === "fps" ? 241 : 1.5, 3_600_001]) {
+      assert.throws(() => validateRecordingDraft({ ...videoDraft(), media: { ...videoDraft().media, [key]: value } }), CaptureValidationError);
+    }
+  }
+});
 
 test("recording draft validation enforces schema v1 metadata, caps and video timecodes", () => {
   assert.equal(validateRecordingDraft(videoDraft()).kind, "video");
@@ -285,6 +371,35 @@ test("recording/trace drafts map to strict P5-02 upload metadata with caps and t
   );
 });
 
+test("recording session keeps only a valid last chunk revision", () => {
+  const raw = { schema_version: 1, recording_id: IDS.draft, kind: "video", tab_id: 1, window_id: 2, started_at: 1 };
+  assert.ok(!("media_revision" in normalizeRecordingSession(raw)!));
+  assert.equal(normalizeRecordingSession({ ...raw, media_revision: IDS.user })!.media_revision, IDS.user);
+  for (const media_revision of ["bad", null, 123, "00000000-0000-4000-8000-000000000000"]) {
+    assert.equal(normalizeRecordingSession({ ...raw, media_revision })?.media_revision, undefined);
+  }
+});
+
+test("guarded chunks reject stale or competing writes without changing bytes or revision", async () => {
+  const store = new MemoryRecordingMediaStore();
+  const key = IDS.draft;
+  const chunk = new Blob(["a"]);
+  const first = { expectedRevision: null, revision: newUuidV7() };
+  const second = { expectedRevision: first.revision, revision: newUuidV7() };
+  await assert.rejects(store.appendChunk(key, chunk, second));
+  assert.equal(await store.appendChunk(key, chunk, first), 1);
+  await assert.rejects(store.appendChunk(key, chunk, { ...first, revision: newUuidV7() }));
+  const results = await Promise.allSettled([
+    store.appendChunk(key, new Blob(["b"]), second),
+    store.appendChunk(key, new Blob(["c"]), { ...second, revision: newUuidV7() }),
+  ]);
+  assert.deepEqual(results.map(r => r.status), ["fulfilled", "rejected"]);
+  assert.equal(await store.revision(key), second.revision);
+  assert.equal(await (await store.get(key))!.text(), "ab");
+  assert.equal(await store.appendChunk(key, chunk), 3);
+  assert.notEqual(await store.revision(key), second.revision);
+});
+
 test("media blob store/data URL helpers round-trip and attach bounded inline media for offline export", async () => {
   const store = new MemoryRecordingMediaStore();
   const draft = videoDraft();
@@ -318,6 +433,7 @@ test("offline bundle includes redacted recordings.json/traces.json, round-trips 
   });
   const inlineRecording: RecordingDraft = {
     ...draft,
+    media: { ...draft.media, size_bytes: 3 },
     media_data_url: await blobToDataUrl(new Blob(["abc"], { type: "video/webm" })),
   };
   const options = {
@@ -355,6 +471,7 @@ test("offline bundle includes redacted recordings.json/traces.json, round-trips 
   assert.equal(store.recordings.length, 1);
   assert.equal(store.traces.length, 1);
   assert.equal(store.recordings[0]!.upload_state, "local");
+  assert.deepEqual(store.recordings[0]!.media, inlineRecording.media);
   assert.equal(store.recordings[0]!.annotations[0]!.note?.includes(TOKEN), false);
   assert.equal(JSON.stringify(store).includes(VALID_PAT), false);
 
@@ -386,4 +503,39 @@ test("offline bundle includes redacted recordings.json/traces.json, round-trips 
   assert.equal(JSON.stringify(redactRecordingDraftForUpload(redactRecordingDraftForUpload(inlineRecording))).includes(TOKEN), false);
   assert.equal(JSON.stringify(redactTraceDraftForUpload(trace)).includes(VALID_PAT), false);
   assert.equal(validateRecordingDraft(inlineRecording).draft_id, inlineRecording.draft_id);
+});
+
+test("saving at either draft limit preserves existing items and still permits edits", async () => {
+  for (const [factory, limit] of [[videoDraft, MAX_RECORDING_DRAFTS], [traceDraft, MAX_TRACE_DRAFTS]] as const) {
+    const storage = createMemoryStorage();
+    const draft = factory();
+    await saveRecordingItem(draft, {}, storage);
+    for (let i = 1; i < limit; i++) await saveRecordingItem({ ...draft, draft_id: newUuidV7() }, {}, storage);
+    const before = await loadRecordingStore(storage);
+    const next = { ...draft, draft_id: newUuidV7() };
+    await assert.rejects(saveRecordingItem(next, {}, storage), /limit/);
+    assert.deepEqual(await loadRecordingStore(storage), before);
+    assert.equal(upsertRecordingItem(before, next).active_id, next.draft_id);
+    await saveRecordingItem({ ...draft, summary: "edited" }, {}, storage);
+    assert.equal((await loadRecordingItem(draft.draft_id, storage))?.summary, "edited");
+  }
+});
+
+test("omitted, missing or mismatched media cannot become upload or export bytes", async () => {
+  const draft = videoDraft();
+  const store = new MemoryRecordingMediaStore();
+  const omitted = { ...draft, media_omitted: true };
+  await store.put(draft.draft_id, new Blob(["video-bytes"], { type: "video/webm" }));
+  assert.equal(await recordingItemBlob(omitted, store), null);
+  assert.deepEqual(await attachExportMedia(omitted, store), omitted);
+  assert.equal(await recordingItemBlob({ ...omitted, media_data_url: "data:video/webm;base64,YQ==" }, store), null);
+  for (const [text, type] of [["video-bytes", "video/mp4"], ["x", "video/webm"], ["video-bytes", ""]] as const) {
+    const blob = new Blob([text], { type });
+    await store.put(draft.draft_id, blob);
+    assert.equal(await recordingItemBlob(draft, store), null);
+    assert.deepEqual(await attachExportMedia(draft, store), omitted);
+    if (type) assert.equal(await recordingItemBlob({ ...draft, media_data_url: await blobToDataUrl(blob) }, store), null);
+  }
+  await store.delete(draft.draft_id);
+  assert.equal(await recordingItemBlob(draft, store), null);
 });

@@ -133,6 +133,9 @@ impl CommandHandler for UpdateAwareExecutor {
     fn handle(&self, context: CommandContext) -> HandlerFuture<'_> {
         Box::pin(async move {
             if let CommandPayload::WorkerUpdate(payload) = &context.command.payload {
+                if let Some(rejection) = self.executor.standalone_rejection() {
+                    return Self::update_failure_result(&rejection);
+                }
                 let Some(dispatch) =
                     self.dispatch_provider
                         .dispatch_for(payload)

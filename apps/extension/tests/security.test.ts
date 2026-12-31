@@ -94,11 +94,10 @@ test("extension pages use strict static markup with no inline handlers or remote
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
   assert.deepEqual([...manifest.optional_host_permissions].sort(), ["http://*/*", "https://*/*"]);
-  // P5-04 privacy gating: tabCapture/offscreen stay optional (requested on explicit Record click);
-  // debugger is required because Chromium forbids optional debugger, and is gated by explicit
-  // trace consent, visible banner and immediate detach.
-  assert.deepEqual([...manifest.optional_permissions].sort(), ["offscreen", "tabCapture"]);
-  assert.equal(manifest.permissions.includes("tabCapture"), false);
+  // Separate tab invocation, explicit in-panel confirmation and offscreen permission.
+  assert.deepEqual([...manifest.optional_permissions], ["offscreen"]);
+  assert.equal(manifest.permissions.includes("tabCapture"), true);
+  assert.equal(manifest.permissions.includes("desktopCapture"), false);
   assert.equal(manifest.permissions.includes("offscreen"), false);
   assert.equal(manifest.permissions.includes("debugger"), true);
   assert.equal(manifest.optional_permissions.includes("debugger"), false);

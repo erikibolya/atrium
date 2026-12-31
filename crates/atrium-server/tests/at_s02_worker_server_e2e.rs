@@ -1608,9 +1608,14 @@ async fn check_reviewer_correction(slug: &str, scenario: Correction) {
         assert_eq!(row.get::<i64, _>("decisions"), 0);
         assert_eq!(result["error"]["code"], "reviewer_output_invalid");
         assert_eq!(
+            result["result"]["failure"]["diagnostics"]["reviewer_attempts"],
+            json!(2)
+        );
+        assert_eq!(
             result["result"]["failure"]["diagnostics"]["reviewer_session_ids"],
             json!(["fake-ses-2", "fake-ses-3"])
         );
+        assert_eq!(result["result"]["reviewer"]["session_id"], "fake-ses-3");
         assert!(result["result"]["reviewer"]["verdict"].is_null());
     }
     // Test the actual gate at a threshold of one; checking only the loop's current

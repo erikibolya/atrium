@@ -253,14 +253,11 @@ describe("Ops accessibility, theme CSS and static asset hygiene", () => {
     }
   });
 
-  it("builds a CSP-compatible static shell with no inline scripts, sources or secrets", () => {
-    const distDir = path.join(rootDir, "dist");
-    const indexPath = path.join(distDir, "index.html");
-    if (!fs.existsSync(indexPath)) {
-      // Build is a separate command; when dist exists (local/CI Ops job) assert its hygiene.
-      expect(true).toBe(true);
-      return;
-    }
+  const distDir = path.join(rootDir, "dist");
+  const indexPath = path.join(distDir, "index.html");
+  const optionalBuild = process.env.ATRIUM_OPS_REQUIRE_DIST !== "1";
+  it.skipIf(optionalBuild && !fs.existsSync(indexPath))("builds a CSP-compatible static shell with no inline scripts, sources or secrets", () => {
+    expect(fs.existsSync(indexPath), "Missing apps/ops/dist/index.html; build Ops before testing").toBe(true);
     const html = fs.readFileSync(indexPath, "utf8");
     expect(html).toMatch(/<script type="module"[^>]+src="\/ops\/assets\/[^"]+"/);
     expect(html).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);

@@ -10,7 +10,7 @@ feature without an automated test; no bug fix without a regression test that fai
 | Path | Observable result and stored evidence |
 |---|---|
 | Desktop IPC origins | Run the native `p5_05_capture` and updater tests with the URL of the invoking Tauri window. Windows and Linux serve the local app at different origins. Keep command permissions enabled and verify both requesting and unrelated windows. |
-| Real browser rendering | Run `cargo test -p atrium-renderer --test p4_04_playwright_web -- --show-output` with Node 24 and Chrome. Require a real static render and Tailwind rebuild without `SKIP`. Use a short temporary directory on Linux for Chromium's Unix socket. A failed launch after a successful browser probe fails the test. |
+| Real browser rendering | Run `cargo test -p atrium-renderer --test p4_04_playwright_web -- --show-output` with Node 24 and Chrome. Require a real static render and Tailwind rebuild without `SKIP`. Use a short temporary directory on Linux for Chromium's Unix socket. The CI probe and adapter use the same executable through `/browser-bin/chrome`, isolated from the sibling `google-chrome` shell launcher. A failed launch after a successful browser probe fails the test. |
 | Concurrent CLI restore drills | `p7_03_cli` runs `ops backup restore-drill` with a missing tool and with a real `pg_restore`. A second connection to the shared test admin database must be unable to enter either cleanup check. Compare the PostgreSQL database IDs before and after each command, verify the exit status and check the restored rows and artifact digest. |
 | Subscription quota during review | `at_s02_worker_server_e2e::verify_existing_retries_the_same_quota_boundary_under_grant_contention` holds the worker token and project grant in successive PostgreSQL transactions. Verify rollback, identical HTTP bodies, one stored pair, one review and one usage charge. Both `s13_quota` suites check replay, revocation, expired leases, permanent conflicts and the limit of three retries within 500 ms. |
 | Hub composer | `hub_intake`, `p6_03_hub_core_ui` and `hub_task_writes` submit a message with delayed, cancelled or failed reads, reorder callbacks and reopen under another account. Check Unicode limits, hidden advanced fields, priority, file order, the saved message, and rollback of task, audit, bytes, command and estimate on refusal. |
@@ -34,8 +34,10 @@ feature without an automated test; no bug fix without a regression test that fai
 | Released assignment | `p4_07_rebuild_http::evidence`, `p9_11_run_agent_assignment`, `hub_roster`, `at_s12_model_source`, `runtime-shell` and `reconcile` check active review count, released capacity, retained run identity, system event, audit and current model. Exercise paged assignments, missed events, temporary outages and lost read permission. |
 | Brief edits, images and conversion | `p8_01_http`, `p8_02_http` and `at_s06_brief_images` check competing revisions, scope loss, links on the current document, approval for parents and children, pair quota, failure of either publication and exact recovery preserving regions. |
 | Independent review on Windows | `at_s03_role_model_runtime::v2_review_completes_on_a_one_mib_stack` drives V2 HTTP on the executable's stack size, asserts two prompts and the parsed approval. Run the `reviewed` and custom reviewer probes in [AT-S15](tasks/AT-S15.md) against the pinned local CLI; the second session has a separate model, read restrictions and no builder guidance. `p2_06_worker_run_task`, `at_s02_worker_usage` and `at_s02_worker_server_e2e` cover bounded JSON correction, mutation rejection, refund and usage. |
+| Reviewer format correction | `atrium-core/tests/prompt.rs` requires raw JSON. `p2_06_worker_run_task` verifies a single read-only correction and rejects worktree changes. `at_s02_worker_server_e2e` checks both sessions' usage, the final session ID, one or zero approvals, attempt refund and the repeated-failure gate on exhaustion. |
 | Hub, Design, Brief and Capture | `apps/desktop/tests/e2e/workspaces.spec.ts` uses the real shell with synthetic project data. Check geometry at 1920, 1440, 960 and 680 px, Czech at 125%, light and high contrast, one project switcher, roster focus and model details, controls above lists, and the empty state. Edit a draft, switch modules and reopen its saved pin, text and destination. `p6_03_hub_board` covers filters, expansion, children and return navigation. |
 | Module names and Hub filters | `packages/ui/tests/shell.test.tsx` and `workspaces.spec.ts` resize across 80rem, save an explicit rail choice and reload. Check the roster drawer closes when docked and the board keeps search, priority and create together under the tabs at laptop widths. |
+| Filter limits and keyboard navigation | `p6_03_hub_board` and `hub-filters.spec.ts` check the 200-code-point search limit, signed 32-bit priority, count, focus on clearing and navigation back from a task. At 1024×640 in EN and CS, check translated errors, high contrast, 125% text, wider letter spacing and the full negative priority. The browser fixture checks navigation within the same window. |
 | Capture source, region and import | `workspaces.spec.ts` draws a region on a portrait image, verifies its overlay coordinates, sampled pixels and full fit after save and reopen. Check import at 680×540 and 125%. `p5_05_capture_ui`, `p5_05_capture_thumbnails`, `p5_05_capture_import` and native `p5_05_capture` cover missing modes, source changes, stale previews, abandoned selections and mismatched results. |
 | Capture editor at 680 and 800 px | `workspaces.spec.ts` imports a 700×400 image, wraps the shortcut hint, checks preview width and aspect ratio, saves and reopens a pin, adds a second note and enlarges the summary. The preview stays wider than 360 px and the side panel scrolls independently. |
 | Capture navigation and recording | `p6_05_runtime_wiring`, `settings-account`, `p5_05_capture_ui` and `p5_05_tauri_bridge` cover unsaved media, paste, module and project changes, profile changes, logout, source-specific consent and lost responses. Native `p5_05_capture` invokes Tauri from two windows, verifies the session ID, restart veto, stop and cancel failures, delayed collection and output limits. See [Linux Capture](#linux-capture) for real recording checks. |
@@ -99,10 +101,23 @@ expected SQL statement. Verify persisted state after releasing the lock.
   session permissions sent to the OpenCode test server.
   `at_s03_instructions.rs` checks that retry examples take priority over optional
   context while acceptance criteria and verification survive a 5,000-byte cap.
-- `node --test scripts/legacy-import/tests/*.test.mjs` verifies deterministic planning,
-  redaction, output and tamper detection from a clean checkout. The synthetic verification
-  log and JSON artifacts must match the byte counts and hashes in the fixture exports.
-  Run this check in CI alongside the worker plugin tests and offline replay.
+- [P8-03](tasks/P8.md#p8-03-history-importexport): `node --test scripts/legacy-import/tests/*.test.mjs`
+  checks planning, redaction and tamper detection. For the CLI roundtrip, run
+  `LEGACY_TEST_PG17_BIN=/usr/lib/postgresql/17/bin node scripts/legacy-import/tests/roundtrip/run.mjs`
+  as a regular Linux user with cached Cargo dependencies (adjust the absolute bin path).
+  [CI setup](../scripts/ci/legacy-import.sh) supplies private PG17 tools. Check the
+  [two archived fixture projects](../crates/atrium-server/tests/p8_03_roundtrip/state.rs),
+  ACLs, stopped loops and Proposed knowledge. `p8_03_import_consistency::artifact_run`
+  checks the task derived from a historical run and hides the reference after
+  task deletion. `p8_03_cli` rejects mismatched task, project or run references.
+  Live [source inventory](../scripts/legacy-import/SOURCES.md)
+  and [import reconciliation](../scripts/legacy-import/README.md) require separate approval.
+- P8-04/P8-05: `node --test scripts/dogfood/check.test.mjs scripts/release/identity.test.mjs scripts/notices/assets.test.mjs`
+  and `node scripts/release/identity.mjs` check synthetic evidence and source identity.
+  Keep [burn-in and rollback](runbooks/dogfooding.md), [notice clearance](release/third-party.md),
+  signing, publication and archival approval open. CI warns about unresolved Rust and asset notices.
+  The asset suite checks a Git checkout with `core.autocrlf=true` against the
+  reviewed asset and license bytes, both Cargo locks and Linux CI scripts.
 - Desktop manual updates: `runtime-shell.test.tsx`, `security.test.ts`,
   `p6_05_runtime_wiring.test.tsx` and `i18n.test.ts` check the Settings and tray paths, a
   signed-out Czech session, notes rendered as text, explicit confirmation, stale responses,
@@ -207,6 +222,99 @@ merge recovery and failure handling. `p8_01_http.rs` covers Brief classification
    review, artifact persistence and realtime UI update. Runs in CI and against the local WSL
    worker before cutover.
 
+### Browser and PostgreSQL checks
+
+Run from the repository root with Node 24, a disposable PostgreSQL 17
+`TEST_DATABASE_URL` with database creation rights, and the shared builds, app
+dependencies and Playwright browsers from [CI](../.github/workflows/ci.yml).
+The following three tests are ignored by default. Require one pass per command
+and check the stored rows after the browser closes.
+
+```bash
+cargo test --locked -p atrium-server --test p3_09_ops_browser -- --ignored --exact ops_reloads_interrupted_install_after_losing_abandon_response --nocapture
+cargo test --locked -p atrium-server --test p6_03_submission_browser -- --ignored --exact hub_checks_committed_backlog_and_intake_after_response_loss --nocapture
+cargo test --locked -p atrium-server --test p8_02_brief_browser -- --ignored --exact brief_reviews_saved_capture_and_preserves_proposed_knowledge --nocapture
+```
+
+- [P3-09 Ops](../apps/ops/tests/updates-live/abandon.mjs): recover the active job beyond
+  the latest 50 updates. After losing the reply, reload and verify one audited
+  `operator_abandoned` failure with installation evidence intact. `p3_09_update_abandon`
+  checks stop confirmation, offline timestamps, leases and stale job details.
+  [Abandon](../deploy/wsl/P3-09-UPDATES.md) leaves local installation recovery to the operator.
+- [P6-03 Hub](../apps/desktop/tests/hub-live/submission.spec.ts): check committed Backlog
+  and in-flight intake after response loss. Expect two tasks for the original team and
+  author and one `brief.txt`. Run `cargo test --locked -p atrium-server --test 'p6_03_submission_*'`
+  for replay, access changes, attachment integrity and expiry.
+- [P8-02 Brief](../apps/desktop/tests/brief-live/review.spec.ts): reopen the saved Capture,
+  request changes, revise and approve. Check the revision history, reviewer and feedback;
+  linked knowledge stays Proposed. Pair `cargo test --locked -p atrium-server --test p8_02_http`
+  with `npm test --prefix apps/desktop -- p8_02_brief` for conversion citations and stale previews.
+- [P9-05 Hub](../apps/desktop/tests/e2e/hub-teams.spec.ts): run `npm test --prefix apps/desktop -- hub-team-filter`
+  and, from `apps/desktop`, `npm exec -- playwright test hub-teams.spec.ts` (Chrome,
+  synthetic data). Check EN/CS keyboard navigation, fixed task destination, paging and
+  removal of stale totals on revocation. From the root run
+  `cargo test --locked -p atrium-server --test p9_05_team_scope --test p9_05_team_intake --test p9_05_submission_roles`
+  for server-side scope and routing.
+
+### Capture and visual proof (P5-02–P5-07)
+
+Use the [extension setup and limit fixtures](../apps/extension/README.md) on Linux
+with headed Chromium, private Xvfb, xdotool, FFmpeg and working bubblewrap isolation.
+Run the recording scripts sequentially; each rebuilds the extension.
+The Rust and extension jobs use Ubuntu 26.04 with the distribution's Bubblewrap
+profile. The probe must create isolated user and network namespaces without
+changing host policy. The Rust job uses matching Resolute PGDG packages.
+On the disposable Windows Server runner, require Media Foundation, encode real
+synthetic NV12 frames and check NTFS inheritance on fixtures owned by the test
+user, including when the runner's default owner is Administrators.
+The single-frame regression starts 24 independent H.264 writers and two threads
+that each encode another 12 neutral frames in separate clips. Every MP4 must
+contain exactly one 40 ms AVC sample. Require delivery of every submitted
+sample to the sink before placing the marker. Missing marker or finalization
+callbacks and a failed final status must reject the recording.
+The Hub browser test measures
+both sides of the comparison together after the opening animation and requires
+less than 2 px of vertical offset on desktop.
+
+```bash
+npm test --prefix apps/extension
+npm run package --prefix apps/extension
+node --test scripts/notices/extension.test.mjs
+npm run test:browser --prefix apps/extension
+ATRIUM_VISUAL_WEBM_CONTACT_SHEETS=1 npm run test:browser --prefix apps/extension
+for case_name in quota duration integrity panels restart; do
+  node "apps/extension/tests/limits/$case_name/recording.mjs" || exit 1
+done
+node apps/extension/tests/limits/large-video.mjs
+node apps/extension/tests/limits/chromium/storage.mjs
+cargo test --locked -p atrium-server --test p5_04_large_video -- --ignored --nocapture
+cargo test --locked -p atrium-server --test p5_02_thumbnail --test p5_02_annotated --test p5_02_publication
+BRIEF_BROWSER=chromium npm run test:studio --prefix apps/desktop -- --reporter=list
+```
+
+- Start with all preview flags unset. Check recording consent, automatic stop, recovery
+  and receipt history. Verify 500 MiB VP8 storage/playback and `extension_video_at_limit`
+  separately from the short WebM preview path.
+- [Derivation](../crates/atrium-server/src/visual/derivation.rs) runs during upload.
+  PNG thumbnails, annotated PNGs and WebM sheets are independently opt-in. Check
+  four ordered timestamps, access, replay and original retention on preview failure.
+  Use the [local decoder commands](runbooks/visual-decoder.md) or the
+  [CI-only runner](../scripts/ci/decoder.sh) for sandbox, persistence, headers and video proof.
+  The MV3 job runs `bash scripts/ci/decoder.sh --preflight` before the preview-enabled
+  browser scenario. This checks FFmpeg startup, stack and address-space limits inside
+  the sandbox and verifies four synthetic frames and their timestamps. The Rust job
+  runs the complete suite. To check a large inherited thread stack on Linux, run
+  the decoder unit suite under `prlimit --stack=67108864 --` where permitted.
+- [Studio and Hub](../apps/desktop/tests/studio-live/studio.spec.ts): reopen the held
+  task and study, compare images, seek each proof video independently, reply, confirm
+  only the latest proof and exercise STOP. Verify retained evidence and no implicit
+  review or merge. Pair with `cargo test --locked -p atrium-server --test p5_06_worker_proof --test p5_07_intake --test p5_07_comments_notifications --test p5_07_stop`.
+- P5-05: in `apps/desktop/src-tauri`, run `cargo test --locked -p atrium-windows-capture --all-targets`
+  and on Windows `cargo test --locked -p atrium-desktop --features windows-recording --lib capture::`.
+  See CI `windows-native` for default GDI and opt-in synthetic tests. Linux
+  `desktop-ui` checks synthetic H.264 and Chrome playback. Real picker consent,
+  recording and clean-profile recovery still require a Windows workstation.
+
 ### Linux Capture
 
 Install the [Linux media dependencies](release/desktop.md#linux-x86_64-build-sign-and-bootstrap).
@@ -256,9 +364,11 @@ with known color boundaries and a moving marker. Never share a personal desktop.
 
 ## CI gates
 
-- `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace` (unit + DB/integration; Postgres service in CI), extension tests,
-  desktop build/test (Tauri checks), docs link/format checks.
+- [CI](../.github/workflows/ci.yml) configures `cargo fmt --all -- --check`,
+  `cargo clippy --locked --workspace --all-targets -- -D warnings`,
+  `cargo test --locked --workspace --all-targets`, PostgreSQL 17, shared packages,
+  extension, desktop, Windows native and Ops jobs. Run the separate browser and
+  decoder checks above as well.
 - Full test suite may not be weakened or skipped to make CI pass; fix the cause or mark an
   explicit, documented flake quarantine with an issue and deadline.
 - Each phase has acceptance criteria in `docs/PLAN.md`; a phase is not complete until its tests
@@ -270,14 +380,29 @@ with known color boundaries and a moving marker. Never share a personal desktop.
 2. Run the clean-DB vertical smoke for the phase.
 3. Update `docs/TESTING.md` / task evidence with new test names and any known limitations.
 
-## Current automated suite inventory (final overnight snapshot)
+## Development database
+
+`bash scripts/check-dev-postgres.sh` uses the Docker default Unix socket, a fresh Compose
+project, the checked-in development defaults and an ephemeral loopback port. It checks TCP
+health, the server version, UTC, creating and dropping a fixture DB, and a sentinel row after
+replacing the container. Its exit trap removes the disposable project's volume.
+
+## Concurrent session activity
+
+Run `cargo test -p atrium-server --test p1_02_db --test at_s06_brief_images --test p7_03_recovery_db --test p3_02_http`
+against PostgreSQL 17. A trigger holds a real session activity update between authentication
+and publication. Concurrent image reimport and preview repair must preserve annotations
+and attachment identity. An uncommitted revocation must still block publication. Recovery
+tests observe both the command lock and the idempotency wait before releasing the requests.
+
+## Current automated suite inventory
 
 Run locally with the project-local toolchain and a disposable PostgreSQL 17 test server:
 
 ```bash
 export PATH="/c/Users/eriki/.cargo/bin:$PATH"        # Windows Git Bash, project/user toolchain
-export TEST_DATABASE_URL='postgres://atrium:atrium@localhost:55432/atrium_test'
-export DATABASE_URL="$TEST_DATABASE_URL"
+export TEST_DATABASE_URL='postgres://atrium:atrium@127.0.0.1:5432/postgres'
+export DATABASE_URL='postgres://atrium:atrium@127.0.0.1:5432/atrium_dev'
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
@@ -344,7 +469,7 @@ run in Linux CI.
 | Capture offline bundle limits | `p5_05_annotations.test.ts` and `p5_05_capture_ui.test.tsx`: validate encoded bytes without decoding a full recording, reject exports beyond the import limits, keep original drafts and show the error before download. |
 | Capture edits during slow local operations | `capture-editor-races.test.tsx`: a pending restore locks media acquisition, typing cancels a stale restore, a single fork retains the confirmed upload, and further typing or undo during Save stays dirty relative to the committed revision. |
 | Capture one-step create actions | desktop `p5_05_capture_ui.test.tsx` (Save draft, Create task queues orchestrator goal, Create design study, auto-title precedence/redaction, offline/project errors, retry upload); server `p5_07_intake.rs`: `capture_task_can_queue_immediately_and_create_design_study`; Tauri `p5_05_capture.rs` queue body validation |
-| Frontend / apps / tools | `packages/tokens` (50), `packages/annotations` (41), `packages/ui` (50), `apps/extension` (130), `apps/desktop` (348), `apps/ops` (101); `apps/desktop/src-tauri` cargo tests (97, separate workspace; includes `p5_05_capture` Czech UTF-8 draft/redaction regression coverage); `scripts/desktop-release` + `scripts/legacy-import` node tests (16); CI jobs `Design tokens package`, `Annotations package`, `Atrium Capture extension`, `Shared UI and desktop shell`, `Atrium Ops web UI`, `Rust workspace` |
+| Frontend / apps / tools | `packages/{tokens,annotations,ui}`, `apps/{extension,desktop,ops}`; separate `apps/desktop/src-tauri` workspace including `p5_05_capture` Czech UTF-8 draft/redaction coverage; `scripts/desktop-release` and `scripts/legacy-import` Node tests. See [CI gates](#ci-gates). |
 | Recovery regressions | `atrium-server/tests/p2_06_server_lifecycle.rs`: `merge_conflict_returns_task_ready_with_guidance_within_attempt_budget`, `merge_conflict_blocks_target_unchanged_and_merge_infra_retries`; `atrium-worker/tests/p2_03_worktree.rs`: `sync_conflict_stays_resolvable_in_new_run_worktree`, `dirty_recovery_quarantines_previous_worktree_and_prepares_clean_run` |
 | Needs-attention projection regressions | core `tests/p3_03_board.rs`: `terminal_tasks_never_need_attention`; server `tests/p5_07_comments_notifications.rs`: `needs_attention_matches_board_snapshot_and_redacts_details` (excludes done and soft-deleted tasks) |
 | Agent timeout/event diagnostics | server `tests/p1_01_config.rs`: `config_parses_agent_timeout_override_and_rejects_zero_or_excessive_values` (30m agent / 15m verify+reviewer defaults, `ATRIUM_AGENT_TIMEOUT_MS` and project override bounds); `tests/p2_02_worker_db.rs`: claimed payload carries validated project `agent_timeout_ms` override; worker `tests/p2_06_worker_run_task.rs`: timeout errors include stage/duration diagnostics; long sessions forward progress past the old 256-event cap and emit `agent.events_truncated` when capped |
@@ -368,7 +493,7 @@ run in Linux CI.
 | Design live preview and design metrics (P9-10) | migration `0035_design_live_preview.sql` (bounded `design_preview_sessions` with one-active-study partial unique index and TTL/reaper index); contracts `DesignMetricsView` + `LivePreviewSessionId`/status/view/start request + regenerated `schemas/mcp-tools.json`; server `tests/p9_10_design_metrics.rs`: `design_studio_metrics_count_human_workflow_and_prove_project_isolation` (real Postgres + HTTP study/`approve_brief` -> `GET .../metrics` design counters + service snapshot + project isolation); `tests/p9_10_live_preview_reaper.rs`: `reaper_expires_ttl_stale_start_and_stop_failed_without_touching_live_rows` (expired ready + stale 10-minute starting + stop_failed transition to stopped; live/fresh/history untouched; idempotent), `live_preview_status_endpoint_returns_bounded_session_metadata_and_auth_gates` (status metadata, no token hash, 401/404 isolation, POST start disabled gate `live_preview_disabled` creates no session, DELETE requires design:write+CSRF and idempotently stops); `tests/p9_10_live_preview_host.rs`: `host_lifecycle_starts_joins_stops_fails_and_reaps_bounded_sessions` (fake `LivePreviewHost` start/join/stop/failed start/stop_failed retry reaper + pending variant conflict); inline unit tests `design::live_preview_host::tests::*` (disabled default, prerequisite/DB-template isolation/unsafe value rejection, TTL clamp, hardened Docker run flags); desktop `tests/p6_04_studio_preview.test.tsx` (disabled-by-default message; manager starts/stops bounded session and sees status/expiry/call args), `tests/p6_04_studio_api.test.ts` (GET/POST/DELETE study live-preview routes), `tests/p6_04_fakes.ts` live-preview state. **Proxy follow-up:** signed-URL browser proxy/frame coverage is in the next row; the isolated loopback instance URL is never exposed directly. |
 | Live-preview signed-URL proxy and Studio frame (P9-10 follow-up) | contracts `preview.rs` `LivePreviewSessionView.preview_url` optional additive field + `LIVE_PREVIEW_PROXY_SECRET_ENV`; server `preview/live_proxy.rs` HMAC-SHA256 per-session signed URLs bound to session id + expiry (constant-time verify), availability requires live preview enabled + dedicated preview origin different from public app origin + 32+ char secret (secret redacted in `ServerConfig` `Debug`), GET/HEAD proxy routes `/api/v1/preview/live/{session_id}/{signature}[/{*rest}]` re-check persisted ready/expiry/active project, reject non-loopback/credentialed instance URLs, never forward cookies/auth headers, rewrite root-relative HTML attributes and redirect `Location` into the signed session prefix, enforce strict CSP with `frame-ancestors 'self' <public app origin>` (no wildcard), no-store/nosniff/no-referrer and per-session rate limit; design handlers attach preview_url on status/start/stop; tests `crates/atrium-server/tests/p9_10_live_preview_proxy.rs`: `live_preview_proxy_issues_signed_urls_proxies_safely_and_rejects_invalid_sessions` (signed URL issuance, no token_hash, root HTML + asset + query + redirect proxying, CSP/header assertions, no cookie/auth/set-cookie forwarding, HEAD 200, POST 405, tampered/unknown/stopped signatures 404, remote-host SSRF 503, disabled default 403), `live_preview_proxy_requires_secret_and_different_preview_origin` (missing secret/same-origin refusal, secret redaction); inline `live_proxy::tests` (signature determinism/tamper/expiry/session binding, CSP frame-ancestors, loopback URL guard, HTML rewrite); desktop `preview.ts` `livePreviewSandbox` (cross-origin allow-scripts allow-same-origin; same-origin allow-scripts only), `VariantStage.tsx` signed iframe rendered only for ready sessions with preview_url and static snapshot fallback after stop, types/fakes `preview_url`, `tests/p6_04_studio_preview.test.tsx` iframe src/sandbox/referrer/title and stop removal assertions, EN/CS `frameTitle`. |
 | Run evidence and knowledge learning (P9-09) | migration `0034_run_evidence_knowledge.sql` (run prompt hash/excerpt/citation columns with bounds; knowledge `source_run_id`/`source_design_decision_id` provenance + partial unique indexes, guarded re-apply); contracts `tests/{auth_and_resources,schema_export}.rs` and regenerated `docs/api/*` + `schemas/mcp-tools.json`; server `tests/p9_09_run_evidence_knowledge.rs`: `run_prompt_evidence_and_post_run_knowledge_proposal_require_human_activation` (worker register/claim captures prompt hashes/excerpts and agent/reviewer citations from active knowledge, successful verified reviewer-approved result creates a Proposed `run-learning-*` document linked to `source_run_id` with task/run citations, history/event/audit, run detail `GET /api/v1/runs/{id}` exposes summary/reviewer summary/prompt/citations, proposal never appears in active prompt reads before human approval and appears after `POST .../approve`), `design_approval_proposes_project_knowledge_without_activating_it` (`approve_brief` design decision inserts a Proposed project-scoped `Design decision: <study>` document linked to `source_design_decision_id` with task citation and human note, inactive until approval); desktop `tests/p9_parity_ui.test.tsx` (run detail renders summary, reviewer summary, agent prompt excerpt and knowledge citations), `tests/p6_03_fakes.ts` fixture coverage. **Honest limitation:** embeddings/hybrid retrieval remains a bounded follow-up; existing full-text/ILIKE knowledge search is the fallback. |
-| Teams runtime scope and worker capability routing (P9-05) | migration `0033_team_runtime_capabilities.sql` (task/role `required_capabilities`, worker `capability_tags`, token team allowlist tables, knowledge `team_id`, per-team role keys, project bootstrap trigger redefinition); contracts `tests/{auth_and_resources,p3_05_knowledge,p3_08_metrics,worker_protocol,schema_export}.rs` and regenerated `docs/api/*` + `schemas/mcp-tools.json`; server `tests/p9_05_teams_capabilities_http.rs`: `team_knowledge_board_metrics_and_role_capability_requirements_are_isolated` (per-team duplicate role key + capabilities, task team/capability persistence + validation, foreign-team rejection, team-filtered board/metrics counts, team-scoped knowledge proposals/approval, active-slice isolation with project-wide fallback, knowledge list team filter), `worker_capability_routing_and_token_team_allowlists_gate_claims` (token team allowlist validation, worker derived capability tags, default-team vs E2E-team token claim isolation, role requirement + reviewer-role requirement + task requirement gating, re-register tag update and claim release); planner unit test `team_boosts_do_not_expand_another_teams_fair_share`; worker `tests/p2_02_config.rs`: `config_parses_capability_tags_normalizes_dedupes_and_rejects_invalid`; desktop API types/transport include task/role capability/team fields and board/metrics `team_id` query (no new selector widget). |
+| Teams runtime scope and worker capability routing (P9-05) | Migration `0033_team_runtime_capabilities.sql`; contracts `tests/{auth_and_resources,p3_05_knowledge,p3_08_metrics,worker_protocol,schema_export}.rs`; server `p9_05_teams_capabilities_http` checks per-team role keys, knowledge isolation, filtered counts, token allowlists and task, role and reviewer capability requirements. Check planner `team_boosts_do_not_expand_another_teams_fair_share` and worker `p2_02_config` for capability tags. The [Hub selector](../apps/desktop/src/modules/hub/TeamFilter.tsx) shares `team_id` across Board and Metrics; denied selections must not silently widen access. See [browser and PostgreSQL checks](#browser-and-postgresql-checks). |
 | Audit remediation controls (P9-07) | migration `0030_audit_remediation_controls.sql`; server `tests/p9_07_audit_remediation_controls.rs`: `audit_controls_migration_is_idempotent_backfills_links_and_enforces_integrity` (pre-0030 upgrade, legacy finding JSON compatibility, link backfill to `created`, guarded re-apply, key/link/status/dismissal constraints, durable no-delete/truncate), `dismiss_restore_persists_isolates_audits_and_remediation_marks_created` (HTTP auth matrix/CSRF/viewer/outsider/PAT scopes/allowlist/read-only/archived, reason validation + secret redaction, idempotent replay/conflict, durable state/reason/actor metadata, `audit.finding_dismissed`/`audit.finding_restored` events+audit rows, remediation marks `created`, created/dismissed guards and mode=all skip, project isolation), `mcp_audit_tools_read_and_dismiss_restore_with_scopes_and_idempotency` (MCP `atrium_audit_report_list/get` and `atrium_audit_finding_dismiss/restore` scopes/reads/idempotency/errors); contracts `tests/p3_06_audit_tasks.rs` (`audit_finding_status_views_and_dismiss_contracts_are_additive_and_bounded`), `tests/p3_07_mcp.rs` (25-tool surface and schemas), `tests/schema_export.rs`; desktop `tests/p9_07_audit_controls.test.tsx` (status badges/reason/restore/dismiss with persisted fake state, viewer gating, EN/CS catalog), `tests/p9_parity_api.test.ts` (dismiss/restore routes). **Creation controls:** implemented in the P9-07 follow-up row below (migration `0038_audit_requests.sql`, REST/MCP/UI creation controls and threshold/mode/scope/max-auto/budget/focus auto-create hook); finding status/dismiss/restore and manual remediation controls remain covered here. |
 | Audit request creation controls and auto-remediation (P9-07 follow-up) | migration `0038_audit_requests.sql` (durable per-audit-task request controls: scope code/docs/all, mode report_only/auto_create, threshold, max-auto 1..20, optional budget_micros, bounded focus_note, auto count/completion, guarded task/project consistency trigger, re-apply idempotent); contracts `audit_tasks.rs` (`AuditScopeKind`, `AuditCreationMode`, `AuditRequestStartRequest` validation with secret/control focus rejection, `AuditRequestView`/page/query, `AuditRequestCreatedPayload`, deterministic description/title/priority/selection helpers), `events.rs` `audit.request_created` known event/catalog, `mcp.rs` `AuditRequestCreateInput`/`AuditRequestListInput` + `atrium_audit_request_create`/`atrium_audit_request_list` (27-tool surface), regenerated `docs/api/*` + `schemas/mcp-tools.json`; server `audit_tasks::requests`: transactional task (kind audit, role orchestrator, Backlog->Ready + queued run_task) + request row + optional task budget_limits row + event/audit, idempotent replay, project/orchestrator/archive guards, list pagination; report completion `persist_audit_report_in_tx` auto-creates remediation tasks for `auto_create` requests using threshold severity ordering up to max-auto (`audit.remediation_created` event/audit, `audit_finding_states=created`, request bookkeeping; `report_only` no-op); token policy route scopes for `/audit-requests`; tests `crates/atrium-server/tests/p9_07_audit_request_controls.rs`: `audit_request_creation_controls_auth_idempotency_list_and_mcp_parity` (migration re-apply, task/controls/description/budget/event/audit/list assertions, idempotency replay/conflict, max/budget/focus secret/control validation, viewer/read-only/read-scope/other-project/auth matrix, missing-orchestrator/archived conflicts, MCP create/replay/list/secret validation), `audit_report_completion_auto_creates_remediation_with_threshold_max_and_mode_controls` (real completion hook: critical+first high at high/2 with priorities 5/4 and `created` finding states, medium/1 only critical, report_only no tasks/no event, request auto count/completion, event/audit payloads); desktop `tests/p9_07_audit_controls.test.tsx`: `creates an audit request with scope, mode, threshold, max, budget and focus controls` (dialog defaults/filled controls, exact `createAuditRequest` payload, persisted request row with mode/scope/threshold/max/status/focus), `validates request caps locally and gates creation while listing requests read-only` (local max/budget errors no API call), `renders persisted requests with auto-created status read-only for viewers` (request badges auto-created count, open report, no creation button), EN/CS catalog assertions; updated `tests/p9_parity_ui.test.tsx` audit creation flow; `tests/p6_03_fakes.ts` audit request state/routes. **Honest note:** auto-created remediation tasks use deterministic severity-to-priority mapping (critical 5, high 4, medium 3, low 2, info 1) with default planner role resolution (`role_key` unset) because v2 findings do not carry a suggested role. |
 | MCP resources and single-agent get (P9-13) | contracts `mcp.rs` (`TOOL_AGENT_GET`/`atrium_get_agent` alias, `AgentGetInput`, `McpResourcesCapability`, resource DTOs and URIs), regenerated `schemas/mcp-tools.json` (28-tool surface), updated `tests/p3_07_mcp.rs` (tool list/count + resources capability roundtrip); server `mcp/resources.rs` (`resources/list`/`resources/read` requiring `project:read`, token-project allowlist + membership filtering, archived projects readable, guarantee resource names exact read/write tools, `atrium://projects` array, hidden project 404, unknown URI JSON-RPC -32002, invalid URI/params -32602) and `mcp/tools.rs` `atrium_agent_get` sharing the roster row shape with `atrium_agent_list`; tests `crates/atrium-server/tests/p9_13_mcp_resources_agent_get.rs`: `mcp_resources_are_scoped_and_agent_get_matches_roster_list` (initialize resources capability, token-scoped resource list/read, read-only PAT access, archived readable, membership-hidden project absent, guarantee catalog exact tool/write boundary, hidden/invalid/unknown errors, scope gate, member project read, `atrium_agent_get` + alias success, roster list parity, wrong-project/missing/insufficient-scope errors). |
@@ -433,7 +558,7 @@ forge writes or service changes are required.
 | Concurrent scheduling and replay | `p3_09_schedule_http` and `p3_09_update_db`: exercise sessions and HTTP-issued PATs, check project-only and team-restricted denials, narrow or revoke the grant during the last write, cross the signed time window, change the target or signature and submit the same key concurrently. Check the returned order, job count, idempotency cache, audit and event rows. |
 | Update state and authorization | `p3_09_http::worker_update_requires_*` and `p3_09_update_db::update_state_machine_*`: reject a report before claim, remove the grant during dispatch and audit, check rollback, and refuse installation with a live lease or unconfirmed drain. |
 | Delivery attempts and receipts | `p3_09_http::worker_update_redelivery_*` and `::worker_update_replay_*`: redeliver the job, try a report from the previous attempt and change the failure detail. Reject padded installed versions, missing restart flags and premature restart reports on initial delivery and replay. Verify the stored evidence, event and audit counts. |
-| Install and restart | Worker `p3_09_update` and `p2_07_worker_usability` exercise actual files and HTTP replies with a fixture release. Check changed components, shared links, pointer changes, expiry during fetch, local rollback, mismatched acknowledgements, identical retries and a single simulated restart. The production verifier remains closed. |
+| Install and restart | Worker `p3_09_update` and `p2_07_worker_usability` exercise fixture files, rollback, acknowledgements and simulated restart. On Linux with disposable loopback PG17, run `node scripts/ci-managed-worker.mjs` for file and loopback HTTPS delivery, worker replacement, registration and heartbeat. Check `p3_09_release` and `p3_09_activation` separately. Live publisher HTTPS, systemd and WSL require separate verification. |
 | Lost restart acknowledgement | Server `p3_09_update_worker`: run the worker against Axum and PostgreSQL. Drop the reply after committing the terminal state, observe a Run heartbeat and confirm that all claims stay paused. Repeat with `worker:update` withdrawn. Assert terminal state, one handoff and process outcome. |
 | Build and renderer compatibility | `p3_09_stale_migration_db`, `p3_09_schedule_http`, `worker_protocol` and contract `updates` tests check startup validation, stored versus current reports, invalid adapters, signature targets, redaction, all-worker rollback and one stale event and audit per transition. |
 | Worker data in Ops | `p2_02_worker_db::worker_build_fields_are_redacted_*` and `p3_09_schedule_http::stale_build_diagnostics_*` use synthetic credentials in registration, heartbeat and older rows. Check the database, event and audit payloads, refresh, snapshot and worker detail. |
@@ -634,13 +759,9 @@ registry downloads or PostgreSQL.
 
 | Autonomy safeguards parity (P9-06) | server `tests/p9_06_autonomy_safeguards.rs`: `autonomy_safeguards_migration_and_proposal_gate_links_report_regenerate` (migration `0029_autonomy_safeguards.sql` re-apply idempotency + task/loop link columns; D-2 human-queue suppression with `proposals.suppressed` decision/audit/event; validated deterministic proposal pass on empty human queue; proposal approval links `tasks.autonomy_session_id/autonomy_proposal_id/autonomy_scope` exposed on `TaskView`; immutable report versions with unchanged-input hash stability on `POST .../report/regenerate` and versioned `GET .../report?version`; richer report fields `proposal_gate`/`human_queue`/`failure_streak`/`reviews`/`features`/budget), `autonomy_feature_review_is_human_only_audited_and_enforces_decisions` (generic `POST /api/v1/runs/{id}/review` refuses autonomy-linked run; viewer denied; stale run_id and missing notes rejected; request_changes requeues idempotently via shared ReviewService; reject blocks task/fails run/keeps branch; approve enqueues merge command; all persist `autonomy_decisions` + audit + events; terminal session refuses request_changes but allows reject; session detail/features route expose persisted cards), `autonomy_linked_run_never_auto_merges_under_full_autonomy` (reviewer approval under `full_autonomy` waits for human with `autonomy_linked` evidence and no merge command), `autonomy_mid_session_failure_streak_and_review_mode_stop` (fake shared `RunFailureClassifier` predicate excludes infrastructure, lease and `MSB3026` lock failures; third task-attributable failure stops session `repeated_failure` with report/decision/audit; succeeded run resets; review-mode flip stops `review_mode_autonomous` with normative message and clears `project_loops.active_autonomy_session_id`); inline unit tests `autonomy::proposals::tests::*` (read-only proposal-pass output parser, role/length/priority validation, duplicate/cap dropping); contracts `tests/schema_export.rs` refreshed `docs/api/openapi.json` for optional autonomy fields on `TaskView`; desktop `tests/p9_parity_api.test.ts` (regenerate/features/decide routes), `tests/p9_parity_ui.test.tsx` (regenerate report, feature approve/request-changes-with-note/reject dialogs and persisted cards), `tests/p6_03_hub_task.test.tsx` (generic run review controls hidden with autonomy-session link message). **Honest limitation:** the server has no in-process model/OpenCode client, so the live read-only Orchestrator proposal pass is not called from finalization; the deterministic D-2 gate, validated deterministic proposal pass and read-only JSON pass parser/validator are implemented and audited. |
 
-Known environment-dependent gates: live real-OpenCode runs are active in production through the
-WSL worker (the older `deploy/wsl/SMOKE_EVIDENCE.md` checklist remains a documentation gap);
-`compose.yaml` smoke, real Windows capture clean-profile smoke, updater signing and release
-cutover remain manual/owner-gated. See `docs/tasks/BLOCKERS.md` for the current per-item status;
-CI fake-server/fake-runtime coverage is authoritative for P2/P3, and the Rust CI job now
-provisions Node 24, .NET 10 SDK and bubblewrap so renderer adapter tests can run instead of
-skipping.
+Keep live WSL worker verification, `compose.yaml` smoke, real Windows Capture
+clean-profile smoke, updater signing and release cutover separate from automated
+fixtures. See [blockers](tasks/BLOCKERS.md) and [worker evidence](../deploy/wsl/SMOKE_EVIDENCE.md).
 
 | P9 Design Studio/Capture UI (desktop) | 9 files, 87 tests: `p6_04_studio_api.test.ts` (4; API wire contract, auth/CSRF/idempotency headers, auto-start generation/retry calls), `p6_04_studio_generation.test.tsx` (4; live generation progress/failures/retry), `p6_04_studio_decisions.test.tsx` (12; human-only approval/handoff with linked queued task), `p6_04_studio_views.test.tsx` (9; 2–3 variants with previews/source refs, EN/CS catalogs), `p6_04_studio_preview.test.tsx` (12), `p5_05_capture_ui.test.tsx` (16; Capture "Create design study" auto-start API, Open design study deep link, no DesignStudy task), `p6_05_runtime_wiring.test.tsx` (8; Capture → Studio deep-link navigation), `activity-rail.test.tsx` (13; activity rail badge projection, EN/CS accessibility, project isolation and live SSE reconciliation), `reconcile.test.ts` (9; design generation/handoff SSE cache invalidation) |
 | Frontend / apps / tools | `packages/tokens`, `packages/annotations`, `packages/ui` (7 files, 53 tests, including `tests/shell.test.tsx` 15 tests for ActivityRail accessible names/focus ring and live badge update/removal), `apps/extension`, `apps/desktop` (Design Studio/Capture/activity-rail suites listed above: 9 files, 87 tests), `apps/ops`; `apps/desktop/src-tauri` cargo tests (separate workspace); `scripts/desktop-release` + `scripts/legacy-import` node tests; CI jobs `Design tokens package`, `Annotations package`, `Atrium Capture extension`, `Shared UI and desktop shell`, `Atrium Ops web UI`, `Rust workspace`. Design EN/CS + accessibility assertions remain covered by `apps/desktop/tests/p6_04_studio_views.test.tsx` (complete EN/CS catalogs, Czech labels, ARIA/keyboard tabs and variants), `p5_05_capture_ui.test.tsx` (Czech strings, focus-visible controls) and `packages/ui/tests/shell.test.tsx` (rail accessible names/focus ring and live badge update/removal). Runs detail rendered assertions in `apps/desktop/tests/p9_parity_ui.test.tsx` verify the actual implementation and reviewer models from run evidence are displayed. |

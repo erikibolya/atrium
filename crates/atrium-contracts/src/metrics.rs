@@ -257,7 +257,7 @@ pub struct TaskMetricsView {
     pub by_status: TaskStatusCountsView,
     /// Tasks in `blocked` (same value as `by_status.blocked`).
     pub blocked_tasks: u64,
-    /// Tasks that are blocked or carry a non-empty `needs_attention_reason`.
+    /// Tasks flagged by the Board attention rules, counted once before pagination.
     pub needs_attention_tasks: u64,
     /// Tasks with `same_signature_streak > 1` (repeated identical review/failure signature).
     pub repeated_failure_tasks: u64,
@@ -459,7 +459,7 @@ pub struct ProjectLoopSummaryView {
     pub running_tasks: u64,
     /// Tasks currently in `blocked`.
     pub blocked_tasks: u64,
-    /// Tasks blocked or carrying a non-empty attention reason.
+    /// Tasks flagged by the Board attention rules, counted once before pagination.
     pub needs_attention_tasks: u64,
     /// `worker_commands` currently `queued`.
     pub queued_commands: u64,
@@ -508,6 +508,129 @@ pub struct ProjectMetricsView {
     pub cost: CostMetricsView,
     /// Project loop summary from the same snapshot.
     pub loop_summary: ProjectLoopSummaryView,
+}
+
+/// Project metrics with the per-role breakdown returned by the HTTP endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectMetricsResponse {
+    /// Snapshot totals, independent of the role filter.
+    #[serde(flatten)]
+    pub snapshot: ProjectMetricsView,
+    /// Per-role rows in role key order; empty when no role matches.
+    pub role_metrics: Vec<RoleMetricsView>,
+    /// Trimmed `role_key`, present only when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", default, length(min = 1, max = 64))]
+    pub role_filter: Option<String>,
+}
+
+/// Per-role capacity, utilization, queue/run breakdown and hiring projection row.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RoleMetricsView {
+    /// Role key (or `unassigned`).
+    pub role_key: String,
+    /// Capacity/utilization metrics.
+    pub capacity: RoleCapacityMetricsView,
+    /// Task queue status breakdown.
+    pub queue: RoleQueueMetricsView,
+    /// Windowed run status breakdown.
+    pub runs: RoleRunMetricsView,
+    /// Deterministic evidence-based hiring projection.
+    pub hiring_projection: HiringProjectionView,
+}
+
+/// Per-role capacity and utilization snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RoleCapacityMetricsView {
+    /// Enabled agents assigned to the role.
+    pub active_agents: u64,
+    /// Disabled agents assigned to the role.
+    pub disabled_agents: u64,
+    /// Active runs (`starting`, `running`, `waiting_for_approval`) for the role.
+    pub active_runs: u64,
+    /// Active runs divided by active agents (null when no active agents).
+    #[schemars(schema_with = "nullable_utilization")]
+    pub utilization_ratio: Option<f64>,
+    /// Utilization percentage (null when no active agents).
+    #[schemars(schema_with = "nullable_utilization")]
+    pub utilization_percent: Option<f64>,
+}
+
+// Both keys are always serialized, including when there are no active agents.
+fn nullable_utilization(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    generator.subschema_for::<Option<f64>>()
+}
+
+/// Per-role task queue breakdown.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RoleQueueMetricsView {
+    /// Total non-deleted tasks.
+    pub total: u64,
+    /// Backlog tasks.
+    pub backlog: u64,
+    /// Ready tasks.
+    pub ready: u64,
+    /// Running tasks.
+    pub running: u64,
+    /// Review tasks.
+    pub review: u64,
+    /// Done tasks.
+    pub done: u64,
+    /// Blocked tasks.
+    pub blocked: u64,
+    /// Cancelled tasks.
+    pub cancelled: u64,
+    /// Ready tasks that still have attempts remaining.
+    pub queue_depth: u64,
+}
+
+/// Per-role run breakdown in the resolved window.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RoleRunMetricsView {
+    /// Runs created in the window.
+    pub total: u64,
+    /// Runs active in the window.
+    pub active_in_window: u64,
+    /// Succeeded runs in the window.
+    pub succeeded: u64,
+    /// Failed runs in the window.
+    pub failed: u64,
+    /// Cancelled runs in the window.
+    pub cancelled: u64,
+}
+
+/// Deterministic hiring projection derived only from persisted counts.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct HiringProjectionView {
+    /// `hire` or `no_hire`.
+    #[schemars(extend("enum" = ["hire", "no_hire"]))]
+    pub recommendation: String,
+    /// Human-readable deterministic rationale.
+    pub rationale: String,
+    /// Suggested extra agents for the role (0 when no hire is recommended).
+    pub suggested_extra_agents: u32,
+    /// Deterministic confidence label (`low`, `medium`, `high`).
+    #[schemars(extend("enum" = ["low", "medium", "high"]))]
+    pub confidence: String,
+    /// Raw persisted counts backing the recommendation.
+    pub evidence: HiringProjectionEvidence,
+}
+
+/// Raw persisted evidence for a hiring projection.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct HiringProjectionEvidence {
+    /// Ready tasks with attempts remaining.
+    pub queue_depth: u64,
+    /// Ready tasks for the role.
+    pub ready_tasks: u64,
+    /// Enabled agents assigned to the role.
+    pub active_agents: u64,
+    /// Active runs for the role.
+    pub active_runs: u64,
+    /// Succeeded runs in the window.
+    pub runs_succeeded: u64,
+    /// Failed runs in the window.
+    pub runs_failed: u64,
 }
 
 /// Effective Ops worker health status (revoked and stale/offline take precedence).
@@ -764,7 +887,7 @@ pub struct ProjectQueueSummaryView {
     pub running_tasks: u64,
     /// Tasks currently blocked.
     pub blocked_tasks: u64,
-    /// Tasks blocked or carrying a non-empty attention reason.
+    /// Tasks flagged by the Board attention rules, counted once before pagination.
     pub needs_attention_tasks: u64,
     /// Commands currently queued.
     pub queued_commands: u64,

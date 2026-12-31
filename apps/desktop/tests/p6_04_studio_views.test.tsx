@@ -765,6 +765,39 @@ describe("Studio studies list, brief editor and render jobs", () => {
 });
 
 describe("Studio variant strip, viewport controls, compare grid and fullscreen", () => {
+  it.each(["en", "cs"] as const)("accepts a custom preview width digit by digit (%s)", async (locale) => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi();
+    await renderLoadedStudy(api, {}, { locale });
+    const copy = catalogs[locale];
+    const width = screen.getByRole("spinbutton", { name: copy["studio.viewport.widthLabel"] });
+    const resize = screen.getByRole("separator", { name: copy["studio.viewport.resize"] });
+    await user.clear(width);
+    await user.keyboard("10");
+    expect(width).toHaveFocus();
+    expect(width).toHaveValue(10);
+    expect(resize).toHaveAttribute("aria-valuenow", "1440");
+    await user.keyboard("24");
+    expect(width).toHaveValue(1024);
+    expect(width).toBeValid();
+    expect(screen.getByText("1024 × 900 px")).toBeVisible();
+    await user.tab();
+    expect(document.querySelector("[data-preview-viewport]")).toHaveStyle({ width: "1024px" });
+    await user.clear(width);
+    await user.tab();
+    expect(width).toHaveValue(1024);
+    await user.clear(width);
+    await user.keyboard("99{Enter}");
+    expect(width).toHaveFocus();
+    expect(width).toHaveValue(240);
+    expect(resize).toHaveAttribute("aria-valuenow", "240");
+    await user.clear(width);
+    await user.keyboard("9999{Tab}");
+    expect(width).toHaveValue(7680);
+    expect(resize).toHaveAttribute("aria-valuenow", "7680");
+    expect(api.state.variants[STUDIO_STUDY_ID]?.[0]?.viewport.width).toBe(1440);
+  });
+
   it("switches variants/previews/viewports with keyboard and geometry, opens fullscreen and restores focus on Esc", async () => {
     const user = userEvent.setup();
     const api = createFakeStudioApi();
