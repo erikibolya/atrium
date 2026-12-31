@@ -1,4 +1,4 @@
-//! Synchronous, video-only sink writer. Caller owns the MTA apartment for
+//! Video-only sink writer. Caller owns the MTA apartment for
 //! the entire operation, including the capability probe and cancellation.
 #![cfg(windows)]
 
@@ -15,11 +15,13 @@ macro_rules! mf {
     }};
 }
 
+mod completion;
 mod runtime;
 #[cfg(test)]
 mod tests;
 
 use crate::{stream, Error, MAX_DURATION_MS, MAX_FPS, MAX_HEIGHT, MAX_WIDTH};
+use completion::Completion;
 use runtime::Runtime;
 use windows::{core::Result as WinResult, Win32::Media::MediaFoundation::*};
 
@@ -28,6 +30,7 @@ const END_100NS: i64 = MAX_DURATION_MS as i64 * 10_000;
 pub struct Encoder {
     // Field order matters on cancellation too: release COM before MFShutdown.
     writer: IMFSinkWriter,
+    completion: Completion,
     output: Option<stream::Output>,
     runtime: Runtime,
     index: u32,
@@ -68,11 +71,14 @@ impl Encoder {
         }
         let runtime = mf!("MF startup", Runtime::start()).map_err(|_| Error::Unavailable)?;
         let (stream, output) = stream::new();
-        let writer = mf!("sink writer", runtime.writer(&stream)).map_err(|_| Error::Unavailable)?;
+        let (callback, completion) = Completion::channel();
+        let writer = mf!("sink writer", runtime.writer(&stream, &callback))
+            .map_err(|_| Error::Unavailable)?;
         let index = mf!("media types", configure(&runtime, &writer, w, h, fps))
             .map_err(|_| Error::Unavailable)?;
         Ok(Self {
             writer,
+            completion,
             output: Some(output),
             runtime,
             index,
@@ -137,13 +143,23 @@ impl Encoder {
         if self.end == 0 || self.output.is_none() {
             return Err(Error::Failed);
         }
-        // SAFETY: this writer owns one live stream. Explicitly signal the
-        // end even for a single frame, without adding a sample or padding.
-        // No callback was registered, so Finalize drains synchronously.
-        let result = unsafe {
-            mf!("end of segment", self.writer.NotifyEndOfSegment(self.index))
-                .and_then(|()| mf!("Finalize", self.writer.Finalize()))
-        };
+        let result = self.completion.finish(&self.writer, self.index);
+        #[cfg(test)]
+        if result.is_err() {
+            let mut stats = MF_SINK_WRITER_STATISTICS {
+                cb: std::mem::size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the live writer owns this stream; cb describes the output buffer.
+            if unsafe { self.writer.GetStatistics(self.index, &mut stats) }.is_ok() {
+                eprintln!(
+                    "MF samples: received {}, encoded {}, processed {}",
+                    stats.qwNumSamplesReceived,
+                    stats.qwNumSamplesEncoded,
+                    stats.qwNumSamplesProcessed
+                );
+            }
+        }
         drop(self.writer);
         if result.is_err() {
             return Err(failure(self.output));

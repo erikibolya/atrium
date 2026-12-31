@@ -267,6 +267,12 @@ changing host policy. The Rust job uses matching Resolute PGDG packages.
 On the disposable Windows Server runner, require Media Foundation, encode real
 synthetic NV12 frames and check NTFS inheritance on fixtures owned by the test
 user, including when the runner's default owner is Administrators.
+The single-frame regression starts 24 independent H.264 writers, submits one
+frame per writer and immediately requests completion. Every MP4 must contain
+exactly one 40 ms AVC sample. Missing marker or finalization callbacks and a
+failed final status must reject the recording. The Hub browser test measures
+both sides of the comparison together after the opening animation and requires
+less than 2 px of vertical offset on desktop.
 
 ```bash
 npm test --prefix apps/extension
