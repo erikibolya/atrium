@@ -1,10 +1,23 @@
 import * as React from "react";
-import { RefreshCw, Search, Server } from "lucide-react";
-import { Badge, Button, Input, Select } from "@atrium/ui";
+import { FolderPlus, RefreshCw, Search, Server } from "lucide-react";
+import {
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Input,
+  Select,
+} from "@atrium/ui";
+import { generateIdempotencyKey } from "../../lib/api";
 import { localizedError } from "../../lib/errors";
 import { useOpsI18n } from "../../lib/i18n";
 import { useOpsQuery } from "../../lib/use-query";
 import { OpsActionSlot } from "../../features/action-slot";
+import { formatActionError } from "../../features/actions/errors";
 import type { OpsViewProps } from "../view-types";
 import {
   EmptyState,
@@ -16,8 +29,11 @@ import {
   statusLabel,
 } from "../components";
 import type {
+  OpsActionCall,
   OpsActionReasonCode,
+  OpsLoopItemView,
   OpsWorkerDetailView,
+  OpsWorkerProjectAllowResponse,
   StaleBuildSnapshot,
   UpdateJobView,
   WorkerHealthStatus,
@@ -413,6 +429,7 @@ export function WorkersView({
                   api={api}
                   workerId={selectedId}
                   canMutate={permissions.canMutate}
+                  canAllowWorkerProjects={permissions.canAllowWorkerProjects}
                   canManageUpdates={permissions.canManageUpdates}
                   updateJobs={jobsQuery.data?.items ?? []}
                   detailReloadKey={detailReloadKey}
@@ -480,6 +497,282 @@ export function WorkersView({
   );
 }
 
+function AllowWorkerProjectDialog({
+  api,
+  workerId,
+  workerName,
+  existingProjectIds,
+  onClose,
+  onAllowed,
+  onAuthError,
+}: {
+  api: OpsViewProps["api"];
+  workerId: string;
+  workerName: string;
+  existingProjectIds: string[];
+  onClose: () => void;
+  onAllowed: (call: OpsActionCall<OpsWorkerProjectAllowResponse>) => void;
+  onAuthError: (error: unknown) => boolean;
+}) {
+  const i18n = useOpsI18n();
+  const { t } = i18n;
+  const [loops, setLoops] = React.useState<OpsLoopItemView[]>([]);
+  const [loopsLoading, setLoopsLoading] = React.useState(true);
+  const [loopsError, setLoopsError] = React.useState<unknown>(undefined);
+  const [loopsReloadKey, setLoopsReloadKey] = React.useState(0);
+  const [selectedProjectId, setSelectedProjectId] = React.useState("");
+  const [confirmProject, setConfirmProject] = React.useState("");
+  const [confirmWorker, setConfirmWorker] = React.useState("");
+  const [reason, setReason] = React.useState<OpsActionReasonCode>("maintenance");
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState<unknown>(undefined);
+  const idempotencyKeyRef = React.useRef(generateIdempotencyKey());
+  const authRef = React.useRef(onAuthError);
+  authRef.current = onAuthError;
+  const existingKey = existingProjectIds.join(",");
+
+  const existing = React.useMemo(
+    () => new Set(existingKey ? existingKey.split(",") : []),
+    [existingKey],
+  );
+  const available = React.useMemo(
+    () =>
+      loops.filter(
+        (project) =>
+          project.project_status === "active" &&
+          (project.state === "paused" || project.state === "stopped") &&
+          !existing.has(project.project_id),
+      ),
+    [loops, existing],
+  );
+
+  // Walk every cursor page so the only eligible project can be found even when a full first
+  // page contains no paused/stopped candidate.
+  React.useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    setLoopsLoading(true);
+    setLoopsError(undefined);
+    void (async () => {
+      const collected: OpsLoopItemView[] = [];
+      const seenCursors = new Set<string>();
+      let cursor: string | undefined;
+      try {
+        for (;;) {
+          const page = await api.getLoops(
+            { limit: 200, ...(cursor ? { cursor } : {}) },
+            controller.signal,
+          );
+          if (cancelled) return;
+          collected.push(...page.items);
+          const nextCursor = page.has_more ? page.next_cursor : undefined;
+          if (!nextCursor || seenCursors.has(nextCursor)) break;
+          seenCursors.add(nextCursor);
+          cursor = nextCursor;
+        }
+        if (cancelled) return;
+        setLoops(collected);
+        setLoopsLoading(false);
+      } catch (caught) {
+        if (cancelled) return;
+        if (authRef.current(caught)) {
+          setLoopsLoading(false);
+          return;
+        }
+        setLoopsError(caught);
+        setLoopsLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [api, existingKey, loopsReloadKey]);
+  const selectedProject = available.find((project) => project.project_id === selectedProjectId);
+  const confirmationsMatch =
+    selectedProject !== undefined &&
+    confirmProject.trim() === selectedProject.project_name &&
+    confirmWorker.trim() === workerName;
+  const errorView =
+    error !== null && error !== undefined ? formatActionError(i18n, error) : null;
+
+  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (busy || !selectedProject || !confirmationsMatch) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const call = await api.allowWorkerProject(
+        workerId,
+        {
+          reason_code: reason,
+          project_id: selectedProject.project_id,
+          confirm_project_name: confirmProject.trim(),
+          confirm_worker_name: confirmWorker.trim(),
+        },
+        { idempotencyKey: idempotencyKeyRef.current },
+      );
+      onAllowed(call);
+    } catch (caught) {
+      if (onAuthError(caught)) {
+        onClose();
+        return;
+      }
+      setError(caught);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(next) => {
+        if (!next && !busy) onClose();
+      }}
+    >
+      <DialogContent
+        data-testid="allow-worker-project-dialog"
+        aria-busy={busy ? "true" : "false"}
+        showCloseButton={!busy}
+        closeLabel={t("common.close")}
+        className="max-w-lg"
+      >
+        <DialogHeader>
+          <div className="flex items-start gap-2">
+            <FolderPlus aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-brand" />
+            <div className="grid gap-1">
+              <DialogTitle>{t("workers.projectAllowTitle")}</DialogTitle>
+              <DialogDescription>{t("workers.projectAllowDescription")}</DialogDescription>
+            </div>
+          </div>
+        </DialogHeader>
+        <form className="grid gap-2" onSubmit={(event) => void submit(event)}>
+          <p className="m-0 rounded-sm border border-default bg-panel px-2.5 py-2 text-xs text-primary">
+            {t("workers.projectAllowHint")}
+          </p>
+          {loopsLoading ? (
+            <p role="status" className="m-0 text-xs text-secondary">
+              {t("workers.projectAllowLoading")}
+            </p>
+          ) : loopsError ? (
+            <div role="alert" className="grid gap-1 text-xs text-danger">
+              <span>{t("workers.projectAllowLoadError")}</span>
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                onClick={() => setLoopsReloadKey((key) => key + 1)}
+              >
+                {t("app.retry")}
+              </Button>
+            </div>
+          ) : available.length === 0 ? (
+            <p className="m-0 text-xs text-muted">{t("workers.projectAllowNoAvailable")}</p>
+          ) : (
+            <label className="flex flex-col gap-1 text-[11px] text-muted">
+              {t("workers.projectAllowSelect")}
+              <Select
+                aria-label={t("workers.projectAllowSelect")}
+                value={selectedProjectId}
+                disabled={busy}
+                onChange={(event) => {
+                  setSelectedProjectId(event.target.value);
+                  setConfirmProject("");
+                  setError(undefined);
+                }}
+              >
+                <option value="">{t("workers.projectAllowSelectPlaceholder")}</option>
+                {available.map((project) => (
+                  <option key={project.project_id} value={project.project_id}>
+                    {`${project.project_name} · ${statusLabel(t, project.state)} · ${project.project_id}`}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          )}
+          {selectedProject ? (
+            <>
+              <p data-testid="allow-worker-project-names" className="m-0 text-xs text-secondary">
+                {t("workers.projectAllowNames", {
+                  project: selectedProject.project_name,
+                  worker: workerName,
+                })}
+              </p>
+              <p
+                data-testid="allow-worker-project-id"
+                className="m-0 font-mono text-[11px] text-muted"
+              >
+                {t("workers.projectAllowProjectId", { id: selectedProject.project_id })}
+              </p>
+              <label className="flex flex-col gap-1 text-[11px] text-muted">
+                {t("workers.projectAllowConfirmProject")}
+                <Input
+                  aria-label={t("workers.projectAllowConfirmProject")}
+                  value={confirmProject}
+                  disabled={busy}
+                  autoComplete="off"
+                  onChange={(event) => setConfirmProject(event.target.value)}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[11px] text-muted">
+                {t("workers.projectAllowConfirmWorker")}
+                <Input
+                  aria-label={t("workers.projectAllowConfirmWorker")}
+                  value={confirmWorker}
+                  disabled={busy}
+                  autoComplete="off"
+                  onChange={(event) => setConfirmWorker(event.target.value)}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[11px] text-muted">
+                {t("workers.projectAllowReason")}
+                <Select
+                  aria-label={t("workers.projectAllowReason")}
+                  value={reason}
+                  disabled={busy}
+                  onChange={(event) => setReason(event.target.value as OpsActionReasonCode)}
+                >
+                  {OPS_ACTION_REASON_CODES.map((code) => (
+                    <option key={code} value={code}>
+                      {t(OPS_ACTION_REASON_LABEL_KEYS[code])}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+            </>
+          ) : null}
+          {errorView ? (
+            <div role="alert" className="rounded-sm border border-danger-border bg-danger-bg px-2.5 py-2 text-xs text-danger">
+              {errorView.message}
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={onClose}
+            >
+              {t("actions.cancel")}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              data-testid="allow-worker-project-submit"
+              disabled={busy || !selectedProject || !confirmationsMatch}
+            >
+              {busy ? t("workers.projectAllowSubmitting") : t("workers.projectAllowSubmit")}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function BuildReason({ reason }: { reason: unknown }) {
   const { t } = useOpsI18n();
   if (typeof reason === "string") return <li>{reason}</li>;
@@ -503,6 +796,7 @@ function WorkerDetail({
   drafts,
   workerId,
   canMutate,
+  canAllowWorkerProjects,
   canManageUpdates,
   updateJobs,
   detailReloadKey,
@@ -517,6 +811,7 @@ function WorkerDetail({
   drafts: ReturnType<typeof useCapacityDrafts>;
   workerId: string;
   canMutate: boolean;
+  canAllowWorkerProjects: boolean;
   canManageUpdates: boolean;
   updateJobs: UpdateJobView[];
   detailReloadKey: number;
@@ -538,6 +833,8 @@ function WorkerDetail({
   const capacityBusy = drafts.busy;
   const [capacityError, setCapacityError] = React.useState<unknown>(undefined);
   const [capacityNotice, setCapacityNotice] = React.useState<string | undefined>(undefined);
+  const [allowProjectOpen, setAllowProjectOpen] = React.useState(false);
+  const [allowProjectNotice, setAllowProjectNotice] = React.useState<string | undefined>(undefined);
   const detail = detailQuery.data;
   const disk = detail?.capabilities?.disk;
   const savedCapacity = String(detail?.capacity_override ?? "");
@@ -1014,10 +1311,30 @@ function WorkerDetail({
         </dl>
       </section>
 
-      <section aria-label={t("workers.projectAllowlist")} className="rounded-sm border border-subtle p-2">
-        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
-          {t("workers.projectAllowlist")}
-        </h2>
+      <section
+        aria-label={t("workers.projectAllowlist")}
+        data-testid="worker-project-allowlist"
+        className="rounded-sm border border-subtle p-2"
+      >
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="m-0 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+            {t("workers.projectAllowlist")}
+          </h2>
+          <Button
+            type="button"
+            size="xs"
+            data-testid="worker-allow-project"
+            disabled={!canAllowWorkerProjects}
+            title={!canAllowWorkerProjects ? t("workers.projectAllowLocked") : undefined}
+            onClick={() => {
+              setAllowProjectNotice(undefined);
+              setAllowProjectOpen(true);
+            }}
+          >
+            <FolderPlus aria-hidden="true" className="size-3" />
+            {t("workers.projectAllowAction")}
+          </Button>
+        </div>
         {detail.project_allowlist.length === 0 ? (
           <p className="m-0 text-xs text-muted">{t("access.tokens.noProjects")}</p>
         ) : (
@@ -1033,6 +1350,31 @@ function WorkerDetail({
             ))}
           </ul>
         )}
+        <p className="mb-0 mt-1 text-[11px] text-muted">{t("workers.projectAllowHint")}</p>
+        {allowProjectNotice ? (
+          <div role="status" data-testid="worker-allow-project-notice" className="mt-1 text-xs text-success">
+            {allowProjectNotice}
+          </div>
+        ) : null}
+        {allowProjectOpen ? (
+          <AllowWorkerProjectDialog
+            api={api}
+            workerId={detail.worker_id}
+            workerName={detail.name}
+            existingProjectIds={detail.project_allowlist.map((project) => project.project_id)}
+            onClose={() => setAllowProjectOpen(false)}
+            onAllowed={(call) => {
+              setAllowProjectNotice(
+                call.idempotentReplay || call.data.replayed
+                  ? t("workers.projectAllowReplay")
+                  : t("workers.projectAllowAdded"),
+              );
+              setAllowProjectOpen(false);
+              detailQuery.reload();
+            }}
+            onAuthError={onAuthError}
+          />
+        ) : null}
       </section>
 
       <section aria-label={t("workers.buildStatus")} className="rounded-sm border border-subtle p-2">

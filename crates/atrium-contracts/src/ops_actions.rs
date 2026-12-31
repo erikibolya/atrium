@@ -18,7 +18,9 @@ use crate::ids::{
 use crate::ops::{LoopCounts, OpsBackupVerificationView, ProjectLoopState, ProjectLoopStopReason};
 use crate::projects::ProjectStatus;
 use crate::time::Timestamp;
-use crate::validation::{Validate, ValidationIssue, push_bounds, push_optional_text};
+use crate::validation::{
+    Validate, ValidationIssue, push_bounds, push_optional_text, push_required_text,
+};
 
 /// Maximum characters accepted in an Ops action's optional free-form note.
 pub const OPS_ACTION_NOTE_MAX_CHARS: usize = 500;
@@ -496,6 +498,75 @@ pub struct OpsWorkerCapacityResponse {
     /// Worker row update timestamp.
     pub updated_at: Timestamp,
     /// True when an idempotent replay returned the stored response.
+    pub replayed: bool,
+}
+
+/// Maximum characters accepted in a worker/project name confirmation.
+pub const OPS_WORKER_PROJECT_CONFIRM_MAX_CHARS: usize = 200;
+
+/// Request body for `POST /api/v1/ops/actions/workers/{worker_id}/project-allowlist`.
+///
+/// Extends one existing bound worker's agent-token project allowlist by exactly one active
+/// project whose loop is paused or stopped. The operator explicitly confirms both the exact
+/// project and worker names; the worker identity, token secret, scopes, expiry and team grants
+/// are never changed and the project loop is not started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpsWorkerProjectAllowRequest {
+    /// Typed reason code for the action (required).
+    pub reason_code: OpsActionReasonCode,
+    /// Optional bounded operator note (redacted before audit/logging).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Active target project outside the worker's current allowlist.
+    pub project_id: ProjectId,
+    /// Exact selected project name (trimmed, case-sensitive) for explicit confirmation.
+    pub confirm_project_name: String,
+    /// Exact worker name (trimmed, case-sensitive) for explicit confirmation.
+    pub confirm_worker_name: String,
+}
+
+impl Validate for OpsWorkerProjectAllowRequest {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_note_issues(&mut issues, self.note.as_deref());
+        for (path, value) in [
+            ("/confirm_project_name", self.confirm_project_name.as_str()),
+            ("/confirm_worker_name", self.confirm_worker_name.as_str()),
+        ] {
+            let trimmed = value.trim();
+            push_required_text(
+                &mut issues,
+                path,
+                trimmed,
+                OPS_WORKER_PROJECT_CONFIRM_MAX_CHARS,
+            );
+            if trimmed.chars().any(char::is_control) {
+                issues.push(ValidationIssue::body(
+                    path,
+                    "invalid_format",
+                    "Must not contain control characters.",
+                ));
+            }
+        }
+        issues
+    }
+}
+
+/// Response for worker project-allowlist extension actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OpsWorkerProjectAllowResponse {
+    /// Existing worker id (identity is unchanged).
+    pub worker_id: WorkerId,
+    /// Project added to (or already present in) the bound agent-token allowlist.
+    pub project_id: ProjectId,
+    /// Safe project name.
+    pub project_name: String,
+    /// True when a new `agent_token_projects` row was inserted.
+    pub added: bool,
+    /// Total projects now allowed for the bound agent token.
+    pub allowlist_count: u64,
+    /// True when the project was already allowed and no row was inserted.
     pub replayed: bool,
 }
 

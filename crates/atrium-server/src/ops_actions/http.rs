@@ -114,6 +114,55 @@ pub(crate) async fn authorize_ops_or_audit<'a>(
     }
 }
 
+/// Authorizes an interactive global owner/admin cookie session for a narrow Ops action.
+///
+/// PATs (including `ops:admin`), agent tokens and ordinary member accounts are denied. Cookie
+/// mutations are already CSRF-checked by the principal extractor before this helper runs.
+pub(crate) fn authorize_ops_interactive_session(principal: &Principal) -> ApiResult<()> {
+    let actor = require_actor(principal)?;
+    if actor.principal.kind == PrincipalKind::AgentToken {
+        return Err(insufficient_scope_error(
+            "Agent tokens are restricted to worker routes.",
+        ));
+    }
+    if !AccessPolicy::allows_global(actor.global_role, GlobalCapability::ViewWorkers) {
+        return Err(forbidden_error());
+    }
+    if actor.principal.kind != PrincipalKind::Session || actor.principal.session_id().is_none() {
+        return Err(insufficient_scope_error(
+            "Interactive owner or admin session is required.",
+        ));
+    }
+    Ok(())
+}
+
+/// Interactive-session variant of [`authorize_ops_or_audit`] that records denied attempts.
+///
+/// # Errors
+///
+/// Returns the same typed authorization errors as [`authorize_ops_interactive_session`].
+pub(crate) async fn authorize_ops_interactive_session_or_audit<'a>(
+    state: &AppState,
+    principal: &'a Principal,
+    context: &RequestContext,
+    action_name: &str,
+) -> ApiResult<Actor<'a>> {
+    match authorize_ops_interactive_session(principal) {
+        Ok(()) => require_actor(principal),
+        Err(error) => {
+            audit_denied(
+                state,
+                principal,
+                context,
+                action_name,
+                error.code().as_str(),
+            )
+            .await;
+            Err(error)
+        }
+    }
+}
+
 async fn audit_denied(
     state: &AppState,
     principal: &Principal,

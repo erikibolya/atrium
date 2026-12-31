@@ -281,6 +281,32 @@ export const en = {
   "workers.toolchains": "Toolchains",
   "workers.capacityLabels": "Capacity labels",
   "workers.projectAllowlist": "Project allowlist",
+  "workers.projectAllowAction": "Allow project",
+  "workers.projectAllowTitle": "Allow project on this worker",
+  "workers.projectAllowDescription":
+    "Add exactly one active project outside the current allowlist to the worker's bound agent token.",
+  "workers.projectAllowNames": "Project: {project} · Worker: {worker}",
+  "workers.projectAllowProjectId": "Project ID: {id}",
+  "workers.projectAllowHint":
+    "Adding a project does not start its loop. Prepare the project clone on the worker first, then start the loop separately.",
+  "workers.projectAllowSelect": "Additional project",
+  "workers.projectAllowSelectPlaceholder": "Select an available project…",
+  "workers.projectAllowNoAvailable":
+    "No active project with a paused or stopped loop is available outside the allowlist.",
+  "workers.projectAllowConfirmProject": "Type the project name to confirm",
+  "workers.projectAllowConfirmWorker": "Type the worker name to confirm",
+  "workers.projectAllowReason": "Reason",
+  "workers.projectAllowSubmit": "Allow project",
+  "workers.projectAllowSubmitting": "Allowing…",
+  "workers.projectAllowAdded":
+    "Project allowed. The loop was not started; the worker detail was refreshed from the server.",
+  "workers.projectAllowReplay":
+    "Project was already allowed; no duplicate binding was added.",
+  "workers.projectAllowError": "Could not allow the project.",
+  "workers.projectAllowLoading": "Loading available projects…",
+  "workers.projectAllowLoadError": "Could not load available projects.",
+  "workers.projectAllowLocked":
+    "Only an interactive owner or admin session can allow a project.",
   "workers.buildStatus": "Build status",
   "workers.buildStatusUnavailable": "No stale-build evaluation recorded.",
   "workers.staleRenderer": "Stale renderer",
@@ -838,6 +864,25 @@ export const en = {
     "The run is not active and has no queued recovery command.",
   "actions.error.reason.task_status_conflict":
     "The task cannot be retried from its current status.",
+  "actions.error.reason.worker_revoked": "The worker is revoked.",
+  "actions.error.reason.worker_token_binding_missing":
+    "The worker has no bound agent token.",
+  "actions.error.reason.worker_token_binding_ambiguous":
+    "The worker has an ambiguous agent token binding.",
+  "actions.error.reason.agent_token_revoked": "The bound agent token is revoked.",
+  "actions.error.reason.agent_token_expired": "The bound agent token is expired.",
+  "actions.error.reason.agent_token_invalid_scopes":
+    "The bound agent token has invalid scopes.",
+  "actions.error.reason.agent_token_missing_claim_scope":
+    "The bound agent token lacks the worker:claim scope.",
+  "actions.error.reason.agent_token_team_restricted":
+    "The bound agent token is restricted to teams and cannot add a project-wide grant.",
+  "actions.error.reason.project_not_active":
+    "The target project must be active.",
+  "actions.error.reason.loop_not_paused":
+    "The target project loop must be paused or stopped.",
+  "actions.error.reason.confirmation_mismatch":
+    "The confirmed project or worker name does not match the server state.",
   "actions.error.requestId": "Request ID: {id}",
   "theme.saving": "Saving preferences…",
   "theme.saved": "Preferences saved",
@@ -1430,6 +1475,32 @@ export const cs: Record<OpsMessageKey, string> = {
   "workers.toolchains": "Toolchainy",
   "workers.capacityLabels": "Kapacitní štítky",
   "workers.projectAllowlist": "Seznam projektů",
+  "workers.projectAllowAction": "Povolit projekt",
+  "workers.projectAllowTitle": "Povolit projekt na tomto workeru",
+  "workers.projectAllowDescription":
+    "Přidejte právě jeden aktivní projekt mimo stávající seznam do navázaného agent tokenu workera.",
+  "workers.projectAllowNames": "Projekt: {project} · Worker: {worker}",
+  "workers.projectAllowProjectId": "ID projektu: {id}",
+  "workers.projectAllowHint":
+    "Přidání projektu nespustí jeho smyčku. Nejprve připravte klon projektu na workeru, poté smyčku spusťte samostatně.",
+  "workers.projectAllowSelect": "Další projekt",
+  "workers.projectAllowSelectPlaceholder": "Vyberte dostupný projekt…",
+  "workers.projectAllowNoAvailable":
+    "Mimo stávající seznam není dostupný žádný aktivní projekt s pozastavenou nebo zastavenou smyčkou.",
+  "workers.projectAllowConfirmProject": "Pro potvrzení napište název projektu",
+  "workers.projectAllowConfirmWorker": "Pro potvrzení napište název workera",
+  "workers.projectAllowReason": "Důvod",
+  "workers.projectAllowSubmit": "Povolit projekt",
+  "workers.projectAllowSubmitting": "Povoluji…",
+  "workers.projectAllowAdded":
+    "Projekt povolen. Smyčka nebyla spuštěna; detail workera byl obnoven ze serveru.",
+  "workers.projectAllowReplay":
+    "Projekt už byl povolen; nebyla přidána žádná duplicitní vazba.",
+  "workers.projectAllowError": "Projekt se nepodařilo povolit.",
+  "workers.projectAllowLoading": "Načítání dostupných projektů…",
+  "workers.projectAllowLoadError": "Dostupné projekty se nepodařilo načíst.",
+  "workers.projectAllowLocked":
+    "Projekt může povolit pouze interaktivní relace vlastníka nebo správce.",
   "workers.buildStatus": "Stav buildu",
   "workers.buildStatusUnavailable": "Záznam o zastaralém buildu není k dispozici.",
   "workers.staleRenderer": "Zastaralý renderer",
@@ -1990,6 +2061,25 @@ export const cs: Record<OpsMessageKey, string> = {
     "Běh není aktivní a nemá zařazený příkaz k obnově.",
   "actions.error.reason.task_status_conflict":
     "Úkol nelze v jeho aktuálním stavu opakovat.",
+  "actions.error.reason.worker_revoked": "Worker je zrušený.",
+  "actions.error.reason.worker_token_binding_missing":
+    "Worker nemá navázaný agent token.",
+  "actions.error.reason.worker_token_binding_ambiguous":
+    "Worker má nejednoznačnou vazbu agent tokenu.",
+  "actions.error.reason.agent_token_revoked": "Navázaný agent token je zrušený.",
+  "actions.error.reason.agent_token_expired": "Navázaný agent token vypršel.",
+  "actions.error.reason.agent_token_invalid_scopes":
+    "Navázaný agent token má neplatná oprávnění.",
+  "actions.error.reason.agent_token_missing_claim_scope":
+    "Navázaný agent token nemá oprávnění worker:claim.",
+  "actions.error.reason.agent_token_team_restricted":
+    "Navázaný agent token je omezený na týmy a nelze mu přidat celoprojektové oprávnění.",
+  "actions.error.reason.project_not_active":
+    "Cílový projekt musí být aktivní.",
+  "actions.error.reason.loop_not_paused":
+    "Smyčka cílového projektu musí být pozastavená nebo zastavená.",
+  "actions.error.reason.confirmation_mismatch":
+    "Potvrzený název projektu nebo workera neodpovídá stavu na serveru.",
   "actions.error.requestId": "ID požadavku: {id}",
   "theme.saving": "Ukládání předvoleb…",
   "theme.saved": "Předvolby uloženy",

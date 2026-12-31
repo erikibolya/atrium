@@ -25,6 +25,8 @@ import type {
   OpsWorkerDetailView,
   OpsWorkerCapacityRequest,
   OpsWorkerCapacityResponse,
+  OpsWorkerProjectAllowRequest,
+  OpsWorkerProjectAllowResponse,
   PasswordResetCreatedResponse,
   PasswordResetView,
   PatCreateResponse,
@@ -289,6 +291,22 @@ export function fixtureWorkerCapacityResponse(
     changed: true,
     updated_at: NOW,
     replayed: false,
+  };
+}
+
+export function fixtureWorkerProjectAllowResponse(
+  workerId = WORKER_ID,
+  body: Partial<OpsWorkerProjectAllowRequest> = {},
+  overrides: Partial<OpsWorkerProjectAllowResponse> = {},
+): OpsWorkerProjectAllowResponse {
+  return {
+    worker_id: workerId,
+    project_id: body.project_id ?? "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e21",
+    project_name: body.confirm_project_name ?? "Second Project",
+    added: true,
+    allowlist_count: 2,
+    replayed: false,
+    ...overrides,
   };
 }
 
@@ -1166,6 +1184,19 @@ export function createFakeApi(overrides: Partial<OpsApi> = {}): FakeOpsApi {
       idempotentReplay: false,
       requestId: "req-worker-capacity",
     }),
+    getLoops: async () => ({
+      server_time: NOW,
+      items: [],
+      has_more: false,
+    }),
+    allowWorkerProject: async (
+      workerId: string,
+      body: OpsWorkerProjectAllowRequest,
+    ) => ({
+      data: fixtureWorkerProjectAllowResponse(workerId, body),
+      idempotentReplay: false,
+      requestId: "req-worker-project-allow",
+    }),
     getQueue: async () => fixtureQueue(),
     getRuns: async () => fixtureRuns(),
     getLogs: async () => fixtureLogs(),
@@ -1311,6 +1342,8 @@ export function createFakeApi(overrides: Partial<OpsApi> = {}): FakeOpsApi {
     "getWorkers",
     "getWorkerDetail",
     "updateWorkerCapacity",
+    "getLoops",
+    "allowWorkerProject",
     "getQueue",
     "getRuns",
     "getLogs",
