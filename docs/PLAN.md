@@ -397,6 +397,8 @@ Wave 2 (teams/routing): [x] P9-05 teams as runtime scope + worker capability rou
 worker capacity control plane (no-restart overrides + cleanup); [x] P9-06 autonomy safeguards.
 - [x] **P9-05b disk protection**: worker and host space checks, safe Cargo cleanup,
   bounded compiler cache and Ops heartbeat telemetry. See [P9](tasks/P9.md).
+  - [x] Isolate the host-pressure tests from local disk usage. Exercise active
+    leases, cleanup and recovery on temporary volumes above and below 20% free.
 - [ ] Enable the physical host sampler and optional WSL TRIM on a live installation
   after operator approval. Verify fresh telemetry, recovery and existing leases in Ops.
 Wave 3 (lifecycle/learning): [x] P9-07 audit controls (finding status/dismiss/restore,
