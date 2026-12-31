@@ -119,6 +119,29 @@ fn each_fresh_writer_finalizes_its_first_frame_immediately_after_submission() {
     }
 }
 
+#[test]
+fn concurrent_writers_preserve_every_neutral_first_frame() {
+    // Both writers can start while another recording or capability probe
+    // is active. Each owns its apartment, stream and completion channel.
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                start.wait();
+                // SAFETY: this thread releases its encoders before exiting the MTA.
+                unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
+                let _apartment = Apartment;
+                let frame = vec![128; 320 * 240 * 3 / 2];
+                for _ in 0..12 {
+                    let mut encoder = Encoder::new((320, 240), 25).unwrap();
+                    encoder.write(&frame, 0, 400_000).unwrap();
+                    assert_avc(&encoder.finish().unwrap(), 1, 40);
+                }
+            });
+        }
+    });
+}
+
 fn assert_avc(data: &[u8], samples: u32, duration_ms: u64) {
     assert!(data.len() <= crate::MAX_BYTES);
     assert_eq!(&data[4..8], b"ftyp");

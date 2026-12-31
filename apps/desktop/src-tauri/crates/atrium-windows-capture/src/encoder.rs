@@ -35,7 +35,8 @@ pub struct Encoder {
     runtime: Runtime,
     index: u32,
     frame_bytes: usize,
-    remaining: u64,
+    sample_limit: u64,
+    submitted: u64,
     end: i64,
 }
 
@@ -83,7 +84,8 @@ impl Encoder {
             runtime,
             index,
             frame_bytes: (w * h * 3 / 2) as usize,
-            remaining: MAX_DURATION_MS * u64::from(fps) / 1000,
+            sample_limit: MAX_DURATION_MS * u64::from(fps) / 1000,
+            submitted: 0,
             end: 0,
         })
     }
@@ -104,7 +106,7 @@ impl Encoder {
             || start_100ns < self.end
             || duration_100ns <= 0
             || end > END_100NS
-            || self.remaining == 0
+            || self.submitted >= self.sample_limit
         {
             return Err(Error::InvalidSettings);
         }
@@ -113,7 +115,7 @@ impl Encoder {
             return Err(failure(self.output.take()));
         }
         self.end = end;
-        self.remaining -= 1;
+        self.submitted += 1;
         Ok(())
     }
 
@@ -143,23 +145,9 @@ impl Encoder {
         if self.end == 0 || self.output.is_none() {
             return Err(Error::Failed);
         }
-        let result = self.completion.finish(&self.writer, self.index);
-        #[cfg(test)]
-        if result.is_err() {
-            let mut stats = MF_SINK_WRITER_STATISTICS {
-                cb: std::mem::size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: the live writer owns this stream; cb describes the output buffer.
-            if unsafe { self.writer.GetStatistics(self.index, &mut stats) }.is_ok() {
-                eprintln!(
-                    "MF samples: received {}, encoded {}, processed {}",
-                    stats.qwNumSamplesReceived,
-                    stats.qwNumSamplesEncoded,
-                    stats.qwNumSamplesProcessed
-                );
-            }
-        }
+        let result = self
+            .completion
+            .finish(&self.writer, self.index, self.submitted);
         drop(self.writer);
         if result.is_err() {
             return Err(failure(self.output));
