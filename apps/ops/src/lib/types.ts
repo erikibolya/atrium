@@ -1201,6 +1201,21 @@ export interface OpsWorkerCapacityResponse {
   replayed: boolean;
 }
 
+export interface OpsWorkerProjectAllowRequest extends OpsActionReasonedRequest {
+  project_id: string;
+  confirm_project_name: string;
+  confirm_worker_name: string;
+}
+
+export interface OpsWorkerProjectAllowResponse {
+  worker_id: string;
+  project_id: string;
+  project_name: string;
+  added: boolean;
+  allowlist_count: number;
+  replayed: boolean;
+}
+
 export interface OpsPatRevokeResponse {
   token_id: string;
   account_id: string;
@@ -1459,6 +1474,11 @@ export interface OpsApi {
     body: OpsWorkerCapacityRequest,
     options?: OpsActionOptions,
   ): Promise<OpsActionCall<OpsWorkerCapacityResponse>>;
+  allowWorkerProject(
+    workerId: string,
+    body: OpsWorkerProjectAllowRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsWorkerProjectAllowResponse>>;
   revokePat(
     tokenId: string,
     body: OpsActionReasonedRequest,
