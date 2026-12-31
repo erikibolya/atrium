@@ -39,6 +39,9 @@ requirements](tasks/BLOCKERS.md) are tracked separately.
   receipt once and retain reviewed plans when only some children fit. Release
   idle estimates for prerequisites and readmit the original command. Invalidate
   the single-use escalation when its retry loses funding.
+- [x] **[Subscription quota](tasks/AT-S13.md#measurement-contract) (local)**:
+  preserve valid Go windows independently. Keep missing readings out of phase
+  totals and estimates, and check replay through PostgreSQL and the Hub.
 - [x] **[Worker presence](tasks/lease-delivery.md#operational-limits) (local)**:
   use the configured heartbeat threshold for scheduling, claims and diagnostics.
   Verify all five command kinds at the cutoff and require a fresh heartbeat

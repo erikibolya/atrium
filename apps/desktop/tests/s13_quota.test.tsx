@@ -149,6 +149,61 @@ it("keeps drafts on their original phase when a newer run arrives and blocks inc
   expect(screen.getByRole("button", { name: "Save reading" })).toBeDisabled();
 });
 
+it("shows only observed Go windows and keeps independent review estimates across refresh", async () => {
+  const user = userEvent.setup();
+  const now = Date.now();
+  const base = { pool: "go", automatic: true, orchestration_bp: null, resets: 0 };
+  const rolling = { window: "rolling", used_bp: 2000, step_bp: 1, observed_ms: now - 500, reset_ms: now + 60000 };
+  const weekly = { window: "weekly", used_bp: 4800, step_bp: 1, observed_ms: now, reset_ms: now + 120000 };
+  const api = createHubApi(async () => ({
+    ok: true,
+    status: 200,
+    body: {
+      windows: [
+        { ...base, ...rolling, review_bp: 600, typical_bp: 200, samples: 3, excluded: 1 },
+        { ...base, ...weekly, review_bp: 2000, typical_bp: 500, samples: 4, excluded: 0 },
+      ],
+      phases: [
+        {
+          run_id: "last",
+          task_id: "fourth",
+          role: "review",
+          model: "opencode-go/fixture",
+          before: {
+            status: "available",
+            at_ms: now - 500,
+            readings: [rolling, { ...weekly, used_bp: 4000, observed_ms: now - 500 }],
+          },
+          after: { status: "available", at_ms: now, readings: [weekly] },
+        },
+      ],
+    },
+  }));
+  render(
+    <HubI18nProvider locale="en">
+      <QuotaTab api={api} projectId="a" canManage={false} />
+    </HubI18nProvider>,
+  );
+  const check = async () => {
+    const articles = await screen.findAllByRole("article");
+    expect(articles).toHaveLength(2);
+    expect(articles[0]).toHaveTextContent("OpenCode Go · 5 hours");
+    expect(articles[0]).toHaveTextContent("20% used · 80% remaining");
+    expect(articles[0]).toHaveTextContent("Orchestration unknown · Independent review 6 pp");
+    expect(articles[0]).toHaveTextContent("Typical task 2 pp · 3 samples");
+    expect(articles[1]).toHaveTextContent("OpenCode Go · Weekly");
+    expect(articles[1]).toHaveTextContent("48% used · 52% remaining");
+    expect(articles[1]).toHaveTextContent("Independent review 20 pp");
+    expect(articles[1]).toHaveTextContent("Typical task 5 pp · 4 samples");
+    expect(screen.queryByText(/Monthly/)).toBeNull();
+    expect(screen.getAllByText(/^5 hours ·/)).toHaveLength(1);
+    expect(screen.getByText(/^Weekly · 48% · OpenCode Go/)).toBeInTheDocument();
+  };
+  await check();
+  await user.click(screen.getByRole("button", { name: "Refresh readings" }));
+  await check();
+});
+
 it("expires the visible account snapshot on reset while retaining historical estimates", async () => {
   vi.useFakeTimers();
   try {
