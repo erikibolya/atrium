@@ -1,4 +1,4 @@
-//! Synchronous, video-only sink writer. Caller owns the MTA apartment for
+//! Video-only sink writer. Caller owns the MTA apartment for
 //! the entire operation, including the capability probe and cancellation.
 #![cfg(windows)]
 
@@ -15,11 +15,13 @@ macro_rules! mf {
     }};
 }
 
+mod completion;
 mod runtime;
 #[cfg(test)]
 mod tests;
 
 use crate::{stream, Error, MAX_DURATION_MS, MAX_FPS, MAX_HEIGHT, MAX_WIDTH};
+use completion::Completion;
 use runtime::Runtime;
 use windows::{core::Result as WinResult, Win32::Media::MediaFoundation::*};
 
@@ -28,11 +30,13 @@ const END_100NS: i64 = MAX_DURATION_MS as i64 * 10_000;
 pub struct Encoder {
     // Field order matters on cancellation too: release COM before MFShutdown.
     writer: IMFSinkWriter,
+    completion: Completion,
     output: Option<stream::Output>,
     runtime: Runtime,
     index: u32,
     frame_bytes: usize,
-    remaining: u64,
+    sample_limit: u64,
+    submitted: u64,
     end: i64,
 }
 
@@ -68,16 +72,20 @@ impl Encoder {
         }
         let runtime = mf!("MF startup", Runtime::start()).map_err(|_| Error::Unavailable)?;
         let (stream, output) = stream::new();
-        let writer = mf!("sink writer", runtime.writer(&stream)).map_err(|_| Error::Unavailable)?;
+        let (callback, completion) = Completion::channel();
+        let writer = mf!("sink writer", runtime.writer(&stream, &callback))
+            .map_err(|_| Error::Unavailable)?;
         let index = mf!("media types", configure(&runtime, &writer, w, h, fps))
             .map_err(|_| Error::Unavailable)?;
         Ok(Self {
             writer,
+            completion,
             output: Some(output),
             runtime,
             index,
             frame_bytes: (w * h * 3 / 2) as usize,
-            remaining: MAX_DURATION_MS * u64::from(fps) / 1000,
+            sample_limit: MAX_DURATION_MS * u64::from(fps) / 1000,
+            submitted: 0,
             end: 0,
         })
     }
@@ -98,7 +106,7 @@ impl Encoder {
             || start_100ns < self.end
             || duration_100ns <= 0
             || end > END_100NS
-            || self.remaining == 0
+            || self.submitted >= self.sample_limit
         {
             return Err(Error::InvalidSettings);
         }
@@ -107,7 +115,7 @@ impl Encoder {
             return Err(failure(self.output.take()));
         }
         self.end = end;
-        self.remaining -= 1;
+        self.submitted += 1;
         Ok(())
     }
 
@@ -137,13 +145,9 @@ impl Encoder {
         if self.end == 0 || self.output.is_none() {
             return Err(Error::Failed);
         }
-        // SAFETY: this writer owns one live stream. Explicitly signal the
-        // end even for a single frame, without adding a sample or padding.
-        // No callback was registered, so Finalize drains synchronously.
-        let result = unsafe {
-            mf!("end of segment", self.writer.NotifyEndOfSegment(self.index))
-                .and_then(|()| mf!("Finalize", self.writer.Finalize()))
-        };
+        let result = self
+            .completion
+            .finish(&self.writer, self.index, self.submitted);
         drop(self.writer);
         if result.is_err() {
             return Err(failure(self.output));

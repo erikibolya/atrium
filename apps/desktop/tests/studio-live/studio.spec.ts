@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 async function withStudioServer(
   page: Page, scenario: "1" | "capture" | "handoff" | "backlog" | "review" | "delivery" |
@@ -297,6 +297,21 @@ test("A member approves the displayed variant, reopens it and follows its held t
   });
 });
 
+async function comparisonBounds(dialog: Locator, part: "image" | "pane") {
+  await expect(dialog.getByTestId(`original-${part}`)).toBeVisible();
+  await expect(dialog.getByTestId(`proof-${part}`)).toBeVisible();
+  // Two Playwright round trips can span different frames of the opening zoom.
+  return dialog.evaluate(async (root, part) => {
+    await Promise.all(root.getAnimations().map(animation => animation.finished));
+    const bounds = (side: string) => {
+      const element = root.querySelector(`[data-testid="${side}-${part}"]`)!;
+      const { left, right, top, bottom, width } = element.getBoundingClientRect();
+      return { left, right, top, bottom, width };
+    };
+    return [bounds("original"), bounds("proof")] as const;
+  }, part);
+}
+
 test("Hub compares the original capture with a worker proof without changing review or merge", async ({ page }) => {
   await withStudioServer(page, "proof", async url => {
     const task = new URL(url).searchParams.get("proof")!;
@@ -340,11 +355,11 @@ test("Hub compares the original capture with a worker proof without changing rev
     const expand = panel.getByRole("button", { name: "Expand comparison" });
     await expand.click();
     const dialog = page.getByRole("dialog");
-    const left = await dialog.getByTestId("original-image").boundingBox();
-    const right = await dialog.getByTestId("proof-image").boundingBox();
-    expect(left!.width).toBeGreaterThan(300);
-    expect(left!.x + left!.width).toBeLessThan(right!.x);
-    expect(Math.abs(left!.y - right!.y)).toBeLessThan(2);
+    const [left, right] = await comparisonBounds(dialog, "image");
+    expect(left.width).toBeGreaterThan(300);
+    expect(right.width).toBeGreaterThan(300);
+    expect(left.right).toBeLessThan(right.left);
+    expect(Math.abs(left.top - right.top)).toBeLessThan(2);
     await dialog.getByRole("button", { name: "Slider" }).click();
     const slider = dialog.getByRole("slider", { name: "Overlay position" });
     await slider.press("ArrowRight");
@@ -366,9 +381,8 @@ test("Hub compares the original capture with a worker proof without changing rev
     await expect(panel.getByTestId("notes-panel")).not.toContainText("Button moved");
     await panel.getByRole("button", { name: "Zvětšit porovnání" }).click();
     await expect(dialog.getByRole("combobox")).toHaveValue(intakeRound);
-    const small = await dialog.getByTestId("original-pane").boundingBox();
-    const below = await dialog.getByTestId("proof-pane").boundingBox();
-    expect(small!.y + small!.height).toBeLessThan(below!.y);
+    const [small, below] = await comparisonBounds(dialog, "pane");
+    expect(small.bottom).toBeLessThan(below.top);
     expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth &&
       [...el.querySelectorAll("[data-slot=visual-proof-compare], section")].every(child => child.scrollWidth <= child.clientWidth)))
       .toBe(true);

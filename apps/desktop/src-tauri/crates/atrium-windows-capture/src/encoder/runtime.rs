@@ -7,8 +7,8 @@ use windows::{
         Foundation::{FreeLibrary, E_FAIL, HMODULE},
         Media::MediaFoundation::{
             IMFAttributes, IMFByteStream, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
-            MFTranscodeContainerType_MPEG4, MFSTARTUP_NOSOCKET, MF_LOW_LATENCY,
-            MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
+            IMFSinkWriterCallback, MFTranscodeContainerType_MPEG4, MFSTARTUP_NOSOCKET,
+            MF_LOW_LATENCY, MF_SINK_WRITER_ASYNC_CALLBACK, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
         },
         System::{
             Com::IStream,
@@ -103,7 +103,11 @@ impl Runtime {
         unsafe { create(|out| (self.buffer)(len, out)) }
     }
 
-    pub(super) fn writer(&self, stream: &IStream) -> Result<IMFSinkWriter> {
+    pub(super) fn writer(
+        &self,
+        stream: &IStream,
+        callback: &IMFSinkWriterCallback,
+    ) -> Result<IMFSinkWriter> {
         // SAFETY: each out type matches the export; borrowed COM arguments
         // remain alive through each call. The sink retains its own references.
         unsafe {
@@ -111,8 +115,9 @@ impl Runtime {
                 "MFCreateMFByteStreamOnStream",
                 create(|out| (self.stream)(stream.as_raw(), out))
             )?;
-            let attrs: IMFAttributes = create(|out| (self.attributes)(out, 2))?;
+            let attrs: IMFAttributes = create(|out| (self.attributes)(out, 3))?;
             attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+            attrs.SetUnknown(&MF_SINK_WRITER_ASYNC_CALLBACK, callback)?;
             // Request minimal encoder lookahead even for very short recordings.
             mf!("MF_LOW_LATENCY", attrs.SetUINT32(&MF_LOW_LATENCY, 1))?;
             mf!(
