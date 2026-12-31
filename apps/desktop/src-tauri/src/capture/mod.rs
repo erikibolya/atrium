@@ -5,6 +5,7 @@
 //! - `image`: bounded BGRA/RGBA conversion, cropping and PNG encoding for native capture.
 //! - `plan`: pure snapshot -> bounded physical pixel plan resolution.
 //! - `windows` (cfg(windows)): GDI screen/region/window capture and Win32 global hotkeys.
+//! - `windows_video`: opt-in system picker, Windows Graphics Capture and silent H.264 MP4.
 //! - `linux`: portal-authorized PipeWire frames, cropped PNGs and bounded WebM recordings.
 //! - `media`: source/snapshot/video types, validation, `CaptureBackend` / `VideoBackend` traits,
 //!   and production `SystemCaptureBackend`.
@@ -37,6 +38,8 @@ pub mod state;
 pub mod upload;
 #[cfg(windows)]
 pub mod windows;
+#[cfg(all(windows, feature = "windows-recording"))]
+mod windows_video;
 
 pub use error::{CaptureCommandError, CaptureResult};
 pub use state::CaptureState;

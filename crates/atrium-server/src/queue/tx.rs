@@ -38,6 +38,7 @@ use crate::queue::rows::{
     COMMAND_COLUMNS, EVENT_COLUMNS, LOOP_COLUMNS, REVIEW_COLUMNS, RUN_COLUMNS, TASK_COLUMNS,
     map_command_row, map_event_row, map_loop_row, map_review_row, map_run_row, map_task_row,
 };
+use crate::visual::notifications::{TaskNotice, notify_block_in_tx, notify_in_tx};
 
 pub(crate) async fn pending_approver(
     tx: &mut Transaction<'_, Postgres>,
@@ -704,6 +705,7 @@ async fn transition_checked_in_tx(
         }),
     )
     .await?;
+    notify_block_in_tx(tx, task.status, &updated, input.now).await?;
     if next == TaskStatus::Done {
         crate::acceptance::wake_duplicates(tx, task.id, input.now).await?;
     }
@@ -817,6 +819,7 @@ pub(crate) async fn reconcile_parent_in_tx(
             payload,
         )
         .await?;
+        notify_block_in_tx(tx, parent.status, &updated, now).await?;
     }
     Ok(())
 }
@@ -943,6 +946,15 @@ pub async fn transition_run_in_tx(
         }),
     )
     .await?;
+    let notice = match next {
+        RunStatus::WaitingForApproval => TaskNotice::Review {
+            run: run.id,
+            revision: updated.revision,
+        },
+        RunStatus::Succeeded => TaskNotice::Finished { run: run.id },
+        _ => return Ok(updated),
+    };
+    notify_in_tx(tx, project_id, run.task_id, notice, input.now).await?;
     Ok(updated)
 }
 

@@ -530,6 +530,7 @@ for (const width of [1440, 960, 680]) {
   test(`module navigation, project and header geometry stay stable at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 800 });
     await page.goto("/tests/e2e/workspaces.html?theme=atrium-dark");
+    await page.locator("[data-hub-module]").waitFor({ state: "visible" });
     const rail = page.getByRole("navigation", { name: "Workspace modules" });
     const project = page.getByRole("button", { name: "Switch project (current: Checkout Revamp)" });
     const initial = await box(project);

@@ -3,8 +3,10 @@
 
 pub mod api;
 pub(crate) mod conversation;
+mod derivation;
 pub(crate) mod evidence;
 pub mod media;
+pub(crate) mod notifications;
 pub mod repo;
 pub mod service;
 mod write;

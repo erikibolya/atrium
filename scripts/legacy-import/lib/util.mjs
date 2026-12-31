@@ -16,17 +16,33 @@ export function sha256Prefixed(data) {
   return `sha256:${sha256Hex(data)}`;
 }
 
-export function canonicalize(value) {
+// Rust's BTreeMap orders UTF-8 by scalar value, JS sorts UTF-16 code units.
+function scalarOrder(a, b) {
+  for (let i = 0; i < a.length && i < b.length;) {
+    const left = a.codePointAt(i), right = b.codePointAt(i);
+    if (left !== right) return left - right;
+    i += left > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
+export function canonicalize(value, previous = false) {
   if (Array.isArray(value)) {
-    return value.map(canonicalize);
+    return value.map(item => canonicalize(item, previous));
   }
   if (value && typeof value === "object") {
-    const out = {};
-    for (const key of Object.keys(value).sort()) {
+    const out = Object.create(null);
+    const keys = Object.keys(value).sort(previous ? undefined : scalarOrder);
+    for (const key of keys) {
       const entry = value[key];
       if (entry !== undefined) {
-        out[key] = canonicalize(entry);
+        out[key] = canonicalize(entry, previous);
       }
+    }
+    // Ordinary objects always enumerate array-index keys first, even when
+    // inserted in lexical order. Override enumeration only where needed.
+    if (!previous && keys.some(key => /^(0|[1-9]\d{0,9})$/.test(key))) {
+      return new Proxy(out, { ownKeys: () => keys });
     }
     return out;
   }
@@ -35,6 +51,10 @@ export function canonicalize(value) {
 
 export function stableJson(value) {
   return `${JSON.stringify(canonicalize(value), null, 2)}\n`;
+}
+
+export function previousJson(value) {
+  return `${JSON.stringify(canonicalize(value, true), null, 2)}\n`;
 }
 
 /**
@@ -135,6 +155,19 @@ export function slugify(value, fallback = "imported") {
   return slug;
 }
 
+// Preserve the two original v1 candidates for already approved bundles.
+// UUIDv7's timestamp prefix is fixed; use digest bits for further collisions.
+export function deduplicateSlug(slug, id, used) {
+  const first = slugify(`${slug}-${id.slice(0, 8)}`, `project-${id.slice(0, 8)}`);
+  if (!used.has(first)) return first;
+  const second = `project-${id.slice(0, 13)}`;
+  if (!used.has(second)) return second;
+  const base = `project-${id.slice(-12)}`;
+  let candidate = base;
+  for (let n = 2; used.has(candidate); n++) candidate = `${base}-${n}`;
+  return candidate;
+}
+
 export function normalizeTimestamp(value, path, errors) {
   if (typeof value !== "string" || value.length < 20 || value.length > 64) {
     errors.push({ code: "invalid_timestamp", path, message: "Must be an RFC 3339 timestamp." });
@@ -146,6 +179,8 @@ export function normalizeTimestamp(value, path, errors) {
     return null;
   }
   const [, year, month, day, hour, minute, second, fraction, zone] = match;
+  // Import v1 requires 24-byte UTC timestamps (.sssZ). Truncate finer source
+  // precision without rounding across a second or changing existing plan hashes.
   const fractionMs = fraction ? Number(fraction.padEnd(3, "0").slice(0, 3)) : 0;
   const base = Date.UTC(
     Number(year), Number(month) - 1, Number(day),
@@ -157,8 +192,14 @@ export function normalizeTimestamp(value, path, errors) {
   }
   let offsetMinutes = 0;
   if (zone !== "Z") {
+    const hours = Number(zone.slice(1, 3));
+    const minutes = Number(zone.slice(4, 6));
+    if (hours > 23 || minutes > 59) {
+      errors.push({ code: "invalid_timestamp", path, message: "Must be a valid RFC 3339 timestamp." });
+      return null;
+    }
     const sign = zone[0] === "-" ? -1 : 1;
-    offsetMinutes = sign * (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(4, 6)));
+    offsetMinutes = sign * (hours * 60 + minutes);
   }
   const utc = new Date(base - offsetMinutes * 60_000);
   if (Number.isNaN(utc.getTime())) {

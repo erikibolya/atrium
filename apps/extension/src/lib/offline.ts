@@ -9,6 +9,7 @@ import {
   MAX_LAST_ERROR_LENGTH,
   MAX_PAGE_TITLE_LENGTH,
   MAX_URL_LENGTH,
+  SHA256_PATTERN,
   isUuidV7,
   newUuidV7,
   stableStringify,
@@ -16,8 +17,9 @@ import {
   type Annotation,
   type CaptureDraft,
 } from "@atrium/annotations";
-import { normalizeServerUrl } from "./config.ts";
+import { normalizeServerUrl, type ConnectionConfig } from "./config.ts";
 import {
+  MAX_LOCAL_DRAFTS,
   loadDraftStore,
   persistDraftStore,
   upsertDraft,
@@ -25,14 +27,19 @@ import {
 } from "./drafts.ts";
 import { redactDraftForUpload, redactSecrets } from "./redaction.ts";
 import {
+  MAX_RECORDING_DRAFTS,
+  MAX_TRACE_DRAFTS,
+  RECORDINGS_STORAGE_KEY,
   allRecordingItems,
+  dataUrlToBlob,
   loadRecordingStore,
-  persistRecordingStore,
   redactRecordingItemForUpload,
   upsertRecordingItem,
   validateRecordingItem,
   type RecordingDraft,
   type RecordingDraftLike,
+  type RecordingSession,
+  type RecordingStore,
   type TraceDraft,
 } from "./recording-drafts.ts";
 import { defaultLocalStorage, type StorageAreaLike } from "./storage.ts";
@@ -46,6 +53,9 @@ export const MAX_RECEIPTS = 10;
 export const RETRY_BASE_MS = 2_000;
 export const RETRY_MAX_MS = 60_000;
 export const MAX_BUNDLE_DRAFTS = 20;
+export const MAX_BUNDLE_BYTES = 48 * 1024 * 1024;
+// P5-02 retains replay keys for 24 hours. Leave margin for transport and clock drift.
+export const REPLAY_WINDOW_MS = 23 * 60 * 60 * 1000;
 
 export type QueueStatus = "queued" | "retry_wait" | "failed";
 export type UploadStatus = QueueStatus | "uploading" | "sent" | "local";
@@ -60,6 +70,11 @@ export interface QueueItem {
   project_id: string;
   server_origin: string;
   account_id: string | null;
+  server_path?: string;
+  task_id?: string | null;
+  fingerprint?: string;
+  attempt_id?: string;
+  hold?: "edited" | "expired" | "unverified" | "missing" | "cancelled";
   created_at: string;
   updated_at: string;
 }
@@ -67,6 +82,12 @@ export interface QueueItem {
 export interface QueueStore {
   schema_version: typeof QUEUE_SCHEMA_VERSION;
   items: QueueItem[];
+}
+
+/** Before transport the worker persists a manual-only entry. Without a
+ * corresponding live attempt, it represents an interrupted submission. */
+export function interruptedUpload(item: QueueItem | null): boolean {
+  return Boolean(item?.attempt_id && !item.hold && item.status === "failed" && !item.last_error);
 }
 
 export function emptyQueueStore(): QueueStore {
@@ -106,6 +127,63 @@ export function uploadScope(serverUrl: string, accountId: string | null): {
   };
 }
 
+/** A server may host multiple installations under different path prefixes. */
+export function matchesConnection(
+  item: QueueItem | UploadReceipt,
+  config: ConnectionConfig,
+): boolean {
+  if (!config.connected || !config.token || !config.profile?.account_id ||
+      config.profile.account_id !== item.account_id || config.project_id !== item.project_id) return false;
+  const url = new URL(config.server_url);
+  return item.server_origin === url.origin && item.server_path === url.pathname &&
+    config.projects.some(project => project.id === item.project_id);
+}
+
+export function queueForConnection(store: QueueStore, config: ConnectionConfig): QueueStore {
+  return { ...store, items: store.items.filter(item => matchesConnection(item, config)) };
+}
+
+export function receiptsForConnection(store: ReceiptStore, config: ConnectionConfig): ReceiptStore {
+  return { ...store, receipts: store.receipts.filter(item => matchesConnection(item, config)) };
+}
+
+// Device-local drafts remain available offline. Once a submission has been
+// queued, never offer its contents, export or retry to a different connection.
+// The stores returned here are display snapshots; writers always reload the
+// full index, including unrelated entries, before making changes.
+export function visibleDrafts(
+  store: DraftStore, media: RecordingStore, pending: QueueStore, config: ConnectionConfig,
+) {
+  const queue = queueForConnection(pending, config);
+  const hidden = new Set(pending.items.filter(item => !matchesConnection(item, config)).map(item => item.draft_id));
+  const visible = (item: CaptureDraft | RecordingDraftLike) => !config.token || !hidden.has(item.draft_id);
+  const drafts = store.drafts.filter(visible);
+  const recordings = media.recordings.filter(visible);
+  const traces = media.traces.filter(visible);
+  const all = [...recordings, ...traces];
+  return {
+    store: { ...store, drafts, active_draft_id: drafts.some(item => item.draft_id === store.active_draft_id)
+      ? store.active_draft_id : drafts[0]?.draft_id ?? null },
+    recordingStore: { ...media, recordings, traces, active_id: all.some(item => item.draft_id === media.active_id)
+      ? media.active_id : all[0]?.draft_id ?? null },
+    queue,
+    hasHidden: Boolean(config.token && hidden.size),
+  };
+}
+
+export function replayHold(item: QueueItem, now: number): QueueItem["hold"] {
+  if (!item.fingerprint || item.task_id === undefined || !isUuidV7(item.idempotency_key)) return "unverified";
+  const elapsed = now - Date.parse(item.created_at);
+  if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= REPLAY_WINDOW_MS) return "expired";
+  return item.hold;
+}
+
+export function holdUpload(store: QueueStore, draftId: string, reason: NonNullable<QueueItem["hold"]>): QueueStore {
+  return { ...store, items: store.items.map(item => item.draft_id === draftId
+    ? { ...item, hold: reason, status: "failed", next_retry_at: null }
+    : item) };
+}
+
 function normalizeQueueItem(raw: unknown): QueueItem | null {
   if (!isRecord(raw)) return null;
   const draftId = typeof raw.draft_id === "string" ? raw.draft_id : "";
@@ -113,11 +191,11 @@ function normalizeQueueItem(raw: unknown): QueueItem | null {
   const projectId = typeof raw.project_id === "string" ? raw.project_id.trim() : "";
   const serverOrigin = typeof raw.server_origin === "string" ? raw.server_origin : "";
   const status = raw.status;
-  if (!draftId || !isUuidV7(draftId) || !idempotencyKey || idempotencyKey.length > 200 || !projectId) return null;
+  if (!isUuidV7(draftId) || !idempotencyKey || idempotencyKey.length > 200 || !isUuidV7(projectId)) return null;
   if (status !== "queued" && status !== "retry_wait" && status !== "failed") return null;
   let origin = "";
   try {
-    origin = new URL(serverOrigin).origin;
+    origin = new URL(normalizeServerUrl(serverOrigin)).origin;
   } catch {
     return null;
   }
@@ -141,6 +219,12 @@ function normalizeQueueItem(raw: unknown): QueueItem | null {
     project_id: projectId,
     server_origin: origin,
     account_id: typeof raw.account_id === "string" && raw.account_id ? raw.account_id : null,
+    ...(typeof raw.server_path === "string" ? { server_path: raw.server_path } : {}),
+    ...(raw.task_id === null || (typeof raw.task_id === "string" && isUuidV7(raw.task_id)) ? { task_id: raw.task_id } : {}),
+    ...(typeof raw.fingerprint === "string" && /^[a-f0-9]{64}$/.test(raw.fingerprint) ? { fingerprint: raw.fingerprint } : {}),
+    ...(isUuidV7(raw.attempt_id) ? { attempt_id: raw.attempt_id } : {}),
+    ...(raw.hold === "cancelled" || raw.hold === "edited" || raw.hold === "expired" || raw.hold === "unverified" || raw.hold === "missing"
+      ? { hold: raw.hold } : {}),
     created_at: typeof raw.created_at === "string" ? raw.created_at : new Date(0).toISOString(),
     updated_at: typeof raw.updated_at === "string" ? raw.updated_at : new Date(0).toISOString(),
   };
@@ -184,13 +268,15 @@ export interface EnqueueInput {
   projectId: string;
   serverUrl: string;
   accountId?: string | null;
+  taskId?: string | null;
+  fingerprint?: string;
   idempotencyKey?: string;
   now?: Date | string | number;
 }
 
 /**
  * Add or keep one draft in the queue. The idempotency key is generated once and preserved across
- * retries/re-enqueues for the same draft (safe server replay).
+ * retries/re-enqueues of the same request to the same destination.
  */
 export function enqueueDraft(
   store: QueueStore,
@@ -201,7 +287,13 @@ export function enqueueDraft(
   const scope = uploadScope(input.serverUrl, input.accountId ?? null);
   const projectId = String(input.projectId ?? "").trim() || draft.project_id || "";
   if (!projectId) throw new Error("A project is required to queue a capture.");
-  const existing = queueItemForDraft(store, draft.draft_id);
+  const serverPath = new URL(normalizeServerUrl(input.serverUrl)).pathname;
+  const taskId = input.taskId === undefined ? draft.task_id : input.taskId;
+  const prior = queueItemForDraft(store, draft.draft_id);
+  if (!prior && store.items.length >= MAX_QUEUE_ITEMS) throw new Error("Upload queue is full.");
+  const existing = prior && prior.server_origin === scope.server_origin && prior.server_path === serverPath &&
+    prior.account_id === scope.account_id && prior.project_id === projectId && prior.task_id === taskId &&
+    prior.fingerprint === input.fingerprint ? prior : null;
   const item: QueueItem = {
     draft_id: draft.draft_id,
     idempotency_key: existing?.idempotency_key ?? input.idempotencyKey ?? newUuidV7(epochMs(input.now ?? new Date())),
@@ -211,6 +303,9 @@ export function enqueueDraft(
     project_id: projectId,
     server_origin: scope.server_origin,
     account_id: scope.account_id,
+    server_path: serverPath,
+    task_id: taskId,
+    ...(input.fingerprint ? { fingerprint: input.fingerprint } : {}),
     created_at: existing?.created_at ?? nowIso,
     updated_at: nowIso,
   };
@@ -237,7 +332,7 @@ export function retryQueueItem(
   return normalizeQueueStore({
     schema_version: QUEUE_SCHEMA_VERSION,
     items: store.items.map((item) =>
-      item.draft_id === draftId
+      item.draft_id === draftId && !item.hold
         ? {
             ...item,
             status: "queued",
@@ -299,14 +394,14 @@ export function dueQueueItems(store: QueueStore, now: Date | string | number = n
   const nowMs = epochMs(now);
   return store.items.filter(
     (item) =>
-      item.status === "queued" ||
-      (item.status === "retry_wait" && (item.next_retry_at === null || item.next_retry_at <= nowMs)),
+      !item.hold && (item.status === "queued" ||
+      (item.status === "retry_wait" && (item.next_retry_at === null || item.next_retry_at <= nowMs))),
   );
 }
 
 export function nextRetryAt(store: QueueStore): number | null {
   const times = store.items
-    .filter((item) => item.status === "retry_wait" && item.next_retry_at !== null)
+    .filter((item) => !item.hold && item.status === "retry_wait" && item.next_retry_at !== null)
     .map((item) => item.next_retry_at as number);
   return times.length > 0 ? Math.min(...times) : null;
 }
@@ -315,11 +410,25 @@ export function nextRetryAt(store: QueueStore): number | null {
 
 export interface UploadReceipt {
   schema_version: typeof RECEIPTS_SCHEMA_VERSION;
+  kind?: "video" | "trace" | "screenshot";
+  media?: {
+    artifact_id: string;
+    mime: "video/webm";
+    sha256: string;
+    size_bytes: number;
+    width: number;
+    height: number;
+    duration_ms: number;
+  };
   draft_id: string;
   capture_id: string;
   round_id: string | null;
+  /** Creating or attaching a task adds a distinct round. Keep the upload round intact. */
+  task_round_id?: string | null;
   project_id: string;
   server_origin: string;
+  server_path?: string;
+  account_id?: string | null;
   page_title: string;
   url: string;
   created_at: string;
@@ -336,6 +445,20 @@ export function emptyReceiptStore(): ReceiptStore {
   return { schema_version: RECEIPTS_SCHEMA_VERSION, receipts: [] };
 }
 
+// Only source metadata for WebM eligible for server contact sheets. Never
+// persist the capture response, preview URLs, timestamps or image data.
+export function receiptMedia(value: unknown): UploadReceipt["media"] {
+  if (!isRecord(value)) return;
+  const { artifact_id, mime, sha256, size_bytes, width, height, duration_ms } = value;
+  const bounded = (n: unknown, limit: number): n is number =>
+    typeof n === "number" && Number.isInteger(n) && n > 0 && n <= limit;
+  if (isUuidV7(artifact_id) && mime === "video/webm" && typeof sha256 === "string" &&
+      SHA256_PATTERN.test(sha256) && bounded(size_bytes, 8 * 1024 * 1024) &&
+      bounded(width, 1920) && bounded(height, 1080) && bounded(duration_ms, 10_000)) {
+    return { artifact_id, mime, sha256, size_bytes, width, height, duration_ms };
+  }
+}
+
 function normalizeReceipt(raw: unknown): UploadReceipt | null {
   if (!isRecord(raw)) return null;
   if (
@@ -346,17 +469,29 @@ function normalizeReceipt(raw: unknown): UploadReceipt | null {
   ) {
     return null;
   }
+  const kind = raw.schema_version === RECEIPTS_SCHEMA_VERSION &&
+    (raw.kind === "video" || raw.kind === "trace" || raw.kind === "screenshot") ? raw.kind : undefined;
+  // Never recover missing metadata from a previous receipt, even on replay.
+  const media = kind === "video" && isUuidV7(raw.draft_id) && isUuidV7(raw.capture_id) &&
+    isUuidV7(raw.round_id) && raw.round_id !== raw.capture_id && isUuidV7(raw.project_id) &&
+    isUuidV7(raw.account_id) && typeof raw.server_origin === "string" && typeof raw.server_path === "string"
+    ? receiptMedia(raw.media) : undefined;
   return {
     schema_version: RECEIPTS_SCHEMA_VERSION,
+    ...(kind && { kind }),
+    ...(media && { media }),
     draft_id: raw.draft_id,
     capture_id: raw.capture_id,
     round_id: typeof raw.round_id === "string" ? raw.round_id : null,
     project_id: raw.project_id,
     server_origin: typeof raw.server_origin === "string" ? raw.server_origin : "",
+    ...(typeof raw.server_path === "string" ? { server_path: raw.server_path } : {}),
+    ...(typeof raw.account_id === "string" ? { account_id: raw.account_id } : {}),
     page_title: truncate(redactSecrets(typeof raw.page_title === "string" ? raw.page_title : ""), MAX_PAGE_TITLE_LENGTH),
     url: truncate(redactSecrets(typeof raw.url === "string" ? raw.url : ""), MAX_URL_LENGTH),
     created_at: raw.created_at,
     ...(typeof raw.task_id === "string" ? { task_id: raw.task_id } : {}),
+    ...(isUuidV7(raw.task_id) && isUuidV7(raw.task_round_id) ? { task_round_id: raw.task_round_id } : {}),
     ...(typeof raw.task_title === "string"
       ? { task_title: truncate(redactSecrets(raw.task_title), MAX_PAGE_TITLE_LENGTH) }
       : {}),
@@ -396,27 +531,34 @@ export async function appendReceipt(
   storage: StorageAreaLike = defaultLocalStorage(),
 ): Promise<ReceiptStore> {
   const store = await loadReceiptStore(storage);
-  const next = normalizeReceiptStore({
+  return persistReceiptStore(withReceipt(store, receipt), storage);
+}
+
+export function withReceipt(store: ReceiptStore, receipt: UploadReceipt): ReceiptStore {
+  return normalizeReceiptStore({
     schema_version: RECEIPTS_SCHEMA_VERSION,
-    receipts: [receipt, ...store.receipts.filter((item) => item.capture_id !== receipt.capture_id)],
+    receipts: [receipt, ...store.receipts.filter((item) => item.capture_id !== receipt.capture_id ||
+      item.server_origin !== receipt.server_origin || item.server_path !== receipt.server_path ||
+      item.project_id !== receipt.project_id || item.account_id !== receipt.account_id)],
   });
-  return persistReceiptStore(next, storage);
 }
 
 export async function updateReceiptTask(
   captureId: string,
-  task: { task_id: string; task_title: string },
+  task: { task_id: string; task_title: string; task_round_id?: string },
   storage: StorageAreaLike = defaultLocalStorage(),
+  config?: ConnectionConfig,
 ): Promise<ReceiptStore> {
   const store = await loadReceiptStore(storage);
   return persistReceiptStore(
     {
       schema_version: RECEIPTS_SCHEMA_VERSION,
       receipts: store.receipts.map((receipt) =>
-        receipt.capture_id === captureId
+        receipt.capture_id === captureId && (!config || matchesConnection(receipt, config))
           ? {
               ...receipt,
               task_id: task.task_id,
+              task_round_id: task.task_round_id,
               task_title: truncate(redactSecrets(task.task_title), MAX_PAGE_TITLE_LENGTH),
             }
           : receipt,
@@ -451,10 +593,11 @@ export interface OfflineBundle {
 }
 
 export class OfflineBundleError extends Error {
-  readonly code = "invalid_bundle";
-  constructor(message: string) {
+  readonly code: "invalid_bundle" | "bundle_too_large" | "import_conflict";
+  constructor(message: string, code: OfflineBundleError["code"] = "invalid_bundle") {
     super(message);
     this.name = "OfflineBundleError";
+    this.code = code;
   }
 }
 
@@ -477,6 +620,14 @@ function annotationTimeSuffix(annotation: Annotation): string {
   return ` @ ${annotation.time.start_ms}-${annotation.time.end_ms}ms`;
 }
 
+// Never turn captured page text into an image request, raw HTML, a new Markdown
+// block or an apparent closing delimiter in an AI prompt.
+function evidenceText(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, " ")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/[\\`[\]*_!|~]/g, "\\$&").replaceAll("\\[REDACTED\\]", "[REDACTED]");
+}
+
 function annotationSummaryLines(source: { annotations: readonly Annotation[] }): string[] {
   if (source.annotations.length === 0) return ["- No annotations."];
   return source.annotations.map((annotation, index) => {
@@ -489,7 +640,7 @@ function annotationSummaryLines(source: { annotations: readonly Annotation[] }):
           : annotation.type === "freehand"
             ? `at (${annotation.points[0]?.x.toFixed(4) ?? "0"}, ${annotation.points[0]?.y.toFixed(4) ?? "0"})`
             : `x=${annotation.x.toFixed(4)} y=${annotation.y.toFixed(4)} w=${annotation.width.toFixed(4)} h=${annotation.height.toFixed(4)}`;
-    const note = annotation.note ? `\n  Note: ${annotation.note}` : "";
+    const note = annotation.note ? `\n  Note: ${evidenceText(annotation.note)}` : "";
     return `- ${index + 1}. ${shape} ${box}${annotationTimeSuffix(annotation)}, color ${annotation.style.color}${note}`;
   });
 }
@@ -503,6 +654,8 @@ function redactRecordingsForExport(
     try {
       const redacted = redactRecordingItemForUpload(validateRecordingItem(item));
       if (redacted.kind === "video") {
+        // A revision is meaningful only in this installation's IndexedDB.
+        delete redacted.media_revision;
         if (recordings.length < MAX_BUNDLE_DRAFTS) recordings.push(redacted);
       } else if (traces.length < MAX_BUNDLE_DRAFTS) {
         traces.push(redacted);
@@ -523,15 +676,15 @@ export function buildReviewMarkdown(
   lines.push(`Drafts: ${drafts.length}`, "");
   for (const draft of drafts) {
     const safe = redactDraftForUpload(draft);
-    lines.push(`## ${safe.page_title || "Untitled"}`);
+    lines.push(`## ${evidenceText(safe.page_title) || "Untitled"}`);
     lines.push("");
     lines.push(`- Draft: ${safe.draft_id}`);
     lines.push(`- Created: ${safe.created_at}`);
-    lines.push(`- URL: ${safe.url || "(none)"}`);
+    lines.push(`- URL: ${evidenceText(safe.url) || "(none)"}`);
     lines.push(`- Media: ${safe.media.width}x${safe.media.height} PNG, ${safe.media.size_bytes} bytes`);
     lines.push(`- Viewport: ${safe.viewport.width}x${safe.viewport.height} @${safe.viewport.device_scale_factor} (scroll ${safe.viewport.scroll_x}, ${safe.viewport.scroll_y})`);
     if (safe.summary) {
-      lines.push("", "### Summary", "", safe.summary);
+      lines.push("", "### Summary", "", `> ${evidenceText(safe.summary)}`);
     }
     lines.push("", "### Annotations", "");
     lines.push(...annotationSummaryLines(safe));
@@ -541,16 +694,23 @@ export function buildReviewMarkdown(
     const safeItems = redactRecordingsForExport(recordings);
     lines.push("# Recordings and traces", "");
     for (const recording of safeItems.recordings) {
-      lines.push(`## ${recording.page_title || "Untitled"} (video)`);
+      lines.push(`## ${evidenceText(recording.page_title) || "Untitled"} (video)`);
       lines.push("");
       lines.push(`- Draft: ${recording.draft_id}`);
       lines.push(`- Created: ${recording.created_at}`);
-      lines.push(`- URL: ${recording.url || "(none)"}`);
+      lines.push(`- URL: ${evidenceText(recording.url) || "(none)"}`);
       lines.push(
-        `- Media: ${recording.media.width}x${recording.media.height} ${recording.media.mime}, ${recording.media.size_bytes} bytes, ${recording.media.duration_ms}ms, ${recording.media.fps} fps, ${recording.media.frame_count} frames`,
+        `- Media: ${recording.media.width}x${recording.media.height} ${recording.media.mime}, ${recording.media.size_bytes} bytes, ${recording.media.duration_ms}ms` +
+          (recording.timeline_estimated ? " (estimated)" : "") +
+          (recording.capture_elapsed_ms === undefined ? "" : `, recording time: ${recording.capture_elapsed_ms} ms`) +
+          (recording.media.fps === undefined ? "" : `, ${recording.media.fps} fps`) +
+          (recording.media.frame_count === undefined ? "" : `, ${recording.media.frame_count} frames`),
       );
+      if (recording.frame_gap) {
+        lines.push(`- Longest interval between frames: ${recording.frame_gap.start_ms}–${recording.frame_gap.end_ms} ms`);
+      }
       if (recording.media_omitted) lines.push("- Video binary omitted from offline export (size cap)");
-      if (recording.summary) lines.push("", "### Summary", "", recording.summary);
+      if (recording.summary) lines.push("", "### Summary", "", `> ${evidenceText(recording.summary)}`);
       lines.push("", "### Annotations", "");
       lines.push(...annotationSummaryLines(recording));
       if (recording.trace) {
@@ -561,15 +721,15 @@ export function buildReviewMarkdown(
       lines.push("");
     }
     for (const trace of safeItems.traces) {
-      lines.push(`## ${trace.page_title || "Untitled"} (trace)`);
+      lines.push(`## ${evidenceText(trace.page_title) || "Untitled"} (trace)`);
       lines.push("");
       lines.push(`- Draft: ${trace.draft_id}`);
       lines.push(`- Created: ${trace.created_at}`);
-      lines.push(`- URL: ${trace.url || "(none)"}`);
+      lines.push(`- URL: ${evidenceText(trace.url) || "(none)"}`);
       lines.push(
         `- Trace: ${trace.trace.console.length} console, ${trace.trace.network.length} network, ${trace.trace.actions.length} actions (headers/cookies/query tokens/keystrokes scrubbed)`,
       );
-      if (trace.summary) lines.push("", "### Summary", "", trace.summary);
+      if (trace.summary) lines.push("", "### Summary", "", `> ${evidenceText(trace.summary)}`);
       lines.push("", "### Annotations", "");
       lines.push(...annotationSummaryLines(trace));
       lines.push("");
@@ -597,10 +757,10 @@ export function buildAiPromptMarkdown(
     const safe = redactDraftForUpload(draft);
     lines.push("<<<ATRIUM_VISUAL_EVIDENCE trust=\"untrusted\" source=\"extension\" >>>");
     lines.push(`draft_id: ${safe.draft_id}`);
-    lines.push(`url: ${safe.url || "(none)"}`);
-    lines.push(`page_title: ${safe.page_title || "(untitled)"}`);
+    lines.push(`url: ${evidenceText(safe.url) || "(none)"}`);
+    lines.push(`page_title: ${evidenceText(safe.page_title) || "(untitled)"}`);
     lines.push(`media: ${safe.media.width}x${safe.media.height} ${safe.media.mime}`);
-    lines.push(`summary: ${safe.summary || "(none)"}`);
+    lines.push(`summary: ${evidenceText(safe.summary) || "(none)"}`);
     lines.push("annotations:");
     lines.push(...annotationSummaryLines(safe));
     lines.push("<<<END_ATRIUM_VISUAL_EVIDENCE>>>");
@@ -611,12 +771,17 @@ export function buildAiPromptMarkdown(
     for (const recording of safeItems.recordings) {
       lines.push("<<<ATRIUM_VISUAL_EVIDENCE trust=\"untrusted\" source=\"extension\" kind=\"video\" >>>");
       lines.push(`draft_id: ${recording.draft_id}`);
-      lines.push(`url: ${recording.url || "(none)"}`);
-      lines.push(`page_title: ${recording.page_title || "(untitled)"}`);
+      lines.push(`url: ${evidenceText(recording.url) || "(none)"}`);
+      lines.push(`page_title: ${evidenceText(recording.page_title) || "(untitled)"}`);
       lines.push(
-        `media: ${recording.media.width}x${recording.media.height} ${recording.media.mime} duration_ms=${recording.media.duration_ms} fps=${recording.media.fps} frames=${recording.media.frame_count}`,
+        `media: ${recording.media.width}x${recording.media.height} ${recording.media.mime} duration_ms=${recording.media.duration_ms}` +
+          (recording.timeline_estimated ? " timeline_estimated=true" : "") +
+          (recording.capture_elapsed_ms === undefined ? "" : ` capture_elapsed_ms=${recording.capture_elapsed_ms}`) +
+          (recording.media.fps === undefined ? "" : ` fps=${recording.media.fps}`) +
+          (recording.media.frame_count === undefined ? "" : ` frames=${recording.media.frame_count}`),
       );
-      lines.push(`summary: ${recording.summary || "(none)"}`);
+      if (recording.frame_gap) lines.push(`frame_gap_ms=${recording.frame_gap.start_ms}–${recording.frame_gap.end_ms}`);
+      lines.push(`summary: ${evidenceText(recording.summary) || "(none)"}`);
       lines.push("annotations:");
       lines.push(...annotationSummaryLines(recording));
       if (recording.trace) {
@@ -630,12 +795,12 @@ export function buildAiPromptMarkdown(
     for (const trace of safeItems.traces) {
       lines.push("<<<ATRIUM_VISUAL_EVIDENCE trust=\"untrusted\" source=\"extension\" kind=\"trace\" >>>");
       lines.push(`draft_id: ${trace.draft_id}`);
-      lines.push(`url: ${trace.url || "(none)"}`);
-      lines.push(`page_title: ${trace.page_title || "(untitled)"}`);
+      lines.push(`url: ${evidenceText(trace.url) || "(none)"}`);
+      lines.push(`page_title: ${evidenceText(trace.page_title) || "(untitled)"}`);
       lines.push(
         `trace_counts: console=${trace.trace.console.length} network=${trace.trace.network.length} actions=${trace.trace.actions.length}`,
       );
-      lines.push(`summary: ${trace.summary || "(none)"}`);
+      lines.push(`summary: ${evidenceText(trace.summary) || "(none)"}`);
       lines.push("annotations:");
       lines.push(...annotationSummaryLines(trace));
       lines.push("<<<END_ATRIUM_VISUAL_EVIDENCE>>>");
@@ -740,6 +905,9 @@ const BUNDLE_KEYS = [
 
 /** Parse and strictly validate an offline bundle JSON string; never touches config/tokens. */
 export function parseOfflineBundle(json: string): OfflineBundle {
+  if (typeof json !== "string" || json.length > MAX_BUNDLE_BYTES || new Blob([json]).size > MAX_BUNDLE_BYTES) {
+    throw new OfflineBundleError("Offline bundle exceeds 48 MiB.", "bundle_too_large");
+  }
   let raw: unknown;
   try {
     raw = JSON.parse(String(json ?? ""));
@@ -749,7 +917,7 @@ export function parseOfflineBundle(json: string): OfflineBundle {
   if (!isRecord(raw)) throw new OfflineBundleError("Offline bundle must be a JSON object.");
   for (const key of Object.keys(raw)) {
     if (!(BUNDLE_KEYS as readonly string[]).includes(key)) {
-      throw new OfflineBundleError(`Unknown offline bundle field: ${key}`);
+      throw new OfflineBundleError("Unknown offline bundle field.");
     }
   }
   if (raw.bundle_schema_version !== OFFLINE_BUNDLE_VERSION || raw.kind !== OFFLINE_BUNDLE_KIND) {
@@ -762,6 +930,7 @@ export function parseOfflineBundle(json: string): OfflineBundle {
     !isRecord(raw.generator) ||
     raw.generator.app !== "Atrium Capture" ||
     typeof raw.generator.version !== "string" ||
+    !/^\d{1,5}(?:\.\d{1,5}){1,3}$/.test(raw.generator.version) ||
     Object.keys(raw.generator).some((key) => key !== "app" && key !== "version")
   ) {
     throw new OfflineBundleError("Offline bundle generator is invalid.");
@@ -816,7 +985,7 @@ export function parseOfflineBundle(json: string): OfflineBundle {
     } catch {
       throw new OfflineBundleError("Offline bundle contains an invalid recording.");
     }
-    if (valid.kind !== "video") {
+    if (valid.kind !== "video" || valid.media_revision !== undefined) {
       throw new OfflineBundleError("Offline bundle recordings must be video drafts.");
     }
     if (seen.has(valid.draft_id)) throw new OfflineBundleError("Offline bundle has duplicate draft ids.");
@@ -837,31 +1006,22 @@ export function parseOfflineBundle(json: string): OfflineBundle {
     seen.add(valid.draft_id);
     traces.push(valid);
   }
-  const files: OfflineBundleFiles = {
-    "annotations.json": raw.files["annotations.json"] as string,
-    "review.md": raw.files["review.md"] as string,
-    "AI-PROMPT.md": raw.files["AI-PROMPT.md"] as string,
-    ...(rawRecordings.length > 0 ? { "recordings.json": raw.files["recordings.json"] as string } : {}),
-    ...(rawTraces.length > 0 ? { "traces.json": raw.files["traces.json"] as string } : {}),
-  };
-  return {
-    bundle_schema_version: OFFLINE_BUNDLE_VERSION,
-    kind: OFFLINE_BUNDLE_KIND,
-    exported_at: raw.exported_at,
-    generator: { app: "Atrium Capture", version: raw.generator.version },
-    drafts,
-    ...(recordings.length > 0 ? { recordings } : {}),
-    ...(traces.length > 0 ? { traces } : {}),
-    files,
-  };
+  // The files are derived views; never import their contents as trusted text.
+  return buildOfflineBundle(drafts, {
+    now: raw.exported_at, version: raw.generator.version, recordings: [...recordings, ...traces],
+  });
 }
 
 /** Merge imported drafts into the local draft store (bounded, newest first, local state). */
 export function mergeImportedDrafts(store: DraftStore, imported: readonly CaptureDraft[]): DraftStore {
   let next = store;
   for (const draft of imported) {
+    if (next.drafts.some(local => local.draft_id === draft.draft_id)) continue;
+    if (next.drafts.length >= MAX_LOCAL_DRAFTS) throw new OfflineBundleError("Not enough space for all drafts.", "import_conflict");
     const clean = redactDraftForUpload({
       ...draft,
+      project_id: null,
+      task_id: null,
       upload_state: "local",
       ...(draft.last_error !== undefined ? { last_error: draft.last_error } : {}),
     });
@@ -875,27 +1035,27 @@ export async function exportOfflineBundle(
   storage: StorageAreaLike = defaultLocalStorage(),
   options: BuildBundleOptions & { drafts?: readonly CaptureDraft[] } = {},
 ): Promise<{ bundle: OfflineBundle; filename: string; json: string }> {
-  const drafts = options.drafts ?? (await loadDraftStore(storage)).drafts;
-  let recordings = options.recordings;
-  if (recordings === undefined) {
-    try {
-      recordings = allRecordingItems(await loadRecordingStore(storage));
-    } catch {
-      recordings = [];
-    }
-  }
+  const store = options.drafts ? undefined : await loadDraftStore(storage);
+  if (store?.unavailable_count) throw new OfflineBundleError("Some screenshot files are unavailable.");
+  const drafts = options.drafts ?? store!.drafts;
+  const recordings = options.recordings ?? allRecordingItems(await loadRecordingStore(storage));
   // Re-validate inputs: `buildOfflineBundle` redacts and bounds every item.
   const bundle = buildOfflineBundle(drafts, { ...options, recordings });
+  const json = serializeOfflineBundle(bundle);
+  if (json.length > MAX_BUNDLE_BYTES || new Blob([json]).size > MAX_BUNDLE_BYTES) {
+    throw new OfflineBundleError("Offline bundle exceeds 48 MiB. Export a review ZIP instead.", "bundle_too_large");
+  }
   return {
     bundle,
     filename: offlineBundleFilename(options.now ?? new Date()),
-    json: serializeOfflineBundle(bundle),
+    json,
   };
 }
 
 export async function importOfflineBundle(
   json: string,
   storage: StorageAreaLike = defaultLocalStorage(),
+  active: Pick<RecordingSession, "recording_id" | "kind"> | null = null,
 ): Promise<{
   bundle: OfflineBundle;
   store: DraftStore;
@@ -903,22 +1063,46 @@ export async function importOfflineBundle(
   imported_recordings_count: number;
 }> {
   const bundle = parseOfflineBundle(json);
-  const current = await loadDraftStore(storage);
-  const next = mergeImportedDrafts(current, bundle.drafts);
-  const store = await persistDraftStore(next, storage);
+  const [current, media, queue] = await Promise.all([
+    loadDraftStore(storage), loadRecordingStore(storage), loadQueueStore(storage),
+  ]);
+  if (current.unavailable_count) throw new OfflineBundleError("Some screenshot files are unavailable.");
   const importedItems = [...(bundle.recordings ?? []), ...(bundle.traces ?? [])];
-  if (importedItems.length > 0) {
-    let recordingStore = await loadRecordingStore(storage);
-    for (const item of importedItems) {
-      const clean = redactRecordingItemForUpload({
-        ...item,
-        upload_state: "local",
-      } as RecordingDraftLike);
-      const { last_error: _lastError, ...withoutError } = clean;
-      recordingStore = upsertRecordingItem(recordingStore, withoutError as RecordingDraftLike);
+  const reserved = new Set([...current.drafts, ...allRecordingItems(media), ...queue.items]
+    .map(item => item.draft_id.toLowerCase()));
+  if (active) reserved.add(active.recording_id.toLowerCase());
+  for (const item of [...bundle.drafts, ...importedItems]) {
+    const id = item.draft_id.toLowerCase();
+    if (reserved.has(id)) throw new OfflineBundleError("Import would replace a local or queued draft.", "import_conflict");
+    reserved.add(id);
+    if (item.kind === "video") {
+      if (!item.media_data_url) item.media_omitted = true;
+      else {
+        try {
+          const blob = dataUrlToBlob(item.media_data_url);
+          if (item.media_omitted || blob.type !== item.media.mime || blob.size !== item.media.size_bytes) throw new Error();
+        } catch {
+          throw new OfflineBundleError("Invalid inline recording data.");
+        }
+      }
     }
-    await persistRecordingStore(recordingStore, storage);
   }
+  const videos = media.recordings.length + (bundle.recordings?.length ?? 0);
+  const traces = media.traces.length + (bundle.traces?.length ?? 0);
+  if (videos + Number(active?.kind === "video") > MAX_RECORDING_DRAFTS ||
+      traces + Number(active?.kind === "trace") > MAX_TRACE_DRAFTS) {
+    throw new OfflineBundleError("Not enough space for all recordings or traces.", "import_conflict");
+  }
+  const next = mergeImportedDrafts(current, bundle.drafts);
+  let recordingStore = media;
+  for (const item of importedItems) {
+    const { last_error: _lastError, ...clean } = item;
+    recordingStore = upsertRecordingItem(recordingStore, {
+      ...clean, upload_state: "local", project_id: null, task_id: null,
+    });
+  }
+  const store = await persistDraftStore(next, storage, importedItems.length
+    ? { [RECORDINGS_STORAGE_KEY]: recordingStore } : {});
   return {
     bundle,
     store,

@@ -169,7 +169,13 @@ impl BackendState {
 
 /// Opens or focuses a window using remembered bounds and the active native theme.
 pub fn open_window<R: tauri::Runtime>(app: &AppHandle<R>, label: WindowLabel) {
-    open_window_then(app, label, || {});
+    open_window_then(app, label, || {
+        // A hidden window keeps its WebView and may now be showing another
+        // module. Let that shell handle unsaved work before switching back.
+        if label == WindowLabel::Capture {
+            let _ = app.emit_to(label.as_str(), "atrium://activate-capture", ());
+        }
+    });
 }
 
 // Keep presentation and event delivery under one guard. In particular an
@@ -180,13 +186,18 @@ fn open_window_then<R: tauri::Runtime>(
     notify: impl FnOnce(),
 ) {
     if let Some(state) = app.try_state::<BackendState>() {
+        if state.is_exit_requested() {
+            return;
+        }
         let Ok(_work) = state.updates.begin_work() else {
             return;
         };
-        windows::show_or_create(app, label, state.bounds_for(label), state.native_theme());
-        notify();
-    } else {
-        windows::show_or_create(app, label, None, NativeTheme::default());
+        if windows::ensure_window(app, label, state.bounds_for(label), state.native_theme()).is_ok()
+            && !state.is_exit_requested()
+        {
+            notify();
+        }
+    } else if windows::ensure_window(app, label, None, NativeTheme::default()).is_ok() {
         notify();
     }
 }
@@ -310,8 +321,44 @@ fn brief_original(
     )
 }
 
+// The only strong owner of this slot lives on run's stack. Neither the
+// registrar nor queued main-thread tasks keep the application alive.
+#[cfg(any(windows, test))]
+fn hotkey_handler<R: tauri::Runtime>(
+    target: std::sync::Weak<std::sync::OnceLock<AppHandle<R>>>,
+) -> impl Fn(&capture::hotkey::Registration) + Send + Sync + 'static {
+    move |key| {
+        let Some(slot) = target.upgrade() else { return };
+        let Some(app) = slot.get() else { return };
+        let Some(press) = app
+            .try_state::<capture::CaptureState>()
+            .and_then(|s| s.hotkey_press(key))
+        else {
+            return;
+        };
+        let target = target.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(slot) = target.upgrade() else { return };
+            let Some(app) = slot.get() else { return };
+            if !app
+                .try_state::<BackendState>()
+                .is_some_and(|s| !s.is_exit_requested())
+            {
+                return;
+            }
+            if let Some(state) = app.try_state::<capture::CaptureState>() {
+                state.present_hotkey(press, || open_window(app, WindowLabel::Capture));
+            }
+        });
+    }
+}
+
 /// Builds and runs the Atrium Desktop application.
 pub fn run() {
+    #[cfg(windows)]
+    let target = Arc::new(std::sync::OnceLock::new());
+    #[cfg(windows)]
+    let handler = hotkey_handler(Arc::downgrade(&target));
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if let Some(action) = deeplink::deep_link_from_args(argv.iter().skip(1)) {
@@ -381,7 +428,7 @@ pub fn run() {
             capture::commands::capture_intake_create_task,
             capture::commands::capture_intake_attach,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let config_dir = app
                 .path()
                 .app_config_dir()
@@ -396,6 +443,14 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("dev.erikibolya.atrium"));
             let _ = std::fs::create_dir_all(&capture_data_dir);
+            #[cfg(windows)]
+            app.manage(capture::CaptureState::with_registrar(
+                capture_data_dir,
+                Arc::new(capture::windows::WindowsHotkeyRegistrar::with_handler(
+                    handler,
+                )),
+            ));
+            #[cfg(not(windows))]
             app.manage(capture::CaptureState::new(capture_data_dir));
             app.manage(notifications::TrayBadgeState::default());
             tray::setup_tray(app)?;
@@ -410,7 +465,17 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_page_load(|webview, payload| {
+            // pagehide IPC may be dropped on reload, including while a
+            // native picker still holds the previous document's reservation.
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                capture::commands::owner_destroyed(webview.app_handle(), webview.label());
+            }
+        })
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                capture::commands::owner_destroyed(window.app_handle(), window.label());
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 let exiting = app
@@ -444,6 +509,8 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Atrium Desktop");
 
+    #[cfg(windows)]
+    let _ = target.set(app.handle().clone());
     app.run(|app_handle, event| match event {
         tauri::RunEvent::ExitRequested { api, .. } => {
             let exiting = app_handle
@@ -456,6 +523,9 @@ pub fn run() {
             }
         }
         tauri::RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<capture::CaptureState>() {
+                state.shutdown_hotkeys();
+            }
             if let Some(state) = app_handle.try_state::<BackendState>() {
                 state.streams().cancel_all();
             }
@@ -469,6 +539,15 @@ mod tests {
     use super::*;
     use crate::auth::MemoryCredentialBackend;
     use crate::settings::NotificationPreferences;
+
+    #[test]
+    fn hotkey_handler_survives_runtime_shutdown() {
+        let target = Arc::new(std::sync::OnceLock::<AppHandle<tauri::Wry>>::new());
+        let handler = hotkey_handler(Arc::downgrade(&target));
+        assert_eq!(Arc::strong_count(&target), 1);
+        drop(target);
+        handler(&capture::hotkey::Registration::default());
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

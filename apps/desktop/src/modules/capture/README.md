@@ -129,24 +129,38 @@ immediately and starts saving a recovery copy on the first edit.
 
 - `capture_capabilities`, `capture_list_sources`, `capture_snapshot` — validated source
   enumeration and frozen PNG snapshot handoff.
-- `capture_thumbnail` — on Windows, the visible setup cards poll GDI for a bounded PNG
-  preview (480×270, 512 KiB). `geometry.rs` handles multi-monitor and DPI coordinates.
+- `capture_thumbnail` — on Windows, visible setup cards request bounded GDI
+  previews (480×270, 512 KiB) only after separate opt-in. The backend rechecks
+  source identity and geometry around the read. **Region** also accepts physical
+  pixel coordinates by keyboard. Confirm again after a source or mode change.
 - Linux lists only the source types offered by the ScreenCast portal. `portal:screen`
   and `portal:window` use unit bounds until the user picks a source. No thumbnails or
   restore tokens are requested. For a screenshot the calling window hides, receives
   one PipeWire frame and returns after the share closes. **Region** crops those same
   pixels locally. Escape discards the preview. Only the crop enters the draft.
-- `capture_video_start`, `capture_video_finished`, `capture_video_stop` and
+- `capture_page_id` establishes the current document for the native adapter.
+  `capture_video_start`, `capture_video_finished`, `capture_video_stop` and
   `capture_video_cancel` bind a consented recording to the calling window and session ID.
+  Start reserves the session before source selection and rechecks the document
+  when the picker returns. Reloading abandons the old session. An unconfirmed
+  cancellation keeps restart blocked while cleanup retries the original ID.
   The Linux recorder encodes silent VP8/WebM in an anonymous file (120 s, 1920×1080,
   30 fps, 64 MiB maximum). Its own clock stops capture even when the WebView is
-  suspended. A closed or resized source ends the clip early. The owner can collect
-  the result once or discard it. Windows recording remains unavailable.
+  suspended. Time starts when sharing is granted, including startup before the
+  first frame. The owner can collect the result once or discard it.
+- The default Windows build leaves recording disabled. With `windows-recording`,
+  choose a screen or window in the system picker. Windows Graphics Capture,
+  D3D11 and Media Foundation produce a silent H.264 MP4 under the same time,
+  geometry, frame rate and byte limits. Closing or resizing the selected source
+  may finish a shorter recording. A GPU or encoder error must discard it.
+  See [native acceptance](../../../../../docs/runbooks/windows-capture.md).
 - See [Linux dependencies](../../../../../docs/release/desktop.md#linux-x86_64-build-sign-and-bootstrap).
   Pasting and importing images remain available without a working portal or encoder.
-- `capture_hotkey_status`, `capture_hotkey_register`, `capture_hotkey_unregister` — accelerator
-  validation and conflict handling. Windows uses `WindowsHotkeyRegistrar`;
-  other platforms report `hotkey_unavailable`.
+- `capture_hotkey_status`, `capture_hotkey_register`, `capture_hotkey_unregister` —
+  opt in for this Windows session to open or focus Capture with **Ctrl+Shift+4**.
+  The shortcut takes no image and starts no recording. An existing window
+  handles `atrium://activate-capture` through its navigation guards. Quit
+  invalidates pending key presses and requests unregistration.
 - `capture_draft_save`, `capture_draft_load`, `capture_draft_list`, `capture_draft_delete` —
   local draft store under `<app data dir>/capture/drafts/v2-<owner hash>/<uuid>/` with
   atomically replaced `draft.json` and immutable `media.bin`. Legacy directories
@@ -154,9 +168,9 @@ immediately and starts saving a recovery copy on the first edit.
   rejects symlinks and Windows reparse points, limits metadata/media sizes and
   draft count, checks PNG/WebM/MP4 signatures and redacts text and trace JSON
   before persistence. Unix permissions are `0o700` for directories and `0o600`
-  for files. On Windows the
-  per-user `%APPDATA%` root ACL is inherited; explicit DACL tightening/verification is a
-  documented manual clean-profile smoke follow-up (not faked on Linux).
+  for files, with descriptor-relative access on Linux. Windows requires a
+  protected DACL for the current user's SID and rejects unverified permissions.
+  Check real NTFS inheritance and access with the Windows runbook.
 - `capture_upload` — multipart `metadata` + `media` (+ optional `trace`) upload to
   `POST /api/v1/projects/{project_id}/captures` with `Idempotency-Key`; media/trace caps,
   MIME magic checks, redaction, typed error envelope mapping (401/403/404/409/413/415/429 + 
@@ -227,15 +241,15 @@ After confirmation, another **Create design study** starts a separate study.
 ## Local verification
 
 ```bash
-export PATH="/d/dev/Atrium/.tools/win-x64/node:$PATH"
-npm test --prefix apps/desktop -- tests/p5_05_*.test.ts tests/p5_05_*.test.tsx
+npm test --prefix apps/desktop -- p5_05 p5_02_capture_previews capture-video linux-capture
 npm run typecheck --prefix apps/desktop
 npm run build --prefix apps/desktop
 node packages/tokens/scripts/lint-no-raw-colors.mjs apps/desktop/src/modules/capture apps/desktop/tests/p5_05_*
 
-export PATH="/c/Users/eriki/.cargo/bin:$PATH"
-cd apps/desktop/src-tauri && cargo test
+cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
+cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml -p atrium-windows-capture --all-targets
 ```
 
-Clean-profile Windows capture and hotkey smoke requires owner consent. Recording
-tests use an injected backend. Production recording is still unavailable.
+Clean-profile Windows capture and hotkey tests require owner consent. Synthetic
+fixtures and cross-compilation cannot verify the system picker, WebView2 or a
+device's encoder. Keep `windows-recording` opt-in until those checks pass.

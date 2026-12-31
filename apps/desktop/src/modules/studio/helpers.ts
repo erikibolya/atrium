@@ -162,7 +162,7 @@ export function adapterLabel(adapter: RendererAdapter | string | null | undefine
   return adapter;
 }
 
-export function viewportSummary(viewport: Viewport | null | undefined): string {
+export function viewportSummary(viewport: Pick<Viewport, "width" | "height"> | null | undefined): string {
   if (!viewport) return "—";
   return `${viewport.width}×${viewport.height}`;
 }

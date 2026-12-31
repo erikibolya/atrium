@@ -11,11 +11,12 @@
 use atrium_contracts::auth::PrincipalKind;
 use atrium_contracts::common::HEADER_ATRIUM_PROTOCOL;
 use atrium_contracts::updates::{
-    CheckoutSyncJobListResponse, CheckoutSyncStatus, ScheduleUpdateRequest, StaleBuildSnapshot,
-    UpdateJobListResponse, WorkerCheckoutSyncClaimRequest, WorkerCheckoutSyncClaimResponse,
-    WorkerCheckoutSyncJobDispatch, WorkerCheckoutSyncResultRequest,
-    WorkerCheckoutSyncResultResponse, WorkerUpdateClaimRequest, WorkerUpdateJobResponse,
-    WorkerUpdateStateReport, WorkerUpdateStateResponse, idempotency_key_issue,
+    AbandonUpdateRequest, CheckoutSyncJobListResponse, CheckoutSyncStatus, ScheduleUpdateRequest,
+    StaleBuildSnapshot, UpdateJobListResponse, WorkerCheckoutSyncClaimRequest,
+    WorkerCheckoutSyncClaimResponse, WorkerCheckoutSyncJobDispatch,
+    WorkerCheckoutSyncResultRequest, WorkerCheckoutSyncResultResponse, WorkerUpdateClaimRequest,
+    WorkerUpdateJobResponse, WorkerUpdateStateReport, WorkerUpdateStateResponse,
+    idempotency_key_issue,
 };
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::WORKER_PROTOCOL_VERSION;
@@ -76,6 +77,7 @@ pub(crate) fn router() -> Router<AppState> {
             post(reconcile_checkout_sync_protected),
         )
         .route("/api/v1/ops/updates/{job_id}", get(get_update_job))
+        .route("/api/v1/ops/updates/{job_id}/abandon", post(abandon_update))
         .route(
             "/api/v1/worker/update-jobs/claim",
             post(worker_claim_update_job),
@@ -352,6 +354,32 @@ async fn get_update_job(
     crate::api::http::json_ok(&job, None)
 }
 
+async fn abandon_update(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(job_id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_ops_actor(&principal, true)?;
+    let credential = MutationCredential::new(&principal, request.headers())?;
+    let job_id = parse_path_uuid(&job_id)?;
+    let body: AbandonUpdateRequest = read_update_json_body(request).await?;
+    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
+    let view = UpdateJobService::abandon_in_tx(
+        &mut tx,
+        job_id,
+        &body,
+        actor.account_id,
+        state.auth().now(),
+        state.config().worker_offline_after(),
+    )
+    .await?;
+    let response = crate::api::http::json_ok(&view, None)?;
+    credential.check_global(&state, tx.as_mut()).await?;
+    tx.commit().await.map_err(|e| database_error(&e))?;
+    Ok(response)
+}
+
 async fn get_stale_builds(
     State(state): State<AppState>,
     principal: Principal,
@@ -459,7 +487,12 @@ async fn worker_claim_update_job(
     ensure_worker_not_revoked(&state, worker_id).await?;
     let service = UpdateJobService::new(state.pool().clone());
     let job = service
-        .claim_scoped(worker_id, state.auth().now(), Some(&credential))
+        .claim_scoped(
+            worker_id,
+            state.auth().now(),
+            Some(&credential),
+            body.expected_job_id.as_deref(),
+        )
         .await
         .map_err(map_error)?;
     match job {

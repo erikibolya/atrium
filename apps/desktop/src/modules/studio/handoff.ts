@@ -1,20 +1,8 @@
-/**
- * Copy-paste mount snippets for the P6-01 shell/orchestrator. Everything Studio needs lives under
- * `apps/desktop/src/modules/studio/**`; no shared shell files are modified by this task.
- */
-export const studioMountSnippet = `import { StudioModule, createStudioApi, createFetchTransport, studioRouteDescriptor } from "./modules/studio";
+/** Mount examples for the shell. Use the same signed-in profile for Studio and proof. */
+export const studioMountSnippet = `import { StudioModule, StudioTaskProof, createStudioApi, studioRouteDescriptor } from "./modules/studio";
+import { createStudioBridgeTransport } from "./app/runtime/module-clients";
 
-// Shell owns auth/CSRF/token injection; the Studio adapter never holds credentials.
-const studioApi = createStudioApi(
-  createFetchTransport({
-    baseUrl: serverUrl,
-    fetchImpl: fetch,
-    headers: async () => ({
-      ...(await shellAuth.csrfHeaders()),   // X-CSRF-Token for cookie sessions
-      ...(await shellAuth.bearerHeaders()), // Authorization: Bearer ... for PAT profiles (never logged)
-    }),
-  }),
-);
+const studioApi = createStudioApi(createStudioBridgeTransport(apiClient));
 
 // window label "studio" -> product name "Atrium Design" (see studioRouteDescriptor)
 <StudioModule
@@ -29,17 +17,16 @@ const studioApi = createStudioApi(
     openModule: (module, ctx) => openWindow(module, ctx),
     connectionSlot: <StatusBarConnectionSlot />,
   }}
-  visualProofCompare={VisualProofCompare} // optional: P5-06 @atrium/ui component
+  visualProofSlot={context => <StudioTaskProof client={apiClient} context={context} />}
   onHandoffCreated={(response) => { /* optional Hub cache refresh for implementation task */ }}
   onStudyUpdated={(study) => { /* optional P6-02 realtime cache bridge */ }}
 />
 `;
 
-export const studioVisualProofSnippet = `// P5-06 seam: when @atrium/ui exports VisualProofCompare, pass it as a prop.
-// Studio renders it with { projectId, studyId, taskId, variantId, implementationTaskId, locale, onOpenTask }.
-import { VisualProofCompare } from "@atrium/ui";
-<StudioModule api={studioApi} visualProofCompare={VisualProofCompare} />
-// Without it, the Proof tab shows an honest handoff seam with the linked task and no fake proof.
+export const studioVisualProofSnippet = `// StudioTaskProof loads the approved implementation task's evidence on demand.
+// VisualProofCompare receives validated data and temporary blob URLs from the account-bound client.
+import { StudioModule, StudioTaskProof } from "./modules/studio";
+<StudioModule api={studioApi} visualProofSlot={context => <StudioTaskProof client={apiClient} context={context} />} />
 `;
 
 /** Optional P4-07 preview origin override (defaults to same-origin relative preview endpoints). */

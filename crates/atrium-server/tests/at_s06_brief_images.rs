@@ -1983,6 +1983,172 @@ async fn second_client_sees_original_dimensions_and_regions_without_duplication_
     assert_eq!(preserved_preview.header("content-type"), Some("image/png"));
 }
 
+async fn overlap_session_touch(
+    i: &Import,
+    parts: &[p2_07_support::MultipartPart],
+) -> (p2_07_support::TestResponse, p2_07_support::TestResponse) {
+    let app = &i.app;
+    let mut first = start_in_flight_upload(app, i.project, &i.brief, &i.session, parts).await;
+    first.wait_started().await;
+    // Hold the second request's actual last_seen_at update across the first
+    // publication's final credential check, without changing any grants.
+    sqlx::raw_sql(
+        "CREATE FUNCTION pause_touch() RETURNS trigger LANGUAGE plpgsql SET lock_timeout='15s' AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(6017); RETURN NEW; END $$;
+         CREATE TRIGGER pause_touch AFTER UPDATE OF last_seen_at ON sessions
+         FOR EACH ROW EXECUTE FUNCTION pause_touch()",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let mut barrier = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(6017)")
+        .execute(barrier.as_mut())
+        .await
+        .unwrap();
+    let second = i.submit();
+    tokio::pin!(second);
+    tokio::select! {
+        reply = &mut second => panic!("missing session touch: {}", reply.status),
+        () = support::db::wait_for_lock_wait(&app.pool, "UPDATE sessions", Some(true), "session touch") => {}
+    }
+    let finish = first.finish();
+    tokio::pin!(finish);
+    // Observe the blocking chain rather than relying on a delay or a particular
+    // SQL statement for the coordination between publication and session activity.
+    let wait = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks touch, pg_locks publication
+                 WHERE NOT touch.granted AND NOT publication.granted
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(touch.pid))
+                   AND touch.pid = ANY(pg_blocking_pids(publication.pid)))",
+            )
+            .fetch_one(barrier.as_mut())
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        reply = &mut finish => panic!("early publication: {} {}", reply.status, reply.text),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), wait) => result.expect("publication waiting for session activity"),
+    }
+    barrier.commit().await.unwrap();
+    tokio::join!(finish, second)
+}
+
+#[tokio::test]
+async fn import_during_pending_session_revocation_fails_closed() {
+    let Some(db) = migrated_test_db_or_skip("brief_pending_revoke").await else {
+        return;
+    };
+    let i = Import::new(&db).await;
+    let parts = [file_part("file", Some("full.png"), None, &i.original)];
+    let mut upload = start_in_flight_upload(&i.app, i.project, &i.brief, &i.session, &parts).await;
+    upload.wait_started().await;
+    let mut tx = i.app.pool.begin().await.unwrap();
+    sqlx::query("UPDATE sessions SET revoked_at=now() WHERE account_id=$1 RETURNING id")
+        .bind(i.owner)
+        .fetch_one(tx.as_mut())
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), upload.finish())
+        .await
+        .expect("publication must not wait on a pending session revocation");
+    reply.assert_error(StatusCode::CONFLICT, "conflict");
+    tx.commit().await.unwrap();
+    i.empty().await;
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn reimport_during_same_session_activity_preserves_the_attachment() {
+    let Some(db) = migrated_test_db_or_skip("brief_touch").await else {
+        return;
+    };
+    let i = Import::new(&db).await;
+    let app = &i.app;
+    let parts = [
+        file_part("file", Some("full.png"), None, &i.original),
+        file_part("preview", Some("small.png"), None, &i.preview),
+        text_part("regions", &regions_json()),
+        text_part("title", "Keep"),
+    ];
+    let (first, second) = overlap_session_touch(&i, &parts).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text);
+    assert_eq!(second.body["deduplicated"], true);
+    assert_eq!(second.body["image"], first.body["image"]);
+    assert_eq!(second.body["image"]["title"], "Keep");
+    assert_eq!(second.body["image"]["revision"], 1);
+    assert_eq!(std::fs::read(i.path(&i.original)).unwrap(), i.original);
+    assert_eq!(std::fs::read(i.path(&i.preview)).unwrap(), i.preview);
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM brief_images), (SELECT count(*) FROM artifacts),
+                (SELECT count(*) FROM brief_image_regions)",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 2, 2));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_repair_during_same_session_activity_preserves_annotations() {
+    let Some(db) = migrated_test_db_or_skip("brief_repair_touch").await else {
+        return;
+    };
+    let mut i = Import::new(&db).await;
+    i.preview.clone_from(&i.original);
+    let file = || file_part("file", Some("full.png"), None, &i.original);
+    let original = upload_image(
+        &i.app,
+        i.project,
+        &i.brief,
+        &i.session,
+        &[
+            file(),
+            text_part("title", "Keep"),
+            text_part("regions", &regions_json()),
+        ],
+    )
+    .await;
+    assert_eq!(original.status, StatusCode::CREATED, "{}", original.text);
+    let parts = [
+        file(),
+        file_part("preview", Some("small.png"), None, &i.preview),
+        text_part("regions", "[]"),
+        text_part("title", "Overwrite"),
+    ];
+    let (first, second) = overlap_session_touch(&i, &parts).await;
+    for reply in [first, second] {
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        assert_eq!(reply.body["deduplicated"], true);
+        let image = &reply.body["image"];
+        assert_eq!(image["id"], original.body["image"]["id"]);
+        assert_eq!(image["regions"], original.body["image"]["regions"]);
+        assert_eq!(image["title"], "Keep");
+        assert_eq!(image["revision"], 2);
+        assert_eq!(image["preview_available"], true);
+    }
+    assert_eq!(std::fs::read(i.path(&i.original)).unwrap(), i.original);
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM artifacts),
+                (SELECT count(*) FROM events WHERE type='brief.image_updated'),
+                (SELECT count(*) FROM audit_events WHERE action='brief.image_updated')",
+    )
+    .fetch_one(&i.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (2, 1, 1));
+    db.cleanup().await.unwrap();
+}
+
 #[tokio::test]
 async fn concurrent_reimports_are_idempotent_at_attachment_and_artifact_levels() {
     let Some(db) = migrated_test_db_or_skip("at_s06_brief_images_concurrent").await else {
@@ -2019,7 +2185,13 @@ async fn concurrent_reimports_are_idempotent_at_attachment_and_artifact_levels()
     );
     let mut statuses = [first.status, second.status];
     statuses.sort();
-    assert_eq!(statuses, [StatusCode::OK, StatusCode::CREATED]);
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CREATED],
+        "{} / {}",
+        first.text,
+        second.text
+    );
     let dedup_flags = [&first, &second]
         .iter()
         .map(|response| response.body["deduplicated"].as_bool().expect("dedup flag"))

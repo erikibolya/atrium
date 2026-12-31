@@ -445,6 +445,7 @@ async fn stale_build_endpoints_and_worker_update_state_flow() {
     let claim_uri = "/api/v1/worker/update-jobs/claim";
     let claim_body = serde_json::to_value(WorkerUpdateClaimRequest {
         worker_id: p3_09_support::worker_id(worker),
+        expected_job_id: None,
     })
     .expect("claim body");
     let pat_on_worker = send_json(
@@ -507,17 +508,50 @@ async fn stale_build_endpoints_and_worker_update_state_flow() {
     .await;
     missing_scope.assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
 
+    // A launcher configured for an older job must not consume this job's
+    // first delivery or invalidate another worker process's receipt.
+    for (expected, status, code) in [
+        (json!(Uuid::now_v7()), StatusCode::CONFLICT, "conflict"),
+        (Value::Null, StatusCode::BAD_REQUEST, "malformed_request"),
+        (
+            json!("bad-id"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+        ),
+    ] {
+        let rejected = send_json(
+            &app,
+            Method::POST,
+            claim_uri,
+            with_header(bearer_headers(&token), "x-atrium-protocol", "1"),
+            Some(&json!({"worker_id": worker, "expected_job_id": expected})),
+        )
+        .await;
+        rejected.assert_error(status, code);
+        assert!(!rejected.text.contains(&update_job_id));
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT status='requested' AND attempt=0 AND claimed_at IS NULL
+             FROM worker_update_jobs WHERE id=$1",
+        )
+        .bind(Uuid::parse_str(&update_job_id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(untouched);
+    }
+
     // Bound agent claims the signed update job.
     let claimed = send_json(
         &app,
         Method::POST,
         claim_uri,
         with_header(bearer_headers(&token), "x-atrium-protocol", "1"),
-        Some(&claim_body),
+        Some(&json!({"worker_id": worker, "expected_job_id": update_job_id})),
     )
     .await;
     assert_eq!(claimed.status, StatusCode::OK, "body: {}", claimed.text);
     assert_eq!(claimed.body["job"]["job_id"], update_job_id);
+    assert_eq!(claimed.body["job"]["attempt"], 1);
     assert_eq!(
         claimed.body["job"]["signed_manifest"]["signing_key_id"],
         p3_09_support::FIXTURE_KEY_ID

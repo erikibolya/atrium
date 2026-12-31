@@ -1,8 +1,11 @@
 // Input loading, converter dispatch and deterministic output assembly.
 
+import { checkedPath, readRegular } from "./files.mjs";
+import { parseJson } from "./json.mjs";
+import { checkBundle } from "./integrity.mjs";
 import fs from "node:fs";
 import path from "node:path";
-import { stableJson, sha256Prefixed, compareStrings } from "./util.mjs";
+import { stableJson, sha256Prefixed, compareStrings, storageKeyForSha256Hex, sha256Hex } from "./util.mjs";
 import { LIMITS, parseUserMap, sortErrors } from "./context.mjs";
 import { scanTextForSecrets } from "./redaction.mjs";
 import { convertAgentAtrium } from "./agentatrium.mjs";
@@ -21,34 +24,25 @@ const OUTPUT_FILES = {
 export { OUTPUT_FILES };
 
 export function loadJsonFile(filePath, label = "input") {
-  let stat;
+  let bytes;
   try {
-    stat = fs.lstatSync(filePath);
-  } catch {
-    return { ok: false, errors: [{ code: "input_missing", path: "/", message: `${label} file is missing.` }] };
-  }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    return { ok: false, errors: [{ code: "input_invalid", path: "/", message: `${label} must be a regular file.` }] };
-  }
-  if (stat.size > LIMITS.maxExportBytes) {
-    return { ok: false, errors: [{ code: "input_too_large", path: "/", message: `${label} exceeds the size cap.` }] };
-  }
-  let text;
-  try {
-    text = fs.readFileSync(filePath, "utf8");
-  } catch {
-    return { ok: false, errors: [{ code: "input_unreadable", path: "/", message: `${label} could not be read.` }] };
+    bytes = readRegular(filePath, LIMITS.maxExportBytes);
+  } catch (error) {
+    const code = error instanceof RangeError ? "input_too_large" : error.code === "ENOENT" ? "input_missing" : "input_invalid";
+    return { ok: false, errors: [{ code, path: "/", message: `${label} must be a readable regular file within the size cap.` }] };
   }
   try {
-    return { ok: true, value: JSON.parse(text) };
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return { ok: true, value: parseJson(text), bytes };
   } catch {
-    return { ok: false, errors: [{ code: "invalid_json", path: "/", message: `${label} is not valid JSON.` }] };
+    return { ok: false, errors: [{ code: "invalid_json", path: "/", message: `${label} contains invalid JSON or an unsupported number.` }] };
   }
 }
 
 export function resolveInput(inputPath) {
   let stat;
   try {
+    inputPath = checkedPath(inputPath);
     stat = fs.lstatSync(inputPath);
   } catch {
     return { ok: false, errors: [{ code: "input_missing", path: "/", message: "Input path is missing." }] };
@@ -95,7 +89,7 @@ export function loadUserMapFile(filePath) {
 
 export function convertRaw(rawExport, options = {}) {
   const errors = [];
-  if (options.activateKnowledge && !options.ownerApprovalLabel) {
+  if (options.activateKnowledge && !options.ownerApprovalLabel?.trim()) {
     errors.push({
       code: "owner_approval_required",
       path: "/options/activate_knowledge",
@@ -185,6 +179,8 @@ export function buildOutputs(converted) {
     id_map: converted.idMap,
     outputs,
   };
+  const issues = checkBundle(converted.payload, converted.manifest, plan);
+  if (issues.length) return { ok: false, errors: issues };
   const planText = stableJson(plan);
   const planSecretHits = scanOutputsForSecrets([["import-plan.json", planText]]);
   if (planSecretHits.length > 0) {
@@ -196,6 +192,9 @@ export function buildOutputs(converted) {
     };
   }
   const planBytes = Buffer.from(planText, "utf8");
+  if ([planBytes, manifestBytes, payloadBytes].some(bytes => bytes.length > LIMITS.maxExportBytes)) {
+    return { ok: false, errors: [{ code: "output_too_large", path: "/", message: "Split the export into smaller bundles." }] };
+  }
   return {
     ok: true,
     payload: converted.payload,
@@ -226,37 +225,40 @@ export function convertInput({ inputPath, artifactRoot, userMap, activateKnowled
     activateKnowledge: Boolean(activateKnowledge),
     ownerApprovalLabel: ownerApprovalLabel ?? "",
   });
-  return buildOutputs(converted);
+  const result = buildOutputs(converted);
+  if (result.ok) {
+    result.sourceRoots = [path.resolve(artifactRoot ?? resolved.defaultArtifactRoot)];
+    if (resolved.inputKind === "directory") result.sourceRoots.push(path.dirname(resolved.jsonPath));
+  }
+  return result;
 }
 
 export function writeOutputs(outDir, converted) {
   if (!converted.ok) return converted;
-  let existing = null;
+  let tmpDir;
   try {
-    existing = fs.lstatSync(outDir);
-  } catch {
-    existing = null;
-  }
-  if (existing) {
-    if (existing.isSymbolicLink() || !existing.isDirectory()) {
-      return { ok: false, errors: [{ code: "output_invalid", path: "/", message: "Output path must be a new or empty directory." }] };
+    outDir = checkedPath(outDir, true);
+    for (const root of converted.sourceRoots ?? []) {
+      const rel = path.relative(root, outDir);
+      if (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`)) {
+        return { ok: false, errors: [{ code: "output_invalid", path: "/", message: "Keep output outside source directories." }] };
+      }
     }
-    if (fs.readdirSync(outDir).length > 0) {
+    const existing = fs.lstatSync(outDir, { throwIfNoEntry: false });
+    if (existing && !existing.isDirectory()) {
+      return { ok: false, errors: [{ code: "output_invalid", path: "/", message: "Output must be a directory." }] };
+    }
+    if (existing && fs.readdirSync(outDir).length) {
       return { ok: false, errors: [{ code: "output_not_empty", path: "/", message: "Output directory must be empty." }] };
     }
-  }
-  const parent = path.dirname(path.resolve(outDir));
-  const tmpDir = path.join(parent, `${path.basename(outDir)}.tmp-legacy-import`);
-  try {
-    if (fs.existsSync(tmpDir)) {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-    fs.mkdirSync(tmpDir, { recursive: true });
-    fs.mkdirSync(path.join(tmpDir, "artifacts"), { recursive: true });
+    const parent = path.dirname(outDir);
+    fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+    tmpDir = fs.mkdtempSync(path.join(checkedPath(parent), ".legacy-import-"));
+    fs.mkdirSync(path.join(tmpDir, "artifacts"), { mode: 0o700 });
     const blobEntries = converted.manifest.blobs;
     for (const blob of blobEntries) {
       const bytes = converted.blobs.get(blob.storage_key);
-      if (!bytes) {
+      if (!bytes || storageKeyForSha256Hex(sha256Hex(bytes)) !== blob.storage_key || blob.path !== `artifacts/${blob.storage_key}`) {
         throw new Error("missing staged blob");
       }
       const target = path.join(tmpDir, ...blob.path.split("/"));
@@ -266,14 +268,13 @@ export function writeOutputs(outDir, converted) {
     fs.writeFileSync(path.join(tmpDir, OUTPUT_FILES.payload), converted.payloadBytes, { mode: 0o600 });
     fs.writeFileSync(path.join(tmpDir, OUTPUT_FILES.manifest), converted.manifestBytes, { mode: 0o600 });
     fs.writeFileSync(path.join(tmpDir, OUTPUT_FILES.plan), converted.planBytes, { mode: 0o600 });
-    if (existing) {
-      fs.rmdirSync(outDir);
-    }
-    fs.renameSync(tmpDir, path.resolve(outDir));
+    // POSIX replaces an empty directory atomically. On platforms that
+    // cannot do so, fail without first removing the operator's directory.
+    fs.renameSync(tmpDir, outDir);
     return { ok: true };
   } catch {
     try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch {
       // best effort cleanup of our temp directory only
     }

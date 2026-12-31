@@ -8,9 +8,11 @@ repositories** beyond the explicit read-only input/artifact paths passed on the 
 
 This tool is not a live old-database migrator. It does not connect to the legacy
 `agentatrium-db` container, does not read `D:\dev\AgentAtrium` or `Z:\repos\redline`, and does
-not write to Atrium Postgres/artifact storage. Server-side P8-03 import/export contracts and
-`atrium-cli migrate` tooling are owned separately; this CLI produces a reviewed, hash-verified
-staging bundle that an owner-approved import step can consume. See
+not write to Atrium Postgres/artifact storage. Separate [snapshot readers](../../scripts/legacy-import/SOURCES.md)
+support representative offline PostgreSQL 17 tables and Redline screenshot directories.
+The [Rust CLI procedure](../../scripts/legacy-import/README.md#server-dry-run-and-commit)
+covers authorized server preflight, commit and portable export. Production source compatibility,
+approval and live migration remain open. See
 [`docs/cutover/CUTOVER.md`](CUTOVER.md) for the owner runbook and [`docs/tasks/P8.md`](../tasks/P8.md)
 P8-03 for the full server-side migration scope.
 
@@ -38,11 +40,10 @@ Related references: [`docs/FEATURE_INVENTORY.md`](../FEATURE_INVENTORY.md),
 | `scripts/legacy-import/tests/legacy-import.test.mjs` | Node `node:test` suite covering determinism, counts, hashes, redaction, tamper detection and schema rejection. |
 
 No dependencies are added; only Node 24 built-ins are used (`node:crypto`, `node:fs`,
-`node:path`, `node:test`). Use the project-local Node:
+`node:path`, `node:test`). Run from the repository root with Node 24:
 
 ```bash
-export PATH="/d/dev/Atrium/.tools/win-x64/node:$PATH"
-node --test scripts/legacy-import/tests/legacy-import.test.mjs
+node --test scripts/legacy-import/tests/{legacy-import,agent-history,redline-times,previous-history,artifact-compatibility}.test.mjs
 ```
 
 ## 2. Operating modes and exit codes
@@ -74,7 +75,7 @@ Options:
 | `--out <dir>` | New or empty output directory (`write` refuses non-empty directories; atomic rename from a sibling temp dir). |
 | `--dir <dir>` | Existing output directory for `verify`. |
 | `--user-map <file>` | Existing-account map JSON (see §3.3); never performs network/email lookup. |
-| `--activate-knowledge` + `--owner-approval <label>` | Preserve legacy **Active** knowledge as `active`; both are required together and the owner label is recorded in the payload/plan. Without them every imported knowledge document is `proposed`. |
+| `--activate-knowledge` + `--owner-approval <label>` | Offline only: preserve legacy **Active** knowledge as `active` with the approval label. Omit both for server transfer; the server accepts only `proposed`. |
 | `--json` | Machine-readable output (errors are `{ "ok": false, "errors": [...] }`). |
 
 Exit codes: `0` success, `1` validation/conversion/verification failure, `2` usage error. The CLI
@@ -104,7 +105,7 @@ same input/options produces byte-identical payload, manifest, plan and artifacts
 {
   "schema": "atrium.legacy.agentatrium.export.v1",
   "exported_at": "2026-12-01T10:00:00.000Z",
-  "accounts": [{ "id": "acct-1", "email": "user@example.test", "display_name": "User", "global_role": "User" }],
+  "accounts": [{ "id": "acct-1", "email": "user@example.test", "display_name": "User", "global_role": "User" }, { "id": "acct-2", "display_name": "Contributor" }],
   "roles": [{ "id": "role-1", "name": "Programmer" }],
   "projects": [{ "id": "proj-1", "name": "Project", "slug": "project", "default_branch": "dev", "repository_url": "https://example.test/repo.git", "owner_account_id": "acct-1" }],
   "memberships": [{ "project_id": "proj-1", "account_id": "acct-2", "can_review": true }],
@@ -113,7 +114,7 @@ same input/options produces byte-identical payload, manifest, plan and artifacts
   "run_events": [],
   "knowledge_documents": [],
   "design_studies": [],
-  "artifacts": [{ "id": "art-1", "project_id": "proj-1", "kind": "verify_log", "path": "relative/within/artifact-root.log" }]
+  "artifacts": [{ "id": "art-1", "project_id": "proj-1", "kind": "verify_log", "path": "agentatrium/verify.log" }]
 }
 ```
 
@@ -130,13 +131,19 @@ Supported record mapping:
 | `Account` (`id`, `email`, `display_name`, `role/global_role`; `password_hash`, `security_stamp` stripped) | `accounts` entry with `legacy_id`, normalized email/display name, legacy role classification, `status: mapped` when mapped by `--user-map` else `unmapped_disabled`, `mapped_account_id` (existing UUIDv7 only). **Never** copies password hashes, security stamps or credentials. Legacy `Admin`/`Owner` accounts never receive global admin silently (`legacy_global_admin_not_granted`). |
 | `Role` (`id`, `name`; `system_prompt` never copied) | Used only to resolve `role_key` (`programmer`, `reviewer`, etc., ≤64 chars) and role-scoped knowledge. |
 | `Project` (`id`, `name`, `slug`, `description`, `repository_url`, `default_branch`, `verify_command`, `review_mode/review_policy`, `status`, `archived_at`, `owner_account_id`) | `projects` with deterministic id, validated/unique slug, `review_policy` (`human_approval`/`full_autonomy`), `status` (`active`/`archived`), optional sanitized `repository_url`, `verify_command` kept as data with `verify_command_preserved_review_required` warning. `repo_path`/`repository_path` local host paths are omitted (`host_repo_path_omitted`); `file://` URLs are omitted. |
-| `ProjectMembership` (`project_id`, `account_id`, `can_review`, optional `role`) | `memberships` only when the account maps to an existing account. Role mapping is least-privilege: legacy project owner → `manager`; `can_review=true` (or developer) → `member`; `can_review=false`/missing → `viewer` with warning (`legacy_member_without_review_mapped_to_viewer`); explicit `viewer`/`tester` preserved. Unmapped accounts skip membership with warning. Duplicate memberships merge to the higher role with warning. |
+| `ProjectMembership` (`project_id`, `account_id`, `can_review`, optional `role`) | Unmapped accounts are skipped with a warning. Without a role, `can_review=true` gives `member`, otherwise `viewer`. Explicit `member`/`developer` gives `member` unless `can_review=false` forces `viewer`. Both viewer fallbacks warn (`legacy_member_without_review_mapped_to_viewer`). Explicit `viewer`/`tester` are preserved; `manager`/`owner` give `manager`. Duplicates merge to the highest role. A mapped project owner receives `manager` even with a lower explicit grant. |
 | `TaskItem` (`id`, `project_id`, `parent_task_id`, `title`, `description`, `acceptance_criteria`, `status`, `kind`, `priority`, `role_id`/`role_key`, `max_attempts`, `agent_attempts`, `depends_on_task_ids`, `work_scope`, `budget_usd`, timestamps) | `tasks` with deterministic ids, mapped `parent_task_id` (same-project; cycles rejected), sorted mapped `depends_on_task_ids`, redacted/bounded text. Status mapping: `Backlog→backlog`, `Review→review`, `Blocked→blocked`, `Done→done`, `Cancelled→cancelled`; `Ready` and `Running` map to `backlog` with explicit warnings so migration never auto-queues historical work. Kind: `implementation`, `design_study`, `audit`, `visual_task`. `goals` is a derived projection of parent tasks with children (Atrium goals are tasks with children, not a separate entity). |
 | `Run` (`id`, `task_id`, `status`, `attempt`, `branch_name`, `commit_sha`, summary/feedback/verify text, timestamps, `cost_usd`, `tokens`) | `runs` linked to mapped task/project. `worktree_path` is omitted (`host_worktree_path_omitted`); `opencode_session_id` is skipped with warning; prompts become bounded redacted `prompt_excerpt`; verify stdout/stderr and feedback are bounded/redacted. Historical evidence only — no runnable command/lease is created. |
 | `RunEvent` (`id`, `run_id`, `type`, `payload`, `created_at`) | `run_events` with sanitized payload (secret fields removed, strings redacted, capped to 16 KiB then `{ "truncated": true }` warning), valid lowercase event type. |
 | `KnowledgeDocument` (`id`, `project_id`, `scope`, `role_id`/`role_key`, `key`/`stable_key`, `title`, `body`, `tags`, `status`, `citations`) | `knowledge_documents`. **Default status is `proposed`**, including legacy `Active` docs (`legacy_active_knowledge_downgraded_to_proposed`). Only with `--activate-knowledge --owner-approval <label>` are legacy `Active` docs mapped to `active` with `activation_approval.approved_by_label` recorded. `Superseded`/`Archived`/`Rejected` are skipped with warning. Role scope requires canonical `programmer`/`reviewer`/`orchestrator`/`qa` (other roles skipped with warning). Title/summary/body bounded to 200/1024/8192 UTF-8 bytes with `text_truncated` warning; tags bounded/deduped; reserved curator stable keys dropped; citations mapped only when references resolve (max 16). |
 | `DesignStudy`/`DesignVariant`/`DesignDecision` | `design_studies` metadata mapping (title/brief/status/adapter_key/variants/decisions with mapped variant ids and redacted feedback). Render paths, branch names/base commits and comments are not imported (explicit warnings); live preview/branch artifacts are not fabricated. |
-| `Artifact` (`id`, `project_id`, `task_id`, `run_id`, `design_study_id`, `kind`, `mime`, `filename`, `path`, optional `size_bytes`/`sha256`) | Read-only file ingestion from `artifact-root`; relative POSIX path validated (no absolute paths, `..`, backslashes, drive prefixes, NUL, symlinks; canonical root containment). Declared sha256/size are checked against **raw source bytes** before any redaction (`artifact_hash_mismatch`). MIME sniffed by magic bytes and checked against declared MIME; allowlisted Atrium MIME only. Images/video/PDF copied verbatim; text/HTML/CSS/SVG and JSON are secret/host-path redacted before hashing/storing (JSON structure preserved). |
+| `Artifact` (`id`, `project_id`, `task_id`, `run_id`, `design_study_id`, `kind`, `mime`, `filename`, `path`, optional `size_bytes`/`sha256`) | Files must be nonempty and use relative POSIX paths under `--artifact-root` without symlinks or traversal. Declared size and digest are checked against raw bytes. Detected MIME must agree with the declaration. Media bytes are preserved; text and JSON are redacted before storage. See §8 for limits. |
+
+New AgentAtrium payloads record the original normalized task state in `legacy_status`.
+For example, `Ready` yields `"legacy_status": "ready"` and `"status": "backlog"`.
+Offline verification permits older v1 AgentAtrium tasks without this field, but any
+present value must be canonical and agree with `status`. Replay against the source
+and reapprove changed digests. The server also moves staged `review` tasks to Backlog.
 
 Unsupported AgentAtrium areas (audits/remediation, temporary boosts/agents/desks/teams, loops,
 automations, preferences, legacy worker/command records) are intentionally out of this converter's
@@ -154,9 +161,9 @@ and review any skipped record fields in the plan warnings.
     {
       "id": "20261120-100000-checkout-1a2b",
       "project_id": "redline-main",
-      "meta": { "id": "…", "title": "Checkout button", "url": "https://example.test/checkout", "note": "…", "status": "submitted", "created_at": "2026-11-20T10:00:00Z", "image_width": 1440, "image_height": 900, "media": { "kind": "image", "width": 1440, "height": 900 } },
+      "meta": { "id": "20261120-100000-checkout-1a2b", "title": "Checkout button", "url": "https://example.test/checkout", "status": "submitted", "created_at": "2026-11-20T10:00:00Z", "submitted_at": "2026-11-20T10:05:00Z", "image_width": 1440, "image_height": 900, "media": { "kind": "image", "width": 1440, "height": 900 } },
       "annotations": { "image": { "file": "screenshot.png", "width": 1440, "height": 900 }, "annotations": [ { "type": "rect", "start": { "x": 100, "y": 200 }, "end": { "x": 300, "y": 260 }, "color": "#e11d48", "width": 3 } ] },
-      "files": [{ "path": "redline/session/screenshot.png", "role": "screenshot", "mime": "image/png", "filename": "screenshot.png" }],
+      "files": [{ "path": "redline/session-image/screenshot.png", "role": "screenshot", "mime": "image/png", "filename": "screenshot.png" }],
       "review_md": "# Visual review…",
       "ai_prompt_md": "…"
     }
@@ -169,6 +176,18 @@ Top-level fields are strict: `schema`, `exported_at`, `projects` (required array
 warnings and drop secret-named fields. `files[].path` is relative to `--artifact-root`, read-only,
 and validated like AgentAtrium artifact paths. `review_md` / `ai_prompt_md` are mapped as
 redacted UTF-8 text artifacts (`legacy_review`, `legacy_ai_prompt`).
+Empty strings are skipped with `empty_inline_artifact_skipped`, without an ID or blob.
+Whitespace-only text is retained. A referenced zero-byte file fails with `artifact_empty`.
+
+The task keeps `legacy_status`, `legacy_created_at` and optional `legacy_updated_at`.
+Capture `created_at` uses session creation. `legacy_times` records `submitted_at`,
+`updated_at` and `resolved_at` as UTC millisecond timestamps or `null`. Submission
+comes from `meta.submitted_at` or, with `submitted_at_from_annotations`, from
+`annotations.submitted_at`. Conflicting values fail (`submission_mismatch`).
+Submission and update must be at or after creation; resolution must be at or after
+submission, or creation if submission is absent (`invalid_chronology`). The intake
+round starts at submission. If absent, the round and server submission use creation
+time with `submitted_at_inferred_from_created_at`; the historical submission stays `null`.
 
 Mapping:
 
@@ -194,7 +213,9 @@ Mapping:
 
 Strict shape: `accounts` array of entries with `legacy_id` and/or `email`, plus a canonical
 UUIDv7 `account_id` of an **existing** Atrium account. Duplicate legacy ids/emails are rejected.
-Entries are matched by `legacy_id` first, then lowercased email. Unmapped legacy accounts become
+Entries are matched by `legacy_id` first, then lowercased email. Two distinct AgentAtrium
+accounts resolving to one target fail with `ambiguous_account_mapping`, including email
+fallback. Unused aliases alone do not trigger this error. Unmapped legacy accounts become
 `unmapped_disabled` records with no login and skipped memberships; the tool never creates Atrium
 credentials, invites, password hashes or global admin grants. For Redline exports, user-map entries
 match `meta.created_by`/`session.created_by` ids (email matching does not apply because the
@@ -234,7 +255,7 @@ plan/artifact manifest:
   JWTs, AWS keys, `sk-` keys, private key PEM blocks and JSON secret values with `[REDACTED*]`
   markers. Patterns are applied to all human-readable text: titles/descriptions, task/run/feedback/
   prompt excerpts, knowledge bodies/tags/citations, design feedback, annotation notes, run-event
-  payload strings, warnings-free reports and text/HTML/CSS/SVG/JSON artifacts.
+   payload strings and plain text/JSON artifacts.
 - **Host paths**: local Windows drive paths, UNC paths, `file://` URLs and POSIX home/system paths
   (`/home`, `/Users`, `/mnt`, `/var`, `/etc`, `/tmp`, …) become `[REDACTED_HOST_PATH]`; known path
   fields (`repo_path`, `worktree_path`, `file://` repository URLs) are omitted with explicit
@@ -245,13 +266,22 @@ plan/artifact manifest:
 - **Fail closed**: after building payload/manifest/plan, the CLI scans all three serialized outputs
   for remaining secret patterns and aborts with `redaction_failure` instead of writing questionable
   output. Warnings and errors carry codes/paths/legacy ids only, never raw values.
-- **Limits**: image/video/PDF artifacts are treated as opaque binary evidence and copied verbatim
+- **Limits**: image/video artifacts are treated as opaque binary evidence and copied verbatim
   (hash verified); the tool cannot detect secrets or PII burned into screenshots, recordings,
-  traces embedded in images or PDFs. Owners must capture/redact visual evidence before import and
+  or embedded metadata. Owners must capture/redact visual evidence before import and
   review artifacts under the project access controls. `verify` rejects symlinks, unexpected files
   and hash/size mismatches; source artifact trees are never modified.
 
 ## 6. Verification mode
+
+Require exit 0 and `ok: true`, `verified: true` from `verify --dir <bundle> --json`.
+`verification_scope` is `offline` even with source replay. Compare `counts` with
+`plan.counts.import`, `warnings` with the number of plan warnings, and retain
+`hashes.plan_sha256`, `hashes.payload_sha256`, `hashes.artifact_manifest_sha256`,
+`redactions` and `blob_bytes`. `media_validation` is `signature_only` or `no_media`.
+Stop before transfer for any `offline_only_reasons`: `previous_json_order`,
+`knowledge_activation`, `transfer_json_limit` or `transfer_identity_limit`.
+An empty array still requires server preflight.
 
 `verify --dir <bundle>` performs independent checks and exits `1` with sorted typed errors on any
 failure:
@@ -272,8 +302,8 @@ failure:
 6. Verifies every manifest blob file exists as a regular non-symlink file under
    `<dir>/artifacts/sha256/...`, matches the content-addressed storage key, exact byte size and
    SHA-256, and that no unexpected extra artifact files exist (`unexpected_artifact_file`).
-7. Checks basic visual referential integrity (capture media artifact, round capture/artifact
-   links) and scans all output files for secret patterns (`secret_detected`).
+7. Checks derived IDs, task dependencies, visual relationships, Redline times,
+   artifact types and redaction of structured data and text.
 8. **Optional source re-conversion** (`--input ... [--artifact-root ...] [--user-map ...]
    [--activate-knowledge --owner-approval ...]`): re-runs the deterministic conversion in memory
    and byte-compares payload, manifest and plan. This catches self-consistent tampering of text
@@ -299,7 +329,7 @@ read-only input tree checks.
    by the owner (read-only database transaction or read-only dumps/fixtures; Redline session files
    copied to a read-only staging root). Exclude live tokens, password/session hashes, SMTP/env
    secrets, invite/reset links, private keys and host-only paths where possible; any remaining
-   secret-like values are redacted by the converter and reported.
+   matches for known secret patterns are redacted or rejected. Inspect the result privately.
 3. **Place artifacts read-only** under an artifact root using relative POSIX paths; reference them
    from the export. Do not point `--input`/`--artifact-root` at a live repository or database
    directory. Copy to a restricted staging directory if needed.
@@ -311,9 +341,11 @@ read-only input tree checks.
    or accept each warning explicitly.
 6. **Write and verify** into a new bundle directory (`write`, then `verify --dir --input ...` with
    the same options). Store the bundle in a restricted location; treat it as confidential data
-   (user content, captures) even though secrets are stripped. Never commit bundles or outputs.
-7. **Owner-approved import**: feed the payload/manifest to the Atrium import path (P8-03
-   server/CLI when available) against a clean target project/database; verify imported counts,
+   (user content, captures) after redaction. Never commit bundles or outputs.
+7. **Owner-approved import**: follow the [transfer procedure](../../scripts/legacy-import/README.md#server-dry-run-and-commit)
+   on a disposable migrated target. Both `migrate import --dry-run` and `--commit` upload
+   the full bundle. Get approval before upload and separate approval for the exact plan
+   digest and target before commit. Expect archived projects and stopped loops. Verify counts,
    artifact hashes and ACL mapping, confirm no secrets in DB/events/logs, re-run import to confirm
    idempotency, and verify source fixtures/old repos remain unchanged. For Redline projects, set
    project memberships manually; for imported knowledge, keep Proposed unless the owner approves
@@ -324,22 +356,26 @@ read-only input tree checks.
 
 ## 8. Limitations and honest blockers
 
-- **No live old database migration is implemented or claimed here.** The CLI only consumes
-  sanitized JSON + read-only artifacts. Live `agentatrium-db`/Redline session extraction, server
-  import endpoints, P4-01 artifact-store ingest with `legacy_id_map` and audit are separate P8-03
-  work owned by the server/CLI implementers; do not claim live migration complete until that path
-  is verified with real Postgres tests and owner approval.
-- **No direct DB access by default**: there is no database connection string, driver, SQL or
-  Docker/network code in this tool; `AGENTS.md`/`SECURITY.md` prohibit live DB access by agents.
+- **Scope**: the JSON converter runs offline. Snapshot readers and the Rust transfer
+  procedure cover representative fixtures. Confirm production schema, inventory,
+  permissions and backups separately before any live work.
+- **Portable export**: [export and verify each project](../../scripts/legacy-import/README.md#portable-project-export)
+  separately. For an optional `artifact_refs.legacy_run_id`, require a matching
+  `legacy_runs.id` on the same task and a null `run_id`. Only verified original
+  screenshot PNGs qualify for binary export. Reconcile metadata-only artifacts
+  separately. Keep the recovery backup; this projection cannot restore the database.
 - **Unsupported legacy areas**: old AgentAtrium audits/remediation, temporary boosts, worker
   registry, loops/schedules, automations, preferences, legacy MCP/tokens; Redline standalone
   server/MCP/file-session database/agent bridge/auto-merge/handoff. Retired items stay retired per
   `docs/FEATURE_INVENTORY.md`; design studio render paths/branches/comments are not reconstructed.
-- **Large histories**: exports are capped at 64 MiB and read fully into memory; artifact caps match
-  Atrium MIME limits (images 25 MiB, video 500 MiB, JSON/text 5 MiB). Split large exports by
-  project/period and re-run (deterministic ids/dedupe keys keep splits consistent). Artifacts are
-  content-addressed and deduped, not streamed/resumable.
-- **Binary artifacts**: visual media/PDF are copied and hash-verified, not scanned for embedded
+- **Large histories**: offline JSON documents are capped at 64 MiB each. Transfer allows
+  8 MiB per canonical JSON file and 10,000 ID mappings. Split into independent,
+  non-overlapping sets and review each plan separately.
+- **JSON converter MIME limits**: `image/png`, `image/jpeg`, `image/gif`, `image/webp`
+  (25 MiB each), `video/mp4`, `video/webm` (64 MiB each), `application/json` and
+  `text/plain` (5 MiB each). Total unique blobs: 64 MiB. PDF, SVG, HTML and CSS
+  are rejected. Snapshot readers and server storage may impose tighter limits.
+- **Binary artifacts**: visual media are copied and hash-verified, not scanned for embedded
   secrets/PII; the owner must review/redact visual evidence. Text/JSON artifacts are redacted
   (stored hash differs from raw source; declared raw `sha256`/`size_bytes` are verified before
   redaction).

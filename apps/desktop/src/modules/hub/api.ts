@@ -139,6 +139,8 @@ import {
   type ReviewSubmitRequest,
   type ReviewSubmitResponse,
   type RunCancelResponse,
+  type StopTaskResponse,
+  type ConfirmProofResponse,
 } from "./types";
 
 function encodeQuery(query: HubTransportRequest["query"]): string {
@@ -237,6 +239,18 @@ async function collectPages<T>(
  * module never handles raw credentials.
  */
 export function createHubApi(transport: HubTransport): HubApi {
+  async function submit<T>(projectId: string, route: "tasks" | "intake", body: CreateTaskInput | CreateIntakeInput,
+    key?: string, replay = false): Promise<T> {
+    if (replay) requireResponseMatch(!!key?.trim());
+    const { data, response } = await send<T>(transport, {
+      method: "POST",
+      path: `/api/v1/projects/${encodeURIComponent(projectId)}/${route}${replay ? "/replay" : ""}`,
+      body,
+      ...(key ? { idempotencyKey: key } : {}),
+    });
+    if (key) requireResponseMatch(response.status === (route === "tasks" ? 200 : 201));
+    return data;
+  }
   const listArchivedProjects = () => collectPages<ProjectView>(
     transport,
     "/api/v1/projects",
@@ -364,23 +378,10 @@ export function createHubApi(transport: HubTransport): HubApi {
       return normalizeNeedsAttentionView(data);
     },
 
-    async createTask(projectId, input: CreateTaskInput): Promise<TaskView> {
-      const { data } = await send<TaskView>(transport, {
-        method: "POST",
-        path: `/api/v1/projects/${encodeURIComponent(projectId)}/tasks`,
-        body: input,
-      });
-      return data;
-    },
-
-    async createIntake(projectId, input: CreateIntakeInput): Promise<GoalIntakeResponse> {
-      const { data } = await send<GoalIntakeResponse>(transport, {
-        method: "POST",
-        path: `/api/v1/projects/${encodeURIComponent(projectId)}/intake`,
-        body: input,
-      });
-      return data;
-    },
+    createTask: (project, input, key) => submit<TaskView>(project, "tasks", input, key),
+    createIntake: (project, input, key) => submit<GoalIntakeResponse>(project, "intake", input, key),
+    replayTask: (project, input, key) => submit<TaskView>(project, "tasks", input, key, true),
+    replayIntake: (project, input, key) => submit<GoalIntakeResponse>(project, "intake", input, key, true),
 
     async listProjectArtifacts(
       projectId,
@@ -589,6 +590,25 @@ export function createHubApi(transport: HubTransport): HubApi {
         path: `/api/v1/tasks/${encodeURIComponent(taskId)}/queue`,
         body: { expected_revision: expectedRevision },
       });
+      return data;
+    },
+
+    async stopTask(taskId, input) {
+      const { data, response } = await send<StopTaskResponse>(transport, {
+        method: "POST", path: `/api/v1/tasks/${encodeURIComponent(taskId)}/stop`,
+        body: input, ifMatch: `W/"${input.expected_revision}"`,
+      });
+      const tag = response.etag ?? response.headers?.etag;
+      requireResponseMatch(response.ok && response.status === 200 &&
+        (tag === undefined || tag === `W/"${data?.task?.revision}"`));
+      return data;
+    },
+
+    async confirmProof(taskId, input) {
+      const { data, response } = await send<ConfirmProofResponse>(transport, {
+        method: "POST", path: `/api/v1/tasks/${encodeURIComponent(taskId)}/confirm`, body: input,
+      });
+      requireResponseMatch(response.ok && response.status === 200);
       return data;
     },
 
@@ -1722,12 +1742,15 @@ export function createFetchTransport(options: FetchTransportOptions = {}): HubTr
       ...(request.ifMatch ? { "If-Match": request.ifMatch } : {}),
       ...(options.headers ? await options.headers() : {}),
       ...(request.headers ?? {}),
+      ...(request.idempotencyKey ? { "Idempotency-Key": request.idempotencyKey } : {}),
     };
     const url = `${baseUrl}${request.path}${encodeQuery(request.query)}`;
     const init: RequestInit = {
       method: request.method,
       headers,
       credentials: options.credentials ?? "include",
+      ...(request.idempotencyKey || (request.method === "POST" && /^\/api\/v1\/tasks\/[^/]+\/(stop|confirm)$/.test(request.path))
+        ? { redirect: "error" } : {}),
       ...(request.body !== undefined ? { body: JSON.stringify(request.body) } : {}),
       ...(request.signal ? { signal: request.signal } : {}),
     };

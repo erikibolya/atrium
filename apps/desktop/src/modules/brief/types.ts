@@ -721,6 +721,8 @@ export interface BriefApiErrorShape {
 }
 
 export interface BriefTransportRequest {
+  signal?: AbortSignal;
+  previewBytes?: number;
   method: "GET" | "POST" | "PATCH" | "DELETE";
   path: string;
   query?: Record<string, string | number | boolean | undefined>;
@@ -748,6 +750,7 @@ export interface BriefIndexEntry extends Pick<BriefDocumentView, "id" | "title" 
 }
 
 export interface BriefApi {
+  getLinkPreview?(projectId: string, link: BriefLinkView, signal: AbortSignal): Promise<Blob>;
   resolveStudyLink?(projectId: string, studyId: string): Promise<import("../studio/types").DesignStudyBriefLinkView>;
   listBriefIndex?(projectId: string, cursor?: string): Promise<CursorPage<BriefIndexEntry>>;
   classifyBrief?(projectId: string, briefId: string, input: {

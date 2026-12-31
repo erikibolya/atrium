@@ -444,6 +444,14 @@ impl ObservabilityService {
             now,
         )
         .await?;
+        let update_recovery_available = decision.active_update_job_id.is_some()
+            && UpdateJobService::recovery_ready_in_tx(
+                &mut tx,
+                worker_id,
+                now,
+                self.config.worker_offline_after(),
+            )
+            .await?;
         let build_status = StaleBuildService::persisted_status_on(tx.as_mut(), worker_id)
             .await
             .map_err(crate::updates::UpdateError::into_api_error)?;
@@ -456,6 +464,8 @@ impl ObservabilityService {
             health,
             protocol_version: extra.protocol_version,
             desired_state: decision.desired_state,
+            active_update_job_id: decision.active_update_job_id.map(|id| id.to_string()),
+            update_recovery_available,
             capabilities: parse_capabilities(&extra.capabilities),
             toolchains: parse_toolchains(&extra.toolchains, &extra.capabilities),
             capacity_labels: parse_capacity_labels(&extra.capabilities),

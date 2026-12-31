@@ -4,6 +4,7 @@
 //! backends fail closed. Video needs explicit consent + start/stop/cancel.
 
 use serde::{Deserialize, Serialize};
+use std::sync::{atomic::AtomicBool, Arc};
 
 use super::base64;
 use super::error::{CaptureCommandError, CaptureResult};
@@ -353,10 +354,19 @@ pub fn data_url(mime: &str, bytes: &[u8]) -> String {
     format!("data:{mime};base64,{}", base64::encode(bytes))
 }
 
+/// A separate system picker is independent of the screenshot source list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoSourcePicker {
+    Windows,
+}
+
 /// Video caps returned to the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoCapabilities {
     pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_picker: Option<VideoSourcePicker>,
     pub max_duration_ms: u64,
     pub max_width: u32,
     pub max_height: u32,
@@ -382,6 +392,7 @@ pub struct CaptureCapabilities {
 pub fn video_capabilities_unavailable() -> VideoCapabilities {
     VideoCapabilities {
         available: false,
+        source_picker: None,
         max_duration_ms: 120_000,
         max_width: 1920,
         max_height: 1080,
@@ -506,6 +517,10 @@ pub struct VideoStatusView {
     pub recording_id: Option<String>,
     pub started_at_ms: Option<u64>,
     pub max_duration_ms: u64,
+    /// Native sharing time left at acknowledgement. A consumed first-frame
+    /// wait never grants additional recording time to the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_ms: Option<u64>,
 }
 
 /// Injectable screen/window capture backend.
@@ -518,6 +533,22 @@ pub trait CaptureBackend: Send + Sync {
     fn capture_thumbnail(&self, request: &ThumbnailRequest) -> CaptureResult<CapturedThumbnail>;
 }
 
+/// Native-only context tied to exactly one window and recording. A WebView
+/// cannot supply a native window, replace the dispatcher, or revoke another
+/// window's request. Destruction can signal an in-flight picker synchronously.
+#[derive(Default)]
+pub struct VideoOwner {
+    pub(super) abandoned: Arc<AtomicBool>,
+    #[cfg(all(windows, feature = "windows-recording"))]
+    pub(super) picker: Option<super::windows_video::Dispatch>,
+}
+
+impl VideoOwner {
+    pub fn lost(&self) -> bool {
+        self.abandoned.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Injectable bounded video backend. The backend enforces the requested
 /// duration even if its window stops responding. A successful stop or cancel
 /// (or `video_not_recording`) confirms the backend released the device.
@@ -525,8 +556,22 @@ pub trait VideoBackend: Send + Sync {
     fn backend_name(&self) -> &str;
     fn capabilities(&self) -> VideoCapabilities;
     fn start(&self, request: &VideoStartRequest) -> CaptureResult<()>;
+    fn start_owned(&self, request: &VideoStartRequest, owner: VideoOwner) -> CaptureResult<()> {
+        if owner.lost() {
+            return Err(CaptureCommandError::new(
+                "capture_cancelled",
+                "Capture window closed.",
+            ));
+        }
+        self.start(request)
+    }
     fn stop(&self) -> CaptureResult<CapturedVideo>;
     fn cancel(&self) -> CaptureResult<()>;
+    /// Time left on the native sharing clock, sampled after source selection
+    /// and first-frame startup. Backends without an independent timer omit it.
+    fn remaining(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// True only when a recorder stopped independently and its bounded
     /// result (or terminal error) can be collected by its owner.
     fn finished(&self) -> bool {

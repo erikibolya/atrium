@@ -1,6 +1,9 @@
 import { createRoot } from "react-dom/client";
 import { createFetchTransport, createStudioApi } from "../../src/modules/studio/api";
 import { StudioModule } from "../../src/modules/studio/StudioModule";
+import { StudioTaskProof } from "../../src/modules/studio/VisualProofPanel";
+import { AtriumApiClient } from "../../src/lib/api/client";
+import { bytesToBase64 } from "../../src/modules/capture/draft";
 import { createFetchTransport as hubTransport, createHubApi } from "../../src/modules/hub/api";
 import { HubModule } from "../../src/modules/hub/HubModule";
 import {
@@ -19,9 +22,27 @@ async function openStudio() {
   const root = createRoot(document.getElementById("root")!);
   const studio = createStudioApi(createFetchTransport(options));
   const hub = createHubApi(hubTransport(options));
+  // Only the native invoke is replaced here. Keep the production JSON parser, descriptor
+  // checks, binary response fields, media verification and object URL lifetime.
+  const proofClient = new AtriumApiClient({
+    async request(_profile, request) {
+      if (request.method !== "GET" || !request.path.startsWith("/api/v1/")) throw new Error("Expected a proof read");
+      const result = await fetch(request.path, { mode: "same-origin", credentials: "same-origin", redirect: "error" });
+      const binary = request.response_binary && result.ok;
+      return {
+        status: result.status,
+        body: binary ? "" : await result.text(),
+        body_base64: binary ? bytesToBase64(new Uint8Array(await result.arrayBuffer())) : null,
+        content_type: result.headers.get("content-type"),
+        preview_state: result.headers.get("x-atrium-preview-state"),
+      };
+    },
+  });
   const openTask = (taskId: string, projectId?: string) => root.render(
-    <HubModule api={hub} initialTaskId={taskId} initialProjectId={projectId} className="h-screen" />,
+    <HubModule api={hub} proofClient={proofClient} initialTaskId={taskId} initialProjectId={projectId} className="h-screen" />,
   );
+  const query = new URLSearchParams(location.search);
+  if (query.has("proof")) return openTask(query.get("proof")!, query.get("project")!);
   if (location.search === "?capture") {
     const projects = await studio.listProjects();
     const project = projects[0]!;
@@ -60,14 +81,16 @@ async function openStudio() {
       runtime={{ ...owner, authStatus: "authenticated", connection: "online", activeProjectId: project.id, projects }}
       createDesignStudy={request => createCaptureDesignStudy(studio, request)}
       onOpenDesignStudy={({ projectId, studyId }) => root.render(
-        <StudioModule api={studio} initialProjectId={projectId} initialStudyId={studyId} runtime={{ openTask }} className="h-screen" />,
+        <StudioModule api={studio} initialProjectId={projectId} initialStudyId={studyId} runtime={{ openTask }}
+          visualProofSlot={context => <StudioTaskProof client={proofClient} context={context} />} className="h-screen" />,
       )} />);
     return;
   }
   root.render(
     location.search === "?hub"
-      ? <HubModule api={hub} className="h-screen" />
-      : <StudioModule api={studio} runtime={{ openTask }} pollIntervalMs={500} className="h-screen" />,
+      ? <HubModule api={hub} proofClient={proofClient} className="h-screen" />
+      : <StudioModule api={studio} runtime={{ openTask }} pollIntervalMs={500}
+        visualProofSlot={context => <StudioTaskProof client={proofClient} context={context} />} className="h-screen" />,
   );
 }
 

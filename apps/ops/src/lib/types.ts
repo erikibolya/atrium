@@ -250,6 +250,8 @@ export interface OpsProjectAllowlistView {
 }
 
 export interface OpsWorkerDetailView extends WorkerHealthView {
+  active_update_job_id?: string;
+  update_recovery_available?: boolean;
   server_time: string;
   as_of: string;
   as_of_seq: number;
@@ -980,6 +982,14 @@ export type UpdateJobStatus =
   | "restarted"
   | "failed";
 
+export interface AbandonUpdateRequest {
+  worker_id: string;
+  expected_status: "requested" | "verified" | "draining" | "installed";
+  attempt: number;
+  sha256: string;
+  worker_stopped: true;
+}
+
 export interface UpdateJobView {
   job_id: string;
   worker_id: string;
@@ -1393,6 +1403,7 @@ export interface OpsApi {
   revokeAgentTokenAdmin(tokenId: string): Promise<AgentTokenRevokeResponse>;
   listUpdateJobs(query?: { limit?: number }, signal?: AbortSignal): Promise<UpdateJobListResponse>;
   getUpdateJob(jobId: string, signal?: AbortSignal): Promise<UpdateJobView>;
+  abandonUpdate(jobId: string, input: AbandonUpdateRequest): Promise<UpdateJobView>;
   scheduleUpdate(
     input: ScheduleUpdateRequest,
     options?: OpsActionOptions,

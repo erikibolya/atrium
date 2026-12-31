@@ -1,8 +1,7 @@
 //! Worker self-update verification, drain/staging and reviewed-commit checkout sync (P3-09).
 //!
 //! Modules:
-//! - [`policy`] — trusted key configuration, signature verifier wiring (fixture-only verifier for
-//!   tests; production fails closed until a real release verifier is injected), honest build
+//! - [`policy`] — trusted key configuration, pinned release verification, honest build
 //!   profile reporting and stale-renderer `design.render` gate.
 //! - [`drain`] — explicit-clock drain state machine and runtime `DrainGate` interface.
 //! - [`sync`] — reviewed-commit checkout sync to `origin/dev` using the P2-03 worktree layout/locks
@@ -19,13 +18,13 @@
 //! * No release signing keys are committed. The deterministic fixture verifier is for tests and
 //!   fixtures only; production verification fails closed when no trusted key or real verifier is
 //!   configured.
-//! * The default artifact fetcher and drain gate fail closed until the release bundle transport
-//!   and runtime lease observer are wired by the orchestrator/owner deployment.
+//! * HTTPS delivery requires single-release approval and separate restart consent.
 //! * Worker configuration is read only through explicit lookup functions; pure policy rules live
 //!   in `atrium_contracts::updates` and never depend on the host environment.
 
 pub mod bridge;
 pub mod delete_cleanup_bridge;
+pub mod delivery;
 pub mod drain;
 pub mod gate;
 pub mod install;

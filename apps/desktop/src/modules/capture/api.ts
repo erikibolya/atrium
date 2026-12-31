@@ -16,6 +16,7 @@ import type {
   CreateTaskFromCaptureInput,
 } from "./types";
 import type { CaptureInvoke } from "./storage";
+import { readPreview } from "./preview";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -147,6 +148,10 @@ export function createTauriCaptureApi(
     }
   };
   return {
+    preview: (project, capture, kind, signal) => readPreview(
+      request => call("api_request", { profileId: owner.profileId, request }),
+      project, capture, kind, signal,
+    ),
     async uploadCapture(request: CaptureUploadRequest) {
       const body = await call<unknown>("capture_upload", {
         draftId: request.draft_id,

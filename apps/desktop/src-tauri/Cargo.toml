@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+members = ["crates/atrium-windows-capture"]
 
 [package]
 name = "atrium-desktop"
@@ -9,6 +10,11 @@ authors = ["Erik Ibolya"]
 license = "MIT"
 edition = "2021"
 rust-version = "1.85"
+
+[features]
+# Keep activation explicit until the signed Windows package has been tested
+# on a disposable desktop with the system picker, WebView2 and Media Foundation.
+windows-recording = []
 
 [lib]
 name = "atrium_desktop_lib"
@@ -71,10 +77,13 @@ rustix = { version = "=1.1.6", features = ["fs", "process"] }
 tempfile = "=3.27.0"
 
 # Windows capture/hotkey backend: windows-sys 0.61.2 is already in Cargo.lock transitively;
-# enabling only the GDI/User32 feature subsets needed by capture/windows.rs adds no new crate.
+# enabling the desktop composition and capture APIs adds no new crate.
 [target.'cfg(windows)'.dependencies]
+# Private draft ACLs are independent of the experimental video switch.
+atrium-windows-capture = { path = "crates/atrium-windows-capture" }
 windows-sys = { version = "=0.61.2", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Storage_Xps",
   "Win32_System_Threading",

@@ -32,8 +32,10 @@ WorkingDirectory=/var/lib/atrium-worker
 EnvironmentFile=/etc/atrium-worker/worker.env
 ExecStart=/opt/atrium/bin/atrium-worker
 
-# Always restart; StartLimit* in [Unit] prevents a tight crash loop from spinning forever.
+# Exit 3 requires operator intervention (configuration, auth, protocol or
+# update reconciliation). Keep automatic restart for transient errors and 75.
 Restart=always
+RestartPreventExitStatus=3
 RestartSec=5
 TimeoutStartSec=30
 # SIGTERM starts graceful shutdown (stop claiming, cancel active leases/runtimes, exit).

@@ -9,27 +9,26 @@
 use atrium_contracts::orchestrator::ORCHESTRATOR_ROLE_KEY;
 use atrium_contracts::tasks::{
     GoalIntakeRequest, GoalIntakeResponse, IntakeAttachmentInput, MAX_INTAKE_ATTACHMENT_BYTES,
-    MAX_INTAKE_ATTACHMENTS, MAX_INTAKE_TOTAL_ATTACHMENT_BYTES,
+    MAX_INTAKE_ATTACHMENTS, MAX_INTAKE_JSON_BODY_BYTES, MAX_INTAKE_TOTAL_ATTACHMENT_BYTES,
 };
 use atrium_contracts::validation::ValidationIssue;
 use axum::Router;
-use axum::body::to_bytes;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde::de::DeserializeOwned;
 
 use crate::AppState;
 use crate::api::access::{
-    MutationCredential, authorize_project, lock_and_authorize_project, require_project_actor,
+    MutationCredential, authorize_project, lock_and_authorize_project, require_actor,
 };
 use crate::api::http::{
-    body_validation_failed, database_error, is_json_content_type, json_response, parse_path_uuid,
-    payload_too_large_error, validate_body,
+    body_validation_failed, database_error, json_response, parse_path_uuid,
+    read_json_body_with_limit, validate_body,
 };
+use crate::api::submission::{Key, Operation, validate_new_role};
 use crate::api::tasks::task_view;
 use crate::artifacts::model::{ArtifactActor, IngestInput};
 use crate::artifacts::service::{ArtifactService, PendingBlob, require_unexpired};
@@ -40,42 +39,23 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::service::TaskWrite;
 use crate::queue::{CreateTaskInput, QueueService, QueueTaskRequest, create_task_in_tx};
 
-/// Maximum JSON body accepted by the intake endpoint (base64 overhead included).
-const MAX_INTAKE_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_GOAL_ACCEPTANCE: &str =
     "Aria's child tasks together satisfy the original request and every requirement in it.";
 
 /// Returns the intake router merged by [`crate::build_router`].
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/projects/{project_id}/intake", post(create_intake))
+        .route(
+            "/api/v1/projects/{project_id}/intake",
+            post(create_intake::<false>),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/intake/replay",
+            post(create_intake::<true>),
+        )
         .layer(axum::middleware::from_fn(
             crate::auth::request_context_middleware,
         ))
-}
-
-async fn read_json_body_bounded<T: DeserializeOwned>(
-    request: Request,
-    max_bytes: usize,
-) -> ApiResult<T> {
-    if !is_json_content_type(request.headers()) {
-        return Err(ApiError::new(
-            ErrorCode::UnsupportedMediaType,
-            "Content-Type must be application/json.",
-        ));
-    }
-    let bytes = to_bytes(request.into_body(), max_bytes)
-        .await
-        .map_err(|_| payload_too_large_error(u64::try_from(max_bytes).unwrap_or(u64::MAX)))?;
-    serde_json::from_slice::<T>(&bytes).map_err(|_| {
-        let issue = ValidationIssue::body(
-            "",
-            "invalid_body",
-            "Request body does not match the expected schema.",
-        );
-        ApiError::new(ErrorCode::MalformedRequest, "Malformed request.")
-            .with_details(serde_json::json!({ "issues": [issue] }))
-    })
 }
 
 struct DecodedAttachment {
@@ -201,14 +181,14 @@ fn stage_attachments(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn create_intake(
+async fn create_intake<const LOOKUP_ONLY: bool>(
     State(state): State<AppState>,
     principal: Principal,
     context: RequestContext,
     Path(project_id_raw): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
-    let actor = require_project_actor(&principal)?;
+    let actor = require_actor(&principal)?;
     let credential = MutationCredential::new(&principal, request.headers())?;
     let project_id = parse_path_uuid(&project_id_raw)?;
     authorize_project(
@@ -227,11 +207,13 @@ async fn create_intake(
         &["task:queue"],
     )
     .await?;
+    let key = Key::parse(request.headers(), LOOKUP_ONLY)?;
     let body: GoalIntakeRequest =
-        read_json_body_bounded(request, MAX_INTAKE_JSON_BODY_BYTES).await?;
+        read_json_body_with_limit(request, MAX_INTAKE_JSON_BODY_BYTES).await?;
+    let team_id = body.team_id.map(atrium_contracts::ids::TeamId::as_uuid);
+    actor.require_team(team_id)?;
     validate_body(&body)?;
-    let decoded = decode_attachments(&body.attachments)?;
-    let staged = stage_attachments(&state, &decoded)?;
+    let submission = key.bind(Operation::Intake, &actor, project_id, &body)?;
 
     let kind = body
         .kind
@@ -274,26 +256,34 @@ async fn create_intake(
     )
     .await?;
     let now = state.auth().now();
-    let task = create_task_in_tx(
-        &mut tx,
-        &CreateTaskInput {
-            project_id,
-            parent_id: None,
-            team_id: None,
-            required_capabilities: Vec::new(),
-            title,
-            description: Some(description),
-            kind,
-            priority: body.priority.unwrap_or(0),
-            role_key,
-            acceptance_criteria,
-            retry_guidance: None,
-            actor: actor.queue_actor(),
-            now,
-        },
-    )
-    .await
-    .map_err(ApiError::from)?;
+    let input = CreateTaskInput {
+        project_id,
+        parent_id: None,
+        team_id,
+        required_capabilities: Vec::new(),
+        title,
+        description: Some(description),
+        kind,
+        priority: body.priority.unwrap_or(0),
+        role_key,
+        acceptance_criteria,
+        retry_guidance: None,
+        actor: actor.queue_actor(),
+        now,
+    };
+    if let Some(response) = submission
+        .replay(&state, &mut tx, &actor, &credential, &input)
+        .await?
+    {
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        return Ok(response);
+    }
+    validate_new_role(&mut tx, &input).await?;
+    let decoded = decode_attachments(&body.attachments)?;
+    let staged = stage_attachments(&state, &decoded)?;
+    let task = create_task_in_tx(&mut tx, &input)
+        .await
+        .map_err(ApiError::from)?;
     let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
     let artifact_actor = ArtifactActor::User {
         account_id: actor.account_id,
@@ -356,12 +346,20 @@ async fn create_intake(
             TaskWrite::Reconciled(error, _) => return Err(error.into()),
         }
     };
+    let TaskWrite::Recorded(task, _) = &write else {
+        return Err(ApiError::internal_error());
+    };
+    let response = GoalIntakeResponse {
+        task: task_view(task)?,
+        artifacts,
+    };
+    submission
+        .save(&mut tx, &response.task, &response.artifacts, now)
+        .await?;
     let access = credential
         .access(&state, tx.as_mut(), project_id, Capability::TaskWrite)
         .await?;
-    if let TaskWrite::Recorded(task, _) = &write {
-        access.submission(task)?;
-    }
+    access.submission(task)?;
     require_unexpired(expires, access.checked_at)?;
     let published = PendingBlob::publish_all(service.store(), blobs)?;
     let checked = credential
@@ -370,9 +368,5 @@ async fn create_intake(
     require_unexpired(expires, checked)?;
     published.before_commit();
     let task = write.commit(tx, checked).await?;
-    let response = GoalIntakeResponse {
-        task: task_view(&task)?,
-        artifacts,
-    };
     json_response(StatusCode::CREATED, &response, Some(task.revision))
 }

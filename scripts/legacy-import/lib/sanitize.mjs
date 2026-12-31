@@ -27,8 +27,9 @@ export function sanitizeJsonValue(value, redactor, depth = 0) {
     if (typeof current === "string") {
       const redacted = redactor.redactText(current);
       if (redacted.length > MAX_STRING) {
-        truncated = true;
-        return redacted.slice(0, MAX_STRING);
+        const prefix = [...redacted.slice(0, MAX_STRING * 2)].slice(0, MAX_STRING).join("");
+        if (prefix !== redacted) truncated = true;
+        return prefix;
       }
       return redacted;
     }
@@ -39,7 +40,7 @@ export function sanitizeJsonValue(value, redactor, depth = 0) {
     if (isPlainObject(current)) {
       const keys = Object.keys(current);
       if (keys.length > MAX_OBJECT_KEYS) truncated = true;
-      const out = {};
+      const entries = [];
       let included = 0;
       for (const key of keys) {
         if (included >= MAX_OBJECT_KEYS) break;
@@ -47,12 +48,16 @@ export function sanitizeJsonValue(value, redactor, depth = 0) {
           secretFields += 1;
           continue;
         }
-        const safeKey = key.length <= 128 && /^[A-Za-z0-9_.-]+$/.test(key) ? key : `field_${included}`;
-        if (safeKey !== key) truncated = true;
-        out[safeKey] = walk(current[key], level + 1);
+        let safeKey = key;
+        if (key.length > 256 || [...key].length > 128 || !/^[A-Za-z0-9_.\-\u0080-\u{10ffff}]+$/u.test(key)) {
+          truncated = true;
+          safeKey = `field_${included}`;
+          while (Object.hasOwn(current, safeKey)) safeKey += "_";
+        }
+        entries.push([safeKey, walk(current[key], level + 1)]);
         included += 1;
       }
-      return out;
+      return Object.fromEntries(entries);
     }
     return null;
   }

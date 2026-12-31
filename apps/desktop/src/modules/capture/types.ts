@@ -74,6 +74,7 @@ export interface CaptureDisplaySource {
 
 export interface CaptureVideoCapabilities {
   available: boolean;
+  source_picker?: "windows";
   max_duration_ms: number;
   max_width: number;
   max_height: number;
@@ -144,6 +145,13 @@ export interface CaptureVideoStartRequest {
   fps?: number;
 }
 
+/** Kept in memory by the initiating window. Native time excludes the picker
+ * but includes the wait for the first frame after screen sharing starts. */
+export interface CaptureVideoSession {
+  recordingId: string;
+  remainingMs: number | null;
+}
+
 export interface CaptureVideoResult {
   mime: "video/webm" | "video/mp4";
   width: number;
@@ -155,18 +163,33 @@ export interface CaptureVideoResult {
   media_data_url: string;
 }
 
+export interface HotkeyStatus {
+  supported: boolean;
+  accelerator: string | null;
+  backend: string;
+  error: string | null;
+}
+
+export interface CaptureHotkey {
+  status(): Promise<HotkeyStatus>;
+  register(): Promise<HotkeyStatus>;
+  unregister(): Promise<HotkeyStatus>;
+}
+
 /** Injectable capture provider abstraction (Tauri Rust commands or test fake). */
 export interface CaptureProvider {
+  hotkey?: CaptureHotkey;
   capabilities(): Promise<CaptureCapabilities>;
   listSources(): Promise<CaptureDisplaySource[]>;
   captureSnapshot(request: CaptureSnapshotRequest): Promise<CaptureSnapshot>;
   captureThumbnail(request: CaptureThumbnailRequest): Promise<CaptureThumbnail>;
   /** The session ID is local to the initiating window and never saved in a draft. */
-  startVideo(request: CaptureVideoStartRequest): Promise<string>;
+  startVideo(request: CaptureVideoStartRequest): Promise<CaptureVideoSession>;
   /** Read-only check for the native duration limit or a revoked screen share. */
   videoFinished?(recordingId: string): Promise<boolean>;
   stopVideo(recordingId: string): Promise<CaptureVideoResult>;
-  cancelVideo(recordingId: string): Promise<void>;
+  /** A leaving page has no controls left to retry an unconfirmed discard. */
+  cancelVideo(recordingId: string, options?: { abandon: true }): Promise<void>;
 }
 
 export type DesktopDraftKind = "screenshot" | "video";
@@ -367,6 +390,7 @@ export interface CaptureTaskReceipt {
 }
 
 export interface CaptureApi {
+  preview?: import("./preview").ReadPreview;
   conversation?(projectId: string, captureId: string, request?: CaptureQuestion): Promise<Conversation>;
   uploadCapture(request: CaptureUploadRequest): Promise<CaptureUploadResult>;
   createTaskFromCapture(input: {

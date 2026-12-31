@@ -500,6 +500,120 @@ describe("Studio preview host integration (P4-07 seam)", () => {
     await waitFor(() => expect(document.querySelector("[data-live-preview-start]")).toBeEnabled());
   });
 
+  it("retires the running frame exactly at expiry without waiting for another UI event", async () => {
+    const session = makeStudioSession();
+    session.available_projects[0]!.role = "manager";
+    const api = createFakeStudioApi({ session, livePreview: { enabled: true } });
+    const { unmount } = render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session, projects: api.state.projects }} />);
+    const start = await screen.findByRole("button", { name: "Start live preview" });
+    vi.useFakeTimers({ now: new Date("2027-01-02T10:00:00Z") });
+    try {
+      await act(async () => { fireEvent.click(start); });
+      expect(document.querySelector("[data-live-preview-iframe]")).toBeVisible();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_599_999); });
+      expect(document.querySelector("[data-live-preview-iframe]")).toBeVisible();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(document.querySelector("[data-live-preview-iframe]")).toBeNull();
+      expect(document.querySelector("[data-live-preview-state]")).toHaveTextContent("Expired");
+      expect(screen.getByRole("button", { name: "Start live preview" })).toBeEnabled();
+      expect(document.querySelector("[data-preview-frame]")).toHaveAttribute("sandbox", "");
+      expect(api.calls.filter(c => c.method === "stopLivePreview")).toHaveLength(0);
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("honors the live viewport, screenshot mode and a single script-running frame in fullscreen", async () => {
+    const session = makeStudioSession();
+    session.available_projects[0]!.role = "manager";
+    const api = createFakeStudioApi({ session, livePreview: { enabled: true } });
+    const user = userEvent.setup();
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session, projects: api.state.projects }} />);
+    await user.click(await screen.findByRole("button", { name: "Start live preview" }));
+    await user.click(screen.getByRole("radio", { name: "Phone" }));
+    const live = () => document.querySelectorAll("[data-live-preview-iframe]");
+    expect(live()[0]?.closest("[data-preview-viewport]")).toHaveAttribute("data-preview-width", "390");
+    await user.click(document.querySelector("[data-fullscreen-trigger]")!);
+    expect(live()).toHaveLength(1);
+    expect(live()[0]!.closest('[role="dialog"]')).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Screenshot" }));
+    expect(live()).toHaveLength(0);
+    expect(screen.getByRole("img", { name: "Screenshot of Desktop 1440" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Stop live preview" })).toBeEnabled();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "HTML preview" }));
+    expect(live()).toHaveLength(1);
+    expect(api.calls.filter(c => c.method === "startLivePreview")).toHaveLength(1);
+  });
+
+  it("keeps the restricted static preview when a live URL names the wrong session", async () => {
+    const session = makeStudioSession();
+    session.available_projects[0]!.role = "manager";
+    const api = createFakeStudioApi({ session, livePreview: { enabled: true } });
+    await api.startLivePreview!(STUDIO_PROJECT_ID, STUDIO_STUDY_ID, STUDIO_VARIANT_A_ID);
+    const live = api.state.livePreview.session!;
+    live.preview_url = live.preview_url!.replace(live.id, STUDIO_VARIANT_B_ID);
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session, projects: api.state.projects }} />);
+    expect(await screen.findByRole("button", { name: "Stop live preview" })).toBeEnabled();
+    expect(document.querySelector("[data-live-preview-iframe]")).toBeNull();
+    expect(document.querySelector("[data-preview-frame]")).toHaveAttribute("sandbox", "");
+    expect(screen.getByText("Live preview unavailable. Showing the saved preview.")).toBeVisible();
+  });
+
+  it.each([
+    ["unrelated origin", "https://different.example.test"],
+    ["missing origin", undefined],
+    ["extra query parameters", "https://preview.example.test"],
+    ["malformed signature", "https://preview.example.test"],
+  ] as const)("does not execute a live preview with %s", async (reason, origin) => {
+    const api = createFakeStudioApi({ livePreview: { enabled: true } });
+    await api.startLivePreview!(STUDIO_PROJECT_ID, STUDIO_STUDY_ID, STUDIO_VARIANT_A_ID);
+    const live = api.state.livePreview.session!;
+    if (reason === "extra query parameters") live.preview_url += "?v=1";
+    if (reason === "malformed signature") live.preview_url = live.preview_url!.slice(0, -1);
+    api.getPreviewDescriptor = async () => ({ preview_origin: origin, state: "available" });
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+    expect(await screen.findByRole("button", { name: "Stop live preview" })).toBeEnabled();
+    expect(document.querySelector("[data-live-preview-iframe]")).toBeNull();
+    expect(document.querySelector("[data-preview-frame]")).toHaveAttribute("sandbox", "");
+    expect(document.body.innerHTML).not.toContain(live.preview_url);
+  });
+
+  it("uses the saved preview and keeps Stop available under the desktop frame policy", async () => {
+    const api = createFakeStudioApi({ livePreview: { enabled: true } });
+    const bridge = createStudioApi(createStudioBridgeTransport({} as AtriumApiClient));
+    api.allowLiveFrame = bridge.allowLiveFrame;
+    await api.startLivePreview!(STUDIO_PROJECT_ID, STUDIO_STUDY_ID, STUDIO_VARIANT_A_ID);
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+    expect(await screen.findByRole("button", { name: "Stop live preview" })).toBeEnabled();
+    expect(document.querySelector("[data-live-preview-iframe]")).toBeNull();
+    expect(document.querySelector("[data-preview-frame]")).toHaveAttribute("sandbox", "");
+    expect(screen.getByText("The desktop app only displays saved previews.")).toBeVisible();
+  });
+
+  it("offers another stop after a failed stop even past the signed URL's expiry", async () => {
+    const api = createFakeStudioApi({ livePreview: { enabled: true } });
+    await api.startLivePreview!(STUDIO_PROJECT_ID, STUDIO_STUDY_ID, STUDIO_VARIANT_A_ID);
+    const live = api.state.livePreview.session!;
+    live.expires_at = new Date(Date.now() - 1).toISOString();
+    live.status = "stop_failed";
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+    const stop = await screen.findByRole("button", { name: "Stop live preview" });
+    expect(document.querySelector("[data-live-preview-iframe]")).toBeNull();
+    expect(screen.getByText("Stop failed")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Start live preview" })).toBeNull();
+    await userEvent.setup().click(stop);
+    expect(await screen.findByRole("button", { name: "Start live preview" })).toBeEnabled();
+    expect(api.state.livePreview.session?.status).toBe("stopped");
+  });
+
   it("shows disabled live preview by default and lets a manager start and stop it", async () => {
     const user = userEvent.setup();
     const managerSession = makeStudioSession();
@@ -566,7 +680,7 @@ describe("Studio preview host integration (P4-07 seam)", () => {
     ) as HTMLIFrameElement | null;
     expect(liveFrame).not.toBeNull();
     expect(liveFrame!.getAttribute("src")).toBe(
-      "https://preview.example.test/api/v1/preview/live/lp-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      `https://preview.example.test/api/v1/preview/live/${enabledApi.state.livePreview.session!.id}/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`,
     );
     expect(liveFrame!.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin");
     expect(liveFrame!.getAttribute("referrerpolicy")).toBe("no-referrer");
@@ -645,8 +759,11 @@ describe("Studio preview host integration (P4-07 seam)", () => {
       const image = await screen.findByRole("img", { name: "Screenshot of Desktop 1440" });
       expect(image).toHaveAttribute("src", "blob:test-image/png");
       expect(create.mock.calls[1]?.[0].size).toBe(atob(png).length);
+      expect(image.parentElement).toHaveAttribute("data-preview-viewport", "true");
+      const preview = image.closest('[data-preview-media="screenshot"]');
+      expect(preview).toHaveAttribute("data-preview-state", "loading");
       fireEvent.load(image);
-      expect(image.parentElement).toHaveAttribute("data-preview-state", "loaded");
+      expect(preview).toHaveAttribute("data-preview-state", "loaded");
       unmount();
       expect(revoke).toHaveBeenCalledWith("blob:test-image/png");
     } finally {

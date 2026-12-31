@@ -6,6 +6,7 @@ import { App } from "../src/app/App";
 import { catalogs as hubCatalogs, createHubI18n } from "../src/modules/hub/catalog";
 import { translate } from "../src/lib/i18n";
 import { createFakeRuntime } from "./helpers/fake-runtime";
+import { settleWorkspaceImports } from "./helpers/workspace";
 import type { ApiResponse, ProxyRequest } from "../src/lib/runtime/types";
 
 const P1 = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00";
@@ -440,6 +441,7 @@ function createAttentionServer(options: { locale?: "en" | "cs"; failAttention?: 
 }
 
 async function waitForShell(locale: "en" | "cs" = "en") {
+  await settleWorkspaceImports();
   await screen.findByRole("navigation", {
     name: locale === "cs" ? "Moduly pracovního prostoru" : "Workspace modules",
   });
@@ -599,6 +601,10 @@ describe("Board needs-attention reconciliation", () => {
     expect(screen.queryByRole("list", { name: "Tasks needing attention" })).not.toBeInTheDocument();
     await waitFor(() => expect(within(status).getByText("0 need attention")).toBeInTheDocument());
 
+    const reads = () => fake.calls.api.filter(request =>
+      request.method === "GET" && request.path.split("?")[0] === `/api/v1/projects/${P1}/needs-attention`,
+    ).length;
+    const failedReads = reads();
     server.state.failAttention = false;
     await user.click(within(alert).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(within(status).getByText("3 need attention")).toBeInTheDocument());
@@ -607,6 +613,7 @@ describe("Board needs-attention reconciliation", () => {
       "data-tab-count",
       "3",
     );
+    expect(reads() - failedReads).toBe(1);
   });
 
   it("covers EN/CS board attention labels, empty states and count variants", async () => {

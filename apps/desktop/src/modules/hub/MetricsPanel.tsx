@@ -1,7 +1,9 @@
 import * as React from "react";
 import { BarChart3, ExternalLink, RefreshCw } from "lucide-react";
 import { Badge, Button, Input, Select } from "@atrium/ui";
-import { isNetworkError, isRevokedError, localizedError } from "./errors";
+import { isNetworkError, isRevokedError, localizedError, requireResponseMatch } from "./errors";
+import { TeamFilter, type TeamFilterState, useRecheckTeam } from "./TeamFilter";
+import { HubApiError } from "./types";
 import { useHubI18n } from "./i18n";
 import type { HubI18n, HubMessageKey } from "./catalog";
 import type { HubApi, ProjectMetricsQuery, ProjectMetricsView } from "./types";
@@ -42,6 +44,7 @@ const LOOP_STOP_REASON_KEYS: Record<string, true> = {
 };
 
 export interface MetricsPanelProps {
+  teamFilter: TeamFilterState;
   api: HubApi;
   projectId: string;
   onOpenModule?: (
@@ -50,12 +53,12 @@ export interface MetricsPanelProps {
   ) => void;
 }
 
-export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps) {
+export function MetricsPanel({ api, projectId, onOpenModule, teamFilter }: MetricsPanelProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
   const [metrics, setMetrics] = React.useState<ProjectMetricsView | null>(null);
   const [loading, setLoading] = React.useState(true);
-  const [error, setError] = React.useState<unknown>(null);
+  const [failure, setFailure] = React.useState<{ teamId?: string; error: unknown } | null>(null);
   const [reloadKey, setReloadKey] = React.useState(0);
   const [from, setFrom] = React.useState("");
   const [to, setTo] = React.useState("");
@@ -66,38 +69,33 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
   );
   const [filterError, setFilterError] = React.useState<string | null>(null);
 
-  React.useEffect(() => {
+  const { teamId, blocked } = teamFilter;
+  const error = failure?.teamId === teamId ? failure?.error : null;
+  useRecheckTeam(teamFilter, error);
+  React.useLayoutEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setError(null);
-    const query =
-      appliedQuery && Object.keys(appliedQuery).length > 0 ? appliedQuery : undefined;
+    setMetrics(null);
+    setLoading(!blocked);
+    setFailure(null);
+    if (blocked) return;
+    const query = teamId ? { ...appliedQuery, team_id: teamId } : appliedQuery;
     const request = query ? api.getMetrics(projectId, query) : api.getMetrics(projectId);
     request
       .then((result) => {
         if (cancelled) return;
+        requireResponseMatch(result?.project_id === projectId);
         setMetrics(result);
         setLoading(false);
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        setError(caught);
+        setFailure({ teamId, error: caught });
         setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, projectId, reloadKey, appliedQuery]);
-
-  React.useEffect(() => {
-    setMetrics(null);
-    setFrom("");
-    setTo("");
-    setBucket("");
-    setRoleKey("");
-    setAppliedQuery(undefined);
-    setFilterError(null);
-  }, [projectId]);
+  }, [api, projectId, teamId, blocked, reloadKey, appliedQuery]);
 
   const applyFilters = () => {
     const nextFrom = from.trim();
@@ -144,6 +142,7 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
       <div className="flex flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-2 py-1.5">
         <BarChart3 className="size-3.5 text-muted" aria-hidden="true" />
         <h2 className="text-sm font-semibold text-primary">{t("metrics.title")}</h2>
+        <TeamFilter filter={teamFilter} />
         <span className="text-xs text-muted">{t("metrics.seriesNote")}</span>
         {onOpenModule ? (
           <Button
@@ -237,7 +236,9 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
             className="flex items-center justify-between gap-2 rounded-md border border-danger-border bg-danger-bg px-3 py-2 text-xs text-danger"
           >
             <span>
-              {t("metrics.error")} {localizedError(i18n, error)}
+              {error instanceof HubApiError && error.status === 404 && !teamId && teamFilter.teams.length
+                ? <span data-hub-team-hint="true">{t("teamFilter.metricsHint")}</span>
+                : `${t("metrics.error")} ${localizedError(i18n, error)}`}
             </span>
             <Button
               variant="secondary"

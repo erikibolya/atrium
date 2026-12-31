@@ -951,6 +951,7 @@ describe("Hub task detail, evidence and human review", () => {
     const first = render(
       <HubModule api={api} preferencesCache={memoryCache()} />,
     ).unmount;
+    await act(async () => {});
     await screen.findByText("Add receipt PDF export");
     await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
     await screen.findByRole("region", { name: "Overview" });

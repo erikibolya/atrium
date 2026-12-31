@@ -476,6 +476,7 @@ async fn agent_error_event_is_task_attributable_and_idle_failure_is_too() {
     assert!(!error.is_infrastructure());
     assert!(!error.retryable());
     assert_eq!(error.code(), "opencode_failed");
+    assert_eq!(server.abort_count(), 0, "agent error is already terminal");
     assert!(events.iter().any(|event| {
         event.kind == OpenCodeEventKind::Error
             && event.error_code.as_deref() == Some("ProviderError")
@@ -685,7 +686,7 @@ async fn timeout_and_cancellation_abort_the_session() {
         let mut on_event = |_: &OpenCodeEvent| {};
         client.run_prompt(&request, run_cancel, &mut on_event).await
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(server.wait_for_prompt(Duration::from_secs(2)).await);
     cancel.cancel();
     let error = task.await.expect("task join").expect_err("cancelled");
     assert!(matches!(error, OpenCodeError::Cancelled { .. }));
@@ -693,6 +694,140 @@ async fn timeout_and_cancellation_abort_the_session() {
     assert!(error.is_infrastructure());
     assert_eq!(error.failure_reason(), FailureReason::Infrastructure);
     assert!(server.wait_for_abort(Duration::from_secs(1)).await);
+    assert_eq!(server.abort_count(), 1);
+}
+
+#[tokio::test]
+async fn sse_disconnect_exhausts_retries_and_interrupts_once_without_losing_usage() {
+    let dir = TempDir::new("disconnect");
+    let sentinel = "TEST_SSE_REPLAY_SENTINEL";
+    let server = FakeOpenCodeServer::start(FakeServerConfig {
+        summary: format!("progress {sentinel}"),
+        usage_events: vec![FakeUsageEvent::step("same-step", 31, 7, 42)],
+        hold_after_usage: true,
+        slow_hold: Duration::ZERO, // EOF before session.idle on every connection
+        abort_status: 500,         // cleanup failure must not mask the original error
+        ..FakeServerConfig::default()
+    })
+    .await
+    .expect("disconnect server");
+    let mut config = OpenCodeConfig::new(server.base_url())
+        .with_known_secret(sentinel)
+        .with_max_events(3);
+    config.stream_max_reconnects = 2;
+    config.stream_reconnect_delay = Duration::from_millis(1);
+    let client = OpenCodeClient::new(config).expect("client");
+    let mut events = Vec::new();
+    let error = client
+        .run_prompt(
+            &request_for(dir.path(), "Replay one step"),
+            CancelToken::new(),
+            &mut |event| events.push(event.clone()),
+        )
+        .await
+        .expect_err("missing terminal event");
+    assert!(matches!(error, OpenCodeError::Offline { .. }));
+    assert_eq!(error.failure_reason(), FailureReason::OpencodeOffline);
+    assert!(error.is_infrastructure() && error.retryable());
+    assert_eq!(events.len(), 3);
+    let rendered = format!("{events:?} {error:?}");
+    assert!(rendered.contains(REDACTED));
+    assert!(!rendered.contains(sentinel));
+    let usage = client.take_stream_usage("ses_fake_1").expect("saved usage");
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cost_micros),
+        (Some(31), Some(7), Some(42))
+    );
+    let requests = server.requests();
+    let count = |suffix: &str| requests.iter().filter(|r| r.path.ends_with(suffix)).count();
+    assert_eq!(count("/prompt"), 1);
+    assert_eq!(requests.iter().filter(|r| r.path == "/event").count(), 3);
+    assert_eq!(count("/ses_fake_1/interrupt"), 1);
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_reconnect_backoff_without_resending_prompt() {
+    let dir = TempDir::new("cancel-backoff");
+    let server = FakeOpenCodeServer::start(FakeServerConfig {
+        usage_events: vec![FakeUsageEvent::step("before-eof", 31, 7, 42)],
+        hold_after_usage: true,
+        slow_hold: Duration::ZERO,
+        ..FakeServerConfig::default()
+    })
+    .await
+    .expect("disconnect server");
+    let mut config = OpenCodeConfig::new(server.base_url());
+    config.stream_reconnect_delay = Duration::from_secs(30);
+    let client = OpenCodeClient::new(config).expect("client");
+    let cancel = CancelToken::new();
+    let request = request_for(dir.path(), "Cancel after EOF");
+    let observed = tokio::sync::Notify::new();
+    let mut callback = |event: &OpenCodeEvent| {
+        if event.cost_micros == Some(42) {
+            observed.notify_one();
+        }
+    };
+    let run = client.run_prompt(&request, cancel.clone(), &mut callback);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("unexpected early result: {result:?}"),
+        () = observed.notified() => {}
+        () = tokio::time::sleep(Duration::from_secs(2)) => panic!("missing usage"),
+    }
+    // Drive the client past the final usage frame and EOF into its long retry delay.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut run)
+            .await
+            .is_err()
+    );
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .expect("cancellation must interrupt backoff")
+        .expect_err("cancelled");
+    assert!(error.is_cancelled() && error.is_infrastructure());
+    assert_eq!(server.abort_count(), 1);
+    let requests = server.requests();
+    assert_eq!(requests.iter().filter(|r| r.path == "/event").count(), 1);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.path.ends_with("/prompt"))
+            .count(),
+        1
+    );
+    let usage = client.take_stream_usage("ses_fake_1").expect("saved usage");
+    assert_eq!(usage.cost_micros, Some(42));
+}
+
+#[tokio::test]
+async fn cancellation_at_terminal_callback_interrupts_once_before_transcript() {
+    let dir = TempDir::new("terminal-cancel");
+    let server = FakeOpenCodeServer::start(FakeServerConfig::default())
+        .await
+        .expect("terminal server");
+    let client = client_for(server.base_url());
+    let cancel = CancelToken::new();
+    let error = client
+        .run_prompt(
+            &request_for(dir.path(), "Cancel at idle"),
+            cancel.clone(),
+            &mut |event| {
+                if event.event_type == "session.idle" {
+                    cancel.cancel();
+                }
+            },
+        )
+        .await
+        .expect_err("cancellation must win at stream completion");
+    assert!(error.is_cancelled() && error.is_infrastructure());
+    assert_eq!(server.abort_count(), 1);
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|r| r.path.contains("/message"))
+    );
 }
 
 #[tokio::test]

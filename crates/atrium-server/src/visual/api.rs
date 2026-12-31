@@ -415,9 +415,10 @@ async fn get_capture(
         .acquire()
         .await
         .map_err(|e| database_error(&e))?;
-    let view = repo::load_capture_view(&mut connection, capture_id)
+    let mut view = repo::load_capture_view(&mut connection, capture_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
+    super::derivation::verify(&state, &mut connection, &mut view.derivation).await?;
     json_ok(&view, None)
 }
 
@@ -453,7 +454,8 @@ async fn get_capture_derivations(
     let view = repo::load_capture_view(&mut connection, capture_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let summary: DerivationSummaryView = view.derivation;
+    let mut summary: DerivationSummaryView = view.derivation;
+    super::derivation::verify(&state, &mut connection, &mut summary).await?;
     json_ok(&summary, None)
 }
 
@@ -675,9 +677,10 @@ async fn get_round(
         .acquire()
         .await
         .map_err(|e| database_error(&e))?;
-    let view = repo::load_round_view(&mut connection, round_id)
+    let mut view = repo::load_round_view(&mut connection, round_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
+    super::derivation::verify(&state, &mut connection, &mut view.derivation).await?;
     json_ok(&view, None)
 }
 
@@ -828,20 +831,11 @@ async fn create_comment_impl(
         &["task:write", "capture:write"],
     )
     .await?;
+    let write = CaptureWrite::new(state, &actor, context, target.project_id, request.headers())?;
     let body: CreateCommentRequest = read_json_body(request).await?;
     body.validate().map_err(body_validation_failed)?;
     let now = state.auth().now();
-    let view = create_comment(
-        state,
-        &actor,
-        context,
-        target_kind,
-        target_id,
-        &target,
-        &body,
-        now,
-    )
-    .await?;
+    let view = create_comment(&write, target_kind, target_id, &target, &body, now).await?;
     let revision = view.revision;
     json_ok(&view, Some(revision))
 }
@@ -983,10 +977,11 @@ async fn edit_comment_handler(
     if row.author_account_id != Some(actor.account_id) {
         return Err(crate::api::http::forbidden_error());
     }
+    let write = CaptureWrite::new(&state, &actor, &context, row.project_id, request.headers())?;
     let body: UpdateCommentRequest = read_json_body(request).await?;
     body.validate().map_err(body_validation_failed)?;
     let now = state.auth().now();
-    let view = edit_comment(&state, &actor, &context, comment_id, &body, now).await?;
+    let view = edit_comment(&write, comment_id, &body, now).await?;
     let revision = view.revision;
     json_ok(&view, Some(revision))
 }
@@ -996,6 +991,7 @@ async fn delete_comment_handler(
     principal: Principal,
     context: RequestContext,
     Path(comment_id): Path<String>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
     let actor = require_visual_actor(&principal)?;
     let comment_id = parse_path_uuid(&comment_id)?;
@@ -1022,7 +1018,8 @@ async fn delete_comment_handler(
         return Err(crate::api::http::forbidden_error());
     }
     let now = state.auth().now();
-    let view = delete_comment(&state, &actor, &context, comment_id, now).await?;
+    let write = CaptureWrite::new(&state, &actor, &context, row.project_id, &headers)?;
+    let view = delete_comment(&write, comment_id, now).await?;
     let revision = view.revision;
     json_ok(&view, Some(revision))
 }

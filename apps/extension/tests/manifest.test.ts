@@ -36,18 +36,18 @@ test("source manifest is MV3 Atrium Capture with minimal least-privilege permiss
   assert.equal(manifest.minimum_chrome_version, "116");
   assert.deepEqual([...manifest.permissions].sort(), [
     "activeTab",
+    "alarms",
     "debugger",
     "scripting",
     "sidePanel",
     "storage",
+    "tabCapture",
     "tabs",
   ]);
-  // Privacy review (P5-04): tabCapture/offscreen are optional and requested only from the
-  // explicit Record click; debugger is declared because Chromium forbids it as optional, but is
-  // attached only after explicit trace consent with a visible banner and immediate detach.
-  assert.deepEqual([...manifest.optional_permissions].sort(), ["offscreen", "tabCapture"]);
+  // The optional offscreen document is requested only after confirming the tab.
+  assert.deepEqual([...manifest.optional_permissions], ["offscreen"]);
   assert.equal(manifest.optional_permissions.includes("debugger"), false);
-  assert.equal(manifest.permissions.includes("tabCapture"), false);
+  assert.equal(manifest.optional_permissions.includes("tabCapture"), false);
   assert.equal(manifest.permissions.includes("offscreen"), false);
   for (const forbidden of ["<all_urls>", "desktopCapture", "webRequest", "cookies", "history"]) {
     assert.equal(manifest.permissions.includes(forbidden), false);

@@ -690,6 +690,8 @@ export type PreviewLoader = (path: string, mode: "preview" | "screenshot", artif
 export interface StudioTransport {
   (request: StudioTransportRequest): Promise<StudioTransportResponse>;
   loadPreview?: PreviewLoader;
+  /** A native shell with a restricted frame-src can still manage a server session. */
+  allowLiveFrame?: boolean;
 }
 
 export interface StudioStudySnapshot {
@@ -908,6 +910,7 @@ export interface StudioApi {
     studyId: string,
     variantId: string,
   ): Promise<StudioPreviewDescriptor | null>;
+  allowLiveFrame?: boolean;
   /** Optional P9-10 bounded live-preview status/control surface. */
   getLivePreview?(
     projectId: string,
@@ -987,6 +990,7 @@ export interface StudioVisualProofContext {
   taskId?: string;
   variantId?: string;
   implementationTaskId?: string;
+  implementationTaskRevision?: number;
   locale: StudioLocale;
   onOpenTask?: (taskId: string, projectId?: string) => void;
 }

@@ -525,7 +525,18 @@ impl WorkerClient {
         &self,
         worker_id: WorkerId,
     ) -> Result<Option<WorkerUpdateJobDispatch>, ClientError> {
-        let request = WorkerUpdateClaimRequest { worker_id };
+        self.claim_expected_update_job(worker_id, None).await
+    }
+
+    pub(crate) async fn claim_expected_update_job(
+        &self,
+        worker_id: WorkerId,
+        expected_job_id: Option<&str>,
+    ) -> Result<Option<WorkerUpdateJobDispatch>, ClientError> {
+        let request = WorkerUpdateClaimRequest {
+            worker_id,
+            expected_job_id: expected_job_id.map(str::to_owned),
+        };
         let body = serde_json::to_vec(&request).map_err(|_| ClientError::Encode)?;
         let response = self
             .send_raw("POST", PATH_UPDATE_JOBS_CLAIM, Some(&body))

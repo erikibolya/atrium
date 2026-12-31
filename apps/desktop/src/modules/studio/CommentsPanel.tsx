@@ -1,6 +1,7 @@
 import * as React from "react";
 import { History, MessageSquare, Send } from "lucide-react";
 import { Badge, Button, Textarea, cn } from "@atrium/ui";
+import { useCommentDrafts } from "./commentDrafts";
 import { localizedError } from "./errors";
 import { shortId } from "./helpers";
 import { useStudioI18n } from "./i18n";
@@ -41,12 +42,14 @@ export function CommentsPanel({
 }: CommentsPanelProps) {
   const i18n = useStudioI18n();
   const { t } = i18n;
-  const [draft, setDraft] = React.useState("");
-  const [pending, setPending] = React.useState<DesignCommentView[]>([]);
+  const target = JSON.stringify([study.project_id, study.id, selectedRound?.id, selectedVariant?.id]);
+  const { current, drafts, update } = useCommentDrafts(permissions, target);
+  const draft = current?.text ?? "";
+  const posting = Boolean(current?.pending);
+  const pending = drafts.flatMap(entry =>
+    entry.pending?.study_id === study.id ? [entry.pending] : [],
+  );
   const [confirmedExtra, setConfirmedExtra] = React.useState<DesignCommentView[]>([]);
-  const [posting, setPosting] = React.useState(false);
-  const [error, setError] = React.useState<unknown>(null);
-  const [validationError, setValidationError] = React.useState<string | null>(null);
 
   const variantNames = React.useMemo(
     () => new Map(variants.map((variant) => [variant.id, variant.name])),
@@ -58,10 +61,8 @@ export function CommentsPanel({
   );
 
   const propIds = React.useMemo(() => new Set(comments.map((comment) => comment.id)), [comments]);
-  const merged = React.useMemo(() => {
-    const extra = confirmedExtra.filter((comment) => !propIds.has(comment.id));
-    return [...pending, ...extra, ...comments];
-  }, [comments, confirmedExtra, pending, propIds]);
+  const extra = confirmedExtra.filter(comment => comment.study_id === study.id && !propIds.has(comment.id));
+  const merged = [...pending, ...extra, ...comments];
 
   const timeline = React.useMemo(() => {
     const items = [
@@ -87,54 +88,47 @@ export function CommentsPanel({
     );
   }, [comments, decisions]);
 
-  const submit = async () => {
-    const body = draft.trim();
-    if (!body) {
-      setValidationError(t("studio.comments.required"));
-      return;
-    }
-    if (body.length > 4000) {
-      setValidationError(t("studio.comments.tooLong"));
-      return;
-    }
+  const submit = async (retryText?: string) => {
     if (posting || !permissions.canComment) return;
-    setValidationError(null);
-    setError(null);
+    const submitted = retryText ?? draft;
+    const body = submitted.trim();
+    if (!body || body.length > 4000) {
+      update(previous => ({
+        ...previous,
+        validation: !body ? "studio.comments.required" : "studio.comments.tooLong",
+      }));
+      return;
+    }
+    const input: CreateDesignCommentRequest = {
+      body,
+      ...(selectedRound ? { round_id: selectedRound.id } : {}),
+      ...(selectedVariant ? { variant_id: selectedVariant.id } : {}),
+    };
     const optimisticId = `pending-${(optimisticCounter += 1)}`;
     const optimistic: DesignCommentView = {
       id: optimisticId,
       study_id: study.id,
-      ...(selectedRound ? { round_id: selectedRound.id } : {}),
-      ...(selectedVariant ? { variant_id: selectedVariant.id } : {}),
+      ...input,
       author_account_id: "pending",
-      body,
       resolved: false,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
-    setPending((items) => [optimistic, ...items]);
-    setDraft("");
-    setPosting(true);
+    update(() => ({ text: retryText === undefined ? "" : draft, pending: optimistic }));
     try {
-      const input: CreateDesignCommentRequest = {
-        body,
-        ...(selectedRound ? { round_id: selectedRound.id } : {}),
-        ...(selectedVariant ? { variant_id: selectedVariant.id } : {}),
-      };
       const created = await onCreateComment(input);
-      setPending((items) => items.filter((item) => item.id !== optimisticId));
+      update(previous => ({ text: previous.text }));
       setConfirmedExtra((items) => [created, ...items.filter((item) => item.id !== created.id)]);
     } catch (caught) {
-      setPending((items) => items.filter((item) => item.id !== optimisticId));
-      setDraft(body);
-      setError(caught);
-    } finally {
-      setPosting(false);
+      update(previous => ({
+        text: previous.text || submitted,
+        failure: previous.text ? { error: caught, text: submitted } : { error: caught },
+      }));
     }
   };
 
   return (
-    <div data-comments-panel="true" data-update-pending={Boolean(draft || posting)} className="grid gap-3">
+    <div data-comments-panel="true" data-update-pending={drafts.some(entry => entry.text || entry.pending)} className="grid gap-3">
       <section className="grid gap-1.5">
         <h3 className="inline-flex items-center gap-1 text-sm font-semibold text-primary">
           <MessageSquare className="size-3.5" aria-hidden="true" />
@@ -144,7 +138,7 @@ export function CommentsPanel({
           </span>
         </h3>
         <p className="text-xs text-muted">{t("studio.comments.attachHint")}</p>
-        <div className="flex flex-wrap gap-1">
+        <div id="studio-comment-target" aria-live="polite" className="flex flex-wrap gap-1">
           {selectedRound ? (
             <Badge variant="outline">
               {t("studio.comments.onRound", { number: selectedRound.round_number })}
@@ -167,9 +161,14 @@ export function CommentsPanel({
               value={draft}
               placeholder={t("studio.comments.placeholder")}
               aria-label={t("studio.comments.placeholder")}
+              aria-describedby="studio-comment-target"
               onChange={(event) => {
-                setDraft(event.target.value);
-                setValidationError(null);
+                const text = event.target.value;
+                update(previous => ({
+                  text,
+                  pending: previous.pending,
+                  failure: previous.failure?.text ? previous.failure : undefined,
+                }));
               }}
               onKeyDown={(event) => {
                 if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
@@ -178,7 +177,6 @@ export function CommentsPanel({
                 }
               }}
               maxLength={4000}
-              disabled={posting}
             />
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs text-muted">
@@ -196,15 +194,23 @@ export function CommentsPanel({
                 {posting ? t("studio.comments.posting") : t("studio.comments.add")}
               </Button>
             </div>
-            {validationError ? (
+            {current?.validation ? (
               <p role="alert" className="text-sm text-danger">
-                {validationError}
+                {t(current.validation)}
               </p>
             ) : null}
-            {error ? (
-              <p role="alert" className="text-sm text-danger">
-                {t("studio.comments.error")} {localizedError(i18n, error)}
-              </p>
+            {current?.failure ? (
+              <div role="alert" className="text-sm text-danger">
+                {t("studio.comments.error")} {localizedError(i18n, current.failure.error)}
+                {current.failure.text ? (
+                  <>
+                    <p className="whitespace-pre-wrap break-words">{current.failure.text}</p>
+                    <Button size="xs" variant="secondary" onClick={() => void submit(current.failure?.text)}>
+                      {t("common.retry")}
+                    </Button>
+                  </>
+                ) : null}
+              </div>
             ) : null}
           </div>
         ) : (

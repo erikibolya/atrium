@@ -36,6 +36,7 @@ import { WorkspaceEmpty, WorkspaceHeader } from "../WorkspaceHeader";
 import { BriefStudyAction } from "./BriefStudyAction";
 import { translateBrief, type BriefMessageKey } from "./catalog";
 import { BriefApiError } from "./api";
+import { VisualPreview } from "./links/VisualPreview";
 import { BriefEnvironment } from "./BriefEnvironment";
 import { EnvironmentDrafts, useEnvironmentDrafts } from "./BriefEnvironmentDrafts";
 import { fetchContents, legacyItem, startDocument, type DocumentItem } from "./contents";
@@ -69,6 +70,8 @@ import type {
 } from "./types";
 
 export interface BriefModuleProps {
+  /** TaskWrite, separate from document management. The server checks every decision. */
+  canReviewBrief?: boolean;
   discardRecoveryRef?: React.MutableRefObject<(() => void) | null>;
   accountId?: string;
   canManageDocuments?: boolean;
@@ -309,6 +312,7 @@ function MarkdownPreview({ text }: { text: string }) {
 export function BriefModule({
   authStatus = "signed_out",
   connection = "unknown",
+  canReviewBrief = true,
   project = null,
   locale = "en",
   version = "0.1.0",
@@ -542,6 +546,7 @@ export function BriefModule({
         ) : (
           <BriefWorkspace
             {...navigation}
+            canReviewBrief={canReviewBrief && !offline}
             key={JSON.stringify([accountId, project?.id, navigation.initialBriefId, navigation.initialRevision,
               navigation.initialNodeId, navigation.initialScreen, navigation.initialStudyId,
               navigation.initialVariantId, navigation.initialSelection, navigation.showContents])}
@@ -567,6 +572,7 @@ interface WorkspaceProps extends Pick<BriefModuleProps,
   | "initialStudyId" | "initialVariantId" | "initialSelection" | "onClearTarget"
   | "onCreateDesignStudy" | "onOpenDesignStudy" | "openStudyOnCreate"
 > {
+  canReviewBrief: boolean;
   discardRecoveryRef?: BriefModuleProps["discardRecoveryRef"];
   accountId?: string;
   canManageDocuments?: boolean;
@@ -579,7 +585,7 @@ interface WorkspaceProps extends Pick<BriefModuleProps,
   onOpenTask?: (taskId: string) => void;
 }
 
-function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDirtyChange, accountId, canManageDocuments, discardRecoveryRef,
+function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDirtyChange, accountId, canManageDocuments, canReviewBrief, discardRecoveryRef,
   showContents, initialBriefId, initialRevision, initialNodeId, initialScreen, initialStudyId,
   initialVariantId, initialSelection, onClearTarget, onCreateDesignStudy, onOpenDesignStudy, openStudyOnCreate }: WorkspaceProps) {
   const [briefs, setBriefs] = React.useState<DocumentItem[]>([]);
@@ -719,6 +725,7 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
     return (
       <BriefEditor
         api={api}
+        canReviewBrief={canReviewBrief}
         project={project}
         accountId={accountId}
         locale={locale}
@@ -982,6 +989,7 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
 import { useBriefRecovery } from "./BriefRecovery";
 
 interface EditorProps {
+  canReviewBrief: boolean;
   discardRecoveryRef?: BriefModuleProps["discardRecoveryRef"];
   accountId?: string;
   locale?: BriefLocale;
@@ -1017,6 +1025,7 @@ function BriefEditor(props: EditorProps) {
 }
 
 function BriefEditorSession({
+  canReviewBrief,
   accountId,
   locale = "en",
   isReference = false,
@@ -1086,7 +1095,11 @@ function BriefEditorSession({
   const [revisions, setRevisions] = React.useState<BriefRevisionView[]>([]);
   const [nextRevision, setNextRevision] = React.useState<string>();
   const [revisionsLoading, setRevisionsLoading] = React.useState(false);
-  const [links, setLinks] = React.useState<BriefLinkView[]>([]);
+  const [linkRows, setLinkRows] = React.useState<BriefLinkView[]>([]);
+  const links = initialBrief.project_id === project.id
+    ? linkRows.filter(row => row.brief_id === initialBrief.id && row.revision === revision) : [];
+  const [preview, setPreview] = React.useState<BriefLinkView | null>(null);
+  const linkRequest = React.useRef(0);
   const [reviews, setReviews] = React.useState<BriefReviewView[]>([]);
   const studyAttempt = React.useRef<{ scope: string; key: string } | null>(null);
 
@@ -1130,23 +1143,54 @@ function BriefEditorSession({
     }
   }, [api, project.id, initialBrief.id, t]);
 
-  const loadLinksAndReviews = React.useCallback(async () => {
+  const refreshLinks = React.useCallback(async (preserveFallback = false) => {
+    const request = ++linkRequest.current;
+    if (!preserveFallback) setPreview(null);
     try {
-      const [linkPage, reviewPage] = await Promise.all([
-        api.listLinks(project.id, initialBrief.id),
-        api.listReviews(project.id, initialBrief.id),
-      ]);
-      setLinks(linkPage.items);
-      setReviews(reviewPage.items);
+      const { items } = await api.listLinks(project.id, initialBrief.id);
+      if (request !== linkRequest.current) return;
+      setLinkRows(old => preserveFallback && JSON.stringify(old) === JSON.stringify(items) ? old : items);
     } catch {
-      // Panels stay empty on transient errors; next mutation reloads them.
+      if (request === linkRequest.current) setLinkRows([]);
+    }
+  }, [api, project.id, initialBrief.id]);
+  const checkFallback = React.useCallback(() => void refreshLinks(true), [refreshLinks]);
+  React.useEffect(() => {
+    void refreshLinks();
+    return () => { linkRequest.current++; };
+  }, [refreshLinks, revision]);
+
+  React.useEffect(() => {
+    if (!preview) return;
+    const close = () => setPreview(null);
+    const expire = () => void refreshLinks();
+    const timer = window.setTimeout(expire, 60_000);
+    document.addEventListener("visibilitychange", close);
+    window.addEventListener("focus", expire);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", close);
+      window.removeEventListener("focus", expire);
+    };
+  }, [preview, refreshLinks]);
+
+  const historyRequest = React.useRef(0);
+  const loadReviews = React.useCallback(async (afterDecision = false) => {
+    const request = ++historyRequest.current;
+    try {
+      const reviewPage = await api.listReviews(project.id, initialBrief.id);
+      if (request === historyRequest.current) {
+        setReviews(reviewPage.items.filter(row => row.project_id === project.id && row.brief_id === initialBrief.id));
+      }
+    } catch (failure) {
+      if (afterDecision && request === historyRequest.current) throw failure;
     }
   }, [api, project.id, initialBrief.id]);
 
   React.useEffect(() => {
     void loadRevisions();
-    void loadLinksAndReviews();
-  }, [loadRevisions, loadLinksAndReviews]);
+    void loadReviews();
+  }, [loadRevisions, loadReviews]);
 
   React.useEffect(() => {
     const nodes = snapshotRef.current.graph.nodes;
@@ -1241,9 +1285,10 @@ function BriefEditorSession({
       setConflict(false);
       onSaved(brief);
       void loadRevisions();
-      void loadLinksAndReviews();
+      void loadReviews();
+      if (brief.revision === revision) void refreshLinks();
     },
-    [onSaved, loadRevisions, loadLinksAndReviews, clearDraft],
+    [onSaved, loadRevisions, loadReviews, refreshLinks, revision, clearDraft],
   );
 
   const save = React.useCallback(async (workspaceOnly = false) => {
@@ -1713,9 +1758,30 @@ function BriefEditorSession({
   const [decisionFeedback, setDecisionFeedback] = React.useState("");
   const [reviewBusy, setReviewBusy] = React.useState(false);
   const [reviewError, setReviewError] = React.useState<string | null>(null);
+  type ReviewAction = "submit" | "approve" | "requestChanges";
+  const [confirmation, setConfirmation] = React.useState<{
+    action: ReviewAction;
+    revision: number;
+    status: BriefStatus;
+    title: string;
+    feedback: string;
+    trigger: HTMLButtonElement;
+  } | null>(null);
+  const reviewHeading = React.useRef<HTMLHeadingElement>(null);
+  const reviewing = React.useRef(false);
+  const reviewReadOnly = !canReviewBrief || isReference || archived || linkedRevisionChanged ||
+    initialBrief.project_id !== project.id;
+  const reviewBlocked = reviewReadOnly || saving || dirty || conflict || linkBusy ||
+    initialBrief.revision !== revision || initialBrief.status !== status;
+  // Invalidate a pending access check even if the editor is later reopened at the same revision.
+  const reviewGeneration = React.useRef(0);
+  React.useLayoutEffect(() => {
+    setConfirmation(null);
+    return () => { reviewGeneration.current++; };
+  }, [api, revision, status, reviewBlocked, view]);
   // Navigation can discard inline drafts that Save and document recovery do not cover.
   const environmentDrafts = useEnvironmentDrafts();
-  const reviewPending = reviewBusy || Boolean(reviewNote || decisionFeedback);
+  const reviewPending = reviewBusy || Boolean(confirmation || reviewNote || decisionFeedback);
   const conversionPending = committing || (convertOpen && conversionEdited && !commitResult);
   const editorPending = dirty || reviewPending || conversionPending || linkBusy ||
     Boolean(linkTarget) || environmentDrafts.pending;
@@ -1734,8 +1800,7 @@ function BriefEditorSession({
     try {
       await api.addLink(project.id, initialBrief.id, linkKind, target, revision);
       setLinkTarget("");
-      const page = await api.listLinks(project.id, initialBrief.id);
-      setLinks(page.items);
+      await refreshLinks();
     } catch (failure) {
       setPanelError(errorMessage(failure, t));
     } finally {
@@ -1745,12 +1810,12 @@ function BriefEditorSession({
 
   const removeLink = async (linkId: string) => {
     if (linksLocked) return;
+    setPreview(null);
     setLinkBusy(true);
     setPanelError(null);
     try {
       await api.removeLink(project.id, initialBrief.id, linkId);
-      const page = await api.listLinks(project.id, initialBrief.id);
-      setLinks(page.items);
+      await refreshLinks();
     } catch (failure) {
       setPanelError(errorMessage(failure, t));
     } finally {
@@ -1758,52 +1823,82 @@ function BriefEditorSession({
     }
   };
 
-  const applyReviewAction = async (action: "submit" | "approve" | "request-changes") => {
-    if (isReference) return;
+  const prepareReview = (action: ReviewAction, trigger: HTMLButtonElement) => {
+    if (reviewBlocked || reviewing.current || confirmation) return;
+    const feedback = (action === "submit" ? reviewNote : decisionFeedback).trim();
+    if (action === "requestChanges" && !feedback) {
+      setReviewError(t("brief.review.feedbackRequired"));
+      return;
+    }
+    setReviewError(null);
+    setConfirmation({ action, revision, status, title: content.title, feedback, trigger });
+  };
+
+  const invalidateReviewTarget = () => {
+    // Discard pending link reads as well as the image and excerpts from the old revision.
+    linkRequest.current++;
+    setPreview(null);
+    setLinkRows([]);
+    setReviewError(t("brief.review.unavailable"));
+  };
+
+  const applyReviewAction = async () => {
+    if (!confirmation || reviewing.current || reviewBlocked || confirmation.revision !== revision ||
+        confirmation.status !== status) return;
+    const { action, feedback, revision: expected } = confirmation;
+    const generation = reviewGeneration.current;
+    reviewing.current = true;
+    setConfirmation(null);
     setReviewBusy(true);
     setReviewError(null);
     try {
+      const current = await api.getBrief(project.id, initialBrief.id);
+      if (generation !== reviewGeneration.current) return;
+      if (current.project_id !== project.id || current.id !== initialBrief.id ||
+          current.revision !== expected || current.status !== confirmation.status ||
+          current.is_reference || current.archived_at) {
+        invalidateReviewTarget();
+        return;
+      }
       let updated: BriefDocumentView;
       if (action === "submit") {
         updated = await api.submitReview(
           project.id,
           initialBrief.id,
-          revision,
-          reviewNote.trim() || undefined,
+          expected,
+          feedback || undefined,
         );
         setReviewNote("");
       } else if (action === "approve") {
         updated = await api.approveBrief(
           project.id,
           initialBrief.id,
-          revision,
-          decisionFeedback.trim() || undefined,
+          expected,
+          feedback || undefined,
         );
         setDecisionFeedback("");
       } else {
-        const feedback = decisionFeedback.trim();
-        if (!feedback) {
-          setReviewError(t("brief.review.feedbackRequired"));
-          return;
-        }
-        updated = await api.requestChanges(project.id, initialBrief.id, revision, feedback);
+        updated = await api.requestChanges(project.id, initialBrief.id, expected, feedback);
         setDecisionFeedback("");
       }
       setRevision(updated.revision);
       setStatus(updated.status);
       setArchived(Boolean(updated.archived_at));
       onSaved(updated);
-      const [reviewPage, linkPage, revisionPage] = await Promise.all([
-        api.listReviews(project.id, initialBrief.id),
-        api.listLinks(project.id, initialBrief.id),
+      const [, revisionPage] = await Promise.all([
+        loadReviews(true),
         api.listRevisions(project.id, initialBrief.id),
+        refreshLinks(),
       ]);
-      setReviews(reviewPage.items);
-      setLinks(linkPage.items);
       setRevisions(revisionPage.items);
     } catch (failure) {
-      setReviewError(errorMessage(failure, t));
+      if (failure instanceof BriefApiError && [401, 403, 404, 409].includes(failure.status ?? 0)) {
+        invalidateReviewTarget();
+      } else {
+        setReviewError(errorMessage(failure, t));
+      }
     } finally {
+      reviewing.current = false;
       setReviewBusy(false);
     }
   };
@@ -1859,7 +1954,7 @@ function BriefEditorSession({
   if (prompt) return <>{pendingMarker}{prompt}</>;
   const editorMessage: EditorProps["t"] = (key, params) =>
     isReference && key === "brief.editor.locked" ? recovery.reference : t(key, params);
-  const targetBanner = focusNodeId && (focusNodeMissing || linkedRevisionChanged) ? (
+  const targetBanner = focusNodeMissing || linkedRevisionChanged ? (
     <div
       role="status"
       data-brief-target-banner={focusNodeMissing ? "node_missing" : "revision_changed"}
@@ -2763,7 +2858,7 @@ function BriefEditorSession({
                       <Badge variant="outline">
                         {t(`brief.links.kind.${link.kind}` as BriefMessageKey)}
                       </Badge>
-                      {link.target_status ? (
+                      {!link.broken && link.target_status ? (
                         <span
                           data-knowledge-status={link.target_status}
                           className={cn(
@@ -2795,7 +2890,7 @@ function BriefEditorSession({
                           size="xs"
                           className="ml-auto"
                           disabled={linkBusy}
-                          aria-label={`${t("brief.links.remove")}: ${link.target_title ?? link.target_id}`}
+                          aria-label={`${t("brief.links.remove")}: ${link.broken ? link.target_id : link.target_title ?? link.target_id}`}
                           onClick={() => void removeLink(link.id)}
                         >
                           ×
@@ -2808,10 +2903,16 @@ function BriefEditorSession({
                           {link.target_title ?? link.target_id}
                         </p>
                         {link.target_excerpt ? (
-                          <p className="text-[10px] leading-snug text-secondary">
+                          <p className="break-words text-[10px] leading-snug text-secondary">
                             {link.target_excerpt}
                           </p>
                         ) : null}
+                        {api.getLinkPreview && !archived && !linkedRevisionChanged &&
+                          (link.kind === "capture" || link.kind === "round") && (
+                          <VisualPreview projectId={project.id} link={link} load={api.getLinkPreview}
+                            open={preview === link} toggle={() => setPreview(preview === link ? null : link)}
+                            refresh={checkFallback} t={t} />
+                        )}
                       </>
                     ) : (
                       <p className="mt-1 font-mono text-[10px] text-muted">{link.target_id}</p>
@@ -2864,7 +2965,42 @@ function BriefEditorSession({
           </section>
 
           <section className="border-b border-subtle p-2.5" aria-label={t("brief.review.title")}>
-            <h2 className="mb-1 text-xs font-semibold text-primary">{t("brief.review.title")}</h2>
+            <h2 ref={reviewHeading} tabIndex={-1} className="mb-1 text-xs font-semibold text-primary">{t("brief.review.title")}</h2>
+            {confirmation && (
+              <Dialog open onOpenChange={open => { if (!open) setConfirmation(null); }}>
+                <DialogContent
+                  showCloseButton={false}
+                  className="max-h-[85vh] overflow-auto break-words"
+                  onCloseAutoFocus={event => {
+                    event.preventDefault();
+                    const trigger = confirmation.trigger;
+                    if (trigger.isConnected && !trigger.disabled) trigger.focus();
+                    else reviewHeading.current?.focus();
+                  }}
+                >
+                  <DialogHeader>
+                    <DialogTitle>{t(`brief.review.${confirmation.action}`)}</DialogTitle>
+                    <DialogDescription>
+                      <span className="mb-2 block font-semibold text-primary">
+                        {t("brief.review.target", { title: confirmation.title, revision: confirmation.revision })}
+                      </span>
+                      {t(`brief.review.confirm.${confirmation.action}`)} {t("brief.review.record")}
+                    </DialogDescription>
+                  </DialogHeader>
+                  {confirmation.feedback && (
+                    <blockquote className="whitespace-pre-wrap rounded-sm border border-subtle bg-panel-raised p-2 text-sm text-secondary">
+                      {confirmation.feedback}
+                    </blockquote>
+                  )}
+                  <DialogFooter className="flex-wrap">
+                    <Button variant="secondary" onClick={() => setConfirmation(null)}>{t("brief.convert.cancel")}</Button>
+                    <Button disabled={reviewBlocked || reviewBusy} onClick={() => void applyReviewAction()}>
+                      {t(`brief.review.${confirmation.action}`)}
+                    </Button>
+                  </DialogFooter>
+                </DialogContent>
+              </Dialog>
+            )}
             <p className="mb-2 text-[10px] text-muted">{t("brief.review.humanOnly")}</p>
             {status === "draft" || status === "changes_requested" ? (
               <div className="space-y-1.5">
@@ -2872,7 +3008,7 @@ function BriefEditorSession({
                   <span>{t("brief.review.submitNote")}</span>
                   <Textarea
                     aria-label={t("brief.review.submitNote")}
-                    disabled={isReference || reviewBusy}
+                    disabled={reviewReadOnly || reviewBusy}
                     rows={2}
                     value={reviewNote}
                     onChange={(event) => setReviewNote(event.target.value)}
@@ -2881,8 +3017,8 @@ function BriefEditorSession({
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={isReference || reviewBusy || dirty}
-                  onClick={() => void applyReviewAction("submit")}
+                  disabled={reviewBlocked || reviewBusy}
+                  onClick={event => prepareReview("submit", event.currentTarget)}
                 >
                   {t("brief.review.submit")}
                 </Button>
@@ -2894,7 +3030,7 @@ function BriefEditorSession({
                   <span>{t("brief.review.feedback")}</span>
                   <Textarea
                     aria-label={t("brief.review.feedback")}
-                    disabled={isReference || reviewBusy}
+                    disabled={reviewReadOnly || reviewBusy}
                     rows={2}
                     value={decisionFeedback}
                     onChange={(event) => setDecisionFeedback(event.target.value)}
@@ -2903,16 +3039,16 @@ function BriefEditorSession({
                 <div className="flex flex-wrap gap-1.5">
                   <Button
                     size="xs"
-                    disabled={isReference || reviewBusy}
-                    onClick={() => void applyReviewAction("approve")}
+                    disabled={reviewBlocked || reviewBusy}
+                    onClick={event => prepareReview("approve", event.currentTarget)}
                   >
                     {t("brief.review.approve")}
                   </Button>
                   <Button
                     variant="secondary"
                     size="xs"
-                    disabled={isReference || reviewBusy}
-                    onClick={() => void applyReviewAction("request-changes")}
+                    disabled={reviewBlocked || reviewBusy}
+                    onClick={event => prepareReview("requestChanges", event.currentTarget)}
                   >
                     {t("brief.review.requestChanges")}
                   </Button>

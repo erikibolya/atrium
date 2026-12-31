@@ -703,11 +703,46 @@ async fn assert_drill_is_exclusive(db: &TestDatabase) {
     );
 }
 
+#[test]
+fn required_restore_drill_rejects_missing_clients_before_database_setup() {
+    for key in ["ATRIUM_PG_DUMP", "ATRIUM_PG_RESTORE"] {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli_backup_create_blocked_and_restore_drill_when_pg_tools_available",
+            ])
+            .env_remove("TEST_DATABASE_URL")
+            .env_remove("DATABASE_URL")
+            .env("ATRIUM_REQUIRE_PG_TOOLS", "1")
+            .env(key, env::temp_dir().join(Uuid::now_v7().to_string()))
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success() && log.contains(key), "{log}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_backup_create_blocked_and_restore_drill_when_pg_tools_available() {
+    let required = env::var("ATRIUM_REQUIRE_PG_TOOLS").as_deref() == Ok("1");
+    let pg_dump = pg_tool_available("pg_dump", "ATRIUM_PG_DUMP");
+    let pg_restore = pg_tool_available("pg_restore", "ATRIUM_PG_RESTORE");
+    if required {
+        let missing: Vec<_> = [
+            ("ATRIUM_PG_DUMP", &pg_dump),
+            ("ATRIUM_PG_RESTORE", &pg_restore),
+        ]
+        .into_iter()
+        .filter_map(|(key, tool)| tool.is_none().then_some(key))
+        .collect();
+        assert!(
+            missing.is_empty(),
+            "Required clients unavailable: {missing:?}"
+        );
+    }
     let db = match TestDatabase::create_migrated().await {
         Ok(db) => db,
-        Err(message) if message.starts_with("SKIP") => {
+        Err(message) if !required && message.starts_with("SKIP") => {
             eprintln!("{message}");
             return;
         }
@@ -786,8 +821,6 @@ async fn cli_backup_create_blocked_and_restore_drill_when_pg_tools_available() {
         "failed create must clean the new backup dir"
     );
 
-    let pg_dump = pg_tool_available("pg_dump", "ATRIUM_PG_DUMP");
-    let pg_restore = pg_tool_available("pg_restore", "ATRIUM_PG_RESTORE");
     let (Some(pg_dump), Some(pg_restore)) = (pg_dump, pg_restore) else {
         eprintln!(
             "BLOCKED (honest): pg_dump/pg_restore client tools are unavailable in PATH; \

@@ -596,6 +596,12 @@ fn reviewer_prompt_has_read_only_policy_and_verdict_contract() {
     assert!(
         first
             .text
+            .contains("no Markdown fences, code blocks, headings, commentary")
+    );
+    assert!(first.text.contains("Return only the raw JSON object"));
+    assert!(
+        first
+            .text
             .contains("Never approve when the evidence could not be inspected")
     );
     assert!(first.text.contains("path=evidence/checkout-1440.png"));

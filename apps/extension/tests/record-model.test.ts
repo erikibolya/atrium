@@ -99,7 +99,13 @@ test("recording status model localizes states, indicator/banner visibility and c
   assert.equal(active.canStop, true);
   assert.equal(active.canCancel, true);
   assert.equal(active.canTraceStart, false);
-  assert.deepEqual(active.warnings, ["duration_warning:near cap"]);
+  assert.deepEqual(active.warnings, ["Recording will stop soon."]);
+  assert.deepEqual(recordingStatusModel(recording, "cs").warnings, ["Nahrávání se brzy zastaví."]);
+  const capped = { ...recording, state: "ready" as const, warnings: [
+    ...recording.warnings, "cap_reached:Duration cap reached; stopping recording.",
+  ] };
+  assert.deepEqual(recordingStatusModel(capped, "en").warnings, ["Recording stopped at the time limit."]);
+  assert.deepEqual(recordingStatusModel(capped, "cs").warnings, ["Nahrávání skončilo po dosažení časového limitu."]);
 
   const traceActive = recordingStatusModel({ ...recording, kind: "trace", debugger_active: true }, "en");
   assert.match(traceActive.indicatorText, /Trace capture active/);
@@ -117,6 +123,21 @@ test("recording status model localizes states, indicator/banner visibility and c
   );
   assert.equal(error.className, "pill pill--error");
   assert.match(error.detail, /size cap/);
+});
+
+test("the two recording clocks and unmeasurable playback are explained in both languages", () => {
+  const status: RecordingStatus = {
+    ...idleRecordingStatus(), state: "ready", kind: "video", elapsed_ms: 119_900,
+    warnings: ["recording_timeline_difference:118355"],
+  };
+  assert.match(recordingStatusModel(status, "en").warnings[0]!, /01:59\.900.*01:58\.355/);
+  assert.match(recordingStatusModel(status, "cs").warnings[0]!, /Nahrávání.*01:59\.900.*01:58\.355/);
+  status.warnings = ["recording_timeline_estimated"];
+  assert.match(recordingStatusModel(status, "en").warnings[0]!, /estimate/);
+  assert.match(recordingStatusModel(status, "cs").warnings[0]!, /odhad/);
+  const estimated = { ...video, capture_elapsed_ms: 2_000, timeline_estimated: true as const };
+  assert.match(recordingMetaLabel(estimated, "en"), /00:02\.000 \(estimated\)/);
+  assert.match(recordingMetaLabel(estimated, "cs"), /00:02\.000 \(odhad\)/);
 });
 
 test("recording badges/meta/time labels/trace preview/timeline render model are deterministic", () => {
@@ -154,7 +175,7 @@ test("recording badges/meta/time labels/trace preview/timeline render model are 
     ),
     "Range 00:01.000–00:01.500",
   );
-  assert.deepEqual(tracePreviewLines(trace), ["GET https://example.test/api?page=1 (200)", "[error] boom", "key"]);
+  assert.deepEqual(tracePreviewLines(trace), ["GET https://example.test/api?page=1 (200)", "[error] boom · 5 ms", "key · 7 ms"]);
   const timeline = timelineRenderModel(video, resetTimelineView());
   assert.equal(timeline.markers.length, 1);
   assert.match(timeline.markers[0]!.className, /timeline-marker--marker/);
@@ -162,4 +183,22 @@ test("recording badges/meta/time labels/trace preview/timeline render model are 
   assert.equal(timeline.markers[0]!.visible, true);
   assert.match(timeline.markers[0]!.title, /marker note/);
   assert.equal(timeline.window.durationMs, 2_000);
+});
+
+test("trace pages cover all sections, timings and escaped text on an attached trace", () => {
+  const draft: RecordingDraft = { ...video, trace: {
+    version: 1,
+    network: [{ method: "POST", url: "https://example.test", status: 201, duration_ms: 0 }],
+    console: [{ level: "info", timestamp_ms: 6, message: "one\n[error] two\u202e" }],
+    actions: [{ kind: "key", timestamp_ms: 7 }, { kind: "click", timestamp_ms: 42, target: "#review" }],
+  } };
+  assert.deepEqual(tracePreviewLines(draft, 2), [
+    "POST https://example.test (201) · 0 ms", "[info] one\\u000a[error] two\\u202e · 6 ms",
+  ]);
+  assert.deepEqual(tracePreviewLines(draft, 2, 1), ["[info] one\\u000a[error] two\\u202e · 6 ms", "key · 7 ms"]);
+  assert.deepEqual(tracePreviewLines(draft, 2, 2), ["key · 7 ms", "click #review · 42 ms"]);
+  assert.deepEqual(tracePreviewLines(draft, 2, 3), ["click #review · 42 ms"]);
+  assert.deepEqual(tracePreviewLines(draft, 2, 4), []);
+  assert.deepEqual(tracePreviewLines(video), []);
+  assert.equal(draft.trace!.console[0]!.message, "one\n[error] two\u202e");
 });

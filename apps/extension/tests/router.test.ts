@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { CaptureDraft, Viewport } from "@atrium/annotations";
 import { isUuidV7 } from "@atrium/annotations";
 import { createAnnotationForDraft } from "../src/lib/annotation-bridge.ts";
-import { saveConfig } from "../src/lib/config.ts";
+import { connectionReference, saveConfig, setSelectedProject } from "../src/lib/config.ts";
 import { DRAFTS_STORAGE_KEY, loadDraftStore } from "../src/lib/drafts.ts";
 import { MSG } from "../src/lib/messages.ts";
 import {
@@ -22,6 +22,7 @@ import {
   VALID_PAT,
   call,
   expectOk,
+  intakeResponse,
   makePngDataUrl,
   makePngBytes,
   validAuthMe,
@@ -30,6 +31,7 @@ import {
 import { loadConfig } from "../src/lib/config.ts";
 import {
   QUEUE_STORAGE_KEY,
+  RECEIPTS_STORAGE_KEY,
   loadQueueStore,
   loadReceiptStore,
   parseOfflineBundle,
@@ -76,6 +78,7 @@ function createHarness(options: { fetchImpl?: typeof fetch } = {}) {
   let captureError: Error | null = null;
   let viewportFails = false;
   let fetchImpl: typeof fetch | undefined = options.fetchImpl;
+  let granted = true;
   let nowDate = BASE_DATE;
 
   const deps: RouterDeps = {
@@ -83,6 +86,7 @@ function createHarness(options: { fetchImpl?: typeof fetch } = {}) {
     sessionStorage,
     now: () => nowDate,
     version: "0.1.0",
+    hasOriginPermission: async () => granted,
     fetchImpl: (input, init) => (fetchImpl ?? globalThis.fetch)(input, init),
     getActiveTab: async () => activeTab,
     captureVisibleTab: async (windowId) => {
@@ -105,6 +109,9 @@ function createHarness(options: { fetchImpl?: typeof fetch } = {}) {
   const router = createRouter(deps);
   return {
     router,
+    revokeGrant() {
+      granted = false;
+    },
     storage,
     sessionStorage,
     calls,
@@ -181,14 +188,17 @@ test("capture flow saves a validated draft, injects the host and opens the overl
   assert.equal(store.active_draft_id, draft.draft_id);
   assert.deepEqual(harness.calls.captureWindows, [3]);
   assert.deepEqual(harness.calls.injectedTabs, [7]);
+  const grant = harness.calls.tabMessages[0]?.message.grant;
+  assert.ok(typeof grant === "string" && isUuidV7(grant) && grant !== draft.draft_id);
   assert.deepEqual(harness.calls.tabMessages, [
-    { tabId: 7, message: { type: MSG.hostOpen, draftId: draft.draft_id } },
+    { tabId: 7, message: { type: MSG.hostOpen, draftId: draft.draft_id, grant } },
   ]);
   const session = await harness.sessionStorage.get(ACTIVE_SESSION_KEY);
   assert.deepEqual(session[ACTIVE_SESSION_KEY], {
     schema_version: 1,
     draft_id: draft.draft_id,
     tab_id: 7,
+    grant,
   });
 });
 
@@ -367,7 +377,7 @@ test("overlay close routes to the host, clears the session and is idempotent", a
   assert.equal(closed.closed, true);
   assert.deepEqual(harness.calls.tabMessages.at(-1), {
     tabId: 7,
-    message: { type: MSG.hostClose, draftId: draft.draft_id },
+    message: { type: MSG.hostClose, draftId: draft.draft_id, grant: harness.calls.tabMessages[0]!.message.grant },
   });
   assert.equal((await harness.sessionStorage.get(ACTIVE_SESSION_KEY))[ACTIVE_SESSION_KEY], undefined);
 
@@ -395,7 +405,7 @@ test("draft delete removes the draft, closes its overlay and clears the session"
   assert.equal(store.drafts.length, 0);
   assert.deepEqual(harness.calls.tabMessages.at(-1), {
     tabId: 7,
-    message: { type: MSG.hostClose, draftId: draft.draft_id },
+    message: { type: MSG.hostClose, draftId: draft.draft_id, grant: harness.calls.tabMessages[0]!.message.grant },
   });
   assert.equal((await harness.sessionStorage.get(ACTIVE_SESSION_KEY))[ACTIVE_SESSION_KEY], undefined);
 });
@@ -419,9 +429,12 @@ test("overlay reopen injects the host for an existing draft and validates the ac
   assert.equal(reopened.overlayOpen, true);
   assert.equal(reopened.draft.draft_id, draft.draft_id);
   assert.deepEqual(harness.calls.injectedTabs.at(-1), 9);
+  const grant = harness.calls.tabMessages.at(-1)?.message.grant;
+  assert.ok(typeof grant === "string" && isUuidV7(grant));
+  assert.notEqual(grant, harness.calls.tabMessages[0]?.message.grant);
   assert.deepEqual(harness.calls.tabMessages.at(-1), {
     tabId: 9,
-    message: { type: MSG.hostOpen, draftId: draft.draft_id },
+    message: { type: MSG.hostOpen, draftId: draft.draft_id, grant },
   });
 
   harness.setActiveTab({ id: 9, windowId: 4, url: "about:blank", title: "Blank" });
@@ -569,6 +582,8 @@ test("api.testConnection with saved config persists profile/projects and rejects
   assert.equal(stored.project_id, IDS.project);
   assert.equal(stored.projects[0]!.role, "member");
   assert.equal(stored.profile?.email, "erik@atrium.test");
+  assert.equal(stored.profile?.token_id, validAuthMe().principal.token_id);
+  assert.equal(stored.profile?.global_role, "owner");
   assert.equal(JSON.stringify(ok).includes(VALID_PAT), false);
 });
 
@@ -612,6 +627,8 @@ test("api.submitCapture uploads the draft, removes it on success and records fai
       connected: true,
       connected_at: BASE_TIME,
       project_id: IDS.project,
+      profile: verified,
+      projects: [{ id: IDS.project, name: "Atrium", role: "member" }],
     },
     harness.storage,
   );
@@ -679,7 +696,7 @@ test("api.submitCapture uploads the draft, removes it on success and records fai
   assert.equal((await harness.sessionStorage.get(ACTIVE_SESSION_KEY))[ACTIVE_SESSION_KEY], undefined);
   assert.deepEqual(harness.calls.tabMessages.at(-1), {
     tabId: 7,
-    message: { type: MSG.hostClose, draftId: draft.draft_id },
+    message: { type: MSG.hostClose, draftId: draft.draft_id, grant: harness.calls.tabMessages[0]!.message.grant },
   });
 });
 
@@ -722,6 +739,8 @@ test("api.submitCapture records a failed draft with a redacted error and enforce
       connected: true,
       connected_at: BASE_TIME,
       project_id: IDS.project,
+      profile: verified,
+      projects: [{ id: IDS.project, name: "Atrium", role: "member" }],
     },
     harness.storage,
   );
@@ -883,6 +902,8 @@ test("rate-limited failures honor Retry-After and manual retry resets the queue 
       connected: true,
       connected_at: BASE_TIME,
       project_id: IDS.project,
+      profile: verified,
+      projects: [{ id: IDS.project, name: "Atrium", role: "member" }],
     },
     harness.storage,
   );
@@ -929,7 +950,7 @@ test("rate-limited failures honor Retry-After and manual retry resets the queue 
   );
 });
 
-test("queue items bound to another server/account are never uploaded into the current connection", async () => {
+test("queue items bound to another server/account stay untouched and hidden in the current connection", async () => {
   const harness = createHarness();
   await saveConfig(
     {
@@ -962,11 +983,12 @@ test("queue items bound to another server/account are never uploaded into the cu
         {
           ...(raw[QUEUE_STORAGE_KEY] as { items: Array<Record<string, unknown>> }).items[0],
           server_origin: "https://other.atrium.test",
-          account_id: OTHER_PAT,
+          account_id: IDS.draft2,
         },
       ],
     },
   });
+  const before = await loadQueueStore(harness.storage);
   const { impl, calls } = mockFetch(() => jsonResponse({}));
   harness.setFetch(impl);
   const result = expectOk(
@@ -977,9 +999,754 @@ test("queue items bound to another server/account are never uploaded into the cu
   );
   assert.equal(result.processed, 0);
   assert.equal(result.sent.length, 0);
-  assert.equal(result.remaining, 1);
+  assert.equal(result.remaining, 0);
+  assert.deepEqual(await loadQueueStore(harness.storage), before);
   assert.equal(calls.length, 0);
   assert.equal((await loadDraftStore(harness.storage)).drafts.length, 1);
+});
+
+const otherProject = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01";
+const verified = {
+  account_id: IDS.user, display_name: "Operator", email: null, scopes: ["capture:write"], read_only: false,
+};
+async function connectedHarness() {
+  const h = createHarness();
+  await saveConfig({
+    server_url: "https://atrium.test/team", token: VALID_PAT,
+    connected: true, connected_at: BASE_TIME, project_id: IDS.project,
+    profile: { ...verified, scopes: ["capture:write", "task:read", "task:write"] },
+    projects: [IDS.project, otherProject].map(id => ({ id, name: "Team", role: "member" })),
+  }, h.storage);
+  const { draft } = await captureOnce(h);
+  h.setFetch(async () => { throw new TypeError("offline"); });
+  return { ...h, draftId: draft.draft_id };
+}
+
+function uploaded() {
+  return jsonResponse({ capture: { id: IDS.capture }, round: { id: IDS.round } }, 201);
+}
+
+for (const type of [MSG.draftSetDestination, MSG.apiSubmitCapture]) {
+  test(`${type}: a stale destination cannot modify an existing screenshot retry`, async () => {
+    const h = await connectedHarness();
+    const id = { draftId: h.draftId, projectId: IDS.project };
+    expectOk(await call(h.router, { type: MSG.draftSetDestination, ...id, taskId: IDS.task }));
+    await call(h.router, { type: MSG.apiSubmitCapture, ...id, taskId: IDS.task });
+    const queue = await loadQueueStore(h.storage);
+    assert.equal(queue.items[0]?.task_id, IDS.task);
+    const before = await loadDraftStore(h.storage);
+    const fetch = mockFetch(uploaded);
+    h.setFetch(fetch.impl);
+    for (const expectedDestination of [
+      { kind: "screenshot", projectId: otherProject, taskId: IDS.task },
+      { kind: "screenshot", projectId: IDS.project, taskId: null },
+      { kind: "trace", projectId: IDS.project, taskId: IDS.task },
+      null, {},
+    ]) {
+      const result = await call(h.router, { type, ...id, taskId: null, expectedDestination });
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.equal(result.error.code, "upload_changed");
+    }
+    assert.deepEqual(await loadQueueStore(h.storage), queue);
+    assert.deepEqual(await loadDraftStore(h.storage), before);
+    assert.equal(fetch.calls.length, 0);
+  });
+}
+
+test("queue retries bind the explicit task override and original key even when destination is null", async () => {
+  for (const taskId of [IDS.task, null]) {
+    const h = await connectedHarness();
+    expectOk(await call(h.router, {
+      type: MSG.draftSetDestination, draftId: h.draftId, taskId: taskId ? null : IDS.task,
+    }));
+    await call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId, taskId });
+    const queued = (await loadQueueStore(h.storage)).items[0]!;
+    h.setNow(new Date(BASE_DATE.getTime() + 3000));
+    const retry = mockFetch(uploaded);
+    h.setFetch(retry.impl);
+    const response = expectOk(await call<{ sent: string[] }>(h.router, { type: MSG.apiProcessQueue }));
+    assert.deepEqual(response.sent, [h.draftId]);
+    const request = retry.calls[0]!.init;
+    assert.equal(JSON.parse((request.body as FormData).get("metadata") as string).task_id ?? null, taskId);
+    assert.equal(new Headers(request.headers).get("Idempotency-Key"), queued.idempotency_key);
+    assert.equal((await loadReceiptStore(h.storage)).receipts[0]?.task_id ?? null, taskId);
+  }
+});
+
+test("automatic and retry-all never retarget queue entries across accounts, project or server base paths", async () => {
+  const h = await connectedHarness();
+  await call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId });
+  const config = await loadConfig(h.storage);
+  const before = await loadQueueStore(h.storage);
+  const retry = mockFetch(uploaded);
+  h.setFetch(retry.impl);
+  h.setNow(new Date(BASE_DATE.getTime() + 5000));
+  for (const override of [
+    { project_id: otherProject }, { server_url: "https://atrium.test/other" },
+    { token: OTHER_PAT, profile: { ...verified, account_id: IDS.draft2 } },
+    { token: OTHER_PAT, profile: null },
+  ]) {
+    await saveConfig({ ...config, ...override }, h.storage);
+    for (const retryAll of [false, true]) {
+      const response = expectOk(await call<{processed: number; remaining: number; next_retry_at: number | null}>(
+        h.router, { type: MSG.apiProcessQueue, retryAll },
+      ));
+      assert.equal(response.processed, 0);
+      assert.equal(response.remaining, 0);
+      assert.equal(response.next_retry_at, null);
+      assert.deepEqual(await loadQueueStore(h.storage), before);
+    }
+    const direct = await call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId });
+    assert.equal(direct.ok, false);
+    assert.deepEqual(await loadQueueStore(h.storage), before);
+  }
+  assert.equal(retry.calls.length, 0);
+});
+
+test("expired and legacy unbound uploads are held for review, even on Retry all", async () => {
+  for (const legacy of [false, true]) {
+    const h = await connectedHarness();
+    await call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId });
+    if (legacy) {
+      const queue = await loadQueueStore(h.storage);
+      const item = queue.items[0]! as unknown as Record<string, unknown>;
+      delete item.fingerprint;
+      await h.storage.set({ [QUEUE_STORAGE_KEY]: queue });
+    }
+    const retry = mockFetch(uploaded);
+    h.setFetch(retry.impl);
+    h.setNow(new Date(BASE_DATE.getTime() + (legacy ? 5000 : 24 * 3600_000)));
+    for (const retryAll of [false, true]) {
+      const state = expectOk(await call<{ sent: string[]; next_retry_at: number | null }>(h.router, {
+        type: MSG.apiProcessQueue, retryAll,
+      }));
+      assert.deepEqual(state.sent, []);
+      assert.equal(state.next_retry_at, null);
+      assert.equal((await loadQueueStore(h.storage)).items[0]?.status, "failed");
+    }
+    assert.equal(retry.calls.length, 0);
+    assert.equal((await loadDraftStore(h.storage)).drafts.length, 1);
+  }
+});
+
+test("pending changes before Send are persisted first, cancellation cannot affect a different account", async () => {
+  const h = await connectedHarness();
+  const change = call(h.router, { type: MSG.draftSetSummary, draftId: h.draftId, summary: "After blur" });
+  const send = call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId });
+  expectOk(await change);
+  const failure = await send;
+  assert.equal(failure.ok, false);
+  if (!failure.ok) assert.equal(failure.error.code, "network_error");
+  const queue = await loadQueueStore(h.storage);
+  const key = queue.items[0]!.idempotency_key;
+  const cancel = { type: MSG.cancelUpload, draftId: h.draftId, key };
+  assert.equal((await call(h.router, { ...cancel, key: IDS.draft2 })).ok, false);
+  const config = await loadConfig(h.storage);
+  await saveConfig({ ...config, token: OTHER_PAT, profile: { ...verified, account_id: IDS.draft2 } }, h.storage);
+  assert.equal((await call(h.router, cancel)).ok, false);
+  for (const action of [
+    { type: MSG.draftGet, draftId: h.draftId },
+    { type: MSG.draftSetActive, draftId: h.draftId },
+    { type: MSG.overlayReopen, draftId: h.draftId },
+    { type: MSG.draftSetSummary, draftId: h.draftId, summary: "Not mine" },
+    { type: MSG.draftDelete, draftId: h.draftId },
+    { type: MSG.draftClearAll },
+  ]) {
+    const reply = await call(h.router, action);
+    assert.equal(reply.ok, false, `blocked ${action.type} from a stale panel`);
+  }
+  const list = expectOk<{ store: { drafts: CaptureDraft[] } }>(await call(h.router, { type: MSG.draftList }));
+  assert.equal(list.store.drafts.length, 0);
+  const exported = expectOk<{ count: number }>(await call(h.router, { type: MSG.draftExportBundle }));
+  assert.equal(exported.count, 0);
+  assert.deepEqual(await loadQueueStore(h.storage), queue);
+  await saveConfig(config, h.storage);
+  expectOk(await call(h.router, cancel));
+  assert.equal((await loadQueueStore(h.storage)).items.length, 0);
+  assert.equal((await loadDraftStore(h.storage)).drafts[0]?.summary, "After blur");
+});
+
+test("a stale Send cannot move an unsent local draft to a different account on the same project", async () => {
+  const h = await connectedHarness();
+  const old = await loadConfig(h.storage);
+  const expected = connectionReference(old);
+  await saveConfig({ ...old, token: OTHER_PAT, profile: { ...verified, account_id: IDS.draft2 } }, h.storage);
+  const network = mockFetch(uploaded);
+  h.setFetch(network.impl);
+  const response = await call(h.router, {
+    type: MSG.apiSubmitCapture, draftId: h.draftId, projectId: IDS.project, expected,
+  });
+  assert.equal(response.ok, false);
+  if (!response.ok) assert.equal(response.error.code, "connection_changed");
+  assert.equal(network.calls.length, 0);
+  assert.equal((await loadQueueStore(h.storage)).items.length, 0);
+  assert.equal((await loadDraftStore(h.storage)).drafts.length, 1);
+});
+
+test("a delayed Send cannot switch to another PAT verified for the same project and account", async () => {
+  const h = await connectedHarness();
+  const current = await loadConfig(h.storage);
+  const old = await saveConfig({ ...current, profile: { ...current.profile!, token_id: IDS.draft2 } }, h.storage);
+  const expected = connectionReference(old);
+  const saved = await saveConfig({
+    ...old, token: OTHER_PAT, profile: { ...old.profile!, token_id: validAuthMe().principal.token_id },
+  }, h.storage);
+  const network = mockFetch(uploaded);
+  h.setFetch(network.impl);
+  const response = await call(h.router, {
+    type: MSG.apiSubmitCapture, draftId: h.draftId, projectId: IDS.project, expected,
+  });
+  assert.equal(response.ok, false);
+  if (!response.ok) assert.equal(response.error.code, "connection_changed");
+  assert.equal(network.calls.length, 0);
+  assert.deepEqual(await loadConfig(h.storage), saved);
+  assert.equal((await loadQueueStore(h.storage)).items.length, 0);
+  assert.equal((await loadDraftStore(h.storage)).drafts.length, 1);
+});
+
+test("offline JSON stays in the initiating panel scope throughout media selection", async () => {
+  for (const delayed of [false, true]) {
+    const h = await connectedHarness();
+    const before = await loadConfig(h.storage);
+    const replaceAccount = () => saveConfig({
+      ...before, token: OTHER_PAT, profile: { ...verified, account_id: IDS.draft2 },
+    }, h.storage);
+    let read = false;
+    const get = h.storage.get.bind(h.storage);
+    h.storage.get = async keys => {
+      const value = await get(keys);
+      if (keys === DRAFTS_STORAGE_KEY) {
+        read = true;
+        if (delayed) await replaceAccount();
+      }
+      return value;
+    };
+    if (!delayed) await replaceAccount();
+    const reply = await call(h.router, {
+      type: MSG.draftExportBundle, expected: connectionReference(before),
+    });
+    assert.equal(reply.ok, false);
+    if (!reply.ok) assert.equal(reply.error.code, "connection_changed");
+    assert.equal("json" in reply, false);
+    assert.equal(read, delayed);
+  }
+});
+
+test("an edit to a waiting draft requires a new Send with its own idempotency key", async () => {
+  const h = await connectedHarness();
+  await call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId });
+  const key = (await loadQueueStore(h.storage)).items[0]!.idempotency_key;
+  expectOk(await call(h.router, { type: MSG.draftSetSummary, draftId: h.draftId, summary: "Review before sending" }));
+  const retry = mockFetch(uploaded);
+  h.setFetch(retry.impl);
+  h.setNow(new Date(BASE_DATE.getTime() + 3000));
+  expectOk(await call(h.router, { type: MSG.apiProcessQueue, retryAll: true }));
+  assert.equal(retry.calls.length, 0);
+  expectOk(await call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId }));
+  assert.equal(retry.calls.length, 1);
+  assert.notEqual(new Headers(retry.calls[0]!.init.headers).get("Idempotency-Key"), key);
+});
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(yes => { resolve = yes; });
+  return { promise, resolve };
+}
+
+test("progress, cancellation and late receipts stay within the original project, installation and account", async () => {
+  for (const override of [
+    { project_id: otherProject }, { server_url: "https://atrium.test/other" },
+    { token: OTHER_PAT, profile: { ...verified, account_id: IDS.draft2 } },
+  ]) {
+    const h = await connectedHarness();
+    const begun = gate();
+    const finish = gate();
+    const request = mockFetch(async () => { begun.resolve(); await finish.promise; return uploaded(); });
+    h.setFetch(request.impl);
+    const pending = call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId });
+    await begun.promise;
+    const snapshot = await loadQueueStore(h.storage);
+    const inspect = async () => expectOk(await call<{ uploads: { attemptId: string }[] }>(h.router,
+      { type: MSG.apiProcessQueue, inspect: true })).uploads;
+    try {
+      const { attemptId } = (await inspect())[0]!;
+      const config = await loadConfig(h.storage);
+      await saveConfig({ ...config, ...override }, h.storage);
+      assert.deepEqual(await inspect(), []);
+      assert.equal((await call(h.router, { type: MSG.cancelUpload, draftId: h.draftId, attemptId })).ok, false);
+    } finally {
+      finish.resolve();
+    }
+    assert.equal((await pending).ok, false);
+    assert.deepEqual(await loadQueueStore(h.storage), snapshot);
+    assert.equal((await loadDraftStore(h.storage)).drafts.length, 1);
+    assert.equal((await loadReceiptStore(h.storage)).receipts.length, 0);
+  }
+});
+
+test("a late success or old cancel cannot acknowledge or stop a live retry with the same key", async () => {
+  const h = await connectedHarness();
+  const started = [gate(), gate()];
+  const stopped = [gate(), gate()];
+  let index = 0;
+  const request = mockFetch(async () => {
+    const turn = index++;
+    started[turn]!.resolve();
+    await stopped[turn]!.promise;
+    return uploaded();
+  });
+  h.setFetch(request.impl);
+  const pending = call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId, taskId: IDS.task });
+  await started[0]!.promise;
+  try {
+    const first = (await loadQueueStore(h.storage)).items[0]!;
+    const stop = { type: MSG.cancelUpload, draftId: h.draftId, attemptId: first.attempt_id };
+    expectOk(await call(h.router, stop));
+    assert.equal((await pending).ok, false);
+    const retry = call(h.router, { type: MSG.apiProcessQueue, retryId: h.draftId,
+      key: first.idempotency_key, attemptId: first.attempt_id });
+    await started[1]!.promise;
+    const second = (await loadQueueStore(h.storage)).items[0]!;
+    assert.notEqual(second.attempt_id, first.attempt_id);
+    assert.equal(second.idempotency_key, first.idempotency_key);
+    assert.equal(second.task_id, IDS.task);
+    stopped[0]!.resolve();
+    assert.equal((await call(h.router, stop)).ok, false);
+    assert.equal(request.calls[1]!.init.signal?.aborted, false);
+    assert.equal((await loadDraftStore(h.storage)).drafts.length, 1);
+    assert.equal((await loadReceiptStore(h.storage)).receipts.length, 0);
+    stopped[1]!.resolve();
+    expectOk(await retry);
+    assert.equal((await loadReceiptStore(h.storage)).receipts.length, 1);
+  } finally {
+    for (const stop of stopped) stop.resolve();
+  }
+});
+
+test("revoked grants stop a stalled request even if the same pairing returns", async () => {
+  const h = await connectedHarness();
+  const begun = gate();
+  const finish = gate();
+  const request = mockFetch(async () => { begun.resolve(); await finish.promise; return uploaded(); });
+  h.setFetch(request.impl);
+  const pending = call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId });
+  await begun.promise;
+  h.router.revokeUploadOrigins(["https://other.test/*"]);
+  assert.equal(request.calls[0]?.init.signal?.aborted, false);
+  h.router.revokeUploadOrigins(["https://atrium.test/*"]);
+  try {
+    assert.equal(request.calls[0]?.init.signal?.aborted, true);
+    assert.equal((await pending).ok, false);
+  } finally {
+    finish.resolve();
+  }
+  assert.equal((await loadDraftStore(h.storage)).drafts.length, 1);
+  assert.equal((await loadReceiptStore(h.storage)).receipts.length, 0);
+  assert.equal(expectOk(await call<{ processed: number }>(h.router, { type: MSG.apiProcessQueue })).processed, 0);
+});
+
+test("revocation before a successful response blocks acknowledgement without relying on an event", async () => {
+  const h = await connectedHarness();
+  h.setFetch(mockFetch(() => {
+    h.revokeGrant();
+    return uploaded();
+  }).impl);
+  const response = await call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId });
+  assert.equal(response.ok, false);
+  assert.equal((await loadDraftStore(h.storage)).drafts.length, 1);
+  assert.equal((await loadReceiptStore(h.storage)).receipts.length, 0);
+  assert.equal((await loadQueueStore(h.storage)).items[0]?.status, "failed");
+});
+
+test("slow uploads allow edits; no duplicate, stale deletion, rollback or resurrection", async () => {
+  for (const outcome of ["success", "offline", "delete"]) {
+    const h = await connectedHarness();
+    const begun = gate();
+    const finish = gate();
+    const network = mockFetch(async () => {
+      begun.resolve();
+      await finish.promise;
+      if (outcome !== "success") throw new TypeError("offline");
+      return uploaded();
+    });
+    h.setFetch(network.impl);
+    const send = call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId });
+    await begun.promise;
+    const overlap = call(h.router, { type: MSG.apiProcessQueue, retryAll: true });
+    expectOk(await call(h.router, outcome === "delete"
+      ? { type: MSG.draftDelete, draftId: h.draftId }
+      : { type: MSG.draftSetSummary, draftId: h.draftId, summary: "Keep me" }));
+    finish.resolve();
+    await Promise.all([send, overlap]);
+    assert.equal(network.calls.length, 1);
+    const drafts = (await loadDraftStore(h.storage)).drafts;
+    assert.equal(drafts.length, outcome === "delete" ? 0 : 1);
+    if (outcome !== "delete") assert.equal(drafts[0]?.summary, "Keep me");
+    assert.equal((await loadReceiptStore(h.storage)).receipts.length, outcome === "success" ? 1 : 0);
+    assert.equal((await loadQueueStore(h.storage)).items.some(item => item.status !== "failed"), false);
+  }
+});
+
+test("receipt, removal and queue acknowledgement use one write, replaying the key after local failure", async () => {
+  const h = await connectedHarness();
+  const { set } = h.storage;
+  let deny = true;
+  h.storage.set = async values => {
+    if (deny && RECEIPTS_STORAGE_KEY in values) throw new Error("quota");
+    return set(values);
+  };
+  const network = mockFetch(uploaded);
+  h.setFetch(network.impl);
+  assert.equal((await call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId })).ok, false);
+  assert.equal((await loadDraftStore(h.storage)).drafts.length, 1);
+  const key = new Headers(network.calls[0]!.init.headers).get("Idempotency-Key");
+  assert.equal((await loadQueueStore(h.storage)).items[0]?.idempotency_key, key);
+  assert.equal((await loadReceiptStore(h.storage)).receipts.length, 0);
+  deny = false;
+  expectOk(await call(h.router, { type: MSG.apiProcessQueue, retryAll: true }));
+  assert.equal(network.calls.length, 2);
+  assert.equal(new Headers(network.calls[1]!.init.headers).get("Idempotency-Key"), key);
+  assert.equal((await loadDraftStore(h.storage)).drafts.length, 0);
+  assert.equal((await loadReceiptStore(h.storage)).receipts.length, 1);
+});
+
+test("task search checks the verified project both before and after each request", async () => {
+  const h = await connectedHarness();
+  const config = await loadConfig(h.storage);
+  const profile = { ...verified, scopes: ["capture:write", "task:read"] };
+  const saved = await saveConfig({ ...config, profile }, h.storage);
+  const message = { type: MSG.apiListTasks, projectId: IDS.project, expected: connectionReference(saved),
+    search: "previous", includeDestinations: true };
+  const network = mockFetch(async () => {
+    await setSelectedProject(otherProject, h.storage);
+    return jsonResponse({ items: [{ id: IDS.task, title: "Previous project", project_id: IDS.project,
+      kind: "visual_task", status: "backlog" }] });
+  });
+  h.setFetch(network.impl);
+  for (const change of [{ projectId: otherProject }, { search: null }, { search: VALID_PAT },
+    { includeDestinations: [IDS.task] }, { expected: { ...message.expected, account: IDS.task } }]) {
+    assert.equal((await call(h.router, { ...message, ...change })).ok, false);
+  }
+  assert.equal(network.calls.length, 0);
+  const result = await call(h.router, message);
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.error.code, "connection_changed");
+  assert.equal(network.calls.length, 1);
+  assert.equal(JSON.stringify(result).includes("Previous project"), false);
+});
+
+for (const lost of ["permission", "account", "token"] as const) {
+  test(`refresh drops a late destination after losing ${lost}`, async () => {
+    const h = await connectedHarness();
+    const config = await loadConfig(h.storage);
+    const profile = { ...verified, scopes: ["capture:write", "task:read"] };
+    const saved = await saveConfig({ ...config, profile }, h.storage);
+    expectOk(await call(h.router, { type: MSG.draftSetDestination, draftId: h.draftId, projectId: IDS.project, taskId: IDS.task }));
+    const network = mockFetch(async url => {
+      if (url.endsWith("tasks?limit=50")) return jsonResponse({ items: [] });
+      if (lost === "permission") h.revokeGrant();
+      else if (lost === "account") await saveConfig({ ...config, profile: { ...profile, account_id: IDS.draft } }, h.storage);
+      else await saveConfig({ ...config, profile, token: OTHER_PAT }, h.storage);
+      return jsonResponse({ id: IDS.task, title: "Former destination", project_id: IDS.project,
+        kind: "implementation", status: "ready" });
+    });
+    h.setFetch(network.impl);
+    const result = await call(h.router, { type: MSG.apiListTasks, projectId: IDS.project,
+      expected: connectionReference(saved), includeDestinations: true });
+    assert.equal(network.calls.length, 2);
+    assert.equal(result.ok, false);
+    assert.equal(JSON.stringify(result).includes("Former destination"), false);
+    assert.equal((await loadDraftStore(h.storage)).drafts[0]?.task_id, IDS.task);
+  });
+}
+
+async function intakeHarness() {
+  const h = await connectedHarness();
+  const config = await loadConfig(h.storage);
+  const profile = { ...verified, scopes: ["capture:write", "capture:read", "task:read", "task:write"] };
+  const saved = await saveConfig({ ...config, profile }, h.storage);
+  h.setFetch(mockFetch(uploaded).impl);
+  expectOk(await call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId }));
+  const store = await loadReceiptStore(h.storage);
+  const receipt = store.receipts[0]!;
+  const identity = { accountId: IDS.user, projectId: IDS.project, captureId: IDS.capture, expected: connectionReference(saved) };
+  return { ...h, store, receipt, identity };
+}
+
+for (const restriction of ["tester", "viewer", "unknown", "no-write", "archived", "no-read"] as const) {
+  test(`receipt access: ${restriction} cannot send a task link; allowed round comments still work`, async () => {
+    const h = await intakeHarness();
+    const config = await loadConfig(h.storage);
+    const project = config.projects[0]!;
+    const profile = config.profile!;
+    if (restriction === "tester" || restriction === "viewer") project.role = restriction;
+    if (restriction === "unknown") project.role = null;
+    if (restriction === "archived") project.status = "archived";
+    if (restriction === "no-write") profile.scopes = ["capture:write", "task:read"];
+    if (restriction === "no-read") profile.scopes = ["capture:write", "project:read", "task:write"];
+    const saved = await saveConfig(config, h.storage);
+    const stale = await call(h.router, {
+      ...h.identity, type: MSG.apiReceiptComments, targetKind: "round", targetId: IDS.round,
+    });
+    assert.equal(stale.ok, false);
+    if (!stale.ok) assert.equal(stale.error.code, "connection_changed");
+    const data = { id: IDS.draft, project_id: IDS.project, target_kind: "round", target_id: IDS.round,
+      author_account_id: IDS.user, author_display_name: "Operator", body: "Still allowed", deleted: false,
+      created_at: BASE_TIME, updated_at: BASE_TIME, revision: 1 };
+    const network = mockFetch((_, init) => jsonResponse(init.method === "GET" ? { items: [data], has_more: false } : data));
+    h.setFetch(network.impl);
+    const input = { ...h.identity, expected: connectionReference(saved), targetKind: "round",
+      targetId: IDS.round, taskId: IDS.task, title: "Test" };
+    const denied = [MSG.apiAttachCapture, MSG.apiConversation] as string[];
+    if (restriction !== "no-read") denied.push(MSG.apiCreateTaskFromCapture);
+    else denied.push(MSG.apiListTasks);
+    if (restriction === "archived") denied.push(MSG.apiReceiptComments);
+    for (const type of denied) {
+      const response = await call(h.router, { ...input, type, body: data.body });
+      assert.equal(response.ok, false, type);
+      if (!response.ok) assert.equal(response.error.status, restriction === "archived" ? 409 : 403);
+    }
+    assert.equal(network.calls.length, 0);
+    const comments = { ...input, type: MSG.apiReceiptComments };
+    expectOk(await call(h.router, comments));
+    if (restriction !== "archived") expectOk(await call(h.router, { ...comments, body: data.body }));
+    assert.deepEqual(network.calls.map(entry => entry.init.method), restriction === "archived" ? ["GET"] : ["GET", "POST"]);
+    assert.deepEqual(await loadReceiptStore(h.storage), h.store);
+  });
+}
+
+test("changing only permissions revokes an in-flight reply and prevents late disclosure", async () => {
+  const h = await intakeHarness();
+  const network = mockFetch(async () => {
+    const config = await loadConfig(h.storage);
+    config.projects[0]!.role = "tester";
+    await saveConfig(config, h.storage);
+    return jsonResponse({ id: IDS.draft, project_id: IDS.project, target_kind: "round", target_id: IDS.round,
+      author_account_id: IDS.user, author_display_name: "Operator", body: "Private", deleted: false,
+      created_at: BASE_TIME, updated_at: BASE_TIME, revision: 1 });
+  });
+  h.setFetch(network.impl);
+  const result = await call(h.router, { type: MSG.apiReceiptComments, ...h.identity, targetKind: "round",
+    targetId: IDS.round, body: "Private" });
+  assert.equal(network.calls.length, 1);
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.error.code, "connection_changed");
+  assert.doesNotMatch(JSON.stringify(result), /Private/);
+});
+
+test("losing task write access preserves a retry and prevents direct and automatic task uploads", async () => {
+  const h = await connectedHarness();
+  const config = await loadConfig(h.storage);
+  config.profile!.scopes = ["capture:write", "task:write", "task:read"];
+  await saveConfig(config, h.storage);
+  const input = { type: MSG.apiSubmitCapture, draftId: h.draftId, taskId: IDS.task };
+  await call(h.router, input);
+  const queued = await loadQueueStore(h.storage);
+  assert.equal(queued.items[0]?.task_id, IDS.task);
+  config.projects[0]!.role = "tester";
+  await saveConfig(config, h.storage);
+  const network = mockFetch(uploaded);
+  h.setFetch(network.impl);
+  const denied = await call(h.router, input);
+  assert.equal(denied.ok, false);
+  if (!denied.ok) assert.equal(denied.error.status, 403);
+  const batch = expectOk(await call<{ sent: string[]; processed: number }>(h.router, {
+    type: MSG.apiProcessQueue, retryAll: true,
+  }));
+  assert.equal(batch.processed, 0);
+  assert.deepEqual(batch.sent, []);
+  assert.equal(network.calls.length, 0);
+  assert.deepEqual(await loadQueueStore(h.storage), queued);
+  assert.equal((await loadDraftStore(h.storage)).drafts.length, 1);
+});
+
+test("manual task fields reject unsupported, ambiguous and malformed input before using the receipt", async () => {
+  const h = await intakeHarness();
+  const network = mockFetch(() => jsonResponse(intakeResponse()));
+  h.setFetch(network.impl);
+  const form = { ...h.identity, type: MSG.apiCreateTaskFromCapture, title: "Fix overlap" };
+  for (const bad of [
+    { title: "📐".repeat(201) }, { title: "half \ud800" }, { description: false },
+    { description: "a".repeat(16001) }, { acceptanceCriteria: ["no"] }, { acceptanceCriteria: "📐".repeat(16001) },
+    { priority: "1" }, { priority: null }, { priority: 1.5 }, { priority: -1000001 }, { priority: 1000001 },
+    { roleKey: "unknown-role" }, { roleKey: "1qa" }, { roleKey: "a".repeat(65) }, { roleKey: VALID_PAT },
+    { queue: true }, { kind: "implementation" }, { acceptanceCriteria: "manual", approvedDraft: {
+      turn_id: IDS.draft, documentation: "Checked", acceptance_criteria: "Other" } },
+  ]) {
+    const denied = await call(h.router, { ...form, ...bad });
+    assert.equal(denied.ok, false, Object.keys(bad).join(","));
+    if (!denied.ok) assert.equal(denied.error.status, 422);
+    assert.doesNotMatch(JSON.stringify(denied), /atr_pat_|Other/);
+  }
+  assert.equal(network.calls.length, 0);
+  assert.deepEqual(await loadReceiptStore(h.storage), h.store);
+});
+
+for (const priority of [0, -1_000_000, 1_000_000]) {
+  test(`manual task fields: Unicode limits, redaction and exact priority ${priority}`, async () => {
+    const h = await intakeHarness();
+    const data = intakeResponse();
+    const body = { title: "Fix overlap", priority, role_key: "qa", description: "📐".repeat(16000),
+      acceptance_criteria: "Check [REDACTED] text" };
+    const network = mockFetch(() => jsonResponse({ ...data, task: { ...data.task, ...body } }));
+    h.setFetch(network.impl);
+    const sent = expectOk(await call(h.router, { ...h.identity, type: MSG.apiCreateTaskFromCapture,
+      priority, roleKey: "  qa ", title: body.title, description: body.description,
+      acceptanceCriteria: `Check ${VALID_PAT} text` }));
+    assert.equal(network.calls.length, 1);
+    const { description, ...fields } = JSON.parse(String(network.calls[0]!.init.body));
+    assert.ok(description === body.description, "full 16,000 Unicode characters");
+    assert.deepEqual({ ...fields, description: undefined }, { ...body, description: undefined });
+    assert.doesNotMatch(JSON.stringify(sent), /📐|Check |atr_pat_/);
+    assert.equal((await loadReceiptStore(h.storage)).receipts[0]!.task_round_id, IDS.taskRound);
+  });
+}
+
+for (const action of ["create", "attach", "approved"] as const) {
+  test(`receipt ${action} retries after quota failure with the identical key and stores the separate task round`, async () => {
+    const h = await intakeHarness();
+    const data = intakeResponse();
+    const message = action === "attach"
+      ? { ...h.identity, type: MSG.apiAttachCapture, taskId: IDS.task, taskTitle: "Fix overlap" }
+      : { ...h.identity, type: MSG.apiCreateTaskFromCapture, title: "Fix overlap",
+        ...(action === "approved" && { approvedDraft: { turn_id: IDS.draft, documentation: "Checked", acceptance_criteria: "Test" } }) };
+    const network = mockFetch(() => jsonResponse(action === "attach" ? data.round : {
+      ...data, task: { ...data.task, description: "PRIVATE", extra: VALID_PAT },
+    }));
+    h.setFetch(network.impl);
+    const { set } = h.storage;
+    h.storage.set = async values => {
+      if (RECEIPTS_STORAGE_KEY in values) throw new Error("quota");
+      await set(values);
+    };
+    const failed = await call(h.router, message);
+    assert.equal(failed.ok, false);
+    if (!failed.ok) assert.equal(failed.error.code, "receipt_save_failed");
+    assert.deepEqual(await loadReceiptStore(h.storage), h.store);
+    h.storage.set = set;
+    const saved = expectOk(await call(h.router, message));
+    assert.doesNotMatch(JSON.stringify(saved), /PRIVATE|atr_pat_|documentation/);
+    assert.equal(network.calls.length, 2);
+    for (const { init } of network.calls) {
+      assert.equal(new Headers(init.headers).get("Idempotency-Key"), `extension-task:${IDS.capture}`);
+      assert.equal(init.body, network.calls[0]?.init.body);
+    }
+    assert.deepEqual((await loadReceiptStore(h.storage)).receipts, [
+      { ...h.receipt, task_id: IDS.task, task_title: "Fix overlap", task_round_id: IDS.taskRound },
+    ]);
+    assert.equal((await call(h.router, message)).ok, false);
+    assert.equal(network.calls.length, 2);
+  });
+}
+
+for (const kind of ["duplicate", "older", "newer", "replaced", "linked", "revoked"] as const) {
+  test(`receipt writes and comment results stay bound to the latest unique upload: ${kind}`, async () => {
+    for (const comments of [true, false]) {
+      const h = await intakeHarness();
+      const message = comments
+        ? { ...h.identity, type: MSG.apiReceiptComments, targetKind: "round", targetId: IDS.round }
+        : { ...h.identity, type: MSG.apiAttachCapture, taskId: IDS.task, taskTitle: "Fix overlap" };
+      const other = { ...h.receipt, capture_id: IDS.draft2 };
+      const replace = (receipts: typeof h.store.receipts) => h.storage.set({ [RECEIPTS_STORAGE_KEY]: { ...h.store, receipts } });
+      if (kind === "older") await replace([other, h.receipt]);
+      if (kind === "duplicate") await replace([h.receipt, { ...other, capture_id: IDS.capture.toUpperCase() }]);
+      const network = mockFetch(async () => {
+        if (kind === "replaced") await replace([{ ...h.receipt, draft_id: IDS.draft2 }]);
+        if (kind === "newer") await replace([other, h.receipt]);
+        if (kind === "linked") await replace([{ ...h.receipt, task_id: IDS.draft, task_round_id: IDS.draft2 }]);
+        if (kind === "revoked") h.revokeGrant();
+        return jsonResponse(comments ? { items: [], has_more: false } : intakeResponse().round);
+      });
+      h.setFetch(network.impl);
+      const result = await call(h.router, message);
+      assert.equal(result.ok, false);
+      assert.equal(network.calls.length, kind === "duplicate" || kind === "older" ? 0 : 1);
+      const saved = (await loadReceiptStore(h.storage)).receipts;
+      assert.ok(!saved.some(receipt => receipt.task_id === IDS.task));
+      if (kind === "linked") assert.equal(saved[0]!.task_round_id, IDS.draft2);
+    }
+  });
+}
+
+test("receipt comments stay in memory and use the exact submitted task round", async () => {
+  const h = await intakeHarness();
+  await h.storage.set({ [RECEIPTS_STORAGE_KEY]: { ...h.store, receipts: [
+    { ...h.receipt, task_id: IDS.task, task_round_id: IDS.taskRound },
+  ] } });
+  const before = await h.storage.get(null);
+  const data = { id: IDS.draft, project_id: IDS.project, target_kind: "round", target_id: IDS.taskRound,
+    author_account_id: IDS.user, author_display_name: "Operator", body: "Review this round", deleted: false,
+    created_at: BASE_TIME, updated_at: BASE_TIME, revision: 1 };
+  const network = mockFetch((_, init) => jsonResponse(init.method === "GET" ? { items: [data], has_more: false } : data));
+  h.setFetch(network.impl);
+  const message = { type: MSG.apiReceiptComments, ...h.identity, targetKind: "round", targetId: IDS.taskRound };
+  assert.equal((await call(h.router, { ...message, targetId: IDS.round })).ok, false);
+  assert.equal(network.calls.length, 0);
+  const post = expectOk(await call<{ comment: object }>(h.router, { ...message, body: data.body }));
+  assert.deepEqual(post.comment, data);
+  const result = expectOk(await call<{ page: object }>(h.router, message));
+  assert.deepEqual(result.page, { items: [data] });
+  assert.deepEqual(network.calls.map(entry => entry.url), ["", "?limit=50"].map(suffix =>
+    `https://atrium.test/team/api/v1/rounds/${IDS.taskRound}/comments${suffix}`));
+  assert.deepEqual(await h.storage.get(null), before);
+});
+
+test("receipts, conversation and task mutations stay in the originating account and project", async () => {
+  const h = await connectedHarness();
+  const network = mockFetch(uploaded);
+  h.setFetch(network.impl);
+  expectOk(await call(h.router, { type: MSG.apiSubmitCapture, draftId: h.draftId }));
+  const config = await loadConfig(h.storage);
+  const list = async () => expectOk(await call<{ store: {receipts: unknown[]} }>(h.router, {
+    type: MSG.receiptList,
+  })).store.receipts;
+  assert.equal((await list()).length, 1);
+  await setSelectedProject(otherProject, h.storage);
+  assert.equal((await list()).length, 0);
+  await saveConfig({ ...config, token: OTHER_PAT, profile: { ...verified, account_id: IDS.draft2 } }, h.storage);
+  assert.equal((await list()).length, 0);
+  for (const type of [MSG.apiConversation, MSG.apiCreateTaskFromCapture, MSG.apiAttachCapture, MSG.apiReceiptComments]) {
+    const response = await call(h.router, {
+      type, accountId: IDS.draft2, projectId: IDS.project, captureId: IDS.capture, taskId: IDS.task, title: "Test",
+    });
+    assert.equal(response.ok, false);
+    if (!response.ok) assert.equal(response.error.code, "not_found");
+  }
+  assert.equal(network.calls.length, 1);
+  await saveConfig(config, h.storage);
+  assert.equal((await list()).length, 1);
+});
+
+test("a connection check finishing after a new pairing cannot confirm or erase the new token", async () => {
+  const h = await connectedHarness();
+  const begun = gate();
+  const finish = gate();
+  const seen: string[] = [];
+  h.setFetch(mockFetch(async url => {
+    seen.push(url);
+    if (url.endsWith("/auth/me")) {
+      begun.resolve();
+      await finish.promise;
+      return jsonResponse(validAuthMe());
+    }
+    return jsonResponse({ items: [] });
+  }).impl);
+  const checking = call(h.router, { type: MSG.apiTestConnection });
+  await begun.promise;
+  await saveConfig({ server_url: "https://other.test", token: OTHER_PAT, connected: false }, h.storage);
+  finish.resolve();
+  assert.equal((await checking).ok, false);
+  const saved = await loadConfig(h.storage);
+  assert.equal(saved.token, OTHER_PAT);
+  assert.equal(saved.connected, false);
+  assert.equal(saved.profile, null);
+  assert.equal(seen.length, 2, "no further requests after another panel changes the connection");
+  const stale = await call(h.router, {
+    type: MSG.apiTestConnection, expected: { ...connectionReference(saved), server: "https://old.test" },
+  });
+  assert.equal(stale.ok, false);
+  if (!stale.ok) assert.equal(stale.error.code, "connection_changed");
+  assert.equal(seen.length, 2, "a late verification click cannot test a replacement pairing");
 });
 
 test("draft list, active selection, destination updates, clear all and offline export/import", async () => {
@@ -1128,7 +1895,7 @@ test("task intake messages call P5-02/P5-07 endpoints and map 404 task lists to 
         account_id: IDS.user,
         display_name: "Erik",
         email: "erik@atrium.test",
-        scopes: ["capture:write", "task:write"],
+        scopes: ["capture:write", "task:read", "task:write"],
         read_only: false,
       },
       projects: [{ id: IDS.project, name: "Atrium", role: "member" }],
@@ -1144,11 +1911,7 @@ test("task intake messages call P5-02/P5-07 endpoints and map 404 task lists to 
       );
     }
     if (url.endsWith(`/api/v1/captures/${IDS.capture}/task`)) {
-      return jsonResponse({
-        task: { id: IDS.task, title: "Fix overlap" },
-        round: { id: IDS.round },
-        link: { kind: "created_task" },
-      });
+      return jsonResponse(intakeResponse());
     }
     if (url.endsWith(`/api/v1/captures/${IDS.capture}/attach`)) {
       return jsonResponse({ round: { id: IDS.round } });
@@ -1188,6 +1951,8 @@ test("task intake messages call P5-02/P5-07 endpoints and map 404 task lists to 
   const receipts = await loadReceiptStore(harness.storage);
   assert.equal(receipts.receipts[0]!.task_id, IDS.task);
   assert.equal(receipts.receipts[0]!.task_title, "Fix overlap");
+  assert.equal(receipts.receipts[0]!.round_id, IDS.round);
+  assert.equal(receipts.receipts[0]!.task_round_id, IDS.taskRound);
 
   const attached = await call(harness.router, {
     type: MSG.apiAttachCapture,
@@ -1195,11 +1960,13 @@ test("task intake messages call P5-02/P5-07 endpoints and map 404 task lists to 
     taskId: IDS.task,
     taskTitle: "Fix overlap",
   });
-  assert.equal(attached.ok, true);
+  assert.equal(attached.ok, false, "linked receipts cannot consume a second action");
+  if (!attached.ok) assert.equal(attached.error.code, "idempotency_conflict");
+  assert.equal(calls.filter(call => call.url.endsWith("/attach")).length, 0);
 
   harness.setFetch(
     mockFetch(() =>
-      jsonResponse({ items: [{ id: IDS.task, title: "Fix overlap", status: "backlog" }] }),
+      jsonResponse({ items: [{ id: IDS.task, project_id: IDS.project, kind: "visual_task", title: "Fix overlap", status: "backlog" }] }),
     ).impl,
   );
   const listed = expectOk(
@@ -1207,7 +1974,7 @@ test("task intake messages call P5-02/P5-07 endpoints and map 404 task lists to 
       type: MSG.apiListTasks,
     }),
   );
-  assert.deepEqual(listed.tasks, [{ id: IDS.task, title: "Fix overlap", status: "backlog" }]);
+  assert.deepEqual(listed.tasks, [{ id: IDS.task, kind: "visual_task", title: "Fix overlap", status: "backlog" }]);
 
   const badCapture = await call(harness.router, {
     type: MSG.apiCreateTaskFromCapture,

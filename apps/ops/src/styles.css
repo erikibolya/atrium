@@ -51,6 +51,26 @@
   }
 }
 
+/* Worker dialogs are portaled to body. Ops CSP only permits external stylesheets. */
+body:has([data-testid="ops-workers"]) [data-slot="reasoned-action-dialog"] {
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+}
+
+body:has([data-testid="ops-workers"]) :is([data-slot="reasoned-action-dialog"], [data-testid="schedule-update-dialog"]) {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+[data-testid="schedule-update-dialog"] :is(fieldset, label, input, textarea, select) {
+  min-width: 0;
+}
+
+[data-testid="schedule-update-dialog"] label:has(input[type="checkbox"]) {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
 /* Dense Ops tables and panels keep a compact pro-tool rhythm. */
 [data-slot="ops-table"] {
   border-collapse: separate;

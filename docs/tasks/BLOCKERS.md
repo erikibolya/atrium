@@ -1,64 +1,53 @@
 # Atrium v2 — owner/environment-gated blockers
 
-Update 2026-12-19 (second pass after technical follow-ups on `dev`; production server remains
-`64ac753`). These items are not fabricated: each entry separates what is shipped/tested from
-what remains open.
+Integration review, 2026-12-30. See [local checks and CI](../TESTING.md)
+for reproducible tests. A passing fixture does not authorize distribution,
+production data import or a change to a project's scheduling policy.
 
-1. **P0-03 Docker Compose smoke** — `compose.yaml`/`.env.example` exist and
-   `docker compose config -q` validates (re-checked 2026-12-19). The workstation Docker Desktop
-   daemon is not running (and WSL Docker here has no Compose plugin), so
-   `docker compose up -d --wait postgres` has still not been run locally; Postgres 17 in WSL
-   and production is used for all DB tests. Owner action: run the compose smoke when Docker
-   Desktop is available.
-2. **P2-05/P2-08 live real-OpenCode WSL smoke** — runtime is active in production: the local WSL
-   worker `local-pc-worker` (image commit `64ac753`, `ATRIUM_WORKER_RUNTIME=opencode`) has
-   executed real OpenCode runs since 2026-12-16 (26 succeeded runs on the Atrium project; loop
-   active rev 50). The evidence document `deploy/wsl/SMOKE_EVIDENCE.md` was never updated from
-   its 2026-12-16 template/blocked state, so the systemd smoke checklist and recorded evidence
-   remain a documentation gap rather than a runtime blocker.
-3. **P4-02 sandbox containment / P4-04/05 CI provisioning** — the CI Rust job in
-   `.github/workflows/ci.yml` now provisions Node 24, the .NET 10 SDK and `bubblewrap` so the
-   real Playwright/Blazor/bubblewrap adapter tests can execute instead of skipping; the real
-   Chrome/.NET fixture renders pass locally (`p4_04_playwright_web` 6 tests,
-   `p4_05_blazor_static` 5 tests), and this needs verification on the next pushed CI run.
-   Docker/container sandbox containment remains local/owner-environment only.
-4. **P5-02 derived media jobs** — thumbnail/contact-sheet derivation returns typed
-   `derivation.status = "unavailable"` (`derivation_not_configured`); no fake derivatives. The
-   server image has no bounded image/video decoder pipeline (or ffmpeg for video contact sheets)
-   yet; implementing this remains a separate feature slice.
-5. **P5-05 real Windows capture backend / clean-profile smoke** — native Windows screen/region/
-   window capture (GDI `BitBlt`/`PrintWindow`) and global hotkeys (`RegisterHotKey`) are
-   implemented in `apps/desktop/src-tauri/src/capture/windows.rs` and wired to the Tauri
-   capture commands (used by `SystemCaptureBackend` on Windows). Production video capture
-   remains fail-closed (`video_capture_unavailable`), and a manual clean-profile live-capture
-   smoke record is still missing.
-6. **P5-03/P5-04 extension real-browser e2e** — 130 unit/component/build-validator tests pass;
-   Playwright/Chromium automation is not installed in the workspace or CI, so unpacked
-   Chrome/Edge smoke (tabCapture/offscreen MediaRecorder/debugger trace) remains manual.
-7. **P6-07 updater signing / clean-profile smoke** — version/build info, fail-closed manifest
-   verification, channel manifests/scripts, manual release workflow and owner runbook are in
-   place; `scripts/desktop-release/build.mjs` requires an owner-provisioned
-   `ATRIUM_UPDATER_PUBKEY` for release builds. Real minisign key ceremony, CI secrets, HTTPS
-   endpoints, real update install/relaunch and clean-profile Windows smoke are still
-   owner-gated (`docs/release/desktop.md`).
-8. **P8-03 live legacy import** — sanitized export→Atrium import CLI + synthetic fixture tests
-   exist; live old AgentAtrium Postgres/Redline session import and server-side legacy ID map
-   are not implemented/claimed. Old repos were only read as references and remain untouched.
-9. **P8-04 dogfooding / burn-in** — production dogfooding is active: the Atrium project loop
-   (rev 50) and local WSL worker have completed 25 tasks / 26 succeeded runs since 2026-12-16
-   (8 succeeded runs since 2026-12-17). Formal burn-in criteria/evidence
-   (`docs/runbooks/dogfooding.md` is not present) and retirement of the old fallback still
-   need owner decision.
-10. **P8-05 rebrand/release/archive** — production `https://atrium.ibolya.cz` is live and the
-    desktop app is installed/running from `64ac753`; docs/cutover runbook and draft release
-    notes exist. Final domain/trademark/app-id (`dev.erikibolya.atrium`) verification, final
-    icons/brand assets, release tag/publish and archiving old AgentAtrium/Redline still require
-    explicit owner approval (never push `main`/tags automatically).
-11. **P8-02 inline capture thumbnail in Brief links** — Brief links panel shows access-checked
-    metadata/excerpts; binary artifact preview bytes are not wired through the JSON-only Brief
-    transport, so there is no inline capture thumbnail renderer yet. Brief conversion now
-    persists real `task_dependencies` edges (topologically created) and the sketch/dependency
-    editors cover geometry and structured add/remove (see Resolved below).
+1. **P0-03 Docker Compose smoke — resolved 2026-12-30** on a local Linux engine.
+   Verified [health, fixture creation and volume reuse](P0.md#p0-03-dev-infrastructure).
+2. **P2-05/P2-08 OpenCode and P3-09 managed updates** — earlier WSL runs are
+   historical evidence. The isolated Linux tests use OpenCode 2.5.1 and a
+   local provider. WSL cancellation, usage and systemd recovery still need
+   [live evidence](../../deploy/wsl/SMOKE_EVIDENCE.md). Keep managed updates
+   off until an operator verifies HTTPS delivery, host restart and recovery
+   of pending handoffs. Provision renderers and dependencies separately.
+3. **P4-02 sandbox containment / P4-04/05 provisioning** — CI provisions
+   Node 24, .NET 10, Chrome and bubblewrap. Validate the actual host's namespace,
+   renderer and toolchain access separately before admitting its work.
+4. **P5-02 derived media** — PNG previews and WebM contact sheets are opt-in.
+   The standard control-plane image leaves the [isolated decoder](../runbooks/visual-decoder.md)
+   unconfigured. Check the original independently. Container headers alone
+   cannot establish every frame, FPS or streaming WebM duration.
+5. **P5-05 Windows Capture** — keep `windows-recording` disabled by default.
+   Follow [native acceptance](../runbooks/windows-capture.md) on Windows for
+   WGC, H.264, WebView2, hotkey, focus, multi-monitor DPI and NTFS access.
+   The synthetic picker and cross-target checks cover only part of this path.
+6. **P5-03/P5-04 extension release** — private Chromium scenarios cover
+   capture, playback, worker restart, retries, roles and discussions against
+   PostgreSQL. Verify the packaged install on Chrome and Edge and approve
+   `tabCapture`, `debugger` and the [privacy notice](../../apps/extension/PRIVACY.md)
+   before distribution.
+7. **P6-07 desktop release** — Linux x86_64 [0.1.8](../release/0.1.8.md)
+   shipped separately. Windows remains on 0.1.6. A new build needs the
+   [release checks](../release/desktop.md), signing, upgrade and clean-profile
+   validation, including a real target WebView. Keep the saved Studio preview
+   while native CSP blocks remote live frames.
+8. **P8-03 live legacy import** — the [transfer tools](../../scripts/legacy-import/README.md)
+   and server-side ID map are exercised with synthetic data. Review real source
+   schemas, account mapping, restricted storage, omitted attachments and media
+   before authorizing a transfer. Keep both old repositories read-only.
+9. **P8-04 dogfooding / burn-in** — the [evidence checklist](../runbooks/dogfooding.md)
+   calls for actual work, recovery and an owner-reviewed decision to retire
+   the fallback. Preserve queued work and project loop states on deployment.
+10. **P8-05 release and archive** — inventory [identity](../release/identity.md),
+    [assets](../release/asset-notices.md), [Rust](../release/rust-notices.md)
+    and [web dependencies](../release/web-notices.md) before publishing.
+    Outstanding licensing and brand decisions block public binary releases.
+    Signing, promotion, domain changes and archival require owner approval.
+11. **P8-02 Brief previews — resolved in local tests.** Verify artifact identity,
+    digest, access revocation and revision-bound decisions with the
+    [Brief tests](P8.md#p8-02-knowledgevisual-links). Knowledge approval is separate.
 12. **P7-01 observability limitations (accepted P7-01 design decision)** — bounded in-process log
     ring (`observability/logging.rs`, lost on restart) and in-memory alert transition state
     remain by the P7-01 spec decision; optional persisted alert state and external log sink are
@@ -70,6 +59,9 @@ what remains open.
 14. **P9-05b physical disk monitoring** — the host sampler, optional WSL mirror and TRIM need
     operator approval. Check fresh host readings and recovery in Ops after enabling them.
     See [worker deployment](../../deploy/worker/README.md#disk-space-and-compiler-cache).
+15. **P9-02b and protected delivery** — the [no-progress policy](P9-02b.md)
+    is awaiting an owner decision. Keep protected branch and deployment
+    approvals separate from visual acknowledgement and scheduling.
 
 ## Resolved since the 2026-12-16 snapshot
 
@@ -88,8 +80,7 @@ what remains open.
   `task_dependencies` edges for selected draft dependencies (plus the readable dependency
   summary); sketch shape geometry editing and a structured dependency add/remove editor are in
   the desktop Brief UI (`p8_01_brief.test.tsx`).
-- **CI toolchain provisioning** — Rust CI installs Node 24, .NET 10 SDK and bubblewrap (pending
-  next pushed CI verification; see item 3).
+- **CI toolchain provisioning** — see item 3 for the hosted test requirements.
 
 Owner cutover checklist: `docs/cutover/CUTOVER.md`; backup/restore: `docs/runbooks/backup-restore.md`;
 desktop release: `docs/release/desktop.md`; mobile API spike: `docs/mobile/MOBILE_SPIKE.md`.

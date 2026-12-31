@@ -5,6 +5,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 
 import { App } from "../src/app/App";
+import { settleWorkspaceImports } from "./helpers/workspace";
 import { ModuleErrorBoundary } from "../src/app/runtime/module-error-boundary";
 import * as brief from "../src/modules/brief";
 import { CAPTURE_PAIRING_SCOPES } from "../src/modules/capture/connection";
@@ -50,6 +51,7 @@ async function renderWindow(options: {
       locale={options.locale}
     />,
   );
+  await settleWorkspaceImports();
   await screen.findByRole("navigation", {
     name: /Workspace modules|Moduly pracovního prostoru/,
   });
@@ -71,7 +73,7 @@ async function renderCaptureWindow(delays: Partial<Record<string, Promise<void>>
     if (command === "capture_thumbnail") return provider.captureThumbnail(args?.request as Parameters<typeof provider.captureThumbnail>[0]);
     if (command === "capture_snapshot") return provider.captureSnapshot(args?.request as Parameters<typeof provider.captureSnapshot>[0]);
     if (command === "capture_video_start") {
-      const id = await provider.startVideo(args?.request as Parameters<typeof provider.startVideo>[0]);
+      const { recordingId: id } = await provider.startVideo(args?.request as Parameters<typeof provider.startVideo>[0]);
       return { recording: true, recording_id: id, started_at_ms: 1, max_duration_ms: 120000 };
     }
     if (command === "capture_video_stop") return provider.stopVideo(String(args?.recordingId));
@@ -95,6 +97,55 @@ afterEach(() => {
 });
 
 describe("P6-05 runtime shell module wiring", () => {
+  it("returns a reused Capture window to Capture without taking a screenshot or interrupting an editor", async () => {
+    const user = userEvent.setup({ delay: null });
+    const { fake, commands } = await renderWindow({ initialLabel: "capture", withCaptureInvoke: true });
+    const activate = () => act(async () => fake.emit("atrium://activate-capture", null));
+    const rail = screen.getByRole("navigation", { name: "Workspace modules" });
+    await screen.findByTestId("capture-module");
+    await user.click(within(rail).getByRole("button", { name: "Brief" }));
+    await waitFor(() => expect(document.querySelector('[data-brief-module="brief"]')).not.toBeNull());
+    await act(async () => fake.emit("atrium://prepare-update", "locked"));
+    await screen.findByText("Preparing to restart Atrium…");
+    await activate();
+    expect(within(rail).getByRole("button", { name: "Brief", hidden: true })).toHaveAttribute("aria-current", "page");
+    await act(async () => fake.emit("atrium://finish-update", "locked"));
+    await waitFor(() => expect(screen.queryByText("Preparing to restart Atrium…")).toBeNull());
+    expect(screen.queryByTestId("capture-module")).toBeNull();
+    await activate();
+    const capture = await screen.findByTestId("capture-module");
+    expect(within(rail).getByRole("button", { name: "Capture" })).toHaveAttribute("aria-current", "page");
+    await activate();
+    expect(screen.getByTestId("capture-module")).toBe(capture);
+    expect(fake.calls.windowOpen).toEqual([]);
+    expect(commands.filter(c => ["capture_snapshot", "capture_thumbnail", "capture_video_start"].includes(c.command))).toEqual([]);
+  });
+
+  it("preserves a dirty study when the Capture shortcut is pressed and the user chooses Keep editing", async () => {
+    const user = userEvent.setup({ delay: null });
+    const { fake } = await renderWindow({ initialLabel: "capture", withCaptureInvoke: true });
+    await screen.findByTestId("capture-module");
+    await user.click(screen.getByRole("button", { name: "Design" }));
+    await screen.findByText("No design studies yet.");
+    await user.click(screen.getAllByRole("button", { name: "New study" })[0]!);
+    await user.type(await screen.findByLabelText("Study title"), "Draft checkout");
+    await user.keyboard("{Escape}");
+    await screen.findByText("Unsent draft");
+    await act(async () => fake.emit("atrium://activate-capture", null));
+    await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+    await user.click(screen.getAllByRole("button", { name: "New study" })[0]!);
+    expect(await screen.findByLabelText("Study title")).toHaveValue("Draft checkout");
+    expect(screen.queryByTestId("capture-module")).toBeNull();
+  });
+
+  it("does not activate Capture in another window or treat Ctrl+Shift+4 as Ctrl+4", async () => {
+    const { fake } = await renderWindow({ initialLabel: "hub" });
+    await act(async () => fake.emit("atrium://activate-capture", null));
+    fireEvent.keyDown(window, { key: "4", code: "Digit4", ctrlKey: true, shiftKey: true });
+    expect(screen.getByRole("button", { name: "Hub" })).toHaveAttribute("aria-current", "page");
+    expect(fake.calls.windowOpen).toEqual([]);
+  });
+
   it("keeps a frozen window on its current screen if a queued deep link arrives during restart", async () => {
     const user = userEvent.setup();
     const { fake } = await renderWindow({ initialLabel: "brief" });
@@ -171,6 +222,10 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(screen.queryByTestId("capture-editor")).toBeNull();
     paste();
     expect(await screen.findByTestId("capture-editor")).toHaveTextContent("1×1");
+    const editor = screen.getByTestId("capture-editor");
+    await act(async () => fake.emit("atrium://activate-capture", null));
+    expect(screen.getByTestId("capture-editor")).toBe(editor);
+    expect(screen.queryByRole("button", { name: "Discard changes" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Design" }));
     await user.click(await screen.findByRole("button", { name: "Keep editing" }));
     expect(screen.getByTestId("capture-editor")).toHaveTextContent("1×1");
@@ -534,6 +589,20 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(draft()).toEqual(before);
   });
 
+  it("keeps Brief decisions disabled for a read-only account in the desktop shell", async () => {
+    const api = createFakeBriefApi({ project_id: RUNTIME_PROJECT_ID, status: "in_review" });
+    vi.spyOn(brief, "createBriefApi").mockReturnValue(api);
+    const server = makeRuntimeServer();
+    server.session.principal.read_only = true;
+    const { fake, runtime } = createRuntimeForTest({ server });
+    render(<App runtime={runtime} initialSettings={fake.state.settings} initialLabel="brief" />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Open brief: Checkout brief" }));
+    expect(await screen.findByRole("button", { name: "Approve brief" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Request changes" })).toBeDisabled();
+    expect(api.state.reviews.get(BRIEF_ID)).toHaveLength(0);
+  });
+
   it.each([
     { status: "draft", label: "Submission note (optional)", button: "Submit for review", method: "submitReview" },
     { status: "in_review", label: "Feedback (required to request changes)", button: "Request changes", method: "requestChanges" },
@@ -574,6 +643,11 @@ describe("P6-05 runtime shell module wiring", () => {
       new Promise<never>((_, reject) => { failSend = () => reject(new Error("Review failed")); }));
     await user.type(input, "Check the total");
     await user.click(send);
+    const confirm = () => within(screen.getByRole("dialog")).getByRole("button", { name: button });
+    expect(api[method]).not.toHaveBeenCalled();
+    await restartWhileHidden("confirming", false);
+    await user.click(confirm());
+    await waitFor(() => expect(api[method]).toHaveBeenCalledOnce());
     await restartWhileHidden("sending", false);
     expect(input).toBeDisabled();
     await act(async () => failSend());
@@ -583,6 +657,7 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(api.state.reviews.get(BRIEF_ID)).toHaveLength(0);
 
     await user.click(send);
+    await user.click(confirm());
     await waitFor(() => expect(document.querySelector("[data-review-action]")).toHaveTextContent("Check the total"));
     expect(api.state.reviews.get(BRIEF_ID)).toEqual([expect.objectContaining({ feedback: "Check the total" })]);
     await restartWhileHidden("sent", true);

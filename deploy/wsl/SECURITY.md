@@ -36,6 +36,11 @@ They are binding for operators and agents using `deploy/wsl/**`.
 - **Worker** is a disposable executor. It talks only to the server HTTP API with its agent token
   and owns only its configured roots (`/var/lib/atrium-worker/{data,repos,worktrees,tmp,
   toolchains}`). It never connects to Postgres, other workers or clients.
+- For a [managed upgrade](P3-09-UPDATES.md), the worker fetches artifacts directly
+  from the approved HTTPS directory without the agent token. Keep the signing key
+  offline and isolate the private update root from task processes. The identity
+  probe executes approved code as the service user; an empty environment and
+  mode 0700 cannot protect the state against another process with the same UID.
 - **Server and worker never share a working tree, checkout, worktree root or service user.** The
   server stores artifacts under its own state root (`/var/lib/atrium-server/artifacts` once P2-07
   lands); the worker stages repos/worktrees/tmp under its own roots. One git worktree per task

@@ -998,14 +998,6 @@ pub trait OpenCodeRuntime: Send + Sync {
     }
 }
 
-/// Runs one prompt through the runtime trait: health/start, create session, send prompt, stream
-/// events, inspect the transcript outcome, fetch stats and return a bounded result.
-///
-/// On timeout, cancellation or a stream transport failure it attempts a best-effort `abort` before
-/// returning the typed error. An `OpenCode` agent error (`session.error` or failed idle outcome)
-/// returns [`OpenCodeError::AgentFailed`] (task-attributable); transport/version/protocol/timeout
-/// errors are infrastructure-shaped via the shared core classifier.
-///
 /// Builds the fail-closed error returned when `OpenCode` omits the actual runtime model identity.
 pub(crate) fn model_identity_missing_error(requested: Option<&str>) -> OpenCodeError {
     let message = match requested.map(str::trim).filter(|model| !model.is_empty()) {
@@ -1111,6 +1103,9 @@ pub(crate) fn model_identity_mismatch_error(
 /// Runs one prompt through the runtime trait and returns a typed error classified by the shared
 /// core failure rules.
 ///
+/// A failed prompt submission, stream failure or cancellation at stream completion triggers
+/// one best-effort interrupt. An agent error reported by a completed stream is already terminal.
+///
 /// # Errors
 ///
 /// Returns a typed [`OpenCodeError`] for transport, protocol, session, cancellation/timeout,
@@ -1162,15 +1157,20 @@ pub async fn run_agent_prompt(
             .stream(&session.id, stream_options, cancel.clone(), &mut observe)
             .await
     };
+    // The final event callback may cancel even when the same frame completes the stream.
+    let stream_outcome = if cancel.is_cancelled() {
+        Err(OpenCodeError::cancelled("event stream"))
+    } else {
+        stream_outcome
+    };
     let stream_outcome = match stream_outcome {
         Ok(outcome) => {
             streamed_usage.observe_usage_info(&outcome.usage);
             outcome
         }
         Err(error) => {
-            if error.is_cancelled() || matches!(error, OpenCodeError::Timeout { .. }) {
-                let _ = runtime.abort(&session.id).await;
-            }
+            // Losing the event stream does not stop work on the server.
+            let _ = runtime.abort(&session.id).await;
             return Err(error);
         }
     };

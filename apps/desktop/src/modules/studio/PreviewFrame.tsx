@@ -11,8 +11,10 @@ import {
 } from "./preview";
 import type { DesignVariantState, PreviewLoader } from "./types";
 import { LOCAL_PREVIEW_CSP } from "./protected-preview";
+import { PreviewViewport, type PreviewViewportProps } from "./PreviewViewport";
 
 export interface PreviewFrameProps {
+  viewport?: PreviewViewportProps;
   loadPreview?: PreviewLoader;
   artifacts?: unknown;
   /** `preview` renders the sanitized P4-07 HTML preview iframe; `screenshot` renders the image. */
@@ -44,6 +46,7 @@ type LoadStatus = "loading" | "loaded" | "error";
  * a blank or fabricated variant is never rendered.
  */
 export function PreviewFrame({
+  viewport,
   loadPreview,
   artifacts,
   mode = "preview",
@@ -206,41 +209,43 @@ export function PreviewFrame({
       : t("studio.preview.frameTitle", { name: variantName });
 
   const mediaSrc = loadPreview ? objectUrl : safeSrc;
+  const media = !mediaSrc ? null : mode === "screenshot" ? (
+    <img
+      key={attempt}
+      onLoad={() => setStatus("loaded")}
+      onError={() => setStatus("error")}
+      src={mediaSrc}
+      alt={frameTitle}
+      loading={loading}
+      draggable={false}
+      data-preview-screenshot="true"
+      className="h-full w-full object-contain"
+    />
+  ) : (
+    <iframe
+      key={attempt}
+      ref={observeFrame}
+      onLoad={() => setStatus("loaded")}
+      {...{ csp }}
+      src={mediaSrc}
+      title={frameTitle}
+      sandbox={PREVIEW_SANDBOX}
+      referrerPolicy={PREVIEW_REFERRER_POLICY}
+      loading={loading}
+      data-preview-frame="true"
+      data-preview-csp={csp}
+      data-preview-sandbox="strict"
+      className="h-full w-full border-0 bg-canvas"
+    />
+  );
+  // Keep the loading indicator, warnings and recovery controls at UI scale.
   return (
     <div
       data-preview-state={status === "loaded" ? "loaded" : "loading"}
       data-preview-media={mode}
       className={cn("relative h-full min-h-40 w-full overflow-hidden bg-canvas", className)}
     >
-      {!mediaSrc ? null : mode === "screenshot" ? (
-        <img
-          key={attempt}
-          onLoad={() => setStatus("loaded")}
-          onError={() => setStatus("error")}
-          src={mediaSrc}
-          alt={frameTitle}
-          loading={loading}
-          draggable={false}
-          data-preview-screenshot="true"
-          className="h-full w-full object-contain"
-        />
-      ) : (
-        <iframe
-          key={attempt}
-          ref={observeFrame}
-          onLoad={() => setStatus("loaded")}
-          {...{ csp }}
-          src={mediaSrc}
-          title={frameTitle}
-          sandbox={PREVIEW_SANDBOX}
-          referrerPolicy={PREVIEW_REFERRER_POLICY}
-          loading={loading}
-          data-preview-frame="true"
-          data-preview-csp={csp}
-          data-preview-sandbox="strict"
-          className="h-full w-full border-0 bg-canvas"
-        />
-      )}
+      {viewport ? <PreviewViewport {...viewport}>{media}</PreviewViewport> : media}
       {status === "loading" ? (
         <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-panel-raised/90 px-2 py-1 text-xs text-secondary">
           <span role="status" className="inline-flex items-center gap-1">

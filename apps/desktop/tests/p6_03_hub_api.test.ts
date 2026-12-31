@@ -10,6 +10,9 @@ import {
   makePreferences,
   makeProject,
   makeRunEvents,
+  makeTeam,
+  makeMetrics,
+  TEAM_ID,
 } from "./p6_03_fakes";
 
 function jsonResponse(body: unknown, init: { status?: number; etag?: string } = {}) {
@@ -22,6 +25,67 @@ function jsonResponse(body: unknown, init: { status?: number; etag?: string } = 
 }
 
 describe("Hub injectable API client (wire contract alignment)", () => {
+  it("checks a keyed submission only on its replay route with the identical JSON and header", async () => {
+    const writes: unknown[] = [];
+    const api = createHubApi(createFetchTransport({ fetchImpl: async (url, init) => {
+      writes.push([String(url), init?.method, new Headers(init?.headers).get("Idempotency-Key"), init?.body, init?.redirect]);
+      return jsonResponse({}, { status: String(url).includes("/intake") ? 201 : 200 });
+    } }));
+    const task = { title: "Later", team_id: TEAM_ID };
+    const intake = { message: "Goal", attachments: [{ filename: "a.txt", data_base64: "YQ==" }] };
+    await api.createTask("p", task, "first");
+    await api.replayTask!("p", task, "first");
+    await api.createIntake("p", intake, "second");
+    await api.replayIntake!("p", intake, "second");
+    await api.createTask("p", task);
+    expect(writes).toEqual([
+      ...["", "/replay"].map(s => [`/api/v1/projects/p/tasks${s}`, "POST", "first", JSON.stringify(task), "error"]),
+      ...["", "/replay"].map(s => [`/api/v1/projects/p/intake${s}`, "POST", "second", JSON.stringify(intake), "error"]),
+      ["/api/v1/projects/p/tasks", "POST", null, JSON.stringify(task), undefined],
+    ]);
+  });
+  it("posts the fixed team in both task bodies and omits it for legacy intake", async () => {
+    const writes: unknown[] = [];
+    const api = createHubApi(createFetchTransport({
+      fetchImpl: async (url, init) => {
+        writes.push([init?.method, String(url), JSON.parse(String(init?.body))]);
+        return jsonResponse({}, { status: 201 });
+      },
+    }));
+    await api.createIntake("p", { message: "Goal", team_id: TEAM_ID });
+    await api.createTask("p", { title: "Later", team_id: TEAM_ID });
+    await api.createIntake("p", { message: "Legacy" });
+    expect(writes).toEqual([
+      ["POST", "/api/v1/projects/p/intake", { message: "Goal", team_id: TEAM_ID }],
+      ["POST", "/api/v1/projects/p/tasks", { title: "Later", team_id: TEAM_ID }],
+      ["POST", "/api/v1/projects/p/intake", { message: "Legacy" }],
+    ]);
+  });
+  it("uses the paged project team directory and sends team_id only for scoped board and metrics reads", async () => {
+    const urls: URL[] = [];
+    const api = createHubApi(createFetchTransport({
+      baseUrl: "https://atrium.example.test",
+      fetchImpl: async url => {
+        const request = new URL(String(url));
+        urls.push(request);
+        if (request.pathname.endsWith("/teams")) return jsonResponse(request.searchParams.get("cursor")
+          ? { items: [makeTeam({ id: "another" })], has_more: false }
+          : { items: [makeTeam()], has_more: true, next_cursor: "more" });
+        return jsonResponse(request.pathname.endsWith("/board") ? loadBoardFixture() : makeMetrics());
+      },
+    }));
+    const id = makeProject().id;
+    expect((await api.listTeams(id)).map(team => team.id)).toEqual([TEAM_ID, "another"]);
+    await api.getBoard(id, { team_id: TEAM_ID, tab: "queued", cursor: "page" });
+    await api.getMetrics(id, { team_id: TEAM_ID, role_key: "qa" });
+    await api.getBoard(id, {});
+    await api.getMetrics(id);
+    expect(urls.map(url => url.pathname)).toEqual(["teams", "teams", "board", "metrics", "board", "metrics"]
+      .map(path => `/api/v1/projects/${id}/${path}`));
+    expect(urls.map(url => url.searchParams.get("team_id"))).toEqual([null, null, TEAM_ID, TEAM_ID, null, null]);
+    expect(urls[2]?.searchParams.get("cursor")).toBe("page");
+    expect(urls[3]?.searchParams.get("role_key")).toBe("qa");
+  });
   it.each([null, {}, { deleted: true }, { deleted: false }, { deleted: true, task_id: "other", project_id: "other" }])(
     "refuses an unverified soft deletion receipt %j", async body => {
       const api = createHubApi(createFetchTransport({ fetchImpl: async () => jsonResponse(body) }));

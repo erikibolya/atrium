@@ -327,6 +327,125 @@ fn events_schema_envelope_catalog_and_payloads() {
 }
 
 #[test]
+fn visual_proof_reads_and_acknowledgement_preserve_project_access_and_evidence() {
+    use serde_json::json;
+
+    let api = parse(&export_openapi());
+    let paths = &api["paths"];
+    let task = &paths["/api/v1/tasks/{task_id}/visual-proof"]["get"];
+    let project = &paths["/api/v1/projects/{project_id}/visual-proof"]["get"];
+    let confirm = &paths["/api/v1/tasks/{task_id}/confirm"]["post"];
+    for (op, id, model) in [
+        (task, "task_id", "VisualProofCompareView"),
+        (project, "project_id", "VisualProofProjectView"),
+        (confirm, "task_id", "ConfirmProofResponse"),
+    ] {
+        assert_eq!(
+            op["security"],
+            json!([{"sessionCookie":[]},{"bearerPat":[]}]),
+            "{model}"
+        );
+        assert_eq!(
+            op["parameters"],
+            json!([{"in":"path","name":id,"required":true,"schema":{"type":"string","format":"uuid"}}])
+        );
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{model}")
+        );
+        assert_eq!(
+            op["responses"]["200"]["headers"]["ETag"]["schema"]["type"] == "string",
+            op == task
+        );
+    }
+    for read in [task, project] {
+        assert!(read.get("requestBody").is_none());
+        for scope in ["task:read", "run:read", "capture:read"] {
+            assert!(read["description"].as_str().unwrap().contains(scope));
+        }
+    }
+    assert_eq!(confirm["requestBody"]["required"], true);
+    assert_eq!(
+        confirm["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ConfirmProofRequest"
+    );
+    for requirement in ["X-CSRF-Token", "capture:write", "task:review", "run:write"] {
+        assert!(
+            confirm["description"]
+                .as_str()
+                .unwrap()
+                .contains(requirement)
+        );
+    }
+    let schemas = &api["components"]["schemas"];
+    assert_eq!(
+        schemas["ConfirmProofRequest"]["required"],
+        json!(["round_id"])
+    );
+    assert!(schemas["ConfirmProofResponse"]["properties"]["acknowledgement_only"].is_object());
+    assert_eq!(
+        schemas["VisualProofProjectView"]["properties"]["items"]["items"]["$ref"],
+        "#/components/schemas/VisualProofTaskSummaryView"
+    );
+    for model in ["VisualProofCompareView", "VisualProofTaskSummaryView"] {
+        for field in [
+            "proof_is_evidence_only",
+            "requires_explicit_review_decision",
+            "automerge_permitted",
+            "needs_confirmation",
+        ] {
+            assert_eq!(schemas[model]["properties"][field]["type"], "boolean");
+        }
+    }
+}
+
+#[test]
+fn worker_proof_upload_requires_a_lease_and_manifest_before_files() {
+    use serde_json::json;
+
+    let api = parse(&export_openapi());
+    let op = &api["paths"]["/api/v1/worker/runs/{run_id}/proof-rounds"]["post"];
+    assert_eq!(op["security"], json!([{"bearerAgentToken":[]}]));
+    assert_eq!(op["parameters"][0]["schema"]["format"], "uuid");
+    let key = &op["parameters"][1];
+    assert_eq!(key["name"], "Idempotency-Key");
+    assert_eq!(key["required"], false);
+    assert_eq!(key["schema"]["maxLength"], 200);
+    assert_eq!(op["requestBody"]["required"], true);
+    let form = &op["requestBody"]["content"]["multipart/form-data"];
+    let schema = &form["schema"];
+    assert_eq!(
+        schema["required"],
+        json!(["command_id", "lease_id", "lease_token", "metadata"])
+    );
+    assert_eq!(schema["properties"]["lease_token"]["writeOnly"], true);
+    assert_eq!(
+        schema["properties"]["metadata"]["$ref"],
+        "#/components/schemas/ProofRoundUploadMetadata"
+    );
+    assert_eq!(
+        form["encoding"]["metadata"]["contentType"],
+        "application/json"
+    );
+    assert!(
+        schema["description"]
+            .as_str()
+            .unwrap()
+            .contains("metadata before")
+    );
+    assert_eq!(schema["additionalProperties"]["format"], "binary");
+    let reply = &op["responses"]["200"];
+    assert_eq!(
+        reply["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ProofRoundUploadResponse"
+    );
+    assert_eq!(
+        reply["headers"]["X-Atrium-Idempotent-Replay"]["schema"]["const"],
+        true
+    );
+}
+
+#[test]
 fn environment_observation_documents_the_read_only_path_and_event() {
     let api = parse(&export_openapi());
     let schemas = &api["components"]["schemas"];
@@ -361,6 +480,13 @@ fn signed_worker_update_documents_claim_attempt_and_state_receipts() {
     let api = parse(&export_openapi());
     let worker = parse(&export_worker_schema());
     for schemas in [&api["components"]["schemas"], &worker["$defs"]] {
+        let claim = &schemas["WorkerUpdateClaimRequest"];
+        assert_eq!(claim["required"], serde_json::json!(["worker_id"]));
+        assert_eq!(
+            claim["properties"]["expected_job_id"]["pattern"],
+            atrium_contracts::ids::UUID_V7_PATTERN
+        );
+        assert_eq!(claim["properties"]["expected_job_id"]["type"], "string");
         let report = &schemas["WorkerUpdateStateReport"];
         assert_eq!(report["properties"]["attempt"]["minimum"], 1);
         assert_eq!(report["properties"]["attempt"]["default"], 1);
@@ -399,6 +525,10 @@ fn signed_worker_update_documents_claim_attempt_and_state_receipts() {
     let claim = &api["paths"]["/api/v1/worker/update-jobs/claim"]["post"];
     let state = &api["paths"]["/api/v1/worker/update-jobs/{job_id}/state"]["post"];
     assert!(claim["responses"]["204"].is_object());
+    assert_eq!(
+        claim["responses"]["409"]["$ref"],
+        "#/components/responses/ApiError"
+    );
     for op in [claim, state] {
         assert_eq!(op["security"], serde_json::json!([{"bearerAgentToken":[]}]));
     }
@@ -420,6 +550,206 @@ fn signed_worker_update_documents_claim_attempt_and_state_receipts() {
             serde_json::json!([{"sessionCookie":[]},{"bearerPat":[]}])
         );
     }
+}
+
+#[test]
+fn ops_worker_detail_exposes_the_active_job_even_outside_recent_updates() {
+    let api = parse(&export_openapi());
+    for (path, schema) in [
+        ("/api/v1/ops/workers", "OpsWorkersView"),
+        ("/api/v1/ops/workers/{worker_id}", "OpsWorkerDetailView"),
+    ] {
+        let op = &api["paths"][path]["get"];
+        assert_eq!(
+            op["security"],
+            serde_json::json!([{"sessionCookie":[]},{"bearerPat":[]}])
+        );
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{schema}")
+        );
+        let description = op["description"].as_str().unwrap();
+        assert!(description.contains("ops:read") && description.contains("ops:admin"));
+        for code in ["401", "403", "422"] {
+            assert_eq!(
+                op["responses"][code]["$ref"],
+                "#/components/responses/ApiError"
+            );
+        }
+    }
+    let detail = &api["paths"]["/api/v1/ops/workers/{worker_id}"]["get"];
+    assert_eq!(detail["parameters"][0]["name"], "worker_id");
+    assert_eq!(detail["parameters"][0]["required"], true);
+    assert!(detail["responses"]["404"].is_object());
+    let fields = &api["components"]["schemas"]["OpsWorkerDetailView"]["properties"];
+    assert!(fields["active_update_job_id"].is_object());
+    assert_eq!(fields["update_recovery_available"]["type"], "boolean");
+    assert!(fields["status"].is_object() && fields["wire_status"].is_object());
+}
+
+#[test]
+fn operator_recovery_requires_an_explicit_stop_and_the_observed_job() {
+    let api = parse(&export_openapi());
+    let op = &api["paths"]["/api/v1/ops/updates/{job_id}/abandon"]["post"];
+    assert_eq!(
+        op["security"],
+        serde_json::json!([{"sessionCookie":[]},{"bearerPat":[]}])
+    );
+    assert_eq!(
+        op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/UpdateJobView"
+    );
+    assert!(op["responses"]["409"].is_object());
+    let body = &api["components"]["schemas"]["AbandonUpdateRequest"];
+    assert_eq!(body["additionalProperties"], false);
+    for field in [
+        "worker_id",
+        "expected_status",
+        "attempt",
+        "sha256",
+        "worker_stopped",
+    ] {
+        assert!(
+            body["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == field)
+        );
+    }
+    assert_eq!(body["properties"]["worker_stopped"]["const"], true);
+    assert_eq!(
+        body["properties"]["expected_status"]["enum"],
+        serde_json::json!(["requested", "verified", "draining", "installed"])
+    );
+}
+
+#[test]
+fn history_migration_documents_ops_access_and_export_formats() {
+    use serde_json::json;
+
+    let api = parse(&export_openapi());
+    let paths = &api["paths"];
+    let project = &paths["/api/v1/ops/exports/projects/{project_id}"]["get"];
+    let artifact =
+        &paths["/api/v1/ops/exports/projects/{project_id}/artifacts/{artifact_id}"]["get"];
+    let import = &paths["/api/v1/ops/imports"]["post"];
+    for op in [project, artifact, import] {
+        assert_eq!(
+            op["security"],
+            json!([{"sessionCookie":[]},{"bearerPat":[]}])
+        );
+        let access = op["description"].as_str().unwrap();
+        for requirement in [
+            "owner",
+            "admin",
+            "unrestricted writable PAT",
+            "ops:admin",
+            "ops:action",
+        ] {
+            assert!(access.contains(requirement));
+        }
+        assert_eq!(
+            op["responses"]["default"]["$ref"],
+            "#/components/responses/ApiError"
+        );
+    }
+    assert!(
+        import["description"]
+            .as_str()
+            .unwrap()
+            .contains("X-CSRF-Token")
+    );
+    for (op, names) in [
+        (project, vec!["project_id"]),
+        (artifact, vec!["project_id", "artifact_id"]),
+    ] {
+        let params = op["parameters"].as_array().unwrap();
+        assert_eq!(params.len(), names.len());
+        for (param, name) in params.iter().zip(names) {
+            assert_eq!(
+                param,
+                &json!({"in":"path","name":name,"required":true,"schema":{"type":"string","format":"uuid"}})
+            );
+        }
+        assert_eq!(
+            op["responses"]["200"]["headers"]["Cache-Control"]["schema"]["const"],
+            "no-store"
+        );
+    }
+    for (op, schema) in [(project, "ProjectExport"), (import, "ImportReport")] {
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{schema}")
+        );
+    }
+    let schemas = &api["components"]["schemas"];
+    assert_eq!(
+        schemas["ProjectExport"]["properties"]["manifest"]["$ref"],
+        "#/components/schemas/ExportManifest"
+    );
+    assert_eq!(
+        schemas["ExportManifest"]["properties"]["artifacts"]["items"]["$ref"],
+        "#/components/schemas/ExportArtifact"
+    );
+    let download = &artifact["responses"]["200"];
+    assert_eq!(
+        download["content"],
+        json!({"application/octet-stream":{"schema":{"type":"string","format":"binary"}}})
+    );
+    assert_eq!(
+        download["headers"]["Content-Disposition"]["schema"]["const"],
+        "attachment"
+    );
+}
+
+#[test]
+fn history_import_requires_ordered_converter_files_and_reviewed_commit_digest() {
+    use serde_json::json;
+
+    let api = parse(&export_openapi());
+    let body = &api["paths"]["/api/v1/ops/imports"]["post"]["requestBody"];
+    assert_eq!(body["required"], true);
+    let schema = &body["content"]["multipart/form-data"]["schema"];
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["required"],
+        json!([
+            "artifact-manifest.json",
+            "import-payload.json",
+            "import-plan.json",
+            "mode"
+        ])
+    );
+    let fields = &schema["properties"];
+    assert_eq!(fields.as_object().unwrap().len(), 5);
+    assert_eq!(fields["mode"]["enum"], json!(["dry_run", "commit"]));
+    assert_eq!(fields["plan_sha256"]["pattern"], "^sha256:[0-9a-f]{64}$");
+    assert_eq!(schema["if"]["properties"]["mode"]["const"], "commit");
+    assert_eq!(schema["then"]["required"], json!(["plan_sha256"]));
+    let mut order = schema["description"].as_str().unwrap();
+    for name in [
+        "mode",
+        "plan_sha256",
+        "import-plan.json",
+        "import-payload.json",
+        "artifact-manifest.json",
+        "blob-",
+    ] {
+        order = order.split_once(name).unwrap().1;
+        if matches!(
+            name,
+            "import-plan.json" | "import-payload.json" | "artifact-manifest.json"
+        ) {
+            assert_eq!(fields[name]["format"], "binary");
+            let encoding = &body["content"]["multipart/form-data"]["encoding"];
+            assert_eq!(encoding[name]["contentType"], "application/json");
+        }
+    }
+    assert_eq!(
+        schema["patternProperties"],
+        json!({"^blob-[0-9a-f]{64}$":{"type":"string","format":"binary"}})
+    );
 }
 
 #[test]
@@ -965,6 +1295,126 @@ fn design_preview_documents_bytes_descriptors_and_rebuilds() {
 }
 
 #[test]
+fn task_and_goal_submissions_document_team_targeting_and_the_saved_revision() {
+    let api = parse(&export_openapi());
+    for (suffix, request, status, response) in [
+        ("tasks", "CreateTaskRequest", "200", "TaskView"),
+        ("intake", "GoalIntakeRequest", "201", "GoalIntakeResponse"),
+    ] {
+        let op = &api["paths"][format!("/api/v1/projects/{{project_id}}/{suffix}")]["post"];
+        assert_eq!(
+            op["security"],
+            serde_json::json!([{"sessionCookie":[]},{"bearerPat":[]}])
+        );
+        assert_eq!(op["parameters"][0]["schema"]["format"], "uuid");
+        let description = op["description"].as_str().unwrap();
+        for term in [
+            "task:write",
+            "team_id",
+            "404",
+            "default",
+            "CSRF",
+            "/role_key",
+            "invalid_reference",
+        ] {
+            assert!(description.contains(term), "{suffix}: missing {term}");
+        }
+        assert_eq!(description.contains("task:queue"), suffix == "intake");
+        assert_eq!(
+            op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{request}")
+        );
+        let schema = &api["components"]["schemas"][request];
+        assert!(schema["properties"]["team_id"].is_object());
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| key == "team_id")
+        );
+        let created = &op["responses"][status];
+        assert_eq!(created["headers"]["ETag"]["schema"]["type"], "string");
+        assert_eq!(
+            created["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{response}")
+        );
+    }
+    let intake = &api["components"]["schemas"]["GoalIntakeRequest"];
+    assert_eq!(
+        intake["properties"]["attachments"]["items"]["$ref"],
+        "#/components/schemas/IntakeAttachmentInput"
+    );
+}
+
+#[test]
+fn submission_and_edit_body_caps_are_explicit_and_match_their_lookup() {
+    let api = parse(&export_openapi());
+    let paths = &api["paths"];
+    let tasks = "/api/v1/projects/{project_id}/tasks";
+    let intake = "/api/v1/projects/{project_id}/intake";
+    for (op, bytes) in [
+        (&paths[tasks]["post"], 640 * 1024),
+        (&paths[format!("{tasks}/replay")]["post"], 640 * 1024),
+        (&paths["/api/v1/tasks/{task_id}"]["patch"], 640 * 1024),
+        (&paths[intake]["post"], 16 * 1024 * 1024),
+        (&paths[format!("{intake}/replay")]["post"], 16 * 1024 * 1024),
+    ] {
+        assert_eq!(op["requestBody"]["x-atrium-max-bytes"], bytes);
+        assert_eq!(
+            op["responses"]["413"]["$ref"],
+            "#/components/responses/ApiError"
+        );
+        assert!(
+            op["requestBody"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("UTF-8")
+        );
+    }
+}
+
+#[test]
+fn submission_receipt_lookup_reuses_the_original_body_and_can_never_create() {
+    let api = parse(&export_openapi());
+    for (suffix, status) in [("tasks", "200"), ("intake", "201")] {
+        let path = format!("/api/v1/projects/{{project_id}}/{suffix}");
+        let create = &api["paths"][&path]["post"];
+        let lookup = &api["paths"][format!("{path}/replay")]["post"];
+        assert_eq!(lookup["requestBody"], create["requestBody"]);
+        assert_eq!(lookup["security"], create["security"]);
+        assert_eq!(lookup["responses"][status], create["responses"][status]);
+        assert_ne!(lookup["operationId"], create["operationId"]);
+        assert!(
+            lookup["description"]
+                .as_str()
+                .unwrap()
+                .contains("never creates")
+        );
+        for (required, op) in [(false, create), (true, lookup)] {
+            let key = op["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|param| param["name"] == "Idempotency-Key")
+                .unwrap();
+            assert_eq!(key["in"], "header");
+            assert_eq!(key["required"], required);
+            assert_eq!(key["schema"]["minLength"], 1);
+            assert_eq!(key["schema"]["maxLength"], 200);
+            assert!(op["description"].as_str().unwrap().contains("24 hours"));
+            assert_eq!(
+                op["responses"][status]["headers"]["X-Atrium-Idempotent-Replay"]["schema"]["type"],
+                "boolean"
+            );
+            for code in ["404", "409", "422"] {
+                assert!(op["responses"][code].is_object());
+            }
+        }
+    }
+}
+
+#[test]
 fn hub_write_preconditions_and_wait_reasons_are_discoverable() {
     let api = parse(&export_openapi());
     let project = "/api/v1/projects/{project_id}";
@@ -1124,6 +1574,129 @@ fn environment_actions_document_candidate_revisions_and_human_approval() {
         paths[&promote]["post"]["security"],
         serde_json::json!([{"sessionCookie":[]},{"bearerPat":[]}])
     );
+}
+
+#[test]
+fn metrics_response_preserves_the_snapshot_and_omits_an_absent_role_filter() {
+    use atrium_contracts::metrics::ProjectMetricsResponse;
+    let mut expected = parse(include_str!("fixtures/metrics_project.json"));
+    expected["role_metrics"] = serde_json::json!([]);
+    let mut response: ProjectMetricsResponse = serde_json::from_value(expected.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&response).unwrap(), expected);
+    response.role_filter = Some("reviewer".into());
+    expected["role_filter"] = serde_json::json!("reviewer");
+    assert_eq!(serde_json::to_value(&response).unwrap(), expected);
+}
+
+#[test]
+fn project_team_and_metrics_reads_match_http_filters_and_responses() {
+    use serde_json::json;
+    let doc = parse(&export_openapi());
+    let schemas = &doc["components"]["schemas"];
+    let teams = &doc["paths"]["/api/v1/projects/{project_id}/teams"]["get"];
+    let metrics = &doc["paths"]["/api/v1/projects/{project_id}/metrics"]["get"];
+    for (op, response, names) in [
+        (teams, "TeamPage", vec!["limit", "cursor"]),
+        (
+            metrics,
+            "ProjectMetricsResponse",
+            vec!["from", "to", "bucket", "team_id", "role_key"],
+        ),
+    ] {
+        assert_eq!(
+            op["security"],
+            json!([{"sessionCookie":[]},{"bearerPat":[]}])
+        );
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{response}")
+        );
+        for code in ["400", "401", "403", "404", "422"] {
+            assert_eq!(
+                op["responses"][code]["$ref"],
+                "#/components/responses/ApiError"
+            );
+        }
+        let params = op["parameters"].as_array().unwrap();
+        assert_eq!(params[0]["name"], "project_id");
+        assert_eq!(params[0]["schema"]["format"], "uuid");
+        assert_eq!(params.len(), names.len() + 1);
+        for (param, name) in params[1..].iter().zip(names) {
+            assert_eq!(param["in"], "query");
+            assert_eq!(param["name"], name);
+            assert_eq!(param["required"], false);
+        }
+        let description = op["description"].as_str().unwrap();
+        assert!(description.contains("project:read") && description.contains("allowlist"));
+    }
+    let limit = &teams["parameters"][1]["schema"];
+    assert_eq!(limit["minimum"], 1);
+    assert_eq!(limit["maximum"], 200);
+    assert_eq!(limit["default"], 50);
+    assert_eq!(
+        schemas["TeamPage"]["required"],
+        json!(["has_more", "items"])
+    );
+    assert_eq!(
+        schemas["TeamPage"]["properties"]["items"]["items"]["$ref"],
+        "#/components/schemas/TeamView"
+    );
+    assert_eq!(
+        schemas["TeamView"]["properties"]["counts"]["$ref"],
+        "#/components/schemas/TeamCountsView"
+    );
+    let params = &metrics["parameters"];
+    for bound in &params.as_array().unwrap()[1..3] {
+        assert_eq!(bound["schema"]["format"], "date-time");
+        assert_eq!(
+            bound["schema"]["pattern"],
+            atrium_contracts::time::TIMESTAMP_PATTERN
+        );
+    }
+    assert_eq!(params[3]["schema"]["enum"], json!(["hour", "day"]));
+    assert_eq!(params[3]["schema"]["default"], "hour");
+    assert_eq!(params[4]["schema"]["format"], "uuid");
+    assert_eq!(params[5]["schema"]["minLength"], 1);
+    assert_eq!(params[5]["schema"]["maxLength"], 64);
+    for term in ["run:read", "team_id", "404", "1000", "role_filter"] {
+        assert!(metrics["description"].as_str().unwrap().contains(term));
+    }
+    let response = &schemas["ProjectMetricsResponse"];
+    let required = response["required"].as_array().unwrap();
+    assert!(required.contains(&json!("role_metrics")));
+    assert!(!required.contains(&json!("role_filter")));
+    assert_eq!(response["properties"]["role_filter"]["type"], "string");
+    for (name, schema) in schemas["ProjectMetricsView"]["properties"]
+        .as_object()
+        .unwrap()
+    {
+        assert_eq!(&response["properties"][name], schema);
+    }
+    assert_eq!(
+        response["properties"]["role_metrics"]["items"]["$ref"],
+        "#/components/schemas/RoleMetricsView"
+    );
+    for field in ["project_id", "window", "design", "loop_summary", "cost"] {
+        assert!(required.contains(&json!(field)));
+    }
+    assert_eq!(
+        schemas["RoleMetricsView"]["required"],
+        json!(["capacity", "hiring_projection", "queue", "role_key", "runs"])
+    );
+    assert!(schemas["HiringProjectionEvidence"]["properties"]["ready_tasks"].is_object());
+    let capacity = &schemas["RoleCapacityMetricsView"];
+    for key in ["utilization_ratio", "utilization_percent"] {
+        assert!(
+            capacity["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(key))
+        );
+        assert_eq!(
+            capacity["properties"][key]["type"],
+            json!(["number", "null"])
+        );
+    }
 }
 
 #[test]

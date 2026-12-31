@@ -17,6 +17,7 @@ import { useOpsI18n } from "../../lib/i18n";
 import type { OpsLogEntry, OpsLogLevel, OpsLogsQuery, OpsLogRetentionView } from "../../lib/types";
 import type { OpsViewProps } from "../view-types";
 import { EmptyState, ErrorState, LoadingState, OpsPanel, StateBadge } from "../components";
+import { LogWindow } from "./logs/LogWindow";
 
 const LEVELS: OpsLogLevel[] = ["trace", "debug", "info", "warn", "error"];
 
@@ -63,6 +64,14 @@ export function logEntryHasRedaction(entry: OpsLogEntry): boolean {
   }
 }
 
+function sanitizeFields(fields: Record<string, unknown>): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(fields, (key, value) =>
+    /authorization|cookie|password|passwd|secret|token|api[_-]?key|private[_-]?key/i.test(key)
+      ? "[REDACTED]"
+      : value,
+  ));
+}
+
 export function sanitizeLogEntry(entry: OpsLogEntry): OpsLogEntry {
   // The server redacts before persistence/emission. The UI only copies known safe fields (never
   // arbitrary extra keys from unknown responses) into the read-only detail/export JSON.
@@ -79,7 +88,7 @@ export function sanitizeLogEntry(entry: OpsLogEntry): OpsLogEntry {
     ...(entry.action ? { action: entry.action } : {}),
     ...(entry.status ? { status: entry.status } : {}),
     ...(entry.latency_ms !== undefined ? { latency_ms: entry.latency_ms } : {}),
-    ...(entry.fields ? { fields: entry.fields } : {}),
+    ...(entry.fields ? { fields: sanitizeFields(entry.fields) } : {}),
   };
 }
 
@@ -103,7 +112,9 @@ export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }
   const [draft, setDraft] = React.useState<LogFilters>({ ...EMPTY_FILTERS, projectId: initialProjectId });
   const [applied, setApplied] = React.useState<LogFilters>(draft);
   const [selected, setSelected] = React.useState<OpsLogEntry | null>(null);
-  const [copied, setCopied] = React.useState(false);
+  const [copied, setCopied] = React.useState<boolean | null>(null);
+  const copyRequest = React.useRef(0);
+  const trigger = React.useRef<HTMLButtonElement | null>(null);
   const [state, setState] = React.useState<LogsState>({
     items: [],
     hasMore: false,
@@ -115,6 +126,10 @@ export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }
   const loadLogs = React.useCallback(
     async (cursor: string | undefined, append: boolean, signal?: AbortSignal) => {
       const requestId = ++requestRef.current;
+      if (!append) {
+        copyRequest.current++;
+        setSelected(null);
+      }
       setState((previous) => ({
         ...previous,
         loading: !append,
@@ -125,15 +140,25 @@ export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }
       try {
         const query = { ...toLogsQuery(applied), ...(cursor ? { cursor } : {}) };
         const page = await api.getLogs(query, signal);
-        if (requestId !== requestRef.current) return;
-        setState((previous) => ({
-          items: append ? [...previous.items, ...page.items] : page.items,
-          nextCursor: page.next_cursor,
-          hasMore: page.has_more,
-          retention: page.retention,
-          loading: false,
-          loadingMore: false,
-        }));
+        if (signal?.aborted || requestId !== requestRef.current) return;
+        const incoming = page.items.map(sanitizeLogEntry);
+        setState((previous) => {
+          const items = append ? [...previous.items] : [];
+          const seen = new Set(items.map(item => item.seq));
+          for (const entry of incoming) {
+            if (seen.has(entry.seq)) continue;
+            seen.add(entry.seq);
+            items.push(entry);
+          }
+          return {
+            items,
+            nextCursor: page.next_cursor,
+            hasMore: page.has_more && !!page.next_cursor && page.next_cursor !== cursor,
+            retention: page.retention,
+            loading: false,
+            loadingMore: false,
+          };
+        });
       } catch (error) {
         if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) return;
         if (requestId !== requestRef.current) return;
@@ -155,7 +180,10 @@ export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }
   React.useEffect(() => {
     const controller = new AbortController();
     void loadLogs(undefined, false, controller.signal);
-    return () => controller.abort();
+    return () => {
+      requestRef.current++;
+      controller.abort();
+    };
   }, [loadLogs, refreshKey]);
 
   const applyFilters = (event: React.FormEvent) => {
@@ -172,12 +200,13 @@ export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }
 
   const copyDetail = async () => {
     if (!selected) return;
-    const json = JSON.stringify(sanitizeLogEntry(selected), null, 2);
+    const request = ++copyRequest.current;
+    const json = JSON.stringify(selected, null, 2);
     try {
-      await navigator.clipboard?.writeText(json);
-      setCopied(true);
+      await navigator.clipboard.writeText(json);
+      if (request === copyRequest.current) setCopied(true);
     } catch {
-      setCopied(false);
+      if (request === copyRequest.current) setCopied(false);
     }
   };
 
@@ -198,7 +227,7 @@ export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }
   };
 
   return (
-    <div data-testid="ops-logs" className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-2">
+    <div data-testid="ops-logs" className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-auto p-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-sm font-semibold text-primary">{t("logs.title")}</h1>
         <Button
@@ -324,10 +353,10 @@ export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }
         data-testid="logs-list"
         title={t("logs.title")}
         icon={<ScrollText aria-hidden="true" />}
-        className="min-h-0 flex-1"
-        bodyClassName="p-0"
+        className="min-h-64 flex-1"
+        bodyClassName="flex flex-col p-0"
         actions={
-          <span className="text-[11px] text-muted">
+          <span role="status" className="text-[11px] text-muted">
             {t("logs.pagination", { shown: state.items.length })}
           </span>
         }
@@ -343,73 +372,65 @@ export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }
           <EmptyState message={t("logs.empty")} />
         ) : (
           <>
-            <div className="overflow-auto">
-              <table data-slot="ops-table" aria-label={t("logs.title")}>
-                <thead>
-                  <tr>
-                    <th>{t("logs.time")}</th>
-                    <th>{t("logs.level")}</th>
-                    <th>{t("logs.target")}</th>
-                    <th>{t("logs.message")}</th>
-                    <th>{t("logs.requestId")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {state.items.map((entry) => (
-                    <tr key={entry.seq} data-level={entry.level}>
-                      <td className="whitespace-nowrap font-mono text-[11px]">
-                        {formatDateTime(entry.timestamp)}
-                      </td>
-                      <td>
-                        <StateBadge
-                          state={
-                            entry.level === "error"
-                              ? "failed"
-                              : entry.level === "warn"
-                                ? "warning"
-                                : entry.level === "debug" || entry.level === "trace"
-                                  ? "info"
-                                  : "neutral"
-                          }
-                          label={t(`logs.level.${entry.level}`)}
-                        />
-                      </td>
-                      <td className="max-w-56 truncate font-mono text-[11px]">{entry.target}</td>
-                      <td className="max-w-xl">
-                        <button
-                          type="button"
-                          aria-label={`${t("logs.openDetail")}: #${entry.seq}`}
-                          onClick={() => {
-                            setCopied(false);
-                            setSelected(entry);
-                          }}
-                          className={cn(
-                            "block max-w-full truncate text-left text-xs text-primary hover:text-link hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
-                            entry.level === "error" && "text-danger",
-                            entry.level === "warn" && "text-warning",
-                          )}
-                          title={entry.message}
-                        >
-                          {entry.message}
-                        </button>
-                        {logEntryHasRedaction(entry) ? (
-                          <Badge variant="neutral" className="mt-0.5">
-                            {t("common.redacted")}
-                          </Badge>
-                        ) : null}
-                      </td>
-                      <td className="font-mono text-[10px] text-muted">
-                        {entry.request_id ?? t("common.none")}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <LogWindow items={state.items}>
+              {(entry) => (
+                <>
+                  <td className="truncate font-mono text-[11px]">
+                    {formatDateTime(entry.timestamp)}
+                  </td>
+                  <td>
+                    <StateBadge
+                      state={
+                        entry.level === "error"
+                          ? "failed"
+                          : entry.level === "warn"
+                            ? "warning"
+                            : entry.level === "debug" || entry.level === "trace"
+                              ? "info"
+                              : "neutral"
+                      }
+                      label={t(`logs.level.${entry.level}`)}
+                    />
+                  </td>
+                  <td className="truncate font-mono text-[11px]" title={entry.target}>{entry.target}</td>
+                  <td>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        aria-label={`${t("logs.openDetail")}: #${entry.seq}`}
+                        onClick={(event) => {
+                          trigger.current = event.currentTarget;
+                          copyRequest.current++;
+                          setCopied(null);
+                          setSelected(entry);
+                        }}
+                        className={cn(
+                          "block min-w-0 truncate text-left text-xs text-primary hover:text-link hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
+                          entry.level === "error" && "text-danger",
+                          entry.level === "warn" && "text-warning",
+                        )}
+                        title={entry.message}
+                      >
+                        {entry.message || `#${entry.seq}`}
+                      </button>
+                      {logEntryHasRedaction(entry) ? (
+                        <Badge variant="neutral" className="shrink-0">
+                          {t("common.redacted")}
+                        </Badge>
+                      ) : null}
+                    </div>
+                  </td>
+                  <td className="truncate font-mono text-[10px] text-muted" title={entry.request_id}>
+                    {entry.request_id ?? t("common.none")}
+                  </td>
+                </>
+              )}
+            </LogWindow>
             <div className="flex items-center justify-between gap-2 p-2 text-xs text-muted">
               <span>{state.hasMore ? "" : t("logs.noMore")}</span>
               {state.hasMore && state.nextCursor ? (
                 <Button
+                  data-log-load-more=""
                   variant="secondary"
                   size="xs"
                   disabled={state.loadingMore}
@@ -429,7 +450,17 @@ export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }
           if (!open) setSelected(null);
         }}
       >
-        <DialogContent className="max-w-2xl" data-testid="log-detail-dialog">
+        <DialogContent
+          className="max-h-[90vh] max-w-2xl grid-cols-1 overflow-auto"
+          data-testid="log-detail-dialog"
+          closeLabel={t("common.close")}
+          onCloseAutoFocus={(event) => {
+            if (trigger.current?.isConnected) {
+              event.preventDefault();
+              trigger.current.focus();
+            }
+          }}
+        >
           <DialogHeader>
             <DialogTitle>
               <span className="inline-flex items-center gap-1.5">
@@ -446,9 +477,9 @@ export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }
                   <Copy aria-hidden="true" className="size-3" />
                   {t("logs.copy")}
                 </Button>
-                {copied ? (
-                  <span role="status" className="text-[11px] text-success">
-                    {t("logs.copied")}
+                {copied !== null ? (
+                  <span role="status" className={cn("text-[11px]", copied ? "text-success" : "text-danger")}>
+                    {t(copied ? "logs.copied" : "logs.copiedFailed")}
                   </span>
                 ) : null}
               </div>
@@ -457,7 +488,7 @@ export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }
                 data-slot="logs-json-detail"
                 className="m-0 max-h-[60vh] overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[11px] leading-relaxed text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
               >
-                {JSON.stringify(sanitizeLogEntry(selected), null, 2)}
+                {JSON.stringify(selected, null, 2)}
               </pre>
             </>
           ) : null}

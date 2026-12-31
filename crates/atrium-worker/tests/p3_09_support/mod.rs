@@ -183,8 +183,12 @@ impl TestEnv {
     }
 
     pub fn config(&self) -> WorkerConfig {
+        self.config_at("http://127.0.0.1:9", "opencode")
+    }
+
+    pub fn config_at(&self, server: &str, runtime: &str) -> WorkerConfig {
         let env = BTreeMap::from([
-            (SERVER_URL_ENV.to_owned(), "http://127.0.0.1:9".to_owned()),
+            (SERVER_URL_ENV.to_owned(), server.to_owned()),
             (
                 TOKEN_FILE_ENV.to_owned(),
                 self.token_file.to_string_lossy().into_owned(),
@@ -207,7 +211,7 @@ impl TestEnv {
             ),
             (TOOLCHAIN_PATH_ENV.to_owned(), self.toolchain_path_string()),
             (OPENCODE_BIN_ENV.to_owned(), "missing-opencode".to_owned()),
-            (RUNTIME_ENV.to_owned(), "opencode".to_owned()),
+            (RUNTIME_ENV.to_owned(), runtime.to_owned()),
         ]);
         WorkerConfig::from_lookup(|name| env.get(name).cloned()).expect("worker config")
     }

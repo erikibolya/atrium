@@ -13,6 +13,7 @@ pub(crate) mod http;
 mod loops;
 pub mod recovery;
 mod runs;
+pub(crate) mod submission;
 pub(crate) mod tasks;
 pub(crate) mod team_scope;
 mod verify_existing;

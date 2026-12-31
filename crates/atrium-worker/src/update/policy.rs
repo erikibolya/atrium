@@ -1,8 +1,8 @@
 //! Worker-side trusted update configuration, signature verifier wiring, build reporting and
 //! stale-renderer/design.render gate (P3-09).
 //!
-//! Production verification fails closed unless a real signature verifier is wired by the release
-//! pipeline; the deterministic fixture verifier is for tests/fixtures only and must never be
+//! Production verification requires explicit single-release approval;
+//! the deterministic fixture verifier is for tests/fixtures only and must never be
 //! configured in production. Unknown build/commit/renderer values are reported honestly and never
 //! fabricated.
 
@@ -21,10 +21,13 @@ use atrium_contracts::updates::{
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{CommandEnvelope, CommandError, CommandPayload};
 
+use super::delivery::Approval;
 use crate::config::{build_commit, worker_version};
 
 /// Environment variable selecting the worker update/release root (defaults to `<data>/updates`).
 pub const UPDATE_ROOT_ENV: &str = "ATRIUM_WORKER_UPDATE_ROOT";
+/// Owner-selected job, provisioned while the fixed worker is stopped.
+pub const UPDATE_JOB_ENV: &str = "ATRIUM_WORKER_UPDATE_JOB_ID";
 /// Environment variable holding trusted update public keys (`key_id=public_key,...`).
 pub const UPDATE_TRUSTED_KEYS_ENV: &str = "ATRIUM_WORKER_UPDATE_TRUSTED_KEYS";
 /// Environment variable holding a file with trusted update public keys (one `key_id=key` per line).
@@ -46,6 +49,16 @@ pub const MAX_ALLOWED_ARTIFACT_BYTES: u64 = 1_073_741_824;
 /// Worker update configuration errors (fixed, secret-free messages).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UpdateConfigError {
+    /// A production approval needs the fixed Linux launcher and a private state directory.
+    #[error(
+        "Approved delivery requires Linux --launch-managed, a job UUIDv7 and a private update root"
+    )]
+    InvalidLauncher,
+    /// Missing or invalid single-release policy.
+    #[error(
+        "Worker update requires Ed25519 keys, a manifest pin, HTTPS base and matching restart approval"
+    )]
+    InvalidApproval,
     /// Trusted key list is malformed or duplicated.
     #[error("ATRIUM_WORKER_UPDATE_TRUSTED_KEYS is malformed")]
     InvalidTrustedKeys,
@@ -101,6 +114,75 @@ pub struct WorkerUpdateConfig {
     pub credential_helper: Option<PathBuf>,
 }
 
+// Pin each component before traversing it. O_PATH opens even a device or FIFO
+// without invoking its driver; reopen only the checked regular inode for data.
+#[cfg(target_os = "linux")]
+fn open_key_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::fs::File;
+    use std::io::ErrorKind;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Component;
+
+    let mut pinned = File::open("/")?;
+    let mut parts = path
+        .strip_prefix("/")
+        .map_err(|_| ErrorKind::InvalidInput)?
+        .components()
+        .peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        let parent = PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()));
+        let directory = if parts.peek().is_some() {
+            libc::O_DIRECTORY
+        } else {
+            0
+        };
+        pinned = File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | directory)
+            .open(parent.join(name))?;
+    }
+    let metadata = pinned.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_key_file(path: &Path) -> std::io::Result<std::fs::File> {
+    crate::cleanup::cargo::regular(path)?;
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.read(true).open(path)
+}
+
+fn read_key_file(path: &Path) -> std::io::Result<String> {
+    use std::io::{ErrorKind, Read};
+    const LIMIT: u64 = 64 * 1024;
+    let file = open_key_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 != metadata.len() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(text)
+}
+
 impl WorkerUpdateConfig {
     /// Loads update configuration using an explicit environment lookup and worker data dir.
     ///
@@ -144,8 +226,8 @@ impl WorkerUpdateConfig {
             if !path.is_absolute() || path.to_string_lossy().chars().any(char::is_control) {
                 return Err(UpdateConfigError::InvalidTrustedKeyFile);
             }
-            let content = std::fs::read_to_string(&path)
-                .map_err(|_| UpdateConfigError::InvalidTrustedKeyFile)?;
+            let content =
+                read_key_file(&path).map_err(|_| UpdateConfigError::InvalidTrustedKeyFile)?;
             parse_trusted_keys(&content)?
         } else {
             TrustedUpdateKeys::default()
@@ -262,7 +344,7 @@ pub fn parse_trusted_keys(raw: &str) -> Result<TrustedUpdateKeys, UpdateConfigEr
     }
 }
 
-/// Fail-closed verifier: rejects every signature (used until a real release verifier is wired).
+/// Reject every signature when no specific release was approved.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FailClosedUpdateVerifier;
 
@@ -299,6 +381,8 @@ impl UpdateSignatureVerifier for FixtureUpdateVerifier {
 pub struct UpdateVerifierConfig {
     trusted_keys: TrustedUpdateKeys,
     verifier: Arc<dyn UpdateSignatureVerifier>,
+    pub(super) approval: Option<Arc<Approval>>,
+    pub(super) managed_job: Option<String>,
 }
 
 impl std::fmt::Debug for UpdateVerifierConfig {
@@ -307,18 +391,34 @@ impl std::fmt::Debug for UpdateVerifierConfig {
             .debug_struct("UpdateVerifierConfig")
             .field("trusted_key_count", &self.trusted_keys.keys.len())
             .field("verifier", &"<injected>")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl UpdateVerifierConfig {
-    /// Production configuration: trusted keys may be configured, but verification fails closed
-    /// until the release pipeline injects a real signature verifier.
+    /// Scope a pinned release to one owner-selected Linux launcher job.
+    ///
+    /// # Errors
+    /// Rejects unapproved verifiers, unsupported platforms and invalid job IDs.
+    pub fn for_managed_job(mut self, job: String) -> Result<Self, UpdateConfigError> {
+        if self.approval.is_none()
+            || !cfg!(target_os = "linux")
+            || !atrium_contracts::ids::is_canonical_uuid_v7(&job)
+        {
+            return Err(UpdateConfigError::InvalidLauncher);
+        }
+        self.managed_job = Some(job);
+        Ok(self)
+    }
+
+    /// Keys alone never authorize a release.
     #[must_use]
     pub fn production(trusted_keys: TrustedUpdateKeys) -> Self {
         Self {
             trusted_keys,
             verifier: Arc::new(FailClosedUpdateVerifier),
+            approval: None,
+            managed_job: None,
         }
     }
 
@@ -326,6 +426,26 @@ impl UpdateVerifierConfig {
     #[must_use]
     pub fn from_worker_config(config: &WorkerUpdateConfig) -> Self {
         Self::production(config.trusted_keys.clone())
+    }
+
+    /// Configure an explicitly approved release using the same settings as the production bridge.
+    ///
+    /// # Errors
+    /// Rejects incomplete approval, malformed keys and unsafe release bases.
+    pub fn approved(
+        trusted_keys: TrustedUpdateKeys,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, UpdateConfigError> {
+        if !trusted_keys.validation_issues().is_empty() {
+            return Err(UpdateConfigError::InvalidTrustedKeys);
+        }
+        let approval = Arc::new(Approval::load(&trusted_keys, lookup)?);
+        Ok(Self {
+            trusted_keys,
+            verifier: approval.clone(),
+            approval: Some(approval),
+            managed_job: None,
+        })
     }
 
     /// Injects a verifier (tests/fixtures or the release Ed25519/RSA verifier).
@@ -337,6 +457,8 @@ impl UpdateVerifierConfig {
         Self {
             trusted_keys,
             verifier,
+            approval: None,
+            managed_job: None,
         }
     }
 
@@ -372,7 +494,15 @@ impl UpdateVerifierConfig {
             artifact_sha256,
             now,
         };
-        verify_signed_update(&request, &self.trusted_keys, self.verifier.as_ref())
+        let verified = verify_signed_update(&request, &self.trusted_keys, self.verifier.as_ref())?;
+        if self
+            .approval
+            .as_ref()
+            .is_some_and(|policy| !policy.allows(&verified.manifest))
+        {
+            return Err(UpdateVerificationFailure::ManifestInvalid);
+        }
+        Ok(verified)
     }
 }
 

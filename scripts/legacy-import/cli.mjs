@@ -47,10 +47,10 @@ function parseArgs(argv) {
       continue;
     }
     if (!COMMON_OPTIONS.has(option) && option !== "--out" && option !== "--dir") {
-      return { ok: false, error: `Unknown option: ${option}` };
+      return { ok: false, error: "Unknown option." };
     }
     const value = argv[index + 1];
-    if (value === undefined || value.startsWith("--")) {
+    if (!value || value.startsWith("--")) {
       return { ok: false, error: `Option ${option} requires a value.` };
     }
     index += 1;
@@ -95,7 +95,7 @@ function main(argv) {
   }
   const command = argv[0];
   if (!["plan", "write", "verify"].includes(command)) {
-    process.stderr.write(`Unknown command: ${command}\n`);
+    process.stderr.write("Unknown command.\n");
     return 2;
   }
   const parsed = parseArgs(argv.slice(1));
@@ -113,6 +113,10 @@ function main(argv) {
   if (command === "verify") {
     if (!args["--dir"]) {
       process.stderr.write("verify requires --dir.\n");
+      return 2;
+    }
+    if (!args["--input"] && (args["--artifact-root"] || args["--user-map"] || args["--activate-knowledge"] || args["--owner-approval"])) {
+      process.stderr.write("Source verification options require --input.\n");
       return 2;
     }
     let userMap = null;
@@ -169,10 +173,7 @@ function main(argv) {
     ownerApprovalLabel: args["--owner-approval"] ?? "",
   });
   if (!converted.ok) {
-    return emitErrors(converted.errors, json, {
-      ...(converted.warnings ? { warnings: converted.warnings } : {}),
-      ...(converted.redactions ? { redactions: converted.redactions } : {}),
-    });
+    return emitErrors(converted.errors, json);
   }
 
   if (command === "plan") {
@@ -199,5 +200,8 @@ function main(argv) {
   return 0;
 }
 
-const exitCode = main(process.argv.slice(2));
-process.exit(exitCode);
+try {
+  process.exitCode = main(process.argv.slice(2));
+} catch {
+  process.exitCode = emitErrors([{ code: "invalid_input", path: "/", message: "Could not process input." }], process.argv.includes("--json"));
+}

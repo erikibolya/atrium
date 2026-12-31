@@ -2,7 +2,6 @@ import * as React from "react";
 import { createRoot } from "react-dom/client";
 import { OpsApp } from "./app/OpsApp";
 import { createFetchTransport, createOpsApi } from "./lib/api";
-import { opsActionRenderer } from "./features/actions";
 import type { OpsApi, OpsInitialCredentials } from "./lib/types";
 import "./styles.css";
 
@@ -53,7 +52,7 @@ function bootstrap() {
   createRoot(container).render(
     <React.StrictMode>
       <RootErrorBoundary>
-        <OpsApp api={api} renderAction={opsActionRenderer} />
+        <OpsApp api={api} renderAction="builtin" />
       </RootErrorBoundary>
     </React.StrictMode>,
   );

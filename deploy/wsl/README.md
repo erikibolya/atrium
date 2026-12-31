@@ -9,7 +9,13 @@ documented in `RUNBOOK.md`.
 Windows is **not** a worker host. The Windows side runs the desktop client, browser extension and
 developer tools only. There are no Windows service/NSSM/Task Scheduler worker templates.
 
-## Status (2026-12-16)
+## Status
+
+- **P3-09:** the default unit starts the fixed binary. Linux `--launch-managed`
+  requires explicit approval for one release. Local registration and loopback TLS
+  tests passed; systemd, WSL and live publisher HTTPS remain unverified.
+
+### P2-08 template delivery (2026-12-16, historical)
 
 - Templates, runbook, smoke checklist/script and evidence template: **delivered**.
 - Live WSL smoke with real OpenCode: **BLOCKED / PENDING** until the P2 vertical slice runtime
@@ -34,7 +40,8 @@ developer tools only. There are no Windows service/NSSM/Task Scheduler worker te
 | `compose.env.example` | Placeholder env values for `compose.yaml` (never real secrets). |
 | `RUNBOOK.md` | Full WSL2 setup/operate/backup/upgrade/troubleshooting runbook. |
 | `SMOKE_RUNBOOK.md` | P2 vertical-slice smoke checklist (CI fake runtime + WSL real OpenCode when available). |
-| `SMOKE_EVIDENCE.md` | Evidence record; currently records blocked/pending status and only template validation performed. |
+| `P3-09-UPDATES.md` | Signed release approval, launcher preflight, handoff and recovery. |
+| `SMOKE_EVIDENCE.md` | Isolated Linux OpenCode and update checks, loopback HTTPS, live deployment gaps and historical P2 checks. |
 | `SECURITY.md` | Deployment security notes, trust boundaries, host-safety and out-of-scope rules. |
 | `smoke.sh` | Idempotent bash smoke helper: `--self-test`, `--dry-run`, live stages (blocked cleanly when runtime/API is absent). Never prints tokens. |
 | `lint-templates.sh` | Offline template checks: bash syntax, unit directives, compose/secret/path scans, optional `docker compose config`/`systemd-analyze`. |
@@ -58,9 +65,10 @@ bash deploy/wsl/smoke.sh
 
 ## Key decisions
 
-- **Restart policy:** worker uses `Restart=always` with `RestartSec=5` and `StartLimit*` bounds
-  (stricter than the `Restart=on-failure` example in the task spec; a worker that exits cleanly
-  should still come back until an owner stops it). `systemctl stop` stops it normally.
+- **Restart policy:** worker uses `Restart=always` with `RestartSec=5` and `StartLimit*` bounds.
+  Exit 75 hands off an approved installation. `RestartPreventExitStatus=3` leaves a permanent
+  configuration, authorization, protocol or update receipt error for operator action.
+  `systemctl stop` stops it normally.
 - **Systemd hardening tradeoffs:** `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`,
   `PrivateTmp=yes`, `ReadWritePaths=/var/lib/atrium-worker` (worker) and `/var/lib/atrium-server`
   (server). `MemoryDenyWriteExecute` is intentionally omitted (OpenCode/Node/.NET JIT need

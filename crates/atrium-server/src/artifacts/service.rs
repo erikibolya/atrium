@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use atrium_contracts::validation::ValidationIssue;
 use serde_json::json;
-use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -47,8 +47,98 @@ pub(crate) const BRIEF_BLOB: &str = "EXISTS (
     SELECT 1 FROM brief_images bi
     JOIN artifacts src ON src.id IN (bi.artifact_id, bi.preview_artifact_id)
     WHERE bi.project_id = artifacts.project_id AND src.project_id = bi.project_id
-      AND src.sha256 = artifacts.sha256
+      AND src.sha256 IN (artifacts.sha256, origin.parent_hash)
 )";
+
+// Only server-generated previews have source='visual'. Never trust a client
+// kind label or find a substitute by content hash. The shared primary key
+// bounds each lookup to one derivation, even for paged project reads.
+// Validate frame times here so the direct artifact routes follow the same
+// rules as the capture, round and replay views. Check the JSON numbers as
+// written before comparing them; corrupt metadata must never cause an SQL
+// cast or array-length error that hides the original.
+pub(crate) const DERIVATION_ORIGIN: &str = "
+ LEFT JOIN LATERAL (
+    SELECT s.storage_key AS parent_key, s.sha256 AS parent_hash, s.size_bytes AS parent_size,
+           LEAST(s.retention_until, artifacts.retention_until) AS expires
+    FROM visual_derived_artifacts d
+    JOIN visual_captures c ON c.id=d.capture_id AND c.project_id=d.project_id
+        AND c.round_id=d.round_id AND c.media_artifact_id=d.source_artifact_id
+    JOIN artifacts s ON s.id=d.source_artifact_id AND s.project_id=d.project_id
+    CROSS JOIN LATERAL (VALUES (d.metadata->'timestamps_ms')) AS sheet(times)
+    WHERE artifacts.source='visual'
+      AND d.id=artifacts.id AND d.artifact_id=artifacts.id AND d.project_id=artifacts.project_id
+      AND d.status='ready' AND s.kind='capture_media' AND artifacts.mime='image/png'
+      AND ((c.kind='screenshot' AND s.mime='image/png' AND (
+            (d.kind='thumbnail' AND artifacts.kind='capture_thumbnail' AND artifacts.size_bytes <= 524288)
+            OR (d.kind='annotated_png' AND artifacts.kind='capture_annotated_png')))
+        OR (c.kind='video' AND s.mime='video/webm' AND d.kind='contact_sheet'
+            AND artifacts.kind='capture_contact_sheet' AND artifacts.size_bytes <= 524288
+            AND c.duration_ms BETWEEN 1 AND 10000
+            AND jsonb_typeof(sheet.times)='array' AND sheet.times->4 IS NULL
+            AND (sheet.times->0)::text ~ '^[0-9]{1,4}$'
+            AND (sheet.times->1)::text ~ '^[0-9]{1,4}$'
+            AND (sheet.times->2)::text ~ '^[0-9]{1,4}$'
+            AND (sheet.times->3)::text ~ '^([0-9]{1,4}|10000)$'
+            AND sheet.times->0 < sheet.times->1 AND sheet.times->1 < sheet.times->2
+            AND sheet.times->2 < sheet.times->3 AND sheet.times->3 <= to_jsonb(c.duration_ms)))
+      AND s.task_id IS NOT DISTINCT FROM artifacts.task_id
+      AND s.run_id IS NOT DISTINCT FROM artifacts.run_id
+      AND s.deleted_at IS NULL AND s.purged_at IS NULL
+      AND artifacts.deleted_at IS NULL AND artifacts.purged_at IS NULL
+      AND (s.retention_until IS NULL OR s.retention_until>statement_timestamp())
+      AND (artifacts.retention_until IS NULL OR artifacts.retention_until>statement_timestamp())
+      AND s.size_bytes BETWEEN 1 AND 8388608 AND artifacts.size_bytes BETWEEN 1 AND 8388608
+ ) origin ON true ";
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct DerivedFiles {
+    pub(crate) id: Uuid,
+    pub(super) project_id: Uuid,
+    storage_key: String,
+    pub(crate) sha256: String,
+    size_bytes: i64,
+    parent_key: Option<String>,
+    parent_hash: Option<String>,
+    parent_size: Option<i64>,
+    expires: Option<OffsetDateTime>,
+}
+
+impl DerivedFiles {
+    pub(crate) fn check(&self, store: &ArtifactStore, hash: bool, now: OffsetDateTime) -> bool {
+        let (Some(key), Some(digest), Some(size)) =
+            (&self.parent_key, &self.parent_hash, self.parent_size)
+        else {
+            return false;
+        };
+        let check = |key: &str, digest: &str, size: i64| {
+            let Ok(size) = u64::try_from(size) else {
+                return false;
+            };
+            if !parse_content_hash(digest).is_ok_and(|hex| storage_key_for(hex) == key) {
+                return false;
+            }
+            if hash {
+                store.verify_blob(key, digest, Some(size)).is_ok()
+            } else {
+                matches!(
+                    store.probe_stored_blob(key),
+                    Ok(super::StoredBlobProbe::Present { size_bytes }) if size_bytes == size
+                )
+            }
+        };
+        self.expires.is_none_or(|end| end > now)
+            && check(key, digest, size)
+            && check(&self.storage_key, &self.sha256, self.size_bytes)
+    }
+
+    pub(crate) async fn verify(self, store: &ArtifactStore, now: OffsetDateTime) -> bool {
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || self.check(&store, true, now))
+            .await
+            .unwrap_or(false)
+    }
+}
 
 /// Shared artifact service over PostgreSQL plus the content-addressed blob store.
 #[derive(Debug, Clone)]
@@ -82,19 +172,19 @@ pub(crate) struct PendingBlob {
 /// Keep this guard inside the transaction holding the per-hash locks. Until
 /// COMMIT starts a rejected publication can still remove its own new files.
 #[must_use = "call before_commit immediately before committing the metadata"]
-pub(crate) struct PublishedBlobs<'a> {
-    store: &'a ArtifactStore,
+pub(crate) struct PublishedBlobs {
+    store: ArtifactStore,
     created: Vec<String>,
 }
 
-impl PublishedBlobs<'_> {
+impl PublishedBlobs {
     /// Once the outcome is uncertain only GC may decide what to delete.
     pub(crate) fn before_commit(mut self) {
         self.created.clear();
     }
 }
 
-impl Drop for PublishedBlobs<'_> {
+impl Drop for PublishedBlobs {
     fn drop(&mut self) {
         for key in &self.created {
             if let Err(cleanup) = self.store.remove_blob(key) {
@@ -130,9 +220,9 @@ impl PendingBlob {
     pub(crate) fn publish_all(
         store: &ArtifactStore,
         files: Vec<Self>,
-    ) -> ApiResult<PublishedBlobs<'_>> {
+    ) -> ApiResult<PublishedBlobs> {
         let mut published = PublishedBlobs {
-            store,
+            store: store.clone(),
             created: Vec::new(),
         };
         for file in files {
@@ -180,13 +270,17 @@ impl ArtifactService {
         &self.pool
     }
 
-    /// Loads artifact metadata by id (including soft-deleted/tombstone rows).
+    /// Loads artifact metadata by id (including ordinary soft-deleted/tombstone
+    /// rows). Visual previews require an available source.
     ///
     /// # Errors
     ///
     /// Returns a redacted internal error on database/row failures.
     pub async fn get_artifact(&self, artifact_id: Uuid) -> ApiResult<Option<ArtifactRecord>> {
-        let sql = format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE id = $1");
+        let sql = format!(
+            "SELECT {ARTIFACT_COLUMNS} FROM artifacts {DERIVATION_ORIGIN}
+            WHERE id = $1 AND (source<>'visual' OR origin.parent_key IS NOT NULL)"
+        );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(artifact_id)
             .fetch_optional(&self.pool)
@@ -221,10 +315,11 @@ impl ArtifactService {
             .map(|value| decode_cursor(value, &scope))
             .transpose()?;
         let mut builder = QueryBuilder::<Postgres>::new(format!(
-            "SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE project_id = "
+            "SELECT {ARTIFACT_COLUMNS},origin.* FROM artifacts {DERIVATION_ORIGIN} WHERE project_id = "
         ));
         builder.push_bind(project_id);
         builder.push(" AND purged_at IS NULL");
+        builder.push(" AND (source<>'visual' OR origin.parent_key IS NOT NULL)");
         if !filter.include_brief_images {
             builder.push(" AND NOT ").push(BRIEF_BLOB);
         }
@@ -268,6 +363,15 @@ impl ArtifactService {
                 key: datetime_micros(record.created_at)?,
                 id: record.id,
             });
+            // Metadata probes only; advance past a missing file even if the
+            // entire page disappeared between publication and this read.
+            if record.source == "visual"
+                && !DerivedFiles::from_row(row)
+                    .map_err(|e| database_error(&e))?
+                    .check(&self.store, false, OffsetDateTime::now_utc())
+            {
+                continue;
+            }
             items.push(record.metadata_view()?);
         }
         let next_cursor = if has_more {

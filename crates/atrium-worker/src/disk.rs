@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{ConfigError, WorkerConfig};
 
 mod host;
+#[cfg(all(test, target_os = "linux"))]
+mod update_space;
 pub use host::run_host;
 
 const GIB: u64 = 1 << 30;
@@ -23,6 +25,8 @@ const PORT: &str = "ATRIUM_WORKER_SCCACHE_PORT";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Policy {
+    #[cfg(target_os = "linux")]
+    update_root: Option<PathBuf>,
     clean: u64,
     stop: u64,
     scale_defaults: bool,
@@ -54,6 +58,46 @@ fn host_free(path: &Path) -> io::Result<u64> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(sample.free_bytes)
+}
+
+fn space(path: &Path) -> io::Result<(u64, u64)> {
+    let stats = fs2::statvfs(path)?;
+    Ok((stats.available_space(), stats.total_space()))
+}
+
+// Managed delivery is Linux-only. Pin each directory through statvfs so even
+// a concurrent rename cannot substitute a symlink. Before the first install
+// the nearest existing parent determines the filesystem for new directories.
+#[cfg(target_os = "linux")]
+fn update_space(
+    root: &Path,
+    probe: &impl Fn(&Path) -> io::Result<(u64, u64)>,
+) -> io::Result<(u64, u64)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Component;
+
+    let parts = root
+        .strip_prefix("/")
+        .map_err(|_| io::ErrorKind::InvalidInput)?
+        .components();
+    if parts.clone().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut options = fs::File::options();
+    options
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let mut dir = options.open("/")?;
+    let fd_path = |file: &fs::File| PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    for part in parts {
+        match options.open(fd_path(&dir).join(part)) {
+            Ok(child) => dir = child,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    probe(&fd_path(&dir))
 }
 
 impl Policy {
@@ -88,7 +132,19 @@ impl Policy {
                     .ok_or(ConfigError::InvalidNumber(PORT))
             })
             .transpose()?;
+        // for_launch requires a job for every managed release. The launcher
+        // removes it on handoff; a root or trusted keys alone don't opt in.
+        #[cfg(target_os = "linux")]
+        let update_root = value(crate::update::policy::UPDATE_JOB_ENV).and_then(|_| {
+            value(crate::update::UPDATE_ROOT_ENV)
+                .map(PathBuf::from)
+                .or_else(|| {
+                    value(crate::config::DATA_DIR_ENV).map(|p| PathBuf::from(p).join("updates"))
+                })
+        });
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            update_root,
             clean: clean * GIB,
             stop: stop * GIB,
             scale_defaults: value(CLEAN).is_none() && value(STOP).is_none(),
@@ -117,18 +173,33 @@ impl Policy {
     }
 
     pub(crate) fn measure(&self, config: &WorkerConfig) -> WorkerDisk {
+        self.measure_with(config, space)
+    }
+
+    fn measure_with(
+        &self,
+        config: &WorkerConfig,
+        probe: impl Fn(&Path) -> io::Result<(u64, u64)>,
+    ) -> WorkerDisk {
         let mut pressure = Pressure::Normal;
         let mut local = Some(u64::MAX);
-        for root in [
+        let roots = [
             config.tmp_root(),
             config.worktree_root(),
             config.repo_root(),
             config.data_dir(),
-        ] {
-            if let Ok(stats) = fs2::statvfs(root) {
-                let free = stats.available_space();
+        ];
+        let samples = roots.into_iter().map(&probe);
+        #[cfg(target_os = "linux")]
+        let samples = samples.chain(
+            self.update_root
+                .iter()
+                .map(|root| update_space(root, &probe)),
+        );
+        for sample in samples {
+            if let Ok((free, total)) = sample {
                 local = local.map(|min| min.min(free));
-                pressure = pressure.max(self.classify(free, Some(stats.total_space())));
+                pressure = pressure.max(self.classify(free, Some(total)));
             } else {
                 local = None;
                 pressure = Pressure::Unavailable;

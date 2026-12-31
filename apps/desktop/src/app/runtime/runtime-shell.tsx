@@ -59,6 +59,7 @@ import { createBridgeSseTransport } from "../../lib/events/transport";
 import { RealtimeStreamClient, type ConnectionState } from "../../lib/events/client";
 import { forgetProject, forgetProjectData, queryKeys, RealtimeQueryBridge, refreshAccess } from "../../lib/events/reconcile";
 import { useProjectAttention } from "../../modules/hub/taskData";
+import { useTeamFilter, WorkspaceTeamFilter } from "../../modules/hub/TeamFilter";
 import { projectSnapshotPending } from "../../lib/events/projects";
 import { isStudioEvent, type EventEnvelope } from "../../lib/events/types";
 import { translate, useI18n, type Locale } from "../../lib/i18n";
@@ -67,6 +68,7 @@ import { NotificationDelivery } from "../../lib/notifications/delivery";
 import { NotificationsStore } from "../../lib/notifications/store";
 import { createTrayBadgeSyncer } from "../../lib/notifications/tray";
 import type { NotificationsSnapshot, NotificationView } from "../../lib/notifications/types";
+import { SETTINGS_EVENTS } from "../../lib/runtime/types";
 import type {
   AccountScope,
   AuthSessionView,
@@ -74,27 +76,21 @@ import type {
   DesktopRuntime,
   NotificationPreferences,
 } from "../../lib/runtime/types";
-import { SETTINGS_EVENTS } from "../../lib/runtime/types";
 import { useSettings } from "../../lib/settings/SettingsContext";
-import {
-  BriefModule,
-  createBriefApi,
-  createProxyBriefTransport,
-  parseBriefRouteParams,
-  type BriefDesignStudyRequest,
-  type BriefDesignStudyResult,
-  type BriefNavigationTarget,
+import type {
+  BriefDesignStudyRequest,
+  BriefDesignStudyResult,
+  BriefNavigationTarget,
 } from "../../modules/brief";
-import {
-  CaptureModule,
-  createCaptureDesignStudy,
-  type CaptureCreateDesignStudyRequest,
-  type CaptureDesignStudyResult,
-  type CaptureNavigationLock,
-  type CaptureProjectOption,
-  type CaptureRuntimeContext,
-  type CaptureDraftSummary,
+import type {
+  CaptureCreateDesignStudyRequest,
+  CaptureDesignStudyResult,
+  CaptureNavigationLock,
+  CaptureProjectOption,
+  CaptureRuntimeContext,
+  CaptureDraftSummary,
 } from "../../modules/capture";
+import { createCaptureDesignStudy } from "../../modules/capture/design-study";
 import {
   PairingConnection,
   createDesktopPairingClient,
@@ -112,15 +108,13 @@ import {
   type ProjectView,
   type SessionView,
 } from "../../modules/hub";
-import {
-  StudioModule,
-  createStudioApi,
-  parseStudioRouteParams,
-  type StudioBriefNavigationTarget,
-  type StudioProjectView,
-  type StudioRealtimeEvent,
-  type StudioSessionView,
+import type {
+  StudioBriefNavigationTarget,
+  StudioProjectView,
+  StudioRealtimeEvent,
+  StudioSessionView,
 } from "../../modules/studio";
+import { createStudioApi } from "../../modules/studio/api";
 import {
   designStudyDeepLink,
   normalizeBriefSelectionState,
@@ -143,6 +137,11 @@ import { ProjectSwitcher } from "./project-switcher";
 import { RuntimeHub } from "./runtime-hub";
 import { SettingsDialog } from "./settings-dialog";
 import { useDesktopUpdates } from "./desktop-updates";
+import { deferredView } from "./deferred-view";
+
+const BriefModule = deferredView(() => import("./brief-view").then(m => m.BriefView));
+const CaptureModule = deferredView(() => import("../../modules/capture/CaptureModule").then(m => m.CaptureModule));
+const StudioModule = deferredView(() => import("./studio-view").then(m => m.StudioView));
 
 const systemNow = () => new Date();
 const defaultPreferences: NotificationPreferences = {
@@ -160,6 +159,9 @@ type AccountSnapshot = {
 };
 
 export interface RuntimeShellProps {
+  subscribeLink: (handler: (link: DeepLinkAction) => void) => () => void;
+  initialBrief?: BriefNavigationTarget;
+  initialStudio?: ReturnType<typeof import("../../modules/studio").parseStudioRouteParams>;
   owner: AccountScope;
   windowLabel: WindowLabel;
   runtime: DesktopRuntime;
@@ -357,6 +359,9 @@ function useWideWorkspace() {
 }
 
 export function RuntimeShell({
+  subscribeLink,
+  initialBrief,
+  initialStudio,
   owner,
   windowLabel,
   runtime,
@@ -406,10 +411,6 @@ export function RuntimeShell({
     () => createStudioApi(createStudioBridgeTransport(apiClient)),
     [apiClient],
   );
-  const briefApi = React.useMemo(
-    () => createBriefApi(createProxyBriefTransport(apiClient)),
-    [apiClient],
-  );
   const pairingClient = React.useMemo(
     () => createDesktopPairingClient(apiClient),
     [apiClient],
@@ -426,16 +427,8 @@ export function RuntimeShell({
     () => ({ ...captureBaseDefaults, storage: watchedCaptureStorage.storage }),
     [captureBaseDefaults, watchedCaptureStorage],
   );
-  const studioRouteParams = React.useMemo(
-    () => parseStudioRouteParams(windowLabel === "studio" && typeof window !== "undefined" ? window.location.search : ""),
-    [windowLabel],
-  );
-  const briefRouteParams = React.useMemo(
-    () => parseBriefRouteParams(windowLabel === "brief" && typeof window !== "undefined" ? window.location.search : ""),
-    [windowLabel],
-  );
-  const [studioTarget, setStudioTarget] = React.useState(studioRouteParams);
-  const [briefTarget, setBriefTarget] = React.useState<BriefNavigationTarget>(briefRouteParams);
+  const [studioTarget, setStudioTarget] = React.useState(initialStudio ?? {});
+  const [briefTarget, setBriefTarget] = React.useState<BriefNavigationTarget>(initialBrief ?? {});
   const [linkGeneration, reopenLink] = React.useReducer((value: number) => value + 1, 0);
   const designEventListenersRef = React.useRef(
     new Set<(event: StudioRealtimeEvent) => void>(),
@@ -584,7 +577,12 @@ export function RuntimeShell({
     root.dataset.density = density.data ?? "comfortable";
     return () => { delete root.dataset.density; };
   }, [density.data]);
-  const attentionQuery = useProjectAttention(hubApi, profileId ? selectedProjectId : null);
+  const projectsQuery = useHubProjects(hubApi);
+  const teamFilter = useTeamFilter(
+    hubApi, access.error || projectsQuery.error ? null : shellSession, selectedProjectId ?? undefined,
+    activeModule === "hub",
+  );
+  const attentionQuery = useProjectAttention(hubApi, profileId ? selectedProjectId : null, teamFilter.dataScope);
   // The account feed may include other projects. Share the selected project's
   // projection directly across the rail, tray, status bar and notification center.
   const attention = selectedProjectId && !attentionQuery.isError ? attentionQuery.data : undefined;
@@ -685,7 +683,6 @@ export function RuntimeShell({
   const [permissionState, setPermissionState] = React.useState("unavailable");
 
   // Shared project list (active + archived) with HubModule/RuntimeHub.
-  const projectsQuery = useHubProjects(hubApi);
   const projects = projectsQuery.data ?? [];
   const previousVisibility = React.useRef({ session: shellSession, projects: projectsQuery.data });
   React.useLayoutEffect(() => {
@@ -959,20 +956,26 @@ export function RuntimeShell({
     };
   }, [cleanupRef, delivery, notificationsStore, owner, queryBridge, runtime.native, traySyncer]);
 
-  // Deep links require an authenticated workspace. Updates also work before sign-in.
+  // Tray and global shortcut reuse the Capture window. Keep an existing
+  // editor mounted; only a module switch goes through the discard guard.
   React.useEffect(() => {
-    let disposed = false;
-    const unsubscribers: Array<() => void> = [];
-    const register = <T,>(event: string, handler: (payload: T) => void) => {
-      void runtime.native
-        .onEvent<T>(event, handler)
-        .then((unlisten) => {
-          if (disposed) unlisten();
-          else unsubscribers.push(unlisten);
-        })
-        .catch(() => undefined);
+    if (windowLabel !== "capture" || activeModule === "capture") return;
+    let active = true;
+    const subscription = runtime.native.onEvent(SETTINGS_EVENTS.activateCapture, () => {
+      if (!active || isRestarting()) return;
+      navigate(() => {
+        if (active && !isRestarting()) setActiveModule("capture");
+      });
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      void subscription.then(stop => stop?.());
     };
-    register<DeepLinkAction>(SETTINGS_EVENTS.deepLink, (payload) => {
+  }, [windowLabel, activeModule, runtime.native, isRestarting, navigate]);
+
+  // Deep links require an authenticated workspace. Updates also work before sign-in.
+  React.useLayoutEffect(() => {
+    return subscribeLink(payload => {
       // The OS may have queued the event before native preparation froze new windows.
       if (isRestarting()) return;
       const action = normalizeDeepLinkAction(payload);
@@ -1026,11 +1029,7 @@ export function RuntimeShell({
         open();
       }
     });
-    return () => {
-      disposed = true;
-      for (const unsubscribe of unsubscribers) unsubscribe();
-    };
-  }, [runtime.native, windowLabel, activeModule, navigate, selectProject, isRestarting]);
+  }, [subscribeLink, runtime.native, windowLabel, activeModule, navigate, selectProject, isRestarting]);
 
   const openOps = async () => {
     try {
@@ -1226,7 +1225,7 @@ export function RuntimeShell({
         if (!captureIsBusy()) setCommandOpen(true);
         return;
       }
-      if ((event.ctrlKey || event.metaKey) && ["1", "2", "3", "4"].includes(event.key)) {
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && ["1", "2", "3", "4"].includes(event.key)) {
         const nextModule = ["hub", "design", "capture", "brief"][Number(event.key) - 1];
         if (nextModule) {
           event.preventDefault();
@@ -1579,20 +1578,22 @@ export function RuntimeShell({
           <HubI18nProvider locale={locale}><ArchiveWarning query={projectsQuery} /></HubI18nProvider>
         )}
         {activeModule === "hub" ? (
-          <RuntimeHub
-            apiClient={apiClient}
-            hubApi={hubApi}
-            selectedProjectId={selectedProjectId}
-            onSelectProject={(projectId) => {
-              setHubTaskId(null);
-              selectProject(projectId);
-            }}
-            initialTaskId={hubTaskId}
-            locale={locale}
-            onOpenModule={handleHubOpenModule}
-            onPreferencesSynced={prefs => queryClient.setQueryData(densityKey, prefs.density)}
-            connectionSlot={moduleConnectionSlot}
-          />
+          <WorkspaceTeamFilter.Provider value={teamFilter}>
+            <RuntimeHub
+              apiClient={apiClient}
+              hubApi={hubApi}
+              selectedProjectId={selectedProjectId}
+              onSelectProject={(projectId) => {
+                setHubTaskId(null);
+                selectProject(projectId);
+              }}
+              initialTaskId={hubTaskId}
+              locale={locale}
+              onOpenModule={handleHubOpenModule}
+              onPreferencesSynced={prefs => queryClient.setQueryData(densityKey, prefs.density)}
+              connectionSlot={moduleConnectionSlot}
+            />
+          </WorkspaceTeamFilter.Provider>
         ) : null}
         {activeModule === "design" ? (
           <ModuleErrorBoundary key="design" title="Atrium Design" {...errorBoundaryLabels}>
@@ -1607,6 +1608,8 @@ export function RuntimeShell({
               initialStudyId={studioStudyId}
               initialVariantId={studioStudyId ? studioTarget.variantId : undefined}
               runtime={studioRuntime}
+              proofClient={apiClient}
+              proofOwner={JSON.stringify([recoveryOwner, auth.session?.session_id])}
               onHandoffCreated={() => {
                 void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
                 if (selectedProjectId) {
@@ -1655,7 +1658,7 @@ export function RuntimeShell({
         {activeModule === "brief" ? (
           <ModuleErrorBoundary key="brief" title="Atrium Brief" {...errorBoundaryLabels}>
             <BriefModule
-              key={linkGeneration}
+              key={JSON.stringify([linkGeneration, auth.session?.session_id])}
               initialBriefId={briefTarget.briefId}
               initialRevision={briefTarget.revision}
               initialNodeId={briefTarget.nodeId}
@@ -1675,6 +1678,7 @@ export function RuntimeShell({
               discardRecoveryRef={discardRecoveryRef}
               accountId={recoveryOwner}
               canManageDocuments={shellPermissions.canManageSettings && selectedProject?.status === "active"}
+              canReviewBrief={shellPermissions.canWriteTask}
               onDirtyChange={onDirtyChange}
               authStatus={auth.phase}
               connection={briefConnectionState(connection)}
@@ -1683,7 +1687,7 @@ export function RuntimeShell({
               version={desktopVersion}
               connectionSlot={moduleConnectionSlot}
               onBackToHub={() => handleSelectModule("hub")}
-              api={briefApi}
+              client={apiClient}
               onOpenTask={(taskId) => openHubTask(selectedProjectId ?? undefined, taskId)}
               className="min-h-0 flex-1"
             />

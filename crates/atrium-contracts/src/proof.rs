@@ -126,7 +126,9 @@ pub struct ProofRoundUploadMetadata {
     /// Optional plain-text proof summary (max 4000 chars, redacted before persistence).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    /// Optional proof annotations (bounded, validated against the linked capture media).
+    /// Optional round notes. Timecodes require exactly one visual artifact (`video`, `screenshot`,
+    /// `annotated_png` or `contact_sheet`), which must be a video with a known positive duration.
+    /// Times are relative to that proof video, independent of the linked capture.
     #[serde(default)]
     pub annotations: Vec<Annotation>,
     /// Artifact file descriptors in multipart order.
@@ -229,16 +231,17 @@ impl Validate for ProofRoundUploadMetadata {
     }
 }
 
-/// Validates proof annotations against the linked capture media kind/duration.
+/// Validates proof annotations against the proof medium, independent of the linked capture.
 ///
-/// Video annotations require timecodes within `duration_ms`; non-video annotations must not carry
-/// timecodes. Shape/style/note issues are reported with `/annotations/{index}` prefixes.
+/// Only pass `Video` for a single unambiguous visual artifact. Timed notes use its inspected
+/// duration. Untimed notes belong to the round and require no timeline.
 #[must_use]
 pub fn proof_annotation_issues(
     annotations: &[Annotation],
-    capture_kind: CaptureKind,
+    proof_kind: CaptureKind,
     video_duration_ms: Option<u64>,
 ) -> Vec<ValidationIssue> {
+    let video_duration_ms = video_duration_ms.filter(|ms| *ms > 0);
     let mut issues = Vec::new();
     if annotations.len() > MAX_PROOF_ANNOTATIONS {
         issues.push(ValidationIssue::body(
@@ -264,17 +267,13 @@ pub fn proof_annotation_issues(
             }
             issues.extend(annotation_issues);
         }
-        let is_video = capture_kind == CaptureKind::Video;
+        let is_video = proof_kind == CaptureKind::Video;
         match (&annotation.time, is_video) {
-            (None, true) => issues.push(ValidationIssue::body(
-                format!("{prefix}/time"),
-                "required",
-                "Video annotations require a timecode.",
-            )),
+            (None, _) => {}
             (Some(_), false) => issues.push(ValidationIssue::body(
                 format!("{prefix}/time"),
                 "invalid_value",
-                "Timecodes are only valid for video captures.",
+                "Timecodes require a single proof video as the only visual artifact.",
             )),
             (Some(AnnotationTime::Point(point)), true) => {
                 for core_issue in core_visual::time_point_issues(
@@ -303,7 +302,6 @@ pub fn proof_annotation_issues(
                     ));
                 }
             }
-            (None, false) => {}
         }
         if let AnnotationShape::Pin { number, .. } = &annotation.shape {
             pin_numbers.push(*number);

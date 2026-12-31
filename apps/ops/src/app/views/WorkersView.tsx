@@ -50,6 +50,22 @@ function parseOverrideInput(raw: string, max: number): number | null {
   return parsed;
 }
 
+function useCapacityDrafts(api: OpsViewProps["api"], accountId?: string, workerId?: string) {
+  const [capacity, setCapacity] = React.useState<string>();
+  const [build, setBuild] = React.useState<string>();
+  const [busy, setBusy] = React.useState(false);
+  const pending = React.useRef<symbol | undefined>(undefined);
+
+  React.useLayoutEffect(() => {
+    setCapacity(undefined);
+    setBuild(undefined);
+    setBusy(false);
+    return () => { pending.current = undefined; };
+  }, [api, accountId, workerId]);
+
+  return { capacity, setCapacity, build, setBuild, busy, setBusy, pending };
+}
+
 export function WorkersView({
   api,
   permissions,
@@ -62,8 +78,52 @@ export function WorkersView({
   const [statusFilter, setStatusFilter] = React.useState<string>("all");
   const [nameFilter, setNameFilter] = React.useState("");
   const [selectedId, setSelectedId] = React.useState<string | undefined>(undefined);
+  // Reloading the list temporarily unmounts WorkerDetail, even during a save.
+  const drafts = useCapacityDrafts(api, permissions.accountId, selectedId);
+  const selectedRow = React.useRef<HTMLButtonElement>(null);
+  const backToList = React.useRef<HTMLButtonElement>(null);
+  const dialogTrigger = React.useRef<HTMLButtonElement | null>(null);
+  const dialogObserver = React.useRef<MutationObserver | null>(null);
+
+  React.useEffect(() => () => dialogObserver.current?.disconnect(), []);
+
+  // Worker dialogs are opened programmatically, without a Radix DialogTrigger.
+  // React focus events from its portal still reach the originating view.
+  function trackDialogFocus(event: React.FocusEvent<HTMLDivElement>) {
+    const target = event.target;
+    if (event.currentTarget.contains(target)) {
+      dialogTrigger.current = target instanceof HTMLButtonElement ? target : null;
+      return;
+    }
+    const trigger = dialogTrigger.current;
+    const dialog = target.closest('[role="dialog"]');
+    if (!trigger || !dialog?.parentNode || dialogObserver.current) return;
+    const observer = new MutationObserver(() => {
+      if (dialog.isConnected) return;
+      observer.disconnect();
+      dialogObserver.current = null;
+      dialogTrigger.current = null;
+      if (document.activeElement === document.body) {
+        // Recovery removes the active-job button from the refreshed detail.
+        (trigger.isConnected ? trigger : backToList.current)?.focus();
+      }
+    });
+    dialogObserver.current = observer;
+    observer.observe(dialog.parentNode, { childList: true });
+  }
   const [updatesReloadKey, setUpdatesReloadKey] = React.useState(0);
-  const [jobDetailId, setJobDetailId] = React.useState<string | undefined>(undefined);
+  const [detailReloadKey, setDetailReloadKey] = React.useState(0);
+  const [inspection, setInspection] = React.useState<{
+    api: typeof api;
+    job: Pick<UpdateJobView, "worker_id" | "job_id">;
+    accountId: typeof permissions.accountId;
+  }>();
+  const inspectJob = (job: Pick<UpdateJobView, "worker_id" | "job_id">) =>
+    setInspection({ api, job, accountId: permissions.accountId });
+  const currentInspection = inspection?.api === api && inspection.accountId === permissions.accountId;
+  React.useLayoutEffect(() => {
+    if (!currentInspection) setInspection(undefined);
+  }, [currentInspection]);
   const [scheduleTarget, setScheduleTarget] = React.useState<{
     workerIds: string[];
     expectedCommit?: string;
@@ -130,13 +190,17 @@ export function WorkersView({
   }, [listQuery.data, statusFilter, nameFilter]);
 
   React.useEffect(() => {
-    if (selectedId && listQuery.data && !listQuery.data.workers.some((w) => w.worker_id === selectedId)) {
+    if (selectedId && listQuery.data && !workers.some((w) => w.worker_id === selectedId)) {
       setSelectedId(undefined);
     }
-  }, [listQuery.data, selectedId]);
+  }, [listQuery.data, workers, selectedId]);
+
+  React.useLayoutEffect(() => {
+    if (selectedId) backToList.current?.focus();
+  }, [selectedId]);
 
   return (
-    <div data-testid="ops-workers" className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2">
+    <div data-testid="ops-workers" onFocusCapture={trackDialogFocus} className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-sm font-semibold text-primary">{t("workers.title")}</h1>
         <Button
@@ -216,18 +280,27 @@ export function WorkersView({
                 />
               ) : (
                 <div className="overflow-auto">
-                  <table data-slot="ops-table" aria-label={t("workers.title")}>
+                  <table
+                    data-slot="ops-table"
+                    aria-label={t("workers.title")}
+                    onFocus={(event) => {
+                      // Native Tab navigation can leave a partly visible action clipped.
+                      if (event.currentTarget.contains(event.target)) {
+                        event.target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+                      }
+                    }}
+                  >
                     <thead>
                       <tr>
                         <th>{t("workers.name")}</th>
                         <th>{t("workers.status")}</th>
+                        <th>{t("workers.staleBuild")}</th>
                         <th>{t("workers.heartbeat")}</th>
                         <th>{t("workers.version")}</th>
                         <th>{t("workers.commit")}</th>
                         <th>{t("workers.opencode")}</th>
                         <th>{t("workers.platform")}</th>
                         <th>{t("workers.capacity")}</th>
-                        <th>{t("workers.staleBuild")}</th>
                         {renderAction ? <th>{t("common.actions")}</th> : null}
                       </tr>
                     </thead>
@@ -241,8 +314,12 @@ export function WorkersView({
                                 type="button"
                                 aria-label={`${t("workers.select")}: ${worker.name}`}
                                 aria-pressed={selected}
-                                onClick={() => setSelectedId(worker.worker_id)}
-                                className="text-left text-xs font-medium text-link hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                                ref={selected ? selectedRow : undefined}
+                                onClick={() => {
+                                  if (selected) backToList.current?.focus();
+                                  else setSelectedId(worker.worker_id);
+                                }}
+                                className="max-w-48 text-left text-xs font-medium text-link [overflow-wrap:anywhere] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                               >
                                 {worker.name}
                               </button>
@@ -252,6 +329,12 @@ export function WorkersView({
                               <StateBadge
                                 state={worker.status}
                                 label={statusLabel(t, worker.status)}
+                              />
+                            </td>
+                            <td>
+                              <StateBadge
+                                state={worker.stale_build ? "warning" : "normal"}
+                                label={worker.stale_build ? t("common.yes") : t("common.no")}
                               />
                             </td>
                             <td className="whitespace-nowrap">
@@ -286,12 +369,6 @@ export function WorkersView({
                                 {t("workers.buildCapacity")} {formatNumber(worker.build_capacity_slots)}
                               </div>
                             </td>
-                            <td>
-                              <StateBadge
-                                state={worker.stale_build ? "warning" : "normal"}
-                                label={worker.stale_build ? t("common.yes") : t("common.no")}
-                              />
-                            </td>
                             {renderAction ? (
                               <td>
                                 <OpsActionSlot
@@ -316,15 +393,30 @@ export function WorkersView({
             </OpsPanel>
 
             <OpsPanel title={t("workers.detailTitle")} icon={<Server aria-hidden="true" />}>
+              {selectedId && (
+                <Button
+                  type="button"
+                  size="xs"
+                  className="mb-2"
+                  ref={backToList}
+                  onClick={() => selectedRow.current?.focus()}
+                >
+                  {t("workers.backToList")}
+                </Button>
+              )}
               {!selectedId ? (
                 <EmptyState message={t("workers.detailEmpty")} />
               ) : (
                 <WorkerDetail
+                  key={JSON.stringify([permissions.accountId, selectedId])}
+                  drafts={drafts}
                   api={api}
                   workerId={selectedId}
                   canMutate={permissions.canMutate}
                   canManageUpdates={permissions.canManageUpdates}
                   updateJobs={jobsQuery.data?.items ?? []}
+                  detailReloadKey={detailReloadKey}
+                  onInspectJob={inspectJob}
                   refreshKey={refreshKey}
                   onAuthError={onAuthError}
                   onCapacityChanged={listQuery.reload}
@@ -353,7 +445,7 @@ export function WorkersView({
             refreshingStale={refreshingStale}
             staleActionError={staleActionError}
             onRefreshStale={() => void refreshStale()}
-            onInspectJob={(jobId) => setJobDetailId(jobId)}
+            onInspectJob={inspectJob}
           />
           </div>
         ) : null}
@@ -369,11 +461,18 @@ export function WorkersView({
           onAuthError={onAuthError}
         />
       ) : null}
-      {jobDetailId ? (
+      {currentInspection ? (
         <UpdateJobDetailDialog
+          key={`${inspection.job.job_id}:${permissions.canManageUpdates}:${refreshKey}`}
           api={api}
-          jobId={jobDetailId}
-          onClose={() => setJobDetailId(undefined)}
+          jobId={inspection.job.job_id}
+          workerId={inspection.job.worker_id}
+          canManage={permissions.canManageUpdates}
+          onRefreshJobs={() => {
+            jobsQuery.reload();
+            setDetailReloadKey((key) => key + 1);
+          }}
+          onClose={() => setInspection(undefined)}
           onAuthError={onAuthError}
         />
       ) : null}
@@ -381,12 +480,33 @@ export function WorkersView({
   );
 }
 
+function BuildReason({ reason }: { reason: unknown }) {
+  const { t } = useOpsI18n();
+  if (typeof reason === "string") return <li>{reason}</li>;
+  if (!reason || typeof reason !== "object") return <li>{t("common.unknown")}</li>;
+  const { code, component, expected, actual } = reason as Record<string, unknown>;
+  const label = code === "build_commit_mismatch"
+    ? t("workers.commitMismatch")
+    : typeof code === "string" ? code : t("common.unknown");
+  return (
+    <li>
+      <strong>{label}</strong>
+      {typeof component === "string" && ` · ${component}`}
+      {typeof actual === "string" && <div>{t("workers.reasonActual")}: <code>{actual}</code></div>}
+      {typeof expected === "string" && <div>{t("workers.reasonExpected")}: <code>{expected}</code></div>}
+    </li>
+  );
+}
+
 function WorkerDetail({
   api,
+  drafts,
   workerId,
   canMutate,
   canManageUpdates,
   updateJobs,
+  detailReloadKey,
+  onInspectJob,
   refreshKey,
   onAuthError,
   onCapacityChanged,
@@ -394,10 +514,13 @@ function WorkerDetail({
   onRequestUpdate,
 }: {
   api: OpsViewProps["api"];
+  drafts: ReturnType<typeof useCapacityDrafts>;
   workerId: string;
   canMutate: boolean;
   canManageUpdates: boolean;
   updateJobs: UpdateJobView[];
+  detailReloadKey: number;
+  onInspectJob: (job: Pick<UpdateJobView, "worker_id" | "job_id">) => void;
   refreshKey: number;
   onAuthError: (error: unknown) => boolean;
   onCapacityChanged?: () => void;
@@ -408,34 +531,27 @@ function WorkerDetail({
   const { t, formatDateTime, formatDuration, formatNumber, formatBytes } = i18n;
   const detailQuery = useOpsQuery(
     (signal) => api.getWorkerDetail(workerId, signal),
-    [api, workerId, refreshKey],
+    [api, workerId, refreshKey, detailReloadKey],
     onAuthError,
   );
-  const [capacityInput, setCapacityInput] = React.useState("");
-  const [buildCapacityInput, setBuildCapacityInput] = React.useState("");
   const [capacityReason, setCapacityReason] = React.useState<OpsActionReasonCode>("maintenance");
-  const [capacityBusy, setCapacityBusy] = React.useState(false);
+  const capacityBusy = drafts.busy;
   const [capacityError, setCapacityError] = React.useState<unknown>(undefined);
   const [capacityNotice, setCapacityNotice] = React.useState<string | undefined>(undefined);
   const detail = detailQuery.data;
   const disk = detail?.capabilities?.disk;
-  React.useEffect(() => {
-    if (!detail) return;
-    setCapacityInput(
-      detail.capacity_override !== undefined ? String(detail.capacity_override) : "",
-    );
-    setBuildCapacityInput(
-      detail.build_capacity_override !== undefined
-        ? String(detail.build_capacity_override)
-        : "",
-    );
-  }, [detail]);
+  const savedCapacity = String(detail?.capacity_override ?? "");
+  const savedBuild = String(detail?.build_capacity_override ?? "");
+  const capacityInput = drafts.capacity ?? savedCapacity;
+  const buildCapacityInput = drafts.build ?? savedBuild;
   const submitCapacity = async (patch: {
     capacity_override?: number | null;
     build_capacity_override?: number | null;
   }) => {
-    if (!canMutate || !detail || capacityBusy) return;
-    setCapacityBusy(true);
+    if (!canMutate || !detail || detail.worker_id !== workerId || drafts.pending.current) return;
+    const request = Symbol();
+    drafts.pending.current = request;
+    drafts.setBusy(true);
     setCapacityError(undefined);
     setCapacityNotice(undefined);
     try {
@@ -443,7 +559,9 @@ function WorkerDetail({
         reason_code: capacityReason,
         ...patch,
       });
-      setCapacityBusy(false);
+      if (drafts.pending.current !== request) return;
+      if ("capacity_override" in patch) drafts.setCapacity(undefined);
+      if ("build_capacity_override" in patch) drafts.setBuild(undefined);
       setCapacityNotice(
         call.idempotentReplay || call.data.replayed
           ? t("workers.capacityUpdatedReplay")
@@ -452,8 +570,12 @@ function WorkerDetail({
       detailQuery.reload();
       onCapacityChanged?.();
     } catch (caught) {
-      setCapacityBusy(false);
-      if (!onAuthError(caught)) setCapacityError(caught);
+      if (drafts.pending.current === request && !onAuthError(caught)) setCapacityError(caught);
+    } finally {
+      if (drafts.pending.current === request) {
+        drafts.pending.current = undefined;
+        drafts.setBusy(false);
+      }
     }
   };
   if (detailQuery.loading) return <LoadingState label={t("workers.detailLoading")} />;
@@ -465,6 +587,7 @@ function WorkerDetail({
     );
   }
   if (!detail) return <EmptyState message={t("workers.detailEmpty")} />;
+  const activeJobId = detail.worker_id === workerId ? detail.active_update_job_id : undefined;
   const latestJob = [...updateJobs]
     .filter((job) => job.worker_id === detail.worker_id)
     .sort((left, right) => right.created_at.localeCompare(left.created_at))[0];
@@ -475,12 +598,18 @@ function WorkerDetail({
         : t("access.locked.scope")
       : undefined;
   return (
-    <div data-testid="worker-detail" className="flex flex-col gap-2">
+    <div data-testid="worker-detail" className="flex min-w-0 flex-col gap-2 [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
+        <div className="min-w-0">
           <div className="text-xs font-semibold text-primary">{detail.name}</div>
           <div className="font-mono text-[10px] text-muted">{detail.worker_id}</div>
         </div>
+        {detail.stale_build && (
+          <p className="m-0 text-xs text-secondary">{t("workers.staleHint")}</p>
+        )}
+        {detail.status === "draining" && (
+          <p className="m-0 text-xs text-secondary">{t("workers.drainHint")}</p>
+        )}
         <div className="flex flex-wrap items-center gap-1">
           <Button
             type="button"
@@ -507,7 +636,22 @@ function WorkerDetail({
             renderAction={renderAction}
           />
         </div>
+        {requestLocked && (
+          <p className="m-0 text-xs text-muted">{t("workers.updates.request")}: {requestLocked}</p>
+        )}
       </div>
+      {activeJobId && (
+        <Button
+          type="button"
+          size="xs"
+          className="h-auto flex-col whitespace-normal py-1"
+          aria-label={`${t("workers.updates.inspect")}: ${activeJobId}`}
+          onClick={() => onInspectJob({ worker_id: workerId, job_id: activeJobId })}
+        >
+          {t("workers.updates.inspect")}
+          <span className="max-w-full font-mono text-[10px]">{activeJobId}</span>
+        </Button>
+      )}
       <dl className="m-0">
         <KeyValue label={t("workers.status")}>
           <StateBadge state={detail.status} label={statusLabel(t, detail.status)} />
@@ -615,7 +759,7 @@ function WorkerDetail({
                 placeholder={t("workers.overrideNone")}
                 value={capacityInput}
                 disabled={!canMutate || capacityBusy}
-                onChange={(event) => setCapacityInput(event.target.value)}
+                onChange={({ target }) => drafts.setCapacity(target.value === savedCapacity ? undefined : target.value)}
               />
             </label>
             <Button
@@ -658,7 +802,7 @@ function WorkerDetail({
                 placeholder={t("workers.overrideNone")}
                 value={buildCapacityInput}
                 disabled={!canMutate || capacityBusy}
-                onChange={(event) => setBuildCapacityInput(event.target.value)}
+                onChange={({ target }) => drafts.setBuild(target.value === savedBuild ? undefined : target.value)}
               />
             </label>
             <Button
@@ -913,9 +1057,13 @@ function WorkerDetail({
               {formatDateTime(detail.build_status.evaluated_at)}
             </KeyValue>
             <KeyValue label={t("workers.reasons")}>
-              {(detail.build_status.reasons ?? []).length > 0
-                ? JSON.stringify(detail.build_status.reasons)
-                : t("common.none")}
+              {detail.build_status.reasons?.length ? (
+                <ul className="m-0 grid grid-cols-1 list-none gap-2 p-0 [overflow-wrap:anywhere]">
+                  {detail.build_status.reasons.map((reason, index) => (
+                    <BuildReason key={index} reason={reason} />
+                  ))}
+                </ul>
+              ) : t("common.none")}
             </KeyValue>
           </dl>
         ) : (

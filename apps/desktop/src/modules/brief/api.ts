@@ -1,3 +1,4 @@
+import { getVisualPreview } from "./links/preview";
 import type { ProxyMultipart, ProxyMultipartField, ProxyMultipartFile } from "../../lib/runtime/types";
 import type {
   BriefApi,
@@ -100,6 +101,7 @@ async function blobBytes(blob: Blob): Promise<Uint8Array> {
 }
 
 interface ProxyResponseLike {
+  preview_state?: string | null;
   status: number;
   body: unknown;
   etag?: string | null;
@@ -214,6 +216,8 @@ export function createFetchBriefTransport(options: {
     let response: Response;
     try {
       response = await fetchImpl(`${baseUrl}${request.path}${encodeQuery(request.query)}`, {
+        signal: request.signal,
+        ...(request.previewBytes ? { redirect: "error", cache: "no-store" } : {}),
         method: request.method,
         credentials: "include",
         headers,
@@ -232,6 +236,29 @@ export function createFetchBriefTransport(options: {
       });
     }
     const etag = response.headers.get("etag");
+    if (request.previewBytes) {
+      const reader = response.body?.getReader();
+      if (!reader || response.status !== 200 || response.headers.get("x-atrium-preview-state") !== "available" ||
+          Number(response.headers.get("content-length")) !== request.previewBytes) {
+        await reader?.cancel();
+        throw new Error("Preview unavailable");
+      }
+      const bytes = new Uint8Array(request.previewBytes);
+      let offset = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bytes.set(value, offset);
+          offset += value.length;
+        }
+      } finally {
+        await reader.cancel();
+      }
+      if (offset !== bytes.length) throw new Error("Incomplete preview");
+      const mime = response.headers.get("content-type")?.split(";")[0]?.trim();
+      return { status: 200, ok: true, body: `data:${mime};base64,${bytesToBase64(bytes)}` };
+    }
     if (wantsDataUrl && response.ok) {
       const bytes = new Uint8Array(await response.arrayBuffer());
       const contentType =
@@ -288,6 +315,10 @@ export function createProxyBriefTransport(proxy: BriefProxyLike): BriefTransport
           };
         }
         const response = await proxy.rawBinary(request.method, path);
+        if (request.previewBytes && (response.status !== 200 || response.preview_state !== "available" ||
+            response.body_base64?.length !== Math.ceil(request.previewBytes / 3) * 4)) {
+          return { status: response.status, ok: false, body: null };
+        }
         const ok = response.status >= 200 && response.status < 300;
         if (ok) {
           if (!response.body_base64) {
@@ -407,6 +438,9 @@ function briefPath(projectId: string, briefId?: string, suffix = ""): string {
 /** Creates the wire-accurate Brief API over an injectable transport. */
 export function createBriefApi(transport: BriefTransport): BriefApi {
   return {
+    getLinkPreview(projectId, link, signal) {
+      return getVisualPreview(transport, projectId, briefPath(projectId, link.brief_id, "/links"), link, signal);
+    },
     async resolveStudyLink(projectId, studyId) {
       return (await send<import("../studio/types").DesignStudyBriefLinkView>(transport, {
         method: "GET",

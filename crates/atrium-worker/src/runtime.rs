@@ -785,6 +785,8 @@ enum FatalKind {
     ProtocolUnsupported,
     Revoked,
     UpdateRejected,
+    UpdateReconciliation,
+    UpdateDeliveryExhausted,
 }
 
 /// Runtime errors with fixed, secret-free messages.
@@ -805,6 +807,17 @@ pub enum RuntimeError {
     /// Transport/runtime setup failure.
     #[error("worker runtime failed: {0}")]
     Transport(String),
+    /// Installation or handoff failed after the worker had accepted a job.
+    #[error("update receipt rejected; inspect the job and local state before restarting")]
+    UpdateRejected,
+    /// A managed job failed or activation was not authorized by the control plane.
+    #[error("managed update requires manual reconciliation before restart")]
+    UpdateReconciliation,
+    /// The service manager must wait for human reconciliation of the update.
+    #[error(
+        "update_delivery_exhausted: inspect the update job and local receipts before restarting"
+    )]
+    UpdateDeliveryExhausted,
     /// A signed update was installed and the process should exit for restart.
     #[error("worker update installed; restart required (exit code {exit_code})")]
     RestartRequired {
@@ -1229,11 +1242,21 @@ impl WorkerRuntime {
 
         let mut heartbeat_timer = tokio::time::interval(heartbeat_interval);
         heartbeat_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        if self.updates.is_some() {
+            // Registration just refreshed the worker. An immediate concurrent
+            // heartbeat locks its row, making the initial SKIP LOCKED update
+            // claim look empty. Use the advertised interval during the poll.
+            heartbeat_timer.reset();
+        }
         let mut next_claim = tokio::time::Instant::now();
         let mut claim_backoff = INITIAL_BACKOFF;
         let mut active_tasks: JoinSet<()> = JoinSet::new();
         let mut next_update_poll = tokio::time::Instant::now();
-        let mut update_poll_enabled = self.updates.is_some();
+        let updates = self
+            .updates
+            .as_ref()
+            .map(|bridge| bridge.for_runtime(shutdown.exec_token()));
+        let mut update_poll_enabled = updates.is_some();
         let mut update_phase = UpdatePhase::Claim;
         let mut restart_exit_code: Option<i32> = None;
         let mut sweeps = JoinSet::new();
@@ -1241,7 +1264,7 @@ impl WorkerRuntime {
         let mut previous = self.services.disk().pressure;
         let mut pending_sweep = false;
 
-        loop {
+        'worker: loop {
             if shutdown.is_cancelled() || state.fatal().is_some() {
                 break;
             }
@@ -1282,7 +1305,7 @@ impl WorkerRuntime {
                 && active_count == 0;
             if update_ready
                 && tokio::time::Instant::now() >= next_update_poll
-                && let Some(updates) = &self.updates
+                && let Some(updates) = &updates
             {
                 // Never wait on an in-flight checkout here: heartbeats must
                 // continue until that lane has delivered its original result.
@@ -1291,7 +1314,83 @@ impl WorkerRuntime {
                     continue;
                 };
                 state.set_claiming_allowed(false);
-                let result = updates.poll(&self.client, worker_id, timestamp_now()).await;
+                // Keep one poll and the exclusive workspace permit for the
+                // entire delivery. A tick must never reissue a claim, staging
+                // operation or restart request. The blocking stages also see
+                // the shutdown token if we leave the loop during a download.
+                let poll = updates.poll(&self.client, worker_id, timestamp_now());
+                tokio::pin!(poll);
+                let mut overlapping_control = None;
+                let result = loop {
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => break 'worker,
+                        result = &mut poll => break result,
+                        _ = heartbeat_timer.tick() => {
+                            let heartbeat = self.heartbeat_once(
+                                worker_id, &state, &mut claiming_allowed, &mut stale_build,
+                                lease_ttl_ms, &shutdown,
+                            );
+                            // A transport can yield after connecting but before
+                            // writing its request. Keep driving both exchanges;
+                            // a serial peer might need the first request before
+                            // it can respond to the second. Never drop a pending
+                            // revocation just because delivery completed first.
+                            tokio::pin!(heartbeat);
+                            let mut completed = None;
+                            let action = loop {
+                                tokio::select! {
+                                    biased;
+                                    () = shutdown.cancelled() => break 'worker,
+                                    action = &mut heartbeat => break action,
+                                    out = &mut poll, if completed.is_none() => completed = Some(out),
+                                }
+                            };
+                            if matches!(action, HeartbeatAction::Stop) {
+                                break 'worker;
+                            }
+                            if let Some(result) = completed {
+                                overlapping_control = Some(action);
+                                break result;
+                            }
+                        }
+                    }
+                };
+                if shutdown.is_cancelled() || state.fatal().is_some() {
+                    break;
+                }
+                // Only a heartbeat still outstanding at the terminal ACK can
+                // substitute for a fresh control request. Never retry a denial
+                // or let registration authorize a fast managed activation.
+                let mut heartbeat_confirmed = false;
+                if let Ok(receipt) = &result
+                    && receipt.requires_heartbeat()
+                {
+                    let action = if let Some(action) = overlapping_control {
+                        action
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = shutdown.cancelled() => break 'worker,
+                            action = self.heartbeat_once(
+                                worker_id, &state, &mut claiming_allowed, &mut stale_build,
+                                lease_ttl_ms, &shutdown,
+                            ) => action,
+                        }
+                    };
+                    match action {
+                        HeartbeatAction::Stop => break 'worker,
+                        HeartbeatAction::Continue => heartbeat_confirmed = true,
+                        HeartbeatAction::Unavailable => {}
+                    }
+                }
+                let result = match result {
+                    Ok(receipt) => receipt
+                        .finish(heartbeat_confirmed)
+                        .await
+                        .map_err(|error| (UpdatePhase::Terminal, error)),
+                    Err(error) => Err(error),
+                };
                 next_update_poll = tokio::time::Instant::now() + poll_interval;
                 match result {
                     Ok(UpdateJobOutcome::NoJob) => update_phase = UpdatePhase::Claim,
@@ -1318,6 +1417,12 @@ impl WorkerRuntime {
                         update_poll_enabled = false;
                     }
                     Err((phase, error)) => {
+                        if phase == UpdatePhase::Terminal && update_phase != phase {
+                            // The server might have committed the terminal POST
+                            // even if its reply was lost. Reconcile control state
+                            // during backoff, keeping work paused until the ACK.
+                            heartbeat_timer.reset_immediately();
+                        }
                         if phase != UpdatePhase::Claim {
                             update_phase = phase;
                         }
@@ -1332,6 +1437,16 @@ impl WorkerRuntime {
                                 FatalKind::Auth
                             } else if error.is_protocol_unsupported() {
                                 FatalKind::ProtocolUnsupported
+                            } else if matches!(
+                                &error,
+                                ClientError::Conflict { code, .. } if code == "update_reconciliation_required"
+                            ) {
+                                FatalKind::UpdateReconciliation
+                            } else if matches!(
+                                &error,
+                                ClientError::Conflict { code, .. } if code == "update_delivery_exhausted"
+                            ) {
+                                FatalKind::UpdateDeliveryExhausted
                             } else {
                                 FatalKind::UpdateRejected
                             });
@@ -1407,7 +1522,7 @@ impl WorkerRuntime {
                 }
                 _ = heartbeat_timer.tick() => {
                     match self.heartbeat_once(worker_id, &state, &mut claiming_allowed, &mut stale_build, lease_ttl_ms, &shutdown).await {
-                        HeartbeatAction::Continue => {}
+                        HeartbeatAction::Continue | HeartbeatAction::Unavailable => {}
                         HeartbeatAction::Stop => break,
                     }
                 }
@@ -1500,9 +1615,9 @@ impl WorkerRuntime {
                 FatalKind::Auth => Err(RuntimeError::Auth(detail)),
                 FatalKind::ProtocolUnsupported => Err(RuntimeError::ProtocolUnsupported(detail)),
                 FatalKind::Revoked => Err(RuntimeError::Revoked),
-                FatalKind::UpdateRejected => Err(RuntimeError::Transport(
-                    "update receipt rejected".to_owned(),
-                )),
+                FatalKind::UpdateDeliveryExhausted => Err(RuntimeError::UpdateDeliveryExhausted),
+                FatalKind::UpdateRejected => Err(RuntimeError::UpdateRejected),
+                FatalKind::UpdateReconciliation => Err(RuntimeError::UpdateReconciliation),
             };
         }
         if shutdown.is_cancelled() && shutdown.reason() != Some(CommandCancelReason::Shutdown) {
@@ -1814,7 +1929,7 @@ impl WorkerRuntime {
             }
             Err(error) => {
                 warn!(error = %safe_error(&error), "heartbeat failed");
-                HeartbeatAction::Continue
+                HeartbeatAction::Unavailable
             }
         }
     }
@@ -2065,6 +2180,7 @@ enum ClaimLoopAction {
 
 enum HeartbeatAction {
     Continue,
+    Unavailable,
     Stop,
 }
 

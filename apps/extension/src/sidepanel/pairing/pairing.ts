@@ -23,6 +23,8 @@ export interface PairingInput {
   token: string;
   savedToken?: string;
   savedServerUrl?: string;
+  /** Panel's connection snapshot at the time of the click, before the native prompt. */
+  expected?: ConnectionConfig;
 }
 
 export interface AcceptPairingDeps {
@@ -75,6 +77,7 @@ export async function acceptPairingConfig(
   deps: AcceptPairingDeps = {},
 ): Promise<AcceptedPairing> {
   const validated = validateConnectInput(input);
+  const expected = input.expected;
   const origin = safeOrigin(validated.serverUrl);
   let granted = false;
   try {
@@ -100,6 +103,8 @@ export async function acceptPairingConfig(
       connected: false,
     },
     deps.storage,
+    expected,
+    { permissions: deps.permissions, recheck: Boolean(expected && !deps.requestPermission) },
   );
   return {
     config,

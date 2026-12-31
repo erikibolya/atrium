@@ -4628,10 +4628,27 @@ async fn worker_outage_lease_expiry_late_results_and_takeover_never_duplicate_me
         .await;
     assert!(matches!(stale, Err(QueueError::LeaseLost)));
     let budget_sweep_at = budget_merge_claim.lease_expires_at + Duration::milliseconds(750);
-    let budget_recovery = service
-        .recover_expired(budget_sweep_at)
-        .await
-        .expect("recover budget merge");
+    // Keep this single-thread runtime parked at the return from renew_lease:
+    // SQLx must not need a background pool task to release the command lock.
+    // An independent sweeper using SKIP LOCKED gets exactly one pass.
+    let url = db.url().to_owned();
+    let budget_recovery = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("sweeper runtime")
+            .block_on(async {
+                let pool = PgPool::connect(&url).await.expect("sweeper pool");
+                let report = QueueService::new(pool.clone())
+                    .recover_expired(budget_sweep_at)
+                    .await
+                    .expect("recover budget merge");
+                pool.close().await;
+                report
+            })
+    })
+    .join()
+    .expect("independent sweeper");
     let budget_recovered = budget_recovery
         .recovered_commands
         .iter()

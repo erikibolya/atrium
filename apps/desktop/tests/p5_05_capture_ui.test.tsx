@@ -638,6 +638,45 @@ describe("P5-05 Capture flows: screen, window, region and video seam", () => {
     expect(provider.calls.stopVideo).toBe(0);
   });
 
+  it("never turns an unconfirmed cancel into a saved clip when an earlier poll resolves", async () => {
+    const { provider, storage } = renderModule();
+    const user = userEvent.setup();
+    let respond!: (ended: boolean) => void;
+    const videoFinished = vi.fn(() => new Promise<boolean>(resolve => { respond = resolve; }));
+    Object.assign(provider, { videoFinished });
+    vi.spyOn(provider, "cancelVideo").mockRejectedValueOnce(new Error("lost reply"));
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    await waitFor(() => expect(videoFinished).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    await user.click(screen.getByRole("button", { name: "Cancel recording" }));
+    await screen.findByTestId("capture-video-error");
+    await act(async () => respond(true));
+    expect(provider.calls.stopVideo).toBe(0);
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Cancel recording" }));
+    expect(screen.queryByTestId("capture-recording-indicator")).toBeNull();
+    expect(await storage.list()).toEqual([]);
+  });
+
+  it("releases an abandoned session on pagehide and requires new consent on return", async () => {
+    const { provider, storage } = renderModule();
+    const cancel = vi.spyOn(provider, "cancelVideo");
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/, pressed: true });
+    await user.click(screen.getByRole("checkbox", { name: /record the selected source/ }));
+    await user.click(screen.getByTestId("capture-video-start"));
+    await screen.findByTestId("capture-recording-indicator");
+    fireEvent(window, new PageTransitionEvent("pagehide", { persisted: true }));
+    fireEvent(window, new PageTransitionEvent("pageshow", { persisted: true }));
+    expect(cancel).toHaveBeenCalledWith(expect.any(String), { abandon: true });
+    expect(screen.queryByTestId("capture-recording-indicator")).toBeNull();
+    expect(screen.getByTestId("capture-video-start")).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: /record the selected source/ })).not.toBeChecked();
+    expect(provider.calls.stopVideo).toBe(0);
+    expect(await storage.list()).toEqual([]);
+  });
+
   it("does not hide recording controls after an unconfirmed cancel or stop", async () => {
     const { provider } = renderModule();
     const user = userEvent.setup();

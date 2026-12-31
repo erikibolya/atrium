@@ -1052,7 +1052,9 @@ async fn malformed_reviewer_can_correct_once_without_rerunning_the_builder() {
         assert_eq!(calls.sessions[1].agent, calls.sessions[2].agent);
         assert!(calls.prompts[2].contains("=== EVIDENCE ==="));
         assert!(calls.prompts[2].contains("**Verdict: REJECT**"));
-        assert!(calls.prompts[2].contains("exactly one JSON object"));
+        assert!(calls.prompts[2].contains("exactly one raw JSON object"));
+        assert!(calls.prompts[2].contains("No Markdown fences"));
+        assert!(calls.prompts[2].contains("Do not edit, create or delete files"));
         assert!(!calls.prompts[2].contains("TEST_ReviewSecret"));
         assert!(has_signal(&events, "reviewer.correction"));
         assert!(

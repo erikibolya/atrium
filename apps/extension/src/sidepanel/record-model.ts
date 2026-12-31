@@ -10,7 +10,6 @@ import type {
   RecordingDraftLike,
   RecordingStatus,
   RecordingState,
-  TraceDraft,
 } from "../lib/recording-drafts.ts";
 import { pillClass, type Tone } from "../lib/sidepanel-model.ts";
 import { redactSecrets } from "../lib/redaction.ts";
@@ -114,7 +113,21 @@ export function recordingStatusModel(
     canCancel: active,
     canTraceStart: !active,
     traceActive: status.state === "recording" && status.kind === "trace",
-    warnings: [...status.warnings].map((entry) => redactSecrets(entry)),
+    warnings: status.warnings.map(entry => {
+      if (entry.startsWith("duration_warning:")) return status.state === "recording" ? t("record.nearDuration", undefined, language) : "";
+      if (entry.startsWith("size_warning:")) return status.state === "recording" ? t("record.nearSize", undefined, language) : "";
+      if (entry.startsWith("cap_reached:Duration")) return t("record.durationReached", undefined, language);
+      if (entry.startsWith("cap_reached:Size")) return t("record.sizeReached", undefined, language);
+      if (entry.startsWith("debugger_detached:")) return t("record.traceDetached", undefined, language);
+      if (entry === "service_worker_recovered") return t("record.workerRecovered", undefined, language);
+      if (entry === "session_cleanup_failed") return t("record.cleanupFailed", undefined, language);
+      if (entry === "recording_timeline_estimated") return t("record.timelineEstimated", undefined, language);
+      const difference = /^recording_timeline_difference:([1-9]\d{0,6})$/.exec(entry);
+      if (difference) return t("record.timelineDifference", {
+        elapsed: duration, end: formatRecordingDuration(Number(difference[1])),
+      }, language);
+      return redactSecrets(entry);
+    }).filter(Boolean),
   };
 }
 
@@ -184,12 +197,13 @@ export function recordingListLabel(
 
 export function recordingMetaLabel(item: RecordingDraftLike, language: Language = getLanguage()): string {
   if (item.kind === "video") {
+    const time = formatRecordingDuration(item.media.duration_ms);
     return t(
       "record.metaVideo",
       {
         width: item.media.width,
         height: item.media.height,
-        duration: formatRecordingDuration(item.media.duration_ms),
+        duration: item.timeline_estimated ? t("record.estimatedDuration", { time }, language) : time,
         count: item.annotations.length,
       },
       language,
@@ -226,16 +240,27 @@ export function annotationTimeLabel(annotation: Annotation, language: Language =
   );
 }
 
-export function tracePreviewLines(draft: TraceDraft, maxLines = 8): string[] {
+/** Render just the requested entries, including when a page spans two sections.
+ * Escape line breaks and directional overrides so one message cannot impersonate
+ * another entry. This changes presentation only, never the saved trace. */
+export function tracePreviewLines(draft: RecordingDraftLike, maxLines = 8, offset = 0): string[] {
+  const trace = draft.trace;
+  if (!trace) return [];
   const lines: string[] = [];
-  for (const entry of draft.trace.network.slice(0, maxLines)) {
-    lines.push(`${entry.method} ${entry.url}${entry.status !== undefined ? ` (${entry.status})` : ""}`);
+  const text = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g,
+    char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  for (const entry of trace.network.slice(offset, offset + maxLines)) {
+    const status = entry.status !== undefined ? ` (${entry.status})` : "";
+    const timing = entry.duration_ms !== undefined ? ` · ${entry.duration_ms} ms` : "";
+    lines.push(`${entry.method} ${text(entry.url)}${status}${timing}`);
   }
-  for (const entry of draft.trace.console.slice(0, Math.max(0, maxLines - lines.length))) {
-    lines.push(`[${entry.level}] ${entry.message}`);
+  offset = Math.max(0, offset - trace.network.length);
+  for (const entry of trace.console.slice(offset, offset + maxLines - lines.length)) {
+    lines.push(`[${entry.level}] ${text(entry.message)} · ${entry.timestamp_ms} ms`);
   }
-  for (const entry of draft.trace.actions.slice(0, Math.max(0, maxLines - lines.length))) {
-    lines.push(`${entry.kind}${entry.target ? ` ${entry.target}` : ""}`);
+  offset = Math.max(0, offset - trace.console.length);
+  for (const entry of trace.actions.slice(offset, offset + maxLines - lines.length)) {
+    lines.push(`${entry.kind}${entry.target ? ` ${text(entry.target)}` : ""} · ${entry.timestamp_ms} ms`);
   }
   return lines;
 }

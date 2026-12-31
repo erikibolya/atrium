@@ -2,6 +2,7 @@
 //!
 //! Routes:
 //! - `POST /api/v1/projects/{project_id}/tasks`
+//! - `POST /api/v1/projects/{project_id}/tasks/replay`
 //! - `GET /api/v1/projects/{project_id}/tasks`
 //! - `GET|PATCH|DELETE /api/v1/tasks/{task_id}`
 //! - `POST /api/v1/tasks/{task_id}/queue`
@@ -21,8 +22,8 @@ use atrium_contracts::domain::TaskStatus as WireTaskStatus;
 use atrium_contracts::ids::{AccountId, ProjectId, TaskId};
 use atrium_contracts::runs::RunListQuery;
 use atrium_contracts::tasks::{
-    CreateTaskRequest, TaskCancelRequest, TaskCancelResponse, TaskListQuery, TaskPage,
-    TaskQueueRequest, TaskQueueResponse, TaskView, UpdateTaskRequest,
+    CreateTaskRequest, MAX_TASK_JSON_BODY_BYTES, TaskCancelRequest, TaskCancelResponse,
+    TaskListQuery, TaskPage, TaskQueueRequest, TaskQueueResponse, TaskView, UpdateTaskRequest,
 };
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::{Validate, ValidationIssue};
@@ -45,10 +46,11 @@ use crate::api::http::{
     CursorPosition, body_validation_failed, check_expected_revision, conflict_error,
     database_error, datetime_from_micros, datetime_from_timestamp, datetime_micros, decode_cursor,
     encode_cursor, escape_like_pattern, json_ok, parse_if_match, parse_path_uuid,
-    parse_query_pairs, parse_query_u32, parse_query_uuid, query_validation_failed, read_json_body,
-    read_json_body_or_default, reject_unknown_query, single_query_value, timestamp_from_datetime,
-    validate_body,
+    parse_query_pairs, parse_query_u32, parse_query_uuid, query_validation_failed,
+    read_json_body_or_default, read_json_body_with_limit, reject_unknown_query, single_query_value,
+    timestamp_from_datetime, validate_body,
 };
+use crate::api::submission::{Key, Operation, validate_new_role};
 use crate::audit::AuditRecord;
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
@@ -68,7 +70,11 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route(
             "/api/v1/projects/{project_id}/tasks",
-            get(list_tasks).post(create_task),
+            get(list_tasks).post(create_task::<false>),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/tasks/replay",
+            post(create_task::<true>),
         )
         .route(
             "/api/v1/tasks/{task_id}",
@@ -543,7 +549,7 @@ async fn list_tasks(
     json_ok(&page, None)
 }
 
-async fn create_task(
+async fn create_task<const LOOKUP_ONLY: bool>(
     State(state): State<AppState>,
     principal: Principal,
     Path(project_id): Path<String>,
@@ -560,8 +566,13 @@ async fn create_task(
         &["task:write"],
     )
     .await?;
-    let body: CreateTaskRequest = read_json_body(request).await?;
+    let key = Key::parse(request.headers(), LOOKUP_ONLY)?;
+    let body: CreateTaskRequest =
+        read_json_body_with_limit(request, MAX_TASK_JSON_BODY_BYTES).await?;
     validate_body(&body)?;
+    let team_id = body.team_id.map(atrium_contracts::ids::TeamId::as_uuid);
+    actor.require_team(team_id)?;
+    let submission = key.bind(Operation::Tasks, &actor, project_id, &body)?;
     let mut tx = state
         .pool()
         .begin()
@@ -575,33 +586,11 @@ async fn create_task(
         &["task:write"],
     )
     .await?;
-    let team_id = body.team_id.map(atrium_contracts::ids::TeamId::as_uuid);
-    actor.require_team(team_id)?;
     let dependencies: Vec<Uuid> = body
         .depends_on_task_ids
         .iter()
         .map(|id| id.as_uuid())
         .collect();
-    actor
-        .require_task_links(
-            &mut tx,
-            project_id,
-            body.parent_id.map(TaskId::as_uuid),
-            &dependencies,
-        )
-        .await?;
-    if let Some(parent_id) = body.parent_id {
-        let parent = load_task_in_tx(&mut tx, parent_id.as_uuid())
-            .await
-            .map_err(map_queue_error)?;
-        if parent.is_none_or(|parent| parent.project_id != project_id) {
-            return Err(body_validation_failed(vec![ValidationIssue::body(
-                "/parent_id",
-                "invalid_reference",
-                "Parent task must exist in the same project.",
-            )]));
-        }
-    }
     let now = state.auth().now();
     let input = CreateTaskInput {
         project_id,
@@ -620,15 +609,40 @@ async fn create_task(
         actor: actor.queue_actor(),
         now,
     };
+    if let Some(response) = submission
+        .replay(&state, &mut tx, &actor, &credential, &input)
+        .await?
+    {
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        return Ok(response);
+    }
+    validate_new_role(&mut tx, &input).await?;
+    actor
+        .require_task_links(&mut tx, project_id, input.parent_id, &dependencies)
+        .await?;
+    if let Some(parent_id) = input.parent_id {
+        let parent = load_task_in_tx(&mut tx, parent_id)
+            .await
+            .map_err(map_queue_error)?;
+        if parent.is_none_or(|parent| parent.project_id != project_id) {
+            return Err(body_validation_failed(vec![ValidationIssue::body(
+                "/parent_id",
+                "invalid_reference",
+                "Parent task must exist in the same project.",
+            )]));
+        }
+    }
     let task = create_task_with_dependencies_in_tx(&mut tx, &input, &dependencies)
         .await
         .map_err(map_queue_error)?;
+    let response = task_view(&task)?;
+    submission.save(&mut tx, &response, &[], now).await?;
     credential
         .access(&state, tx.as_mut(), project_id, Capability::TaskWrite)
         .await?
         .submission(&task)?;
     tx.commit().await.map_err(|error| database_error(&error))?;
-    json_ok(&task_view(&task)?, Some(task.revision))
+    json_ok(&response, Some(task.revision))
 }
 
 async fn get_task(
@@ -677,7 +691,8 @@ async fn update_task(
         &["task:write"],
     )
     .await?;
-    let body: UpdateTaskRequest = read_json_body(request).await?;
+    let body: UpdateTaskRequest =
+        read_json_body_with_limit(request, MAX_TASK_JSON_BODY_BYTES).await?;
     validate_body(&body)?;
     let mut tx = state
         .pool()

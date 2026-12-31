@@ -8,6 +8,8 @@
 //!   (owner/admin session + CSRF, or PAT `ops:admin`; `Idempotency-Key` replay supported).
 //! - `GET /api/v1/ops/updates` — list update jobs (owner/admin session or PAT `ops:admin|ops:read`).
 //! - `GET /api/v1/ops/updates/{job_id}` — get one update job.
+//! - `POST /api/v1/ops/updates/{job_id}/abandon` — close an interrupted job on an offline
+//!   worker after explicit operator confirmation (same write grants as scheduling).
 //! - `GET /api/v1/ops/updates/stale-builds` — stale-build/stale-renderer snapshot for Ops/P3-08.
 //! - `POST /api/v1/ops/updates/stale-builds/refresh` — evaluate registered workers, persist
 //!   typed status and emit `worker.stale_build` event/audit transitions (ops:admin).

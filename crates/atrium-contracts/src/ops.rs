@@ -1182,6 +1182,12 @@ pub struct OpsWorkerDetailView {
     pub protocol_version: u32,
     /// Desired state that the server heartbeat path would report at `as_of`.
     pub desired_state: WorkerDesiredState,
+    /// Active update job, including jobs outside the recent updates list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_update_job_id: Option<String>,
+    /// Snapshot of recovery prerequisites. The write requires separate authorization and rechecks.
+    #[serde(default)]
+    pub update_recovery_available: bool,
     /// Redacted advertised worker capabilities when stored/parseable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<WorkerCapabilities>,

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
+import { renderOpsApp } from "./render-ops-app";
 import userEvent from "@testing-library/user-event";
 import { OpsApp } from "../src/app/OpsApp";
 import { opsActionRenderer } from "../src/features/actions";
@@ -29,7 +30,7 @@ const FULL_COMMIT = "b".repeat(40);
 const ARTIFACT_SHA = `sha256:${"c".repeat(64)}`;
 
 function renderWorkers(api: ReturnType<typeof createFakeApi>, withActions = true) {
-  return render(
+  return renderOpsApp(
     <OpsApp
       api={api}
       initialView="workers"
@@ -65,7 +66,7 @@ describe("P7-04 workers update parity", () => {
       return snapshot;
     });
     const api = createFakeApi({ getUpdateJob, refreshStaleBuilds });
-    renderWorkers(api);
+    await renderWorkers(api);
     await screen.findByText("wsl-worker-1");
     const updates = await screen.findByTestId("worker-updates");
     expect(await within(updates).findByText("Stale builds")).toBeInTheDocument();
@@ -114,7 +115,7 @@ describe("P7-04 workers update parity", () => {
         }),
     );
     const api = createFakeApi({ scheduleUpdate });
-    renderWorkers(api);
+    await renderWorkers(api);
     await screen.findByText("wsl-worker-1");
     await user.click(screen.getByRole("button", { name: "Inspect worker: wsl-worker-1" }));
     const detail = await screen.findByTestId("worker-detail");
@@ -196,7 +197,7 @@ describe("P7-04 workers update parity", () => {
         ),
     );
     const api = createFakeApi({ scheduleUpdate });
-    renderWorkers(api);
+    await renderWorkers(api);
     await screen.findByText("wsl-worker-1");
     await user.click(screen.getByRole("button", { name: "Schedule update" }));
     const dialog = await screen.findByTestId("schedule-update-dialog");
@@ -219,7 +220,7 @@ describe("P7-04 workers update parity", () => {
     const user = userEvent.setup();
     const scheduleUpdate = vi.fn();
     const api = createFakeApi({ scheduleUpdate });
-    renderWorkers(api);
+    await renderWorkers(api);
     await screen.findByText("wsl-worker-1");
     await user.click(screen.getByRole("button", { name: "Schedule update" }));
     const dialog = await screen.findByTestId("schedule-update-dialog");
@@ -245,7 +246,7 @@ describe("P7-04 workers update parity", () => {
         .fn()
         .mockResolvedValue(makePatSession({ readOnly: false, scopes: ["ops:read", "ops:action"] })),
     });
-    renderWorkers(api);
+    await renderWorkers(api);
     await screen.findByText("wsl-worker-1");
     const schedule = screen.getByRole("button", { name: "Schedule update" });
     expect(schedule).toBeDisabled();
@@ -261,7 +262,7 @@ describe("P7-04 workers update parity", () => {
     const getUpdateJob = vi.fn().mockRejectedValueOnce(networkError());
     const scheduleUpdate = vi.fn().mockRejectedValueOnce(networkError());
     const api = createFakeApi({ getUpdateJob, scheduleUpdate, getStaleBuilds: vi.fn().mockResolvedValue(fixtureStaleSnapshot()) });
-    renderWorkers(api);
+    await renderWorkers(api);
     await screen.findByText("wsl-worker-1");
     const updates = await screen.findByTestId("worker-updates");
     const jobs = await within(updates).findAllByText("Details");

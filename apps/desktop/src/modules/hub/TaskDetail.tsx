@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Ellipsis,
   ExternalLink,
+  Images,
   ListTree,
   Pencil,
   Play,
@@ -16,6 +17,8 @@ import {
   XCircle,
 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import type { AtriumApiClient } from "../../lib/api/client";
+import { TaskProof } from "../proof/TaskProof";
 import {
   Badge,
   Button,
@@ -32,6 +35,7 @@ import {
   DropdownMenuTrigger,
   Input,
   Textarea,
+  VisualDecisionBar,
   cn,
 } from "@atrium/ui";
 import {
@@ -61,6 +65,7 @@ import { RunFailureNotice } from "./RunFailureNotice";
 import { checkRunList, useRunEvidence } from "./useRunEvidence";
 import { checkProjectTasks, useTaskDeployments } from "./taskData";
 import { TaskComments } from "./TaskComments";
+import { useVisualDecisions } from "./useVisualDecisions";
 import {
   HubApiError,
   type ArtifactView,
@@ -80,6 +85,7 @@ import {
 
 export interface TaskDetailProps {
   api: HubApi;
+  proofClient?: AtriumApiClient;
   projectId: string;
   taskId: string;
   permissions: HubPermissions;
@@ -172,6 +178,7 @@ function attentionNextStepKey(reason: string): HubMessageKey {
 
 export function TaskDetail({
   api,
+  proofClient,
   projectId,
   taskId,
   permissions,
@@ -239,6 +246,7 @@ export function TaskDetail({
   const feedback: TaskFeedbackView | null = feedbackQuery.data?.task_id === taskId &&
     feedbackQuery.data.project_id === projectId ? feedbackQuery.data : null;
   const runs = (runsQuery.data ?? []).filter(run => run.task_id === taskId && run.project_id === projectId);
+  const visual = useVisualDecisions(api, proofClient, permissions, currentAccountId, projectId, taskId, task, runs);
   const deploymentSummary = deploymentsQuery.isSuccess ? deploymentsQuery.data : null;
   const loading = taskQuery.isPending || feedbackQuery.isPending || runsQuery.isPending;
   const error = taskQuery.error ?? feedbackQuery.error ?? runsQuery.error ?? null;
@@ -246,6 +254,8 @@ export function TaskDetail({
   const [pendingAction, setPendingAction] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<unknown>(null);
   const [notice, setNotice] = React.useState<Notice | null>(null);
+  const [proofOpen, setProofOpen] = React.useState(false);
+  const proofId = React.useId();
   const [selectedRunId, setSelectedRunId] = React.useState<string | undefined>(undefined);
   const selectedRun = runs.find(run => run.id === selectedRunId);
   const { runDetail, runEvents, runLoading, runError, eventsFor, refreshRun } = useRunEvidence(api, selectedRun);
@@ -433,7 +443,15 @@ export function TaskDetail({
     permissions.canStopRun &&
     activeRun && selectedRun && selectedRun.revision <= activeRun.revision &&
     ["starting", "running", "waiting_for_approval"].includes(activeRun.status);
-  const working = pendingAction !== null;
+  const working = pendingAction !== null || !!visual.result?.pending;
+  const decisionReady = !working && !pendingSnapshot && !loading && !taskQuery.isFetching &&
+    !feedbackQuery.isFetching && !runsQuery.isFetching && !!feedback &&
+    Number.isSafeInteger(task.revision) && task.revision > 0;
+  const stopRun = runs.find(row => ["starting", "running", "waiting_for_approval"].includes(row.status));
+  const cancelInMenu = !!permissions.visual?.stop && !!proofClient && canCancel;
+  const showStop = visual.stop && decisionReady && !runUnconfirmed &&
+    ["backlog", "ready", "running", "review", "blocked"].includes(task.status);
+  const decisionScope = JSON.stringify([visual.scope, task.revision, task.status, stopRun?.revision, visual.refresh]);
   const actionDenied = blocksResubmission(actionError);
   // A refresh while confirming must never redirect a destructive action to a newer run.
   const currentTarget = cancelTarget?.kind === "run" ? activeRun : task;
@@ -479,6 +497,10 @@ export function TaskDetail({
     });
   };
 
+  const openCancel = () => {
+    setActionError(null);
+    setCancelTarget({ kind: "task", id: task.id, revision: task.revision });
+  };
   const handleCancel = () => {
     if (!canCancel || cancelTarget?.kind !== "task" || cancelConflict || working) return;
     void runAction("cancel", async () => {
@@ -730,7 +752,7 @@ export function TaskDetail({
           <Badge variant={task.priority >= 5 ? "warning" : "neutral"}>
             {t("board.priorityValue", { priority: task.priority })}
           </Badge>
-          {canDelete && (
+          {(canDelete || (cancelInMenu && showStop)) && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant="ghost" size="sm" disabled={working} aria-label={t("task.action.more")}>
@@ -738,15 +760,21 @@ export function TaskDetail({
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                <DropdownMenuItem variant="destructive" onSelect={() => openTaskDialog("delete")}>
+                {cancelInMenu && showStop && (
+                  <DropdownMenuItem variant="destructive" onSelect={openCancel}>
+                    <Ban aria-hidden="true" />
+                    {t("task.action.cancel")}
+                  </DropdownMenuItem>
+                )}
+                {canDelete && <DropdownMenuItem variant="destructive" onSelect={() => openTaskDialog("delete")}>
                   <Trash2 aria-hidden="true" />
                   {t("task.delete")}
-                </DropdownMenuItem>
-                <DropdownMenuItem variant="destructive" data-testid="task-permanent-delete"
+                </DropdownMenuItem>}
+                {canDelete && <DropdownMenuItem variant="destructive" data-testid="task-permanent-delete"
                   onSelect={() => openTaskDialog("permanent-delete")}>
                   <Trash2 aria-hidden="true" />
                   {t("task.permanentDelete")}
-                </DropdownMenuItem>
+                </DropdownMenuItem>}
               </DropdownMenuContent>
             </DropdownMenu>
           )}
@@ -860,14 +888,11 @@ export function TaskDetail({
                   {t("task.action.split")}
                 </Button>
               ) : null}
-              {canCancel ? (
+              {canCancel && !cancelInMenu ? (
                 <Button
                   variant="danger"
                   size="sm"
-                  onClick={() => {
-                    setActionError(null);
-                    setCancelTarget({ kind: "task", id: task.id, revision: task.revision });
-                  }}
+                  onClick={openCancel}
                   disabled={working}
                   className="motion-reduce:transition-none"
                 >
@@ -985,6 +1010,45 @@ export function TaskDetail({
             </PanelSection>
           )}
 
+          {(showStop || visual.result) && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-secondary">
+              {showStop && <>
+                <VisualDecisionBar scopeKey={decisionScope} taskId={task.id} projectId={projectId} locale={i18n.locale}
+                  stop={{ taskRevision: task.revision, taskStatus: task.status, canStop: true,
+                    run: stopRun ? { id: stopRun.id, status: stopRun.status } : null,
+                    onStop: ({ reason }) => visual.submit({ kind: "stop", reason }) }} />
+                <span>{t("task.visual.stopHint")}</span>
+              </>}
+              {visual.result?.pending && <span role="status">{t("task.action.working")}</span>}
+              {visual.result?.done && <span role="status" className="text-success [overflow-wrap:anywhere]">
+                {visual.result.done === "stop" ? t("task.action.cancelDone") :
+                  t("task.visual.confirmed", { round: visual.result.roundId ?? "" })}
+              </span>}
+              {!!visual.result?.error && <span role="alert" className="text-danger">
+                {localizedError(i18n, visual.result.error)}
+              </span>}
+            </div>
+          )}
+          {proofClient && (
+            <section className="grid min-w-0 grid-cols-1 gap-2">
+              <Button variant="secondary" size="sm" className="justify-self-start"
+                aria-controls={proofId} aria-expanded={proofOpen} onClick={() => setProofOpen(open => !open)}>
+                <Images className="size-3.5" aria-hidden="true" />
+                {t(proofOpen ? "task.proof.hide" : "task.proof.show")}
+              </Button>
+              <div id={proofId} hidden={!proofOpen}>
+                {proofOpen && <TaskProof key={`${visual.scope}:${visual.refresh}`} client={proofClient}
+                  projectId={projectId} taskId={task.id} taskKind={task.kind}
+                  renderDecision={(roundId, view) => visual.confirm && decisionReady && roundId !== visual.result?.roundId &&
+                    view.revision === task.revision && view.task.status === task.status ? (
+                    <VisualDecisionBar scopeKey={decisionScope} taskId={task.id} projectId={projectId} locale={i18n.locale}
+                      proof={{ roundId, canConfirm: true, onConfirm: ({ note }) =>
+                        visual.submit({ kind: "confirm", roundId, note }) }} />
+                  ) : null}
+                  minimumRevision={task.revision} locale={i18n.locale} />}
+              </div>
+            </section>
+          )}
           <PanelSection title={t("task.section.attachments")}>
             {artifactsQuery.isPending ? (
               <p className="text-xs text-muted">{t("common.loading")}</p>
@@ -1242,19 +1306,6 @@ export function TaskDetail({
                 ))}
               </ul>
             )}
-            {onOpenModule ? (
-              <div className="mt-3 rounded-sm border border-dashed border-default p-2 text-xs text-secondary">
-                <p>{t("task.proof.note")}</p>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  className="mt-2 motion-reduce:transition-none"
-                  onClick={() => onOpenModule("design", { taskId: task.id, projectId })}
-                >
-                  {t("task.openDesign")}
-                </Button>
-              </div>
-            ) : null}
           </PanelSection>
 
           {runError ? (

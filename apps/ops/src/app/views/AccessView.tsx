@@ -49,22 +49,23 @@ export function AccessView({
   refreshKey,
   onAuthError,
   renderAction,
-  initialTab = "accounts",
-}: OpsViewProps & { initialTab?: AccessTab }) {
+  tab,
+  onTabChange,
+}: OpsViewProps & { tab: AccessTab; onTabChange: (tab: AccessTab) => void }) {
   const { t } = useOpsI18n();
-  const [tab, setTab] = React.useState<AccessTab>(initialTab);
-  React.useEffect(() => {
-    setTab(initialTab);
-  }, [initialTab]);
 
   return (
-    <div data-testid="ops-access" className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-2">
+    <div data-testid="ops-access" className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-sm font-semibold text-primary">{t("access.title")}</h1>
         <span className="text-[11px] text-muted">{t("access.audit.noSecrets")}</span>
       </div>
-      <Tabs value={tab} onValueChange={(value) => setTab(value as AccessTab)} className="flex min-h-0 flex-1 flex-col gap-2">
-        <TabsList aria-label={t("access.tabAria")}>
+      <Tabs
+        value={tab}
+        onValueChange={(value) => onTabChange(value as AccessTab)}
+        className="flex min-h-0 flex-1 flex-col gap-2"
+      >
+        <TabsList aria-label={t("access.tabAria")} className="h-auto flex-wrap">
           <TabsTrigger value="accounts">{t("access.tab.accounts")}</TabsTrigger>
           <TabsTrigger value="invites">{t("access.tab.invites")}</TabsTrigger>
           <TabsTrigger value="pats">{t("access.tab.pats")}</TabsTrigger>
@@ -72,7 +73,7 @@ export function AccessView({
           <TabsTrigger value="sessions">{t("access.tab.sessions")}</TabsTrigger>
           <TabsTrigger value="audit">{t("access.tab.audit")}</TabsTrigger>
         </TabsList>
-        <TabsContent value="accounts" className="min-h-0 flex-1">
+        <TabsContent value="accounts" className="min-h-32 flex-1 overflow-auto">
           <AccountsTab
             api={api}
             refreshKey={refreshKey}
@@ -81,7 +82,7 @@ export function AccessView({
             renderAction={renderAction}
           />
         </TabsContent>
-        <TabsContent value="invites" className="min-h-0 flex-1">
+        <TabsContent value="invites" className="min-h-32 flex-1 overflow-auto">
           <InvitesTab
             api={api}
             refreshKey={refreshKey}
@@ -89,7 +90,7 @@ export function AccessView({
             permissions={permissions}
           />
         </TabsContent>
-        <TabsContent value="pats" className="min-h-0 flex-1">
+        <TabsContent value="pats" className="min-h-32 flex-1 overflow-auto">
           <PatsTab
             api={api}
             refreshKey={refreshKey}
@@ -98,7 +99,7 @@ export function AccessView({
             renderAction={renderAction}
           />
         </TabsContent>
-        <TabsContent value="agentTokens" className="min-h-0 flex-1">
+        <TabsContent value="agentTokens" className="min-h-32 flex-1 overflow-auto">
           <AgentTokensTab
             api={api}
             refreshKey={refreshKey}
@@ -107,7 +108,7 @@ export function AccessView({
             renderAction={renderAction}
           />
         </TabsContent>
-        <TabsContent value="sessions" className="min-h-0 flex-1">
+        <TabsContent value="sessions" className="min-h-32 flex-1 overflow-auto">
           <SessionsTab
             api={api}
             refreshKey={refreshKey}
@@ -116,7 +117,7 @@ export function AccessView({
             renderAction={renderAction}
           />
         </TabsContent>
-        <TabsContent value="audit" className="min-h-0 flex-1">
+        <TabsContent value="audit" className="min-h-32 flex-1 overflow-auto">
           <AuditTab api={api} refreshKey={refreshKey} onAuthError={onAuthError} />
         </TabsContent>
       </Tabs>

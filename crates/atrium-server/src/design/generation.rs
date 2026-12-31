@@ -3205,7 +3205,7 @@ pub(crate) async fn complete_generation_in_tx(
             .execute(tx.as_mut())
             .await?;
         settle_legacy_render(tx, job.study_id, LegacyRender::Succeeded, now).await?;
-        let _ = &study;
+        super::notifications::decision_pending(tx, &study, job.round_id, now).await?;
         for (variant_id, name) in &variants_created {
             let payload =
                 serde_json::to_value(atrium_contracts::events::DesignVariantReadyPayload {

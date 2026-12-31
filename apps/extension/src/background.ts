@@ -4,10 +4,15 @@
  * worker context except in the Authorization header.
  */
 import type { Viewport } from "@atrium/annotations";
+import { CONFIG_STORAGE_KEY, disconnectConfig, hasOriginPermission, loadConfig, type ConnectionConfig } from "./lib/config.ts";
 import { MSG, isRecord } from "./lib/messages.ts";
+import { recoverMedia } from "./lib/media-cleanup.ts";
+import { RECEIPTS_STORAGE_KEY } from "./lib/offline.ts";
 import { createRouter, type RouterDeps, type RouterTab } from "./lib/router.ts";
 import { IndexedDbRecordingMediaStore } from "./lib/recording-drafts.ts";
 import { defaultLocalStorage, defaultSessionStorage } from "./lib/storage.ts";
+import { authorizeMessage } from "./background/message-source.ts";
+import { createQueueScheduler } from "./background/queue-scheduler.ts";
 import {
   RecordingManager,
   type RecordingDebuggerBridge,
@@ -66,7 +71,7 @@ async function injectOverlayHost(tabId: number): Promise<void> {
 }
 
 async function sendToTab(tabId: number, message: unknown): Promise<void> {
-  await chromeApi().tabs.sendMessage(tabId, message);
+  await chromeApi().tabs.sendMessage(tabId, message, { frameId: 0 });
 }
 
 let extensionVersion = "0.1.0";
@@ -172,12 +177,12 @@ const recordingDebugger: RecordingDebuggerBridge = {
   sendCommand: (target, method, params) =>
     chromeApi().debugger.sendCommand(target as chrome.debugger.Debuggee, method, params),
   onEvent: (listener) => {
-    chromeApi().debugger.onEvent.addListener((source, method, params) => {
+    chromeApi().debugger?.onEvent?.addListener((source, method, params) => {
       listener(source as { tabId?: number }, method, params);
     });
   },
   onDetach: (listener) => {
-    chromeApi().debugger.onDetach.addListener((source, reason) => {
+    chromeApi().debugger?.onDetach?.addListener((source, reason) => {
       listener(source as { tabId?: number }, reason);
     });
   },
@@ -192,129 +197,175 @@ async function injectActionTrace(tabId: number): Promise<void> {
 
 async function stopActionTrace(tabId: number): Promise<void> {
   try {
-    await chromeApi().tabs.sendMessage(tabId, { type: MSG.traceStopInTab });
+    await sendToTab(tabId, { type: MSG.traceStopInTab });
   } catch {
     // tab/content script may already be gone
   }
 }
 
-const storage = defaultLocalStorage();
-const sessionStorage = defaultSessionStorage();
-
-const recording = new RecordingManager({
-  storage,
-  sessionStorage,
-  mediaStore: new IndexedDbRecordingMediaStore(),
-  permissions: recordingPermissions,
-  offscreen: recordingOffscreen,
-  tabCapture: recordingTabCapture,
-  debugger: recordingDebugger,
-  injectActionTrace,
-  stopActionTrace,
-  getTab: async (tabId) => tabInfo(await chromeApi().tabs.get(tabId)),
-  readViewport,
-});
-
-const deps: RouterDeps = {
-  storage,
-  sessionStorage,
-  fetchImpl: (input, init) => globalThis.fetch(input, init),
-  version: extensionVersion,
-  getActiveTab,
-  captureVisibleTab,
-  readViewport,
-  injectOverlayHost,
-  sendToTab,
-  recording,
-};
-
-const router = createRouter(deps);
-
-let queueTimer: ReturnType<typeof setTimeout> | undefined;
-
-function scheduleQueueFlush(nextRetryAt: number | null): void {
-  if (queueTimer !== undefined) clearTimeout(queueTimer);
-  queueTimer = undefined;
-  if (typeof nextRetryAt !== "number" || !Number.isFinite(nextRetryAt)) return;
-  const delay = Math.max(1_000, Math.min(nextRetryAt - Date.now(), 60_000));
-  queueTimer = setTimeout(() => {
-    void flushQueue(false);
-  }, delay);
-}
-
-/** Best-effort background flush of due offline queue items; failures stay queued/backed off. */
-async function flushQueue(retryAll: boolean): Promise<void> {
-  try {
-    const response = await router.handleMessage({ type: MSG.apiProcessQueue, retryAll });
-    if (response.ok && typeof response.next_retry_at === "number") {
-      scheduleQueueFlush(response.next_retry_at);
-    }
-  } catch {
-    // Queue flush is best effort; the side panel can retry explicitly.
-  }
-}
-
-const OFFSCREEN_EVENT_TYPES = new Set<string>([
-  MSG.recordingChunk,
-  MSG.recordingWarningEvent,
-  MSG.recordingCompleteEvent,
-  MSG.recordingErrorEvent,
-  MSG.recordingStateEvent,
-]);
-
-chromeApi().runtime.onMessage.addListener((message, sender, sendResponse) => {
-  let normalized: unknown = message;
-  if (isRecord(message)) {
-    if (OFFSCREEN_EVENT_TYPES.has(String(message.type))) {
-      const url = typeof sender?.url === "string" ? sender.url : "";
-      const own = chromeApi().runtime.getURL("");
-      const fromOffscreen = url.startsWith(own) && url.includes("offscreen.html");
-      if (!fromOffscreen) {
-        sendResponse({
-          ok: false,
-          error: { code: "forbidden", message: "Recording events must come from the offscreen document." },
-        });
-        return false;
-      }
-    }
-    if (message.type === MSG.traceAction && typeof sender?.tab?.id === "number") {
-      normalized = { ...message, tabId: sender.tab.id };
+function registerWorker(api: typeof chrome) {
+  for (const area of [api.storage?.local, api.storage?.session]) {
+    try {
+      void area?.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" })?.catch(() => {});
+    } catch {
+      // Some Chromium variants do not implement storage access controls.
     }
   }
-  router
-    .handleMessage(normalized)
-    .then((response) => sendResponse(response))
-    .catch(() =>
-      sendResponse({
-        ok: false,
-        error: { code: "failed", message: "Unexpected extension error." },
-      }),
-    );
-  return true;
-});
-
-chromeApi().runtime.onConnect?.addListener((port) => {
-  if (port.name !== "atrium-sidepanel") return;
-  port.onDisconnect.addListener(() => {
-    void recording.handlePanelClosed().catch(() => {});
+  if (!api.runtime || !api.storage?.local || !api.storage.session) return;
+  const storage = defaultLocalStorage();
+  const sessionStorage = defaultSessionStorage();
+  const panels = new Set<chrome.runtime.Port>();
+  let panelConnected: (() => void) | undefined;
+  // An MV3 restart drops the old ports. Only a new, validated port can
+  // notify this worker if the last panel closes. A message reply is not proof.
+  async function hasRecordingPanel(): Promise<boolean> {
+    if (panels.size) return true;
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timeout);
+        if (panelConnected === finish) panelConnected = undefined;
+        resolve();
+      };
+      const timeout = setTimeout(finish, 1000);
+      panelConnected = finish;
+      void api.runtime.sendMessage({ type: MSG.recordingReconnect }).catch(finish);
+    });
+    return panels.size > 0;
+  }
+  const recording = new RecordingManager({
+    storage,
+    sessionStorage,
+    mediaStore: new IndexedDbRecordingMediaStore(),
+    permissions: recordingPermissions,
+    offscreen: recordingOffscreen,
+    tabCapture: recordingTabCapture,
+    debugger: recordingDebugger,
+    injectActionTrace,
+    stopActionTrace,
+    hasRecordingPanel,
+    getTab: async (tabId) => tabInfo(await api.tabs.get(tabId)),
+    readViewport,
   });
-});
-
-chromeApi().tabs.onRemoved?.addListener((tabId) => {
-  void recording.handleTabClosed(tabId).catch(() => {});
-});
-
-chromeApi().tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status === "loading" || typeof changeInfo.url === "string") {
-    void recording.handleTabNavigation(tabId, changeInfo.url ?? tab.url).catch(() => {});
+  const deps: RouterDeps = {
+    uploadsChanged() {
+      // Only invalidate. Each panel asks for its own verified scope.
+      for (const panel of panels) {
+        try { panel.postMessage({ type: MSG.uploadsChanged }); } catch { /* closing panel */ }
+      }
+    },
+    storage,
+    sessionStorage,
+    fetchImpl: (input, init) => globalThis.fetch(input, init),
+    hasOriginPermission,
+    version: extensionVersion,
+    getActiveTab,
+    captureVisibleTab,
+    readViewport,
+    injectOverlayHost,
+    sendToTab,
+    recording,
+  };
+  const router = createRouter(deps);
+  const scheduler = createQueueScheduler({
+    storage,
+    alarms: api.alarms?.onAlarm ? api.alarms : undefined,
+    flush: () => router.handleMessage({ type: MSG.apiProcessQueue, retryAll: false }),
+  });
+  api.alarms?.onAlarm?.addListener(scheduler.onAlarm);
+  api.storage.onChanged?.addListener(scheduler.onChanged);
+  api.storage.onChanged?.addListener((changes, area) => {
+    if (area === "local" && (CONFIG_STORAGE_KEY in changes || RECEIPTS_STORAGE_KEY in changes)) {
+      router.invalidateContactSheets();
+    }
+    if (area === "local" && CONFIG_STORAGE_KEY in changes) {
+      router.invalidateUploads(changes[CONFIG_STORAGE_KEY]?.newValue as ConnectionConfig | undefined);
+    }
+  });
+  // The operator can revoke a grant in Chrome while the panel is closed.
+  // Re-read the current pairing: removing a retired grant may fire after
+  // a replacement server has been saved. A permissions API error alone
+  // should block transport without deleting the user's configuration.
+  async function checkGrant() {
+    const config = await loadConfig(storage);
+    if (config.token && !(await hasOriginPermission(config.server_url))) {
+      router.invalidateUploads();
+      await disconnectConfig(storage, config);
+    }
   }
-});
+  api.permissions?.onRemoved?.addListener(removed => {
+    if (!removed.origins?.length) return;
+    router.invalidateContactSheets();
+    router.revokeUploadOrigins(removed.origins);
+    void checkGrant().catch(() => {});
+  });
 
-/** The action icon opens the side panel control deck (never a popup). */
+  api.runtime.onMessage?.addListener((message, sender, sendResponse) => {
+    // Leave the response channel to the offscreen recorder.
+    if (isRecord(message) && (message.type === MSG.offscreenRecordingStart ||
+        message.type === MSG.offscreenRecordingStop || message.type === MSG.offscreenRecordingCancel)) return false;
+    void authorizeMessage(message, sender, sessionStorage).then(async allowed => {
+      if (!allowed) {
+        return { ok: false, error: { code: "forbidden", message: "Unauthorized message source." } };
+      }
+      const request = isRecord(message) && message.type === MSG.traceAction
+        ? { ...message, tabId: sender.tab?.id } : message;
+      return router.handleMessage(request);
+    }).then(sendResponse, () => sendResponse({
+      ok: false, error: { code: "failed", message: "Unexpected extension error." },
+    }));
+    return true;
+  });
+
+  api.runtime.onConnect?.addListener(port => {
+    const sender = port.sender;
+    if (port.name !== "atrium-sidepanel" || !sender || sender.tab ||
+        !api.runtime.id || sender.id !== api.runtime.id ||
+        sender.origin !== `chrome-extension://${api.runtime.id}` ||
+        !sender.url || sender.url !== api.runtime.getURL?.("sidepanel.html") ||
+        (sender.frameId !== undefined && sender.frameId !== 0) ||
+        (sender.documentLifecycle && sender.documentLifecycle !== "active")) return;
+    panels.add(port);
+    panelConnected?.();
+    port.onDisconnect.addListener(() => {
+      if (panels.delete(port) && !panels.size) void recording.handlePanelClosed().catch(() => {});
+    });
+  });
+
+  api.tabs?.onRemoved?.addListener(tabId => {
+    void router.releaseTab(tabId).catch(() => {});
+    void recording.handleTabClosed(tabId).catch(() => {});
+  });
+  api.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+    if (changeInfo.status === "loading" || typeof changeInfo.url === "string") {
+      void router.releaseTab(tabId).catch(() => {});
+      void recording.handleTabNavigation(tabId, changeInfo.url, changeInfo.status === "loading").catch(() => {});
+    }
+  });
+
+  // The automatic panel toggle consumes the toolbar action before Chromium
+  // grants activeTab. Open synchronously from the action's user gesture, so
+  // capture works without persistent site access, including on a second tab.
+  api.action?.onClicked?.addListener(tab => {
+    void api.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+  });
+
+  function onBoot() {
+    configureSidePanel();
+    void checkGrant().catch(() => {});
+    void recording.recover().catch(() => {});
+    void recoverMedia(storage, recording.mediaStore, sessionStorage).catch(() => {});
+    void scheduler.reconcile();
+  }
+  api.runtime.onInstalled?.addListener(onBoot);
+  api.runtime.onStartup?.addListener(onBoot);
+  onBoot();
+}
+
+/** Clear the persisted automatic toggle on upgrades as well as fresh installs. */
 function configureSidePanel(): void {
   try {
     const result = chromeApi().sidePanel?.setPanelBehavior?.({
-      openPanelOnActionClick: true,
+      openPanelOnActionClick: false,
     });
     if (result && typeof result.catch === "function") result.catch(() => {});
   } catch {
@@ -322,13 +373,4 @@ function configureSidePanel(): void {
   }
 }
 
-function onBoot(): void {
-  configureSidePanel();
-  void recording.recover().catch(() => {});
-  void flushQueue(false);
-}
-
-configureSidePanel();
-void recording.recover().catch(() => {});
-chromeApi().runtime.onInstalled.addListener(onBoot);
-chromeApi().runtime.onStartup.addListener(onBoot);
+if (globalThis.chrome) registerWorker(globalThis.chrome);

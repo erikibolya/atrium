@@ -8,6 +8,7 @@ import { AGENT_ID, TASK_ID, makeAgent, makeModelAvailabilityPause, makeRole, mak
 import { makeStudy, makeRound, makeVariant, makeSecondVariant } from "./p6_04_fakes";
 import { App } from "../src/app/App";
 import { createFakeRuntime, createFakeSession } from "./helpers/fake-runtime";
+import { settleWorkspaceImports } from "./helpers/workspace";
 import type { ProxyRequest } from "../src/lib/runtime/types";
 
 const PROJECTS = [
@@ -172,11 +173,53 @@ async function renderAuthenticated(
       locale={appProps.locale}
     />,
   );
+  await settleWorkspaceImports();
   await screen.findByRole("navigation", { name: /Workspace modules|Moduly pracovního prostoru/ });
   return { fake, ...result };
 }
 
 describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
+  it.each([
+    ["Send to Aria", "intake"],
+    ["Save to backlog", "tasks"],
+  ] as const)("checks a lost %s submission through the native proxy", async (name, route) => {
+    const user = userEvent.setup({ delay: null });
+    const project_id = PROJECTS[0]!.id;
+    const path = `/api/v1/projects/${project_id}/${route}`;
+    const title = "Check receipts";
+    const task = makeTask({ project_id, title, status: route === "tasks" ? "backlog" : "ready", role_key: "orchestrator" });
+    const writes: ProxyRequest[] = [];
+    const session = shellSession({ scopes: ["project:read", "task:read", "task:write", "task:queue", "events:read"] });
+    await renderAuthenticated({ session, apiHandler: apiForProjects(request => {
+      if (request.method !== "POST" || !request.path.startsWith(path)) return;
+      writes.push(structuredClone(request));
+      if (request.path === path) throw new TypeError("Connection lost");
+      if (request.path === `${path}/replay`) {
+        return route === "tasks" ? ok(task) : { ...ok({ task, artifacts: [] }), status: 201 };
+      }
+    }) });
+
+    await user.click(await screen.findByRole("button", { name: "New task" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New task" }));
+    await user.type(dialog.getByLabelText("Message"), title);
+    await user.click(dialog.getByRole("button", { name }));
+    const check = await dialog.findByRole("button", { name: "Check submission" });
+    expect(dialog.getByLabelText("Message")).toBeDisabled();
+    expect(writes).toHaveLength(1);
+    expect(screen.queryByText("Task created")).toBeNull();
+    await user.click(check);
+    expect(await screen.findByText("Task created")).toBeVisible();
+    expect(screen.queryByRole("dialog", { name: "New task" })).toBeNull();
+    const body = route === "tasks"
+      ? { title, description: title, kind: "implementation", role_key: "orchestrator" }
+      : { message: title };
+    expect(writes.map(r => r.path)).toEqual([path, `${path}/replay`]);
+    expect(writes[0]!.body).toEqual(body);
+    expect(JSON.stringify(writes[1]!.body)).toBe(JSON.stringify(writes[0]!.body));
+    expect(writes[0]!.idempotency_key).toMatch(/\S/);
+    expect(writes[1]!.idempotency_key).toBe(writes[0]!.idempotency_key);
+  });
+
   it("updates the permissions of an open shell dialog from the account stream without changing projects", async () => {
     const user = userEvent.setup({ delay: null });
     const manager = shellSession({ role: "manager", globalRole: "member" });
@@ -303,14 +346,25 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     };
     act(() => fake.emitSse(account.stream_id, { kind: "chunk", data: `id: 23\ndata: ${JSON.stringify(event)}\n\n` }));
     await waitFor(() => expect(fake.calls.api.filter(req => req.path.startsWith("/api/v1/me/notifications?"))).toHaveLength(2));
+    // The reconnect timer can fire while we inspect the failed refresh. Hold
+    // acceptance of the account stream until the notification endpoint is back.
+    let acceptStream!: () => void;
+    const connected = new Promise<void>(resolve => { acceptStream = resolve; });
+    const open = fake.bridge.eventsOpen;
+    vi.spyOn(fake.bridge, "eventsOpen").mockImplementation(async (request, handler, owner) => {
+      const close = await open(request, handler, owner);
+      if (request.path === path) await connected;
+      return close;
+    });
     response = "revoked";
     act(() => fake.emitSse(account.stream_id, { kind: "closed", status: 200 }));
     const center = within(screen.getByRole("dialog", { name: "Notifications" }));
     expect(await center.findByRole("button", { name: "Retry" })).toBeVisible();
     expect(center.queryByText("Billing Portal alert")).toBeNull();
     expect(fake.calls.tray.at(-1)).toEqual({ unread: 0, needsAttention: 3 });
-    response = "reconnected";
     await waitFor(() => expect(fake.calls.eventsOpen.filter(req => req.path === path).at(-1)?.last_event_id).toBe(23));
+    response = "reconnected";
+    await act(async () => acceptStream());
     expect(await center.findByText("Checkout Revamp alert")).toBeVisible();
     await act(async () => { reply(page(notices)); await pending; });
     expect(center.queryByText("Billing Portal alert")).toBeNull();
@@ -1367,6 +1421,27 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(editor).toHaveAttribute("data-brief-linked-study", studyId);
     expect(editor).toHaveAttribute("data-brief-linked-variant", variantId);
     expect(fake.calls.windowOpen).toEqual([]);
+
+    // A sketch-only persisted selection (also accepted by the contracts) resolves the sketch node
+    // without retaining the previous node selection.
+    fake.emit("atrium://deep-link", {
+      window: "brief",
+      project_id: secondProjectId,
+      brief_id: briefId,
+      brief_revision: 1,
+      node_id: "task",
+      screen: "brief_editor",
+      study_id: studyId,
+      variant_id: variantId,
+      selected_sketch_id: "sketch-1",
+    });
+    await waitFor(() => {
+      const current = screen.getByLabelText("Brief graph canvas");
+      expect(current.querySelector('[data-node-id="sk"]')).toHaveAttribute("data-selected", "true");
+      expect(current.querySelector('[data-node-id="task"]')).toHaveAttribute("data-selected", "false");
+      expect(current.querySelector('[data-node-id="goal"]')).toHaveAttribute("data-selected", "false");
+    });
+    expect(screen.getByText("1 selected")).toBeInTheDocument();
   });
 
   it("switches modules in the current window from the activity rail without opening windows", async () => {

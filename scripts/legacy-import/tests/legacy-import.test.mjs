@@ -7,6 +7,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { convertInput, writeOutputs, loadUserMapFile, OUTPUT_FILES } from "../lib/transform.mjs";
+import { verifyDirectory } from "../lib/verify.mjs";
+import { stableJson, sha256Prefixed, storageKeyForSha256Hex } from "../lib/util.mjs";
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const scriptDir = path.resolve(here, "..");
 const repoRoot = path.resolve(scriptDir, "..", "..");
@@ -506,4 +510,200 @@ test("Write refuses non-empty output directories and verify rejects missing outp
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function bundle(t, inputPath) {
+  const root = tempDir("offline");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const out = path.join(root, "bundle");
+  const converted = convertInput({ inputPath, userMap: loadUserMapFile(userMap).userMap });
+  assert.equal(writeOutputs(out, converted).ok, true);
+  assert.equal(verifyDirectory(out).verified, true);
+  // Rehash both files so stale checksums cannot mask missing semantic checks.
+  function rewrite(change) {
+    const [p, m, plan] = [converted.payloadText, converted.manifestText, converted.planText].map(s => JSON.parse(s));
+    change(p, m, plan);
+    plan.outputs.payload_sha256 = sha256Prefixed(stableJson(p));
+    plan.outputs.artifact_manifest_sha256 = sha256Prefixed(stableJson(m));
+    for (const [key, obj] of Object.entries({ payload: p, manifest: m, plan })) {
+      fs.writeFileSync(path.join(out, OUTPUT_FILES[key]), stableJson(obj));
+    }
+    const result = verifyDirectory(out);
+    assert.equal(result.verified, false, change.toString());
+    assert.ok(result.errors.length);
+    return result;
+  }
+  return { root, out, converted, rewrite };
+}
+
+test("offline AgentAtrium: recompute identities, graph, ACLs, approval, projections and counts", t => {
+  const { rewrite } = bundle(t, agentExport);
+  for (const change of [
+    (p, m, l) => l.id_map.pop(), (p, m, l) => l.id_map.push(l.id_map[0]),
+    (p, m, l) => l.id_map[0].atrium_id = p.projects[0].id,
+    p => p.tasks[0].dedupe_key += "-changed", p => p.tasks[0] = p.tasks[1],
+    p => p.tasks[0].status = "ready", p => p.tasks[0].title = "x".repeat(201),
+    p => p.tasks[0].depends_on_task_ids = [p.tasks[0].id],
+    p => p.goals[0].child_count++, p => p.run_events[0].task_id = p.goals[0].task_id,
+    p => p.memberships[0].account_id = p.projects[0].id,
+    p => p.design_studies[0].decisions[0].variant_id = p.tasks[0].id,
+    (p, m, l) => {
+      p.knowledge_documents[0].status = "active";
+      l.counts.import.knowledge_documents.active++;
+      l.counts.import.knowledge_documents.proposed--;
+    },
+    (p, m, l) => l.counts.import.artifact_bytes++, (p, m, l) => delete l.counts.import.design_variants,
+    (p, m) => m.artifacts[0].filename = "../leak", p => p.artifacts = null,
+    (p, m, l) => { p.run_events.pop(); l.counts.import.run_events--; },
+  ]) rewrite(change);
+});
+
+test("offline Redline: session-scoped visual links, annotation copies, bounds and trace", t => {
+  const { rewrite } = bundle(t, redlineExport);
+  for (const change of [
+    p => p.captures[0].round_id = p.rounds.find(r => r.capture_id !== p.captures[0].id).id,
+    p => p.captures[0].media.artifact_id = p.captures[1].media.artifact_id,
+    p => p.captures[0].media.size_bytes++, p => delete p.captures.find(c => c.trace_artifact_id).trace_artifact_id,
+    p => p.rounds[0].artifacts.pop(), p => p.rounds[0].artifacts[0].sha256 = "wrong",
+    p => p.captures[0].annotations.pop(), p => p.annotations[0].note = "changed",
+    p => {
+      const a = p.captures.find(c => c.kind === "video").annotations[0];
+      a.time.end_ms = 99999;
+      p.annotations.find(b => b.id === a.id).time = a.time;
+    },
+    (p, m, l) => {
+      const i = p.artifacts.findIndex(a => a.kind === "legacy_review");
+      p.artifacts.splice(i, 1);
+      m.artifacts.splice(i, 1);
+      m.counts.artifacts--;
+      l.counts.import.artifacts--;
+      l.id_map = l.id_map.filter(e => !e.legacy_id.endsWith(":review_md"));
+    },
+  ]) rewrite(change);
+});
+
+test("rehashing a text blob with a credential cannot pass independent verification", t => {
+  const { rewrite, out } = bundle(t, agentExport);
+  const result = rewrite((p, m, l) => {
+    const a = p.artifacts.find(a => a.kind === "verify_log");
+    const blob = m.blobs.find(b => b.storage_key === a.storage_key);
+    fs.unlinkSync(path.join(out, blob.path));
+    const bytes = Buffer.from("Authorization: Bearer TEST_FAKE_SECRET_X");
+    const sha256 = sha256Prefixed(bytes);
+    const storage_key = storageKeyForSha256Hex(sha256.slice(7));
+    l.counts.import.artifact_bytes = m.counts.total_bytes += bytes.length - blob.size_bytes;
+    for (const item of [a, m.artifacts.find(b => b.id === a.id), blob]) Object.assign(item, {storage_key, sha256, size_bytes: bytes.length});
+    blob.path = `artifacts/${storage_key}`;
+    fs.mkdirSync(path.dirname(path.join(out, blob.path)), {recursive: true});
+    fs.writeFileSync(path.join(out, blob.path), bytes);
+  });
+  assert.ok(result.errors.some(e => e.code === "secret_detected"));
+});
+
+test("failed verification never echoes untrusted report fields or filenames", t => {
+  const { rewrite, out } = bundle(t, redlineExport);
+  const marker = "atr_pat_TEST_FAKE_CREDENTIAL";
+  rewrite((p, m, l) => l.redactions.total = marker);
+  fs.symlinkSync(out, path.join(out, "artifacts", marker), "dir");
+  const result = runCli(["verify", "--dir", out, "--json"]);
+  assert.equal(result.status, 1);
+  assert.ok(!result.stdout.includes(marker));
+});
+
+test("writer preserves sibling files and refuses symlink ancestors; verify rejects unexpected root entries", t => {
+  const { root, out, converted } = bundle(t, agentExport);
+  const target = path.join(root, "target");
+  const sibling = `${target}.tmp-legacy-import`;
+  fs.mkdirSync(sibling);
+  fs.writeFileSync(path.join(sibling, "keep"), "keep");
+  assert.ok(writeOutputs(target, converted).ok);
+  assert.ok(fs.existsSync(path.join(sibling, "keep")));
+  const alias = path.join(root, "alias");
+  fs.symlinkSync(root, alias, "dir");
+  assert.equal(writeOutputs(path.join(alias, "outside"), converted).ok, false);
+  assert.equal(verifyDirectory(path.join(alias, "bundle")).ok, false);
+  fs.writeFileSync(path.join(out, "extra"), "extra");
+  assert.equal(verifyDirectory(out).ok, false);
+});
+
+test("source conversion rejects cross-project references, dependency cycles and disguised binary evidence", t => {
+  const { root } = bundle(t, agentExport);
+  const inputPath = path.join(root, "export.json");
+  const artifactRoot = path.join(fixtures, "artifacts");
+  for (const change of [
+    raw => raw.artifacts[1].project_id = "proj-archive",
+    raw => raw.artifacts[1].task_id = "task-audit",
+    raw => raw.tasks[1].depends_on_task_ids = ["task-child-2"],
+    raw => raw.knowledge_documents[0].citations = [{kind: "task", reference: "task-archived"}],
+    raw => raw.artifacts[1].mime = "image/png",
+  ]) {
+    const raw = JSON.parse(fs.readFileSync(agentExport));
+    change(raw);
+    fs.writeFileSync(inputPath, JSON.stringify(raw));
+    assert.equal(convertInput({inputPath, artifactRoot}).ok, false, change.toString());
+  }
+});
+
+test("unsafe input ancestors, source overlap, linked artifacts and empty artifact roots", t => {
+  const { root, out, converted } = bundle(t, agentExport);
+  assert.equal(runCli(["verify", "--dir", out, "--user-map", userMap]).status, 2);
+  const source = path.join(root, "source");
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, "export.json"), JSON.stringify({
+    schema: "atrium.legacy.agentatrium.export.v1", exported_at: "2026-10-12T12:00:00Z",
+  }));
+  const alias = path.join(root, "alias");
+  fs.symlinkSync(source, alias, "dir");
+  assert.equal(convertInput({ inputPath: path.join(alias, "export.json") }).ok, false);
+  const empty = convertInput({ inputPath: source });
+  assert.equal(writeOutputs(path.join(source, "output"), empty).ok, false);
+  assert.deepEqual(fs.readdirSync(source), ["export.json"]);
+  const emptyBundle = path.join(root, "empty");
+  assert.ok(writeOutputs(emptyBundle, empty).ok);
+  assert.ok(verifyDirectory(emptyBundle).ok);
+  fs.rmdirSync(path.join(emptyBundle, "artifacts"));
+  fs.symlinkSync(source, path.join(emptyBundle, "artifacts"), "dir");
+  assert.equal(verifyDirectory(emptyBundle).ok, false);
+  const file = path.join(out, converted.manifest.blobs[0].path);
+  fs.linkSync(file, path.join(root, "elsewhere"));
+  assert.equal(verifyDirectory(out).ok, false);
+});
+
+test("credentials in nested JSON and environment assignments are removed before staging", t => {
+  const { root } = bundle(t, agentExport);
+  const inputPath = path.join(root, "export.json");
+  const raw = JSON.parse(fs.readFileSync(agentExport));
+  const fake = "TEST_FAKE_NEW_VALUE";
+  raw.run_events[0].payload.extra = { token: fake, session_token: fake };
+  raw.tasks[0].description = `SMTP_PASSWORD = \"${fake} with spaces\"`;
+  fs.writeFileSync(inputPath, JSON.stringify(raw));
+  const result = convertInput({ inputPath, artifactRoot: path.join(fixtures, "artifacts") });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.payload.run_events[0].payload.extra, {});
+  assert.ok(!result.payloadText.includes(fake));
+  raw.tasks[0].id = "atr_pat_TEST_FAKE_NEW_VALUE";
+  raw.tasks[0].status = "invalid";
+  raw.tasks[0].extra = "unsupported";
+  fs.writeFileSync(inputPath, JSON.stringify(raw));
+  const failure = runCli(["plan", "--input", inputPath, "--json"]);
+  assert.equal(failure.status, 1);
+  assert.ok(!failure.stdout.includes(fake));
+});
+
+test("reject untrusted policy, unknown record fields, duplicate JSON keys and inconsistent manifests", t => {
+  const { rewrite, out, converted } = bundle(t, agentExport);
+  rewrite(p => p.policy.memberships = "grant_admin");
+  rewrite(p => p.tasks[0].worker_token = { nested: true });
+  rewrite(p => p.tasks[0].auto_queue = true);
+  rewrite((p, m) => m.artifacts[0].run_id = p.runs[0].id);
+  rewrite((p, m) => m.blobs[0].path = "../outside");
+  rewrite((p, m) => m.blobs[0] = m.blobs[1]);
+  rewrite((p, m, l) => l.counts.import.artifact_blobs++);
+  const payload = converted.payloadText.replace('{\n', '{\n  "tasks": [], \n');
+  const plan = JSON.parse(converted.planText);
+  plan.outputs.payload_sha256 = sha256Prefixed(payload);
+  fs.writeFileSync(path.join(out, OUTPUT_FILES.payload), payload);
+  fs.writeFileSync(path.join(out, OUTPUT_FILES.plan), stableJson(plan));
+  const result = verifyDirectory(out);
+  assert.ok(result.errors.some(e => e.code === "noncanonical_json"));
 });
