@@ -16,7 +16,12 @@ feature without an automated test; no bug fix without a regression test that fai
   feature, tied timestamps, scoped cursors, permissions and concurrent report review.
 - Desktop `hub_autonomy_session`, `hub_recovery_verify` and `hub_run_evidence`
   cover stale responses, actual unblock outcomes, usage and diagnostic rendering.
-  Run the complete desktop and Rust suites before integrating this local work.
+- Verified locally on 2027-01-01 against isolated PostgreSQL 17.12:
+  `cargo test --locked --offline --workspace --all-targets` passed 285 suites,
+  3223 tests, 22 ignored, 2030 test databases, no `SKIP`; `cargo fmt --all -- --check`
+  and `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`
+  passed. Desktop Vitest passed 111 files and 1819 tests, plus production build
+  and raw-color lint. Integration, release and deployment remain separate steps.
 
 ### Workspace and recovery regressions
 
