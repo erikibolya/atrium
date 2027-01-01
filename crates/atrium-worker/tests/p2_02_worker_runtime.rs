@@ -8,6 +8,9 @@ mod task;
 
 include!("p2_02_worker_runtime/fixture.rs");
 
+#[path = "p2_02_worker_runtime/renewal.rs"]
+mod renewal;
+
 use atrium_core::{AttemptBudget, FailureReason};
 use atrium_worker::client::{ClientError, WorkerClient};
 use atrium_worker::config::WorkerRuntimeKind;

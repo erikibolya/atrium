@@ -24,6 +24,7 @@ use crate::opencode::SessionStats;
 use crate::proof::{HttpProofRoundUploader, ProofRoundUploader};
 use crate::runtime::{
     CommandCancelReason, CommandContext, CommandExecutionResult, PhaseAuthorizationError,
+    VERIFY_MIDDLE_MARKER, head_tail_chars,
 };
 use crate::worktree::{
     CleanupOutcome, CleanupRequest, PrepareRequest, PreparedWorktree, WorktreeError,
@@ -148,12 +149,15 @@ fn add_selection_diagnostics(
 /// The ledger settles one entry per phase. Distinct sessions within that phase are additive;
 /// partial observations retain their known values without claiming a complete total.
 #[derive(serde::Serialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent counters and the legacy combined token flag.
 struct PhaseUsage {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cost_micros: Option<u64>,
     cost_known: bool,
     tokens_known: bool,
+    input_tokens_known: bool,
+    output_tokens_known: bool,
 }
 
 impl PhaseUsage {
@@ -162,14 +166,17 @@ impl PhaseUsage {
         let input_tokens = usage.and_then(|usage| usage.input_tokens);
         let output_tokens = usage.and_then(|usage| usage.output_tokens);
         let cost_micros = usage.and_then(|usage| usage.cost_micros);
+        let input_tokens_known = input_tokens.is_some() && usage.is_some_and(|u| u.input_complete);
+        let output_tokens_known =
+            output_tokens.is_some() && usage.is_some_and(|u| u.output_complete);
         Self {
             input_tokens,
             output_tokens,
             cost_micros,
             cost_known: cost_micros.is_some() && usage.is_some_and(|usage| usage.cost_complete),
-            tokens_known: input_tokens.is_some()
-                && output_tokens.is_some()
-                && usage.is_some_and(crate::opencode::UsageInfo::tokens_complete),
+            tokens_known: input_tokens_known && output_tokens_known,
+            input_tokens_known,
+            output_tokens_known,
         }
     }
 
@@ -183,7 +190,9 @@ impl PhaseUsage {
         self.input_tokens = subtotal(self.input_tokens, other.input_tokens);
         self.output_tokens = subtotal(self.output_tokens, other.output_tokens);
         self.cost_micros = subtotal(self.cost_micros, other.cost_micros);
-        self.tokens_known &= other.tokens_known;
+        self.input_tokens_known &= other.input_tokens_known;
+        self.output_tokens_known &= other.output_tokens_known;
+        self.tokens_known = self.input_tokens_known && self.output_tokens_known;
         self.cost_known &= other.cost_known;
     }
 }
@@ -1113,14 +1122,7 @@ pub(super) async fn execute(
                     .signal(
                         "error",
                         "verify.finished",
-                        json!({
-                            "command": redactor.text(&verify_command, 1024),
-                            "exit_code": result.exit.code,
-                            "timed_out": true,
-                            "duration_ms": duration_ms,
-                            "output_truncated": output_truncated,
-                            "output": redactor.text(&output, 1000),
-                        }),
+                        verify_finished_fields(&evidence, &verify_command, &redactor),
                     )
                     .await;
                 return finish_failure(
@@ -1181,14 +1183,7 @@ pub(super) async fn execute(
                     .signal(
                         "error",
                         "verify.finished",
-                        json!({
-                            "command": redactor.text(&verify_command, 1024),
-                            "exit_code": result.exit.code,
-                            "timed_out": false,
-                            "duration_ms": duration_ms,
-                            "output_truncated": output_truncated,
-                            "output": redactor.text(&output, 1000),
-                        }),
+                        verify_finished_fields(&evidence, &verify_command, &redactor),
                     )
                     .await;
                 return finish_failure(
@@ -1208,14 +1203,7 @@ pub(super) async fn execute(
                 .signal(
                     "info",
                     "verify.finished",
-                    json!({
-                        "command": redactor.text(&verify_command, 1024),
-                        "exit_code": result.exit.code,
-                        "timed_out": false,
-                        "duration_ms": duration_ms,
-                        "output_truncated": output_truncated,
-                        "output": redactor.text(&output, 1000),
-                    }),
+                    verify_finished_fields(&evidence, &verify_command, &redactor),
                 )
                 .await;
             events.progress(0.75, "verify passed").await;
@@ -1869,20 +1857,16 @@ async fn run_agent_phase(
             AgentPhase::Success(usage, success.summary)
         }
         Err(failure) => {
-            let cancelled = failure.error.is_cancelled() && context.cancellation.is_cancelled();
-            if cancelled {
-                // Cancellation after the session reported stats still preserves actual usage.
-                if failure.stats.is_some() {
-                    acc.record_phase_usage("agent", failure.stats.as_ref());
-                }
-                acc.agent = failure_agent_stats(&failure, redactor, &selection);
-                return AgentPhase::Cancelled;
-            }
-            let usage = failure.stats.as_ref().map(contract_usage);
+            // A started session remains billable even when cancellation interrupted
+            // stats collection. Keep that phase with unknown counters.
             if failure.session_id.is_some() || failure.stats.is_some() {
                 acc.record_phase_usage("agent", failure.stats.as_ref());
             }
             acc.agent = failure_agent_stats(&failure, redactor, &selection);
+            if failure.error.is_cancelled() && context.cancellation.is_cancelled() {
+                return AgentPhase::Cancelled;
+            }
+            let usage = failure.stats.as_ref().map(contract_usage);
             acc.dirty_tree = context
                 .services
                 .worktree()
@@ -2738,62 +2722,45 @@ fn combine_verify_output(
     }
 }
 
+fn verify_finished_fields(
+    evidence: &VerifyEvidence,
+    command: &str,
+    redactor: &ExecRedactor,
+) -> serde_json::Value {
+    let output = redactor.config().redact_text(&evidence.output);
+    let summary = head_tail_chars(&output, 1000, VERIFY_MIDDLE_MARKER);
+    json!({
+        "command": redactor.text(command, 1024),
+        "exit_code": evidence.exit_code,
+        "timed_out": evidence.timed_out,
+        "duration_ms": evidence.duration_ms,
+        "output_truncated": evidence.output_truncated || summary != output,
+        "output": summary,
+    })
+}
+
 fn bound_verify_output(
     raw: &str,
     redactor: &ExecRedactor,
     max_output_bytes: usize,
 ) -> (String, bool) {
     let redacted = redactor.config().redact_text(raw);
-    let mut truncated = false;
-    let max_chars = 16_000;
-    let text = if redacted.chars().count() > max_chars {
-        truncated = true;
-        head_tail_chars(
-            &redacted,
-            max_chars,
-            "\n...[verify output middle truncated]...\n",
-        )
-    } else {
-        atrium_core::redaction::bound_text(&redacted, redacted.chars().count().max(1))
-    };
-    let mut capped = text.clone();
-    if capped.len() > max_output_bytes {
-        truncated = true;
-        let marker = VERIFY_TRUNCATION_MARKER;
-        if max_output_bytes <= marker.len() {
-            let mut end = max_output_bytes.min(capped.len());
-            while end > 0 && !capped.is_char_boundary(end) {
-                end -= 1;
-            }
-            capped.truncate(end);
-        } else {
-            let budget = max_output_bytes - marker.len();
-            let mut end = budget.min(capped.len());
-            while end > 0 && !capped.is_char_boundary(end) {
-                end -= 1;
-            }
-            capped.truncate(end);
-            capped.push_str(marker);
-        }
+    let text = head_tail_chars(&redacted, 16_000, VERIFY_MIDDLE_MARKER);
+    if text.len() <= max_output_bytes {
+        let truncated = text != redacted;
+        return (text, truncated);
     }
-    (capped, truncated)
-}
-
-fn head_tail_chars(text: &str, max_chars: usize, marker: &str) -> String {
-    let total = text.chars().count();
-    let marker_chars = marker.chars().count();
-    if total <= max_chars {
-        return text.to_owned();
+    let marker = VERIFY_TRUNCATION_MARKER;
+    if max_output_bytes <= marker.len() {
+        return (
+            text[..text.floor_char_boundary(max_output_bytes)].to_owned(),
+            true,
+        );
     }
-    if max_chars <= marker_chars {
-        return text.chars().take(max_chars).collect();
-    }
-    let keep = max_chars - marker_chars;
-    let head_chars = keep / 3;
-    let tail_chars = keep - head_chars;
-    let head: String = text.chars().take(head_chars).collect();
-    let tail: String = text.chars().skip(total - tail_chars).collect();
-    format!("{head}{marker}{tail}")
+    let budget = max_output_bytes - marker.len();
+    let head = text.floor_char_boundary(budget / 3);
+    let tail = text.ceil_char_boundary(text.len() - (budget - head));
+    (format!("{}{marker}{}", &text[..head], &text[tail..]), true)
 }
 
 /// Extracts compact, high-signal test lines from a full verify output before its head/tail bound.
@@ -3559,7 +3526,58 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_verify_highlights, head_tail_chars};
+    use super::{
+        ExecRedactor, VerifyEvidence, bound_verify_output, extract_verify_highlights,
+        head_tail_chars, verify_finished_fields,
+    };
+
+    #[test]
+    fn verify_compaction_log_marks_its_own_cut_and_preserves_endpoints() {
+        let redactor = ExecRedactor {
+            config: atrium_core::redaction::RedactionConfig::default()
+                .with_known_secret("hidden-value"),
+        };
+        for (len, upstream, exit_code, timed_out) in [
+            (1000, false, Some(0), false),
+            (1001, false, Some(1), false),
+            (8000, false, None, true),
+            (50, true, Some(0), false),
+        ] {
+            let evidence = VerifyEvidence {
+                command: "test".into(),
+                exit_code,
+                timed_out,
+                duration_ms: 42,
+                output: format!("START{}END", "ž".repeat(len - 8)),
+                output_truncated: upstream,
+            };
+            let fields = verify_finished_fields(&evidence, "test hidden-value", &redactor);
+            assert_eq!(fields["output_truncated"], upstream || len > 1000);
+            let output = fields["output"].as_str().unwrap();
+            assert!(output.starts_with("START") && output.ends_with("END"));
+            assert_eq!(output.chars().count(), len.min(1000));
+            assert_eq!(fields["duration_ms"], 42);
+            assert_eq!(fields["timed_out"], timed_out);
+            assert_eq!(fields["exit_code"], serde_json::json!(exit_code));
+            assert!(!fields.to_string().contains("hidden-value"));
+        }
+    }
+
+    #[test]
+    fn verify_compaction_byte_cap_preserves_redacted_utf8_endpoints() {
+        let redactor = ExecRedactor {
+            config: atrium_core::redaction::RedactionConfig::default()
+                .with_known_secret("hidden-value"),
+        };
+        let (output, cut) = bound_verify_output(
+            &format!("START{} hidden-value END", "🌏".repeat(100)),
+            &redactor,
+            128,
+        );
+        assert!(cut && output.len() <= 128);
+        assert!(output.starts_with("START") && output.ends_with("END"));
+        assert!(!output.contains("hidden-value"));
+    }
 
     #[test]
     fn head_tail_chars_keeps_head_and_tail_within_cap() {

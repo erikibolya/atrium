@@ -1,16 +1,18 @@
 use super::*;
 use crate::config::{DATA_DIR_ENV, TOKEN_FILE_ENV};
 use crate::update::policy::{UPDATE_JOB_ENV, UPDATE_ROOT_ENV};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let path = std::env::current_dir()
+        // Resolve system temp aliases before deliberately testing linked ancestors.
+        let path = std::env::temp_dir()
+            .canonicalize()
             .unwrap()
             .join(format!("disk-test-{}", getrandom::u64().unwrap()));
-        fs::create_dir(&path).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         let token = path.join("token");
         fs::write(&token, "atr_agt_test").unwrap();
         fs::set_permissions(token, fs::Permissions::from_mode(0o600)).unwrap();

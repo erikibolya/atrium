@@ -1,9 +1,9 @@
-// Shared by the P2-02 integration target and the private disk guard runtime tests.
+// Shared by the P2-02 integration target and the private runtime tests.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -325,6 +325,15 @@ struct FakeState {
     event_attempts: AtomicUsize,
     event_batches: Mutex<Vec<(CommandId, WorkerEventBatchRequest)>>,
     lease_renewals: Mutex<Vec<(LeaseId, LeaseExtendRequest)>>,
+    server_ahead_ms: AtomicI64,
+    claim_processing_ms: AtomicU64,
+    claim_delay_ms: AtomicU64,
+    phase_delay_ms: AtomicU64,
+    periodic_fault: Mutex<Option<(usize, FakeReply)>>,
+    first_periodic_processing_ms: AtomicU64,
+    periodic_delay_ms: AtomicU64,
+    periodic_ready: tokio::sync::Notify,
+    hold_reviewer: AtomicBool,
     reviewer_replies: Mutex<VecDeque<Option<FakeReply>>>,
     heartbeat_stale: AtomicBool,
     heartbeat_revoked: AtomicBool,
@@ -354,6 +363,15 @@ impl FakeState {
             event_attempts: AtomicUsize::new(0),
             event_batches: Mutex::new(Vec::new()),
             lease_renewals: Mutex::new(Vec::new()),
+            server_ahead_ms: AtomicI64::new(0),
+            claim_processing_ms: AtomicU64::new(0),
+            claim_delay_ms: AtomicU64::new(0),
+            phase_delay_ms: AtomicU64::new(0),
+            periodic_fault: Mutex::new(None),
+            first_periodic_processing_ms: AtomicU64::new(0),
+            periodic_delay_ms: AtomicU64::new(0),
+            periodic_ready: tokio::sync::Notify::new(),
+            hold_reviewer: AtomicBool::new(false),
             reviewer_replies: Mutex::new(VecDeque::new()),
             heartbeat_stale: AtomicBool::new(false),
             heartbeat_revoked: AtomicBool::new(false),
@@ -385,7 +403,7 @@ impl FakeState {
                 &RegisterResponse {
                     worker_id: id_worker(),
                     protocol_version: WORKER_PROTOCOL_VERSION,
-                    server_time: timestamp_now(),
+                    server_time: self.server_now(),
                     heartbeat_interval_ms: 30,
                     lease_ttl_ms: 1_000,
                     claim_wait_max_ms: 0,
@@ -425,7 +443,7 @@ impl FakeState {
             return FakeReply::json(
                 200,
                 &HeartbeatResponse {
-                    server_time: timestamp_now(),
+                    server_time: self.server_now(),
                     desired_state: WorkerDesiredState::Run,
                     lease_ttl_ms: 1_000,
                     heartbeat_interval_ms: 30,
@@ -454,7 +472,16 @@ impl FakeState {
                 .ok()
                 .and_then(|mut queue| queue.pop_front());
             return match command {
-                Some(command) => FakeReply::json(200, &ClaimResponse { command }),
+                Some(mut command) => {
+                    let ahead = self.server_ahead_ms.load(Ordering::SeqCst);
+                    if ahead != 0 || self.claim_processing_ms.load(Ordering::SeqCst) != 0 {
+                        let duration = command.expires_at.unix_millis() - command.issued_at.unix_millis();
+                        let issued = self.server_now().unix_millis();
+                        command.issued_at = Timestamp::from_unix_millis(issued).unwrap();
+                        command.expires_at = Timestamp::from_unix_millis(issued + duration).unwrap();
+                    }
+                    FakeReply::json(200, &ClaimResponse { command })
+                }
                 None => FakeReply {
                     status: 204,
                     body: String::new(),
@@ -583,7 +610,8 @@ impl FakeState {
                 renewals.push((lease_id, request.clone()));
             }
             let expires_at = Timestamp::from_unix_millis(
-                timestamp_now().unix_millis() + i64::try_from(request.extend_ms).unwrap_or(1_000),
+                self.server_now().unix_millis()
+                    + i64::try_from(request.extend_ms).unwrap_or(1_000),
             )
             .unwrap_or_else(|_| timestamp_now());
             return FakeReply::json(
@@ -595,6 +623,10 @@ impl FakeState {
             );
         }
         FakeReply::error(404, "not_found", "Not found.")
+    }
+
+    fn server_now(&self) -> Timestamp {
+        Timestamp::from_unix_millis(timestamp_now().unix_millis() + self.server_ahead_ms.load(Ordering::SeqCst)).unwrap()
     }
 }
 
@@ -822,13 +854,56 @@ async fn handle_fake_connection(stream: TcpStream, state: Arc<FakeState>) -> std
             body: body.clone(),
         });
     }
-    // Only intercept the named phase. Periodic lease renewal must stay healthy.
+    // Named phase requests and periodic renewal can fail independently.
+    let periodic =
+        raw_path.starts_with("/api/v1/worker/leases/") && raw_path.ends_with("/heartbeat");
     let reply = if raw_path.ends_with("/heartbeat?phase=reviewer") {
+        if state.hold_reviewer.load(Ordering::SeqCst) {
+            // Hold the response until the client drops the in-flight preflight.
+            reader.read_to_end(&mut Vec::new()).await?;
+            return Ok(());
+        }
         state.reviewer_replies.lock().unwrap().pop_front().flatten()
+    } else if periodic {
+        match state.periodic_fault.lock().unwrap().as_mut() {
+            Some((0, reply)) => Some(reply.clone()),
+            Some((remaining, _)) => {
+                *remaining -= 1;
+                None
+            }
+            None => None,
+        }
     } else {
         None
+    };
+    if periodic {
+        let processing = state.first_periodic_processing_ms.swap(0, Ordering::SeqCst);
+        state.periodic_ready.notify_one();
+        if processing > 0 {
+            // The phase can reach the server before this request acquires its lock.
+            tokio::time::sleep(Duration::from_millis(processing)).await;
+        }
     }
-    .unwrap_or_else(|| state.respond(&method, &path, &body));
+    if raw_path.ends_with("/claim") {
+        let processing = state.claim_processing_ms.load(Ordering::SeqCst);
+        if processing > 0 {
+            tokio::time::sleep(Duration::from_millis(processing)).await;
+        }
+    }
+    let reply = reply.unwrap_or_else(|| state.respond(&method, &path, &body));
+    // Delay the response after the server has already chosen the expiry.
+    let delay = if periodic {
+        state.periodic_delay_ms.load(Ordering::SeqCst)
+    } else if raw_path.ends_with("/heartbeat?phase=reviewer") {
+        state.phase_delay_ms.load(Ordering::SeqCst)
+    } else if raw_path.ends_with("/claim") && reply.status == 200 {
+        state.claim_delay_ms.load(Ordering::SeqCst)
+    } else {
+        0
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nConnection: close\r\nCache-Control: no-store\r\n",
         reply.status,
