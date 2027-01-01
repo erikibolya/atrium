@@ -323,6 +323,20 @@ pub struct ReviewFinding {
     pub message: String,
 }
 
+impl ReviewFinding {
+    /// Shortens already redacted fields for transport or display, retaining
+    /// distinct locations and the human-evidence requirement.
+    #[must_use]
+    pub fn bounded(&self, file_limit: usize, message_limit: usize) -> Self {
+        use atrium_core::ReviewFeedbackPolicy;
+        Self {
+            file: ReviewFeedbackPolicy::bounded_location(&self.file, file_limit),
+            message: ReviewFeedbackPolicy::bounded_evidence(&self.message, message_limit),
+            ..*self
+        }
+    }
+}
+
 impl From<atrium_core::ReviewFinding> for ReviewFinding {
     fn from(value: atrium_core::ReviewFinding) -> Self {
         Self {

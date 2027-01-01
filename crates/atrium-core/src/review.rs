@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::model::TaskStatus;
 
+mod excerpt;
+
 /// Reviewer verdict recorded as evidence; it is never the final task decision by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -645,30 +647,41 @@ impl ReviewFeedbackPolicy {
     /// Do not infer this from references to builds, digests, missing tests or documents.
     #[must_use]
     pub fn requires_human_evidence(text: &str) -> bool {
-        if text.trim_start().starts_with("[requires_human_evidence]") {
-            return true;
-        }
-        text.split(['.', '!', '?', ';', '\n']).any(|sentence| {
-            let normalized = sentence
-                .trim_start_matches([' ', '-', '*', '\t'])
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase();
-            [
-                "deployment-owner evidence is required",
-                "requires deployment-owner evidence",
-                "deployment-owner evidence required",
-                "only the deployment owner can provide",
-                "owner-supplied evidence is required",
-            ]
-            .iter()
-            .any(|phrase| {
-                normalized
-                    .strip_prefix(phrase)
-                    .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', ':', ',']))
+        Self::human_evidence_request(text).is_some()
+    }
+
+    /// Locate the actual request so a bounded decision or retry can tell the
+    /// owner what to provide. Use the same recognition rules as the gate.
+    #[must_use]
+    pub fn human_evidence_request(text: &str) -> Option<&str> {
+        let tagged = text.trim_start().strip_prefix("[requires_human_evidence]");
+        let body = tagged.unwrap_or(text);
+        let separators = ['.', '!', '?', ';', '\n'];
+        body.split_inclusive(separators)
+            .find(|sentence| {
+                let normalized = sentence
+                    .trim_end_matches(separators)
+                    .trim_start_matches([' ', '-', '*', '\t'])
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                [
+                    "deployment-owner evidence is required",
+                    "requires deployment-owner evidence",
+                    "deployment-owner evidence required",
+                    "only the deployment owner can provide",
+                    "owner-supplied evidence is required",
+                ]
+                .iter()
+                .any(|phrase| {
+                    normalized
+                        .strip_prefix(phrase)
+                        .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', ':', ',']))
+                })
             })
-        })
+            .map(str::trim)
+            .or_else(|| tagged.map(|_| text.trim_start()))
     }
 
     /// Evaluates one review rejection deterministically.

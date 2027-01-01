@@ -160,11 +160,11 @@ impl RunStatusCountsView {
 /// Verify outcome counts for runs in the resolved window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VerifyMetricsView {
-    /// Runs whose record has `verify_exit_code = 0`.
+    /// Runs with `verify_exit_code = 0` and no recorded verification timeout.
     pub passed: u64,
-    /// Runs whose record has a non-zero `verify_exit_code`.
+    /// Runs with a nonzero `verify_exit_code` or a verification timeout in the latest stored task receipt.
     pub failed: u64,
-    /// Runs with no recorded verify exit code (verify not run or not recorded).
+    /// Runs with neither a recorded verification exit code nor a verification timeout.
     pub not_run: u64,
     /// Sum of `passed`, `failed` and `not_run`.
     pub total: u64,

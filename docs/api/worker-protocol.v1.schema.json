@@ -4565,7 +4565,7 @@
       "type": "string"
     },
     "TokenUsage": {
-      "description": "Usage/cost accounting carried by run evidence and worker results.\n\nMonetary values use integer micro-units (`cost_micros`) rather than floating-point money.\nUnreported runtime values are represented as zero with server-side bounds/tests documenting\nthe limitation; no float money appears on the wire.",
+      "description": "Usage/cost accounting carried by run evidence and worker results.\n\nMonetary values use integer micro-units (`cost_micros`) rather than floating-point money.\nUnreported values use zero for compatibility. On run views consult `usage_status`\nto distinguish a complete count, a reported subtotal and an unknown amount.",
       "properties": {
         "cost_micros": {
           "description": "Monetary cost in integer micro-units.",
