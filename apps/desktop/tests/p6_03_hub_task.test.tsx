@@ -45,7 +45,9 @@ function managerSession() {
 async function openTask(api: ReturnType<typeof createFakeHubApi>, queryClient?: QueryClient) {
   render(<HubModule api={api} preferencesCache={memoryCache()} initialProjectId={PROJECT_ID}
     initialTaskId={TASK_ID} {...(queryClient ? { queryClient } : {})} />);
-  return screen.findByRole("region", { name: "Overview" });
+  // The loading placeholder already has the Overview label.
+  await waitFor(() => expect(document.querySelector('[data-hub-view="task"]')).toHaveAttribute("data-task-id", TASK_ID));
+  return screen.getByRole("region", { name: "Overview" });
 }
 
 async function openTaskFromBoard(
