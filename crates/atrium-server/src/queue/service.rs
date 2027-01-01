@@ -14,8 +14,6 @@
 //! All timestamps are explicit `OffsetDateTime` values supplied by callers/tests so expiry and
 //! recovery tests never sleep; in production callers pass the server clock.
 
-use std::collections::BTreeMap;
-
 use atrium_contracts::model_defaults::EffectiveModel;
 use atrium_core::{BlockReason, FailureReason, RunStateMachine, RunStatus, TaskStatus};
 use serde_json::{Value, json};
@@ -39,12 +37,12 @@ use crate::queue::model::{
     CommandKind, CompleteCommandRequest, CompletionContext, CompletionOutcome, CreateTaskInput,
     DEFAULT_EVENT_FETCH_LIMIT, EnqueueMergeRunRequest, EnqueueOutcome, EnqueueRunTaskRequest,
     EventBatchAck, EventQuery, EventRecord, InsertReviewDecisionInput, LeaseRenewal,
-    MAX_EVENT_BATCH_SIZE, MAX_EVENT_FETCH_LIMIT, MAX_PAYLOAD_BYTES, MAX_RESULT_BYTES,
-    NoopCompletionHook, ProjectLoopRecord, QueueActor, QueueTaskOutcome, QueueTaskRequest,
-    RecoveredCommand, RecoveryReport, ReleaseLeaseRequest, RenewLeaseRequest, ReviewDecisionRecord,
-    RunRecord, RunRecoveryOutcome, RunTransitionInput, SetProjectLoopStateRequest,
-    TaskCancelOutcome, TaskListFilter, TaskRecord, TaskReviewStateInput, TaskTransitionInput,
-    UpdateRunInput, UpdateTaskInput, WorkerCommandRecord, WorkerHeartbeatUpdate, WorkerRecord,
+    MAX_EVENT_FETCH_LIMIT, MAX_PAYLOAD_BYTES, MAX_RESULT_BYTES, NoopCompletionHook,
+    ProjectLoopRecord, QueueActor, QueueTaskOutcome, QueueTaskRequest, RecoveredCommand,
+    RecoveryReport, ReleaseLeaseRequest, RenewLeaseRequest, ReviewDecisionRecord, RunRecord,
+    RunRecoveryOutcome, RunTransitionInput, SetProjectLoopStateRequest, TaskCancelOutcome,
+    TaskListFilter, TaskRecord, TaskReviewStateInput, TaskTransitionInput, UpdateRunInput,
+    UpdateTaskInput, WorkerCommandRecord, WorkerHeartbeatUpdate, WorkerRecord,
     WorkerRevocationOutcome, WorkerStatus, normalize_json_value, normalize_object_payload,
     unix_millis, validate_event_type,
 };
@@ -63,6 +61,7 @@ use crate::queue::tx::{
 };
 use crate::tokens::grant::{Check, Credential};
 
+mod events;
 mod expiry;
 mod merge;
 mod publication;
@@ -552,6 +551,7 @@ impl QueueService {
             "SELECT c.id FROM worker_commands c ",
             "JOIN tasks t ON t.id = c.task_id AND t.deleted_at IS NULL ",
             "WHERE c.status = 'queued' ",
+            "AND (c.available_at IS NULL OR c.available_at <= $3) ",
             "AND c.dependency_deferred_at IS NULL ",
             "AND c.project_id = ANY($1) ",
             "AND c.kind = ANY($2) ",
@@ -1662,7 +1662,6 @@ impl QueueService {
             .await
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn append_delivery(
         &self,
         request: &AppendWorkerEventsRequest,
@@ -1672,32 +1671,7 @@ impl QueueService {
         if request.lease_token.trim().is_empty() {
             return Err(QueueError::LeaseLost);
         }
-        if request.events.is_empty() || request.events.len() > MAX_EVENT_BATCH_SIZE {
-            return Err(QueueError::Validation(
-                "Event batch must contain between 1 and 200 events.",
-            ));
-        }
-        let mut normalized = Vec::with_capacity(request.events.len());
-        let mut previous_seq = 0_u64;
-        for event in &request.events {
-            if event.worker_seq == 0 {
-                return Err(QueueError::Validation("worker_seq starts at 1."));
-            }
-            if event.worker_seq <= previous_seq {
-                return Err(QueueError::Validation(
-                    "worker_seq must strictly increase within a batch.",
-                ));
-            }
-            validate_event_type(&event.event_type)?;
-            let payload = normalize_object_payload(&event.payload, MAX_PAYLOAD_BYTES)?;
-            normalized.push((
-                event.worker_seq,
-                event.event_type.as_str(),
-                event.occurred_at,
-                payload,
-            ));
-            previous_seq = event.worker_seq;
-        }
+        let normalized = events::normalize(&request.events)?;
 
         let mut tx = self.pool.begin().await?;
         let locked =
@@ -1710,33 +1684,12 @@ impl QueueService {
             return Err(QueueError::LeaseLost);
         }
         let resource = locked.event_resource(&mut tx).await?;
-        let existing_sql = format!(
-            "SELECT {EVENT_COLUMNS} FROM events \
-             WHERE command_id = $1 AND worker_seq IS NOT NULL ORDER BY worker_seq ASC"
-        );
-        let existing_rows = sqlx::query(sqlx::AssertSqlSafe(existing_sql))
-            .bind(request.command_id)
-            .fetch_all(tx.as_mut())
-            .await?;
-        let mut existing: BTreeMap<u64, EventRecord> = BTreeMap::new();
-        for row in &existing_rows {
-            let record = map_event_row(row)?;
-            if let Some(seq) = record.worker_seq {
-                existing.insert(seq, record);
-            }
-        }
-        let mut stored_max = existing.keys().copied().max().unwrap_or(0);
+        let mut stored_max = events::check_prefix(&mut tx, locked.id, &normalized).await?;
         let mut appended = 0_u64;
-        let saw_run_started = normalized
-            .iter()
-            .any(|(_, event_type, _, _)| *event_type == "run.started");
-        for (worker_seq, event_type, occurred_at, payload) in normalized {
-            if let Some(previous) = existing.get(&worker_seq) {
-                if previous.event_type != event_type || previous.payload != payload {
-                    return Err(QueueError::IdempotencyConflict(
-                        "Worker event sequence was reused with a different payload.",
-                    ));
-                }
+        let saw_run_started = normalized.iter().any(|e| e.event_type == "run.started");
+        for item in normalized {
+            let worker_seq = item.worker_seq;
+            if worker_seq <= stored_max {
                 continue;
             }
             if worker_seq != stored_max.saturating_add(1) {
@@ -1745,11 +1698,11 @@ impl QueueService {
                 ));
             }
             let event = NewEvent::new(
-                event_type,
+                item.event_type,
                 Some(locked.project_id),
                 QueueActor::Worker(request.worker_id),
-                payload,
-                occurred_at,
+                item.payload,
+                item.occurred_at,
             )
             .with_links(locked.task_id, locked.run_id, Some(request.worker_id))
             .with_worker_command(locked.id, worker_seq)
@@ -1903,7 +1856,7 @@ impl QueueService {
             .authorize(&mut tx, delivery, SCOPES, Check::Observe)
             .await?;
         if locked.status.is_terminal() && !locked.accepts_late_usage(now) {
-            return locked.replay(&stored_result, now);
+            return locked.replay(&mut tx, stored_result, now).await;
         }
         // Even a receipt with no session or a merge conflict can release a
         // reservation and immediately price a retry. Take the pricing lock

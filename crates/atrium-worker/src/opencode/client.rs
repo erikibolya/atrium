@@ -664,7 +664,19 @@ impl OpenCodeClient {
                         OpenCodeError::protocol("get messages", "invalid assistant message")
                     })?;
                     let text = extract_assistant_text(assistant);
-                    summary = self.redactor.bounded(&text, self.max_diag());
+                    // A final JSON object is input to a task parser (review, audit,
+                    // plan, capture). Cutting it at the diagnostic limit destroys
+                    // the closing delimiters. Keep the HTTP bound and let each
+                    // parser enforce its own contract on the complete answer.
+                    let limit = if outcome == SessionOutcome::Succeeded
+                        && error.is_none()
+                        && is_structured_answer(&text)
+                    {
+                        self.resolved.config.max_response_bytes
+                    } else {
+                        self.max_diag()
+                    };
+                    summary = self.redactor.bounded(&text, limit);
                     break;
                 }
                 Some("model-switched" | "agent-switched" | "location-switched") => {}
@@ -1621,6 +1633,22 @@ fn parse_outcome(value: &str) -> OpenCodeResult<SessionOutcome> {
             "OpenCode reported an unknown session outcome",
         )),
     }
+}
+
+// Only select a size limit here. Preserve the original text, including
+// optional plan fences, for strict validation by the receiving parser.
+fn is_structured_answer(text: &str) -> bool {
+    let trimmed = text.trim();
+    let body = if let Some(fenced) = trimmed.strip_prefix("```") {
+        let fenced = fenced
+            .strip_prefix("json")
+            .or_else(|| fenced.strip_prefix("JSON"))
+            .unwrap_or(fenced);
+        fenced.strip_suffix("```").unwrap_or(fenced).trim()
+    } else {
+        trimmed
+    };
+    body.starts_with('{') && body.ends_with('}')
 }
 
 fn extract_assistant_text(object: &Map<String, Value>) -> String {

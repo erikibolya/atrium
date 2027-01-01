@@ -252,7 +252,7 @@ checksum = "21e4227379beff4205943696e6c3e0cd809bacdf3f0edd6e3dd153e2269571a4"
 
 [[package]]
 name = "atrium-desktop"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "ashpd",
  "atrium-windows-capture",

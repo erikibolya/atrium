@@ -258,16 +258,29 @@ impl CommandLeaseRow {
         }
     }
 
-    pub(crate) fn replay(
+    pub(crate) async fn replay(
         self,
-        submitted: &Value,
+        conn: &mut PgConnection,
+        submitted: Value,
         now: OffsetDateTime,
     ) -> Result<CompletionOutcome, QueueError> {
         if !self.status.is_terminal() {
             return Err(QueueError::LeaseLost);
         }
         let stored_result = self.result.ok_or(QueueError::LeaseLost)?;
-        if stored_result != *submitted {
+        // The command is still locked and ownership has been checked.
+        // Compare the actual persisted decimals, including scale. Reading
+        // jsonb into a Value first can turn 1e17 into a different JSON type
+        // or round a large decimal, while jsonb equality equates 1 and 1.0.
+        let matches: bool = sqlx::query_scalar(
+            r#"SELECT result::text COLLATE "C" = $2::jsonb::text
+               FROM worker_commands WHERE id=$1"#,
+        )
+        .bind(self.id)
+        .bind(&submitted)
+        .fetch_one(conn)
+        .await?;
+        if !matches {
             return Err(QueueError::Conflict(
                 "Command result conflicts with the stored terminal result.",
             ));
@@ -282,7 +295,8 @@ impl CommandLeaseRow {
             recorded_at: self.finished_at.unwrap_or(now),
             run_id: self.run_id,
             replayed: true,
-            stored_result,
+            // Return the same normalized representation as on first delivery.
+            stored_result: submitted,
         })
     }
 

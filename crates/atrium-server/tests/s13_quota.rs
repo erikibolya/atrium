@@ -456,6 +456,118 @@ async fn subscription_http() {
     db.cleanup().await.unwrap();
 }
 
+#[tokio::test]
+async fn partial_go_boundaries_survive_replay_without_synthetic_windows() {
+    let db = support::db::TestDatabase::create_migrated()
+        .await
+        .expect("PostgreSQL");
+    let app = TestApp::new(&db, 10000);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "quota@example.test", "owner").await;
+    let project = seed_project(pool, "partial-go", owner).await;
+    let reader = login(&app, "quota@example.test").await;
+    let path = format!("/api/v1/projects/{project}/quota");
+    let read = || send_json(&app, Method::GET, &path, reader.read_headers(), None);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    let worker = seed_worker(pool, "partial-go").await;
+    let token =
+        create_bound_worker_token(pool, owner, &[project], Some(worker), &["worker:event"]).await;
+    for n in 1..=4 {
+        let task = create_task(
+            pool,
+            project,
+            owner,
+            atrium_core::TaskKind::Implementation,
+            "Go review",
+        )
+        .await;
+        queue_task(pool, task, owner).await;
+        let claim = claim_task(pool, project, worker).await;
+        let run = claim.run.as_ref().unwrap().id;
+        sqlx::query("UPDATE runs SET dispatched_reviewer_model='opencode-go/fixture' WHERE id=$1")
+            .bind(run)
+            .execute(pool)
+            .await
+            .unwrap();
+        let route = format!("/api/v1/worker/commands/{}/quota", claim.command.id);
+        let start = now - 5000 + n * 1000;
+        let mut reports = Vec::new();
+        for (edge, t, delta) in [("before", start, 0), ("after", start + 500, n * 100)] {
+            let mut readings = Vec::new();
+            if n != 4 || edge == "before" {
+                readings.push(json!({"window":"rolling","used_bp":n*500+delta,
+                    "step_bp":1,"observed_ms":t,"reset_ms":now+60_000}));
+            }
+            readings.push(json!({"window":"weekly","used_bp":n*1000+delta*2,
+                "step_bp":1,"observed_ms":t,"reset_ms":now+120_000}));
+            reports.push(json!({"lease_id":claim.lease_id,"lease_token":claim.lease_token,
+                "run_id":run,"edge":edge,"boundary":{"at_ms":t,"status":"available","readings":readings}}));
+        }
+        let mut original = None;
+        for _ in 0..2 {
+            for report in &reports {
+                let res = send_json(
+                    &app,
+                    Method::POST,
+                    &route,
+                    bearer_headers(&token),
+                    Some(report),
+                )
+                .await;
+                assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+            }
+            let stored: Vec<serde_json::Value> = sqlx::query_scalar(
+                "SELECT boundary FROM subscription_quota WHERE run_id=$1 ORDER BY after_phase",
+            )
+            .bind(run)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                stored,
+                [
+                    reports[0]["boundary"].clone(),
+                    reports[1]["boundary"].clone()
+                ]
+            );
+            let view = read().await;
+            assert_eq!(view.status, StatusCode::OK);
+            let phase = view.body["phases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["run_id"] == json!(run))
+                .unwrap();
+            assert_eq!(phase["before"], stored[0]);
+            assert_eq!(phase["after"], stored[1]);
+            if let Some(first) = original.replace(view.body) {
+                assert_eq!(Some(first), original);
+            }
+        }
+        p5_02_support::cancel_task_service(pool, task, owner, "Go observations captured").await;
+    }
+    let view = read().await;
+    assert_eq!(view.status, StatusCode::OK);
+    let windows = view.body["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2, "monthly was never observed");
+    // Missing final rolling reading leaves the last real snapshot and three complete tasks.
+    for (key, used, total, median, samples) in [
+        ("rolling", 2000, 600, 200, 3),
+        ("weekly", 4800, 2000, 500, 4),
+    ] {
+        let w = windows.iter().find(|w| w["window"] == key).unwrap();
+        assert_eq!(w["pool"], "go");
+        assert_eq!(w["automatic"], true);
+        assert_eq!(w["used_bp"], used);
+        assert_eq!(w["review_bp"], total);
+        assert_eq!(w["orchestration_bp"], serde_json::Value::Null);
+        assert_eq!(w["typical_bp"], median);
+        assert_eq!(w["samples"], samples);
+        assert_eq!(w["excluded"], 4 - samples);
+    }
+    db.cleanup().await.unwrap();
+}
+
 async fn check_team_access(
     app: &TestApp,
     owner: Uuid,

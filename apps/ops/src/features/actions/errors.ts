@@ -7,6 +7,17 @@ const CONFLICT_REASON_KEYS: Record<string, OpsMessageKey> = {
   run_not_failed: "actions.error.reason.run_not_failed",
   run_not_active: "actions.error.reason.run_not_active",
   task_status_conflict: "actions.error.reason.task_status_conflict",
+  worker_revoked: "actions.error.reason.worker_revoked",
+  worker_token_binding_missing: "actions.error.reason.worker_token_binding_missing",
+  worker_token_binding_ambiguous: "actions.error.reason.worker_token_binding_ambiguous",
+  agent_token_revoked: "actions.error.reason.agent_token_revoked",
+  agent_token_expired: "actions.error.reason.agent_token_expired",
+  agent_token_invalid_scopes: "actions.error.reason.agent_token_invalid_scopes",
+  agent_token_missing_claim_scope: "actions.error.reason.agent_token_missing_claim_scope",
+  agent_token_team_restricted: "actions.error.reason.agent_token_team_restricted",
+  project_not_active: "actions.error.reason.project_not_active",
+  loop_not_paused: "actions.error.reason.loop_not_paused",
+  confirmation_mismatch: "actions.error.reason.confirmation_mismatch",
 };
 
 export interface ActionErrorView {

@@ -58,6 +58,23 @@ fn parse_optional_u64(value: Option<&Value>) -> Option<u64> {
     value.and_then(Value::as_u64)
 }
 
+/// Older clients sent only the combined flag, or no flags. A newer client
+/// can identify a complete side of a partial observation. A malformed flag
+/// or contradictory claim cannot turn a subtotal into a known total.
+pub(crate) fn token_completeness(value: &Value) -> (bool, bool) {
+    let combined = value.get("tokens_known");
+    if combined.is_some_and(|flag| !flag.is_boolean()) {
+        return (false, false);
+    }
+    let side = |field: &str| value.get(field).or(combined).is_none_or(|v| v == true);
+    let input = side("input_tokens_known");
+    let output = side("output_tokens_known");
+    if input && output && combined.is_some_and(|v| v == false) {
+        return (false, false);
+    }
+    (input, output)
+}
+
 pub(crate) fn parse_reported_usage_with_flags(value: &Value) -> (ReportedUsage, bool, bool) {
     let Some(object) = value.as_object() else {
         return (ReportedUsage::UNKNOWN, false, false);
@@ -66,18 +83,16 @@ pub(crate) fn parse_reported_usage_with_flags(value: &Value) -> (ReportedUsage, 
     // malformed values stay `None` (unknown) even when a legacy/conflicting boolean flag claims
     // otherwise. Completeness is tracked independently so a partial subtotal with one missing
     // step/side is retained with its incomplete flag instead of being discarded.
-    let raw_cost = parse_optional_u64(object.get("cost_micros"));
-    let cost_flag = object.get("cost_known").and_then(Value::as_bool);
-    let cost_complete = cost_flag.unwrap_or(raw_cost.is_some()) && raw_cost.is_some();
-    let cost_micros = raw_cost;
-    let tokens_known_flag = object.get("tokens_known").and_then(Value::as_bool);
+    let cost_micros = parse_optional_u64(object.get("cost_micros"));
+    let cost_complete = cost_micros.is_some() && object.get("cost_known").is_none_or(|v| v == true);
     // Numeric token fields are known consumption subtotals independently of the completeness
     // flag (including an explicit numeric zero); missing/null values stay `None`. The flag only
     // records whether both token counters are complete totals.
     let input_tokens = parse_optional_u64(object.get("input_tokens"));
     let output_tokens = parse_optional_u64(object.get("output_tokens"));
-    let tokens_complete =
-        tokens_known_flag != Some(false) && input_tokens.is_some() && output_tokens.is_some();
+    let tokens_complete = input_tokens.is_some()
+        && output_tokens.is_some()
+        && token_completeness(value) == (true, true);
     (
         ReportedUsage {
             input_tokens,
@@ -94,25 +109,28 @@ fn parse_reported_usage_object(value: &Value) -> ReportedUsage {
     parse_reported_usage_with_flags(value).0
 }
 
-fn phase_usage_from_stored_result(value: &Value) -> Option<Vec<RunPhaseUsage>> {
-    let ai_usage = value
+// Both settlement and read models use exactly these billed sources. Other
+// statistics in ai_usage must never create a charge or inflate a subtotal.
+pub(crate) fn billed_phase_values(value: &Value) -> impl Iterator<Item = (&'static str, &Value)> {
+    value
         .pointer("/result/agent/stats/ai_usage")
-        .and_then(Value::as_object)?;
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, raw)| raw.is_object())
+        .filter_map(|(phase, raw)| match phase.as_str() {
+            "agent" => Some(("run_usage", raw)),
+            "reviewer" => Some(("reviewer_usage", raw)),
+            _ => None,
+        })
+}
+
+fn phase_usage_from_stored_result(value: &Value) -> Option<Vec<RunPhaseUsage>> {
     let mut usages = Vec::new();
-    for (phase, raw) in ai_usage {
-        if !raw.is_object() {
-            continue;
-        }
-        // Only billed model-call phases are usage sources. Any other metadata key inside
-        // `ai_usage` is non-usage metadata and must not create or inflate spend ledger rows.
-        let source = match phase.as_str() {
-            "agent" => "run_usage".to_owned(),
-            "reviewer" => "reviewer_usage".to_owned(),
-            _ => continue,
-        };
+    for (source, raw) in billed_phase_values(value) {
         let (usage, cost_complete, tokens_complete) = parse_reported_usage_with_flags(raw);
         usages.push(RunPhaseUsage {
-            source,
+            source: source.to_owned(),
             usage,
             cost_complete,
             tokens_complete,
@@ -121,15 +139,19 @@ fn phase_usage_from_stored_result(value: &Value) -> Option<Vec<RunPhaseUsage>> {
     (!usages.is_empty()).then_some(usages)
 }
 
-fn legacy_reported_phase_usage(value: &Value, source: &str) -> Option<RunPhaseUsage> {
-    let raw = value
+pub(crate) fn legacy_usage(value: &Value) -> Option<&Value> {
+    value
         .get("usage")
         .filter(|value| !value.is_null())
         .or_else(|| {
             value
                 .pointer("/result/agent/usage")
                 .filter(|value| !value.is_null())
-        })?;
+        })
+}
+
+fn legacy_reported_phase_usage(value: &Value, source: &str) -> Option<RunPhaseUsage> {
+    let raw = legacy_usage(value)?;
     let (usage, cost_complete, tokens_complete) = parse_reported_usage_with_flags(raw);
     Some(RunPhaseUsage {
         source: source.to_owned(),
@@ -591,6 +613,31 @@ mod tests {
         );
         assert!(!cost_complete);
         assert!(!tokens_complete);
+    }
+
+    #[test]
+    fn incomplete_side_or_invalid_flag_never_confirms_a_complete_ledger_entry() {
+        let known = json!({"input_tokens":100, "output_tokens":3, "cost_micros":0});
+        for field in [
+            "input_tokens_known",
+            "output_tokens_known",
+            "tokens_known",
+            "cost_known",
+        ] {
+            for flag in [json!(false), json!("yes"), Value::Null] {
+                let mut raw = known.clone();
+                raw[field] = flag;
+                let (usage, cost, tokens) = parse_reported_usage_with_flags(&raw);
+                assert_eq!(usage.input_tokens, Some(100));
+                assert_eq!(usage.output_tokens, Some(3));
+                assert_eq!(usage.cost_micros, Some(0));
+                assert_eq!(
+                    (cost, tokens),
+                    (field != "cost_known", field == "cost_known"),
+                    "{raw}"
+                );
+            }
+        }
     }
 
     #[test]

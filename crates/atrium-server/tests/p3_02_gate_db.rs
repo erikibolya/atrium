@@ -16,8 +16,8 @@ mod p3_07_support;
 mod support;
 
 use atrium_contracts::domain::{
-    ProtocolFailureClass, ReviewFinding as WireFinding, ReviewFindingSeverity as WireSeverity,
-    ReviewVerdict as WireVerdict,
+    FailureReason as WireFailureReason, ProtocolFailureClass, ReviewFinding as WireFinding,
+    ReviewFindingSeverity as WireSeverity, ReviewVerdict as WireVerdict,
 };
 use atrium_contracts::feedback::{
     FeedbackHistoryQuery, UnblockRequest, UpdateRetryGuidanceRequest,
@@ -25,8 +25,8 @@ use atrium_contracts::feedback::{
 use atrium_contracts::scopes::Scope;
 use atrium_contracts::worker::{
     ClaimRequest, ClaimResponse, CommandError, CommandKind as WireCommandKind, CommandPayload,
-    RegisterRequest, RegisterResponse, ReviewerOutcome, RunTaskResult, SandboxMode, ToolchainInfo,
-    ToolchainPathClass, VerifyEvidence, WORKER_PROTOCOL_VERSION, WorkerCapabilities,
+    RegisterRequest, RegisterResponse, ReviewerOutcome, RunTaskFailure, RunTaskResult, SandboxMode,
+    ToolchainInfo, ToolchainPathClass, VerifyEvidence, WORKER_PROTOCOL_VERSION, WorkerCapabilities,
     WorkerCapacity,
 };
 use atrium_core::{
@@ -138,6 +138,32 @@ fn reviewer_reject_result(
         failure: None,
         session_id: Some("rev_p302".to_owned()),
         model: None,
+    });
+    result
+}
+
+fn verification_unavailable_result(
+    branch: &str,
+    verify_command: &str,
+    exit_code: i32,
+    output: &str,
+) -> RunTaskResult {
+    let mut result = approve_result(branch, verify_command);
+    result.reviewer = None;
+    result.verify = Some(VerifyEvidence {
+        command: verify_command.to_owned(),
+        exit_code: Some(exit_code),
+        timed_out: false,
+        duration_ms: 10,
+        output: output.to_owned(),
+        output_truncated: false,
+    });
+    result.failure = Some(RunTaskFailure {
+        reason: WireFailureReason::VerificationUnavailable,
+        classification: ProtocolFailureClass::Infrastructure,
+        message: "Project verification service is unavailable.".to_owned(),
+        diagnostics: serde_json::Map::new(),
+        retryable: true,
     });
     result
 }
@@ -2636,6 +2662,159 @@ async fn infrastructure_failures_keep_ready_without_consuming_attempts() {
     assert_eq!(history.infrastructure_attempts, 2);
     assert_eq!(history.decisions.items.len(), 0);
     assert_no_secret_anywhere(&pool, secret).await;
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn verification_unavailable_refunds_attempt_and_requeues_with_backoff() {
+    let Some(db) = migrated_test_db_or_skip("p302_verification_unavailable_backoff").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let pool = app.pool.clone();
+    let owner = seed_account(&pool, "p302-verify-unavailable-owner@example.test", "owner").await;
+    let project = seed_project(&pool, "p302-verify-unavailable", owner).await;
+    configure_project(&pool, project, "verify.sh").await;
+    let worker = seed_worker(&pool, "p302-verify-unavailable-worker").await;
+    let service = QueueService::new(pool.clone());
+    let hook = atrium_server::runs::RunsCompletionHook::new();
+    let (task_id, _) = create_queued_task(
+        &service,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Verification unavailable",
+        at(0),
+    )
+    .await;
+    set_task_limits(&pool, task_id, 1, 4).await;
+    let claimed = claim_next(&service, worker, project, at(1)).await;
+    let run_id = claimed.run.as_ref().expect("run").id;
+    let branch = format!("atrium/task-{task_id}");
+    let output = "ATRIUM_VERIFY_UNAVAILABLE: verifier socket missing";
+    complete_run_task(
+        &service,
+        &hook,
+        &claimed,
+        CommandCompletionStatus::Failed,
+        Some(verification_unavailable_result(
+            &branch,
+            "verify.sh",
+            75,
+            output,
+        )),
+        Some(CommandError {
+            code: "verification_unavailable".to_owned(),
+            classification: ProtocolFailureClass::Infrastructure,
+            retryable: true,
+            message: "Project verification service is unavailable.".to_owned(),
+            details: serde_json::Map::new(),
+        }),
+        at(2),
+    )
+    .await
+    .expect("verification unavailable failure");
+
+    let task = service.get_task(task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Ready);
+    assert_eq!(task.attempts_used, 0, "last agent attempt must be refunded");
+    assert_eq!(task.infra_attempts, 1);
+    assert_eq!(task.same_signature_streak, 0);
+    assert_eq!(task.needs_attention_reason, None);
+    let decisions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE task_id = $1")
+            .bind(task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(decisions, 0);
+    let loop_state: String = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT state FROM project_loops WHERE project_id = $1), 'active')",
+    )
+    .bind(project)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(loop_state, "active");
+
+    let run = sqlx::query(
+        "SELECT status, failure_class, failure_reason, verify_output FROM runs WHERE id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(run.get::<String, _>("status"), "failed");
+    assert_eq!(
+        run.get::<Option<String>, _>("failure_class").as_deref(),
+        Some("infrastructure")
+    );
+    assert_eq!(
+        run.get::<Option<String>, _>("failure_reason").as_deref(),
+        Some("verification_unavailable")
+    );
+    assert!(
+        run.get::<Option<String>, _>("verify_output")
+            .as_deref()
+            .is_some_and(|text| text.contains(output))
+    );
+
+    let event: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE run_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'run.infrastructure_failure' LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(event["failure_reason"], "verification_unavailable");
+    assert_eq!(event["failure_class"], "infrastructure");
+    assert_eq!(event["outcome"], "auto_takeover");
+    assert_eq!(event["retry_delay_ms"], 15_000);
+    assert_eq!(event["attempts_used"], 0);
+    assert_eq!(event["infra_attempts"], 1);
+    let next_command_id =
+        Uuid::parse_str(event["next_command_id"].as_str().expect("next command id"))
+            .expect("command uuid");
+    let queued: (Uuid, Option<OffsetDateTime>) = sqlx::query_as(
+        "SELECT id, available_at FROM worker_commands \
+         WHERE task_id = $1 AND status = 'queued'",
+    )
+    .bind(task_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued.0, next_command_id);
+    assert_eq!(queued.1, Some(at(17)));
+
+    let context_at = |now| ClaimContext {
+        worker_id: worker,
+        allowed_project_ids: vec![project],
+        supported_kinds: vec![CommandKind::RunTask],
+        available_slots: 1,
+        now,
+    };
+    assert!(
+        service
+            .claim_next(&context_at(at(2)))
+            .await
+            .expect("claim during backoff")
+            .is_none(),
+        "backoff must not be claimable immediately"
+    );
+    assert!(
+        service
+            .claim_next(&context_at(at(16)))
+            .await
+            .expect("claim before backoff")
+            .is_none()
+    );
+    let claimed_retry = service
+        .claim_next(&context_at(at(17)))
+        .await
+        .expect("claim after backoff")
+        .expect("retry becomes claimable");
+    assert_eq!(claimed_retry.command.id, next_command_id);
     db.cleanup().await.expect("cleanup");
 }
 

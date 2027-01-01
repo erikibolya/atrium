@@ -168,6 +168,49 @@ pub async fn send_json(
     send(app, method, uri, headers, bytes).await
 }
 
+/// Check the specific attempt even when a newer one is first on both lists.
+pub async fn assert_run_usage(
+    app: &TestApp,
+    session: &Session,
+    project: Uuid,
+    task: Uuid,
+    run: Uuid,
+    expected: &Value,
+    status: &Value,
+) {
+    let id = run.to_string();
+    for (path, pointers) in [
+        (format!("/api/v1/runs/{run}"), vec!["/run", "/evidence"]),
+        (format!("/api/v1/runs/{run}/evidence"), vec![""]),
+        (format!("/api/v1/projects/{project}/runs"), vec!["/items"]),
+        (format!("/api/v1/tasks/{task}/runs"), vec!["/items"]),
+    ] {
+        let response = send_json(app, Method::GET, &path, session.read_headers(), None).await;
+        assert_eq!(response.status, StatusCode::OK, "{path}");
+        for pointer in pointers {
+            let value = response.body.pointer(pointer).unwrap();
+            let view = if pointer == "/items" {
+                let mut matches = value.as_array().unwrap().iter().filter(|v| v["id"] == id);
+                let row = matches.next().expect("requested run in list");
+                assert!(matches.next().is_none(), "duplicate run {id} in {path}");
+                row
+            } else {
+                value
+            };
+            assert!(view["id"] == id || view["run_id"] == id, "{path} {pointer}");
+            assert_eq!(&view["usage"], expected, "{path} {pointer} {id}");
+            assert_eq!(&view["usage_status"], status, "{path} {pointer} {id}");
+        }
+    }
+}
+
+pub async fn usage_viewer(app: &TestApp, project: Uuid, slug: &str) -> Session {
+    let email = format!("viewer-{slug}@at-s02-e2e.test");
+    let viewer = seed_account(&app.pool, &email, "member").await;
+    add_membership(&app.pool, project, viewer, "viewer", viewer).await;
+    login(app, &email).await
+}
+
 #[derive(Clone)]
 pub struct Session {
     pub cookie: String,

@@ -528,6 +528,11 @@ async fn mcp_transport_initialize_tools_list_and_read_tools_happy_path() {
     .await;
     let evidence = assert_tool_ok(&evidence_response);
     assert_eq!(evidence["run_id"], run_id.to_string());
+    assert_eq!(
+        evidence["verify"]["duration_ms"], 1234,
+        "legacy flat timing"
+    );
+    assert!(evidence["verify"].get("output_truncated").is_none());
     assert!(
         evidence["changed_files"]
             .as_array()
@@ -622,6 +627,132 @@ async fn mcp_transport_initialize_tools_list_and_read_tools_happy_path() {
             .unwrap()
             .contains("untrusted data")
     );
+}
+
+#[tokio::test]
+async fn mcp_verify_receipt_restores_timing_and_reports_its_shorter_output_limit() {
+    let fx = fixture("mcp_verify_receipt").await.expect("PostgreSQL");
+    let pool = fx.db.pool();
+    let (_, token) = create_pat_ext(
+        pool,
+        fx.owner,
+        &[fx.project],
+        &["run:read"],
+        true,
+        None,
+        "mcp-verify",
+    )
+    .await;
+    let task = seed_task(
+        pool,
+        fx.project,
+        "Work",
+        "blocked",
+        None,
+        "implementation",
+        1,
+    )
+    .await;
+    let run = seed_run(
+        pool,
+        fx.project,
+        task,
+        "failed",
+        Some("Reviewer unavailable."),
+        Some(("configuration", "reviewer_config_failed")),
+        0,
+        0,
+        0.0,
+    )
+    .await;
+    let text = format!("passed password=TEST_ReviewSecret\n{}", "ž".repeat(8_000));
+    seed_worker_result(
+        pool,
+        fx.project,
+        task,
+        run,
+        json!({
+            "result": {
+                "verify": {"command":"cargo test", "exit_code":0, "output":text,
+                           "duration_ms":42, "timed_out":false, "output_truncated":false},
+                "agent": {"duration_ms":91,"stats":{"ai_usage":{
+                    "reviewer":{"input_tokens":0,"output_tokens":0,"tokens_known":false,
+                                "cost_micros":0,"cost_known":true},
+                    "ignored":{"input_tokens":99999,"cost_micros":99999}
+                }}}, "duration_ms":1234, "timed_out":true,
+                "failure":{"message":"Reviewer unavailable."}
+            }
+        }),
+    )
+    .await;
+    let response = call_tool(
+        &fx.app,
+        &token,
+        1,
+        "atrium_run_evidence_get",
+        json!({"run_id":run}),
+    )
+    .await;
+    let data = assert_tool_ok(&response);
+    assert_eq!(data["verify"]["duration_ms"], 42);
+    let status =
+        json!({"input_tokens":"partial", "output_tokens":"partial", "cost_micros":"known"});
+    assert_eq!(data["usage_status"], status);
+    assert_eq!(data["verify"]["timed_out"], false);
+    assert_eq!(data["verify"]["passed"], true);
+    assert_eq!(data["verify"]["output_truncated"], true);
+    let output = data["verify"]["output"].as_str().unwrap();
+    assert_eq!(output.chars().count(), 4_000);
+    assert!(output.starts_with("passed password=[REDACTED]"));
+    assert!(!response.text.contains("TEST_ReviewSecret"));
+    assert_eq!(data["failure"]["message"], "Reviewer unavailable.");
+    for (tool, args) in [
+        ("atrium_run_get", json!({"run_id":run})),
+        ("atrium_run_list", json!({"task_id":task})),
+    ] {
+        let response = call_tool(&fx.app, &token, 2, tool, args).await;
+        let view = assert_tool_ok(&response);
+        let row = if tool == "atrium_run_list" {
+            &view["items"][0]
+        } else {
+            &view
+        };
+        assert_eq!(row["id"], run.to_string());
+        assert_eq!(row["verify_duration_ms"], 42);
+        assert_eq!(row["usage_status"], status);
+        assert_eq!(row["verify_timed_out"], false);
+        assert_eq!(row["verify_output_truncated"], true);
+        assert_eq!(
+            row["verify_output"].as_str().unwrap().chars().count(),
+            8_000
+        );
+        assert!(
+            row["verify_output"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("passed password=[REDACTED]")),
+            "{tool}"
+        );
+        assert!(!response.text.contains("TEST_ReviewSecret"));
+    }
+    sqlx::query("UPDATE worker_commands SET result=result #- '{result,verify,output}' WHERE run_id=$1 AND kind='run_task'")
+        .bind(run).execute(pool).await.unwrap();
+    for (tool, args) in [
+        ("atrium_run_evidence_get", json!({"run_id":run})),
+        ("atrium_run_get", json!({"run_id":run})),
+        ("atrium_run_list", json!({"task_id":task})),
+    ] {
+        let response = call_tool(&fx.app, &token, 3, tool, args).await;
+        let view = assert_tool_ok(&response);
+        match tool {
+            "atrium_run_evidence_get" => {
+                assert_eq!(view["verify"]["passed"], true);
+                assert!(view["verify"].get("output").is_none());
+                assert_eq!(view["failure"]["message"], "Reviewer unavailable.");
+            }
+            "atrium_run_get" => assert!(view.get("verify_output").is_none()),
+            _ => assert!(view["items"][0].get("verify_output").is_none()),
+        }
+    }
 }
 
 #[tokio::test]

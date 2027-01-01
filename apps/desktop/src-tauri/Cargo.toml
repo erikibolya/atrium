@@ -4,7 +4,7 @@ members = ["crates/atrium-windows-capture"]
 
 [package]
 name = "atrium-desktop"
-version = "0.1.8"
+version = "0.1.9"
 description = "Atrium Desktop — native Tauri v2 shell for the Atrium operations floor"
 authors = ["Erik Ibolya"]
 license = "MIT"

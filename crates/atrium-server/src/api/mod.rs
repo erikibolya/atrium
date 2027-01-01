@@ -22,7 +22,7 @@ use axum::Router;
 
 use crate::AppState;
 
-pub(crate) use runs::{run_view, usage_view};
+pub(crate) use runs::{run_page, run_view};
 pub use tasks::enqueue_ready_task_trigger;
 
 /// Returns the P2-07 JSON API router merged by [`crate::build_router`].

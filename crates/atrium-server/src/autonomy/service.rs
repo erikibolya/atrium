@@ -1,7 +1,7 @@
 #![allow(clippy::all, clippy::pedantic)]
 //! Deterministic autonomy scheduler, session finalization, reports and proposal approval.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use atrium_contracts::validation::ValidationIssue;
 use serde_json::{Value, json};
@@ -10,7 +10,8 @@ use time::{Date, Duration, OffsetDateTime, PrimitiveDateTime, Time};
 use uuid::Uuid;
 
 use crate::api::http::{
-    body_validation_failed, conflict_error, database_error, datetime_from_timestamp,
+    CursorPosition, body_validation_failed, conflict_error, database_error, datetime_from_micros,
+    datetime_from_timestamp, datetime_micros, decode_cursor, encode_cursor,
     timestamp_from_datetime,
 };
 use crate::audit::redact_log_message;
@@ -19,7 +20,7 @@ use crate::autonomy::model::{
     AutonomyProposalView, AutonomyReportRow, AutonomyReportView, AutonomyScheduleRow,
     AutonomyScheduleState, AutonomyScheduleView, AutonomySessionRow, AutonomySessionView,
     CreateAutonomyScheduleRequest, FeatureDecision, FeatureDecisionRequest,
-    FeatureDecisionResponse, HUMAN_REVIEW_REQUIRED_MESSAGE, MAX_CONSECUTIVE_SKIPPED,
+    FeatureDecisionResponse, FeaturePage, HUMAN_REVIEW_REQUIRED_MESSAGE, MAX_CONSECUTIVE_SKIPPED,
     MAX_DURATION_MINUTES, MAX_INTERVAL_MINUTES, MAX_PROPOSALS, MAX_SESSION_BUDGET_MICROS,
     MIN_DURATION_MINUTES, MIN_INTERVAL_MINUTES, UpdateAutonomyScheduleRequest,
 };
@@ -28,7 +29,7 @@ use crate::autonomy::proposals::{
     select_proposal_drafts,
 };
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::queue::rows::TASK_COLUMNS;
+use crate::queue::rows::{RUN_COLUMNS, TASK_COLUMNS, map_run_row};
 use crate::queue::service::TaskWrite;
 use crate::queue::tx::insert_review_decision_in_tx;
 use crate::queue::tx::{NewEvent, append_event_in_tx, create_task_in_tx, record_audit_in_tx};
@@ -423,6 +424,7 @@ pub fn session_view(row: &AutonomySessionRow) -> ApiResult<AutonomySessionView> 
         created_at: timestamp_from_datetime(row.created_at)?,
         updated_at: timestamp_from_datetime(row.updated_at)?,
         features: None,
+        features_next_cursor: None,
     })
 }
 
@@ -1894,6 +1896,27 @@ pub async fn mark_report_reviewed_in_tx(
     note: Option<&str>,
     now: OffsetDateTime,
 ) -> ApiResult<AutonomyReportRow> {
+    review_report_version_in_tx(tx, project_id, session_id, account_id, None, note, now).await
+}
+
+pub(super) async fn review_report_version_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    session_id: Uuid,
+    account_id: Uuid,
+    expected_version: Option<u32>,
+    note: Option<&str>,
+    now: OffsetDateTime,
+) -> ApiResult<AutonomyReportRow> {
+    // Regeneration locks the same session before inserting a new version.
+    // Read latest in a separate statement after any concurrent insert commits.
+    sqlx::query("SELECT id FROM autonomy_sessions WHERE project_id = $1 AND id = $2 FOR UPDATE")
+        .bind(project_id)
+        .bind(session_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?
+        .ok_or_else(ApiError::not_found)?;
     let sql = format!(
         "SELECT {REPORT_COLUMNS} FROM autonomy_reports \
          WHERE project_id = $1 AND session_id = $2 ORDER BY version DESC LIMIT 1 FOR UPDATE"
@@ -1908,6 +1931,11 @@ pub async fn mark_report_reviewed_in_tx(
         return Err(ApiError::not_found());
     };
     let report = map_report_row(&row)?;
+    if expected_version.is_some_and(|version| version != report.version) {
+        return Err(conflict_error(
+            "Report version changed. Reload before reviewing.",
+        ));
+    }
     if report.reviewed_at.is_some() {
         return Ok(report);
     }
@@ -1920,7 +1948,7 @@ pub async fn mark_report_reviewed_in_tx(
         });
     sqlx::query(
         "UPDATE autonomy_reports SET reviewed_at = $3, reviewed_by = $4, review_note = $5 \
-         WHERE id = $1 AND reviewed_at IS NULL",
+         WHERE id = $1 AND project_id = $2 AND reviewed_at IS NULL",
     )
     .bind(report.id)
     .bind(project_id)
@@ -2235,6 +2263,68 @@ pub async fn list_features_in_conn(
     project_id: Uuid,
     session_id: Uuid,
 ) -> ApiResult<Vec<AutonomyFeatureView>> {
+    Ok(
+        feature_page_in_conn(conn, project_id, session_id, None, 200)
+            .await?
+            .items,
+    )
+}
+
+pub(super) async fn feature_page_in_conn(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    session_id: Uuid,
+    cursor: Option<&str>,
+    limit: u32,
+) -> ApiResult<FeaturePage> {
+    let scope = format!("autonomy:features:{project_id}:{session_id}:created_at:asc");
+    let after = cursor.map(|raw| decode_cursor(raw, &scope)).transpose()?;
+    feature_cards(
+        conn,
+        project_id,
+        session_id,
+        FeatureSelection::Page {
+            scope,
+            after,
+            limit,
+        },
+    )
+    .await
+}
+
+enum FeatureSelection {
+    Task(Uuid),
+    Page {
+        scope: String,
+        after: Option<CursorPosition>,
+        limit: u32,
+    },
+}
+
+async fn decided_feature(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    session_id: Uuid,
+    task_id: Uuid,
+) -> ApiResult<AutonomyFeatureView> {
+    feature_cards(
+        conn,
+        project_id,
+        session_id,
+        FeatureSelection::Task(task_id),
+    )
+    .await?
+    .items
+    .pop()
+    .ok_or_else(ApiError::internal_error)
+}
+
+async fn feature_cards(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    session_id: Uuid,
+    selection: FeatureSelection,
+) -> ApiResult<FeaturePage> {
     let session_state: Option<String> =
         sqlx::query_scalar("SELECT state FROM autonomy_sessions WHERE project_id = $1 AND id = $2")
             .bind(project_id)
@@ -2243,22 +2333,149 @@ pub async fn list_features_in_conn(
             .await
             .map_err(|error| database_error(&error))?;
     let Some(session_state) = session_state else {
-        return Ok(Vec::new());
+        return Ok(FeaturePage::default());
     };
     let session_active = !is_terminal_state(&session_state);
-    let tasks = sqlx::query(
-        "SELECT id, title, description, acceptance_criteria, status, autonomy_proposal_id \
-         FROM tasks WHERE project_id = $1 AND autonomy_session_id = $2 AND deleted_at IS NULL \
-         ORDER BY created_at ASC, id ASC LIMIT 200",
+    let mut tasks = sqlx::QueryBuilder::<Postgres>::new(
+        "SELECT id, created_at, title, description, acceptance_criteria, status, autonomy_proposal_id \
+         FROM tasks WHERE deleted_at IS NULL AND project_id = ",
+    );
+    tasks
+        .push_bind(project_id)
+        .push(" AND autonomy_session_id = ")
+        .push_bind(session_id);
+    match &selection {
+        FeatureSelection::Task(id) => {
+            tasks.push(" AND id = ").push_bind(*id);
+        }
+        FeatureSelection::Page { after, limit, .. } => {
+            if let Some(position) = after {
+                let created_at = datetime_from_micros(position.key)
+                    .map_err(|_| ApiError::new(ErrorCode::InvalidCursor, "Invalid cursor."))?;
+                tasks
+                    .push(" AND (created_at, id) > (")
+                    .push_bind(created_at)
+                    .push(", ")
+                    .push_bind(position.id)
+                    .push(")");
+            }
+            tasks
+                .push(" ORDER BY created_at ASC, id ASC LIMIT ")
+                .push_bind(i64::from(*limit) + 1);
+        }
+    }
+    let mut tasks = tasks
+        .build()
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    if tasks.is_empty() {
+        return Ok(FeaturePage::default());
+    }
+    let mut next_cursor = None;
+    if let FeatureSelection::Page { scope, limit, .. } = selection
+        && tasks.len() > limit as usize
+    {
+        tasks.truncate(limit as usize);
+        let last = tasks.last().ok_or_else(ApiError::internal_error)?;
+        let created_at = last.try_get("created_at").map_err(|e| database_error(&e))?;
+        let id = last.try_get("id").map_err(|e| database_error(&e))?;
+        next_cursor = Some(encode_cursor(
+            &scope,
+            CursorPosition {
+                key: datetime_micros(created_at)?,
+                id,
+            },
+        )?);
+    }
+    // Load only the latest attempt of each task on this session's page.
+    // Use those same runs for the verification receipts and the decision links.
+    let task_ids = tasks
+        .iter()
+        .map(|task| task.try_get::<Uuid, _>("id"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database_error(&error))?;
+    let sql = format!(
+        "SELECT latest.*, EXISTS (
+             SELECT 1 FROM review_decisions WHERE run_id = latest.id AND source = 'human'
+         ) AS has_human FROM (
+             SELECT DISTINCT ON (task_id) {RUN_COLUMNS} FROM runs WHERE task_id = ANY($1)
+             ORDER BY task_id, attempt_number DESC, created_at DESC, id DESC
+         ) latest"
+    );
+    let run_rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&task_ids)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    let runs = run_rows
+        .iter()
+        .map(map_run_row)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::from)?;
+    // Display only recent decisions, but enforce the same all-history guard as replay.
+    let mut already_decided = BTreeSet::new();
+    for (row, run) in run_rows.iter().zip(&runs) {
+        if row.try_get("has_human").map_err(|e| database_error(&e))? {
+            already_decided.insert(run.id);
+        }
+    }
+    drop(run_rows);
+    let mut projections = crate::runs::projection::page_results(
+        &mut *conn,
+        &runs,
+        crate::queue::MAX_VERIFY_OUTPUT_CHARS,
     )
-    .bind(project_id)
-    .bind(session_id)
-    .fetch_all(&mut *conn)
     .await
     .map_err(|error| database_error(&error))?;
+    // Apply the shared history limit before filtering by source. Only the two
+    // winning IDs per selected run need their feedback and findings loaded.
+    let run_ids: Vec<_> = runs.iter().map(|run| run.id).collect();
+    let mut reviewers = HashMap::new();
+    let mut humans = HashMap::new();
+    if !run_ids.is_empty() {
+        let decisions = sqlx::query(
+            "SELECT d.run_id, d.id, d.source, d.actor_account_id, d.verdict, d.feedback,
+                    d.findings, d.created_at,
+                    CASE WHEN d.source = 'human' THEN (
+                        SELECT id FROM worker_commands
+                        WHERE run_id = d.run_id AND kind = 'merge_run'
+                        ORDER BY created_at DESC, id DESC LIMIT 1
+                    ) END AS merge_command_id
+             FROM unnest($1::uuid[]) AS selected(run_id)
+             CROSS JOIN LATERAL (
+                 SELECT DISTINCT ON (source) id
+                 FROM (
+                     SELECT id, source, created_at FROM review_decisions
+                     WHERE run_id = selected.run_id
+                     ORDER BY created_at DESC, id DESC LIMIT 50
+                 ) recent
+                 WHERE source IN ('human', 'reviewer_agent')
+                 ORDER BY source, created_at DESC, id DESC
+             ) latest
+             JOIN review_decisions d ON d.id = latest.id",
+        )
+        .bind(&run_ids)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+        for row in decisions {
+            let run_id: Uuid = row
+                .try_get("run_id")
+                .map_err(|error| database_error(&error))?;
+            match row
+                .try_get::<&str, _>("source")
+                .map_err(|error| database_error(&error))?
+            {
+                "human" => humans.insert(run_id, row),
+                "reviewer_agent" => reviewers.insert(run_id, row),
+                _ => continue,
+            };
+        }
+    }
+    let mut latest: HashMap<_, _> = runs.into_iter().map(|run| (run.task_id, run)).collect();
     let mut features = Vec::with_capacity(tasks.len());
-    for task in &tasks {
-        let task_id: Uuid = task.try_get("id").map_err(|_| ApiError::internal_error())?;
+    for (task, task_id) in tasks.iter().zip(task_ids) {
         let title: String = task
             .try_get("title")
             .map_err(|_| ApiError::internal_error())?;
@@ -2274,16 +2491,6 @@ pub async fn list_features_in_conn(
         let proposal_id: Option<Uuid> = task
             .try_get("autonomy_proposal_id")
             .map_err(|_| ApiError::internal_error())?;
-        let run_row = sqlx::query(
-            "SELECT id, status, attempt_number, branch_name, head_commit, merge_commit, \
-                    verify_command, verify_exit_code, verify_output \
-             FROM runs WHERE task_id = $1 \
-             ORDER BY attempt_number DESC, created_at DESC, id DESC LIMIT 1",
-        )
-        .bind(task_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|error| database_error(&error))?;
         let mut view = AutonomyFeatureView {
             task_id,
             session_id,
@@ -2301,6 +2508,9 @@ pub async fn list_features_in_conn(
             verify_command: None,
             verify_exit_code: None,
             verify_output: None,
+            verify_timed_out: None,
+            verify_duration_ms: None,
+            verify_output_truncated: None,
             reviewer_verdict: None,
             reviewer_feedback: None,
             reviewer_findings: json!([]),
@@ -2308,48 +2518,24 @@ pub async fn list_features_in_conn(
             can_decide: false,
             can_request_changes: false,
         };
-        if let Some(run) = run_row {
-            let run_id: Uuid = run.try_get("id").map_err(|_| ApiError::internal_error())?;
-            let run_status: String = run
-                .try_get("status")
-                .map_err(|_| ApiError::internal_error())?;
-            let attempt_number: i32 = run
-                .try_get("attempt_number")
-                .map_err(|_| ApiError::internal_error())?;
+        if let Some(run) = latest.remove(&task_id) {
+            let run_id = run.id;
+            let run_status = run.status.as_str().to_owned();
             view.run_id = Some(run_id);
             view.run_status = Some(run_status.clone());
-            view.attempt_number = u32::try_from(attempt_number).ok();
-            view.branch_name = run
-                .try_get("branch_name")
-                .map_err(|_| ApiError::internal_error())?;
-            view.commit_sha = run
-                .try_get("head_commit")
-                .map_err(|_| ApiError::internal_error())?;
-            view.merge_commit = run
-                .try_get("merge_commit")
-                .map_err(|_| ApiError::internal_error())?;
-            view.verify_command = run
-                .try_get("verify_command")
-                .map_err(|_| ApiError::internal_error())?;
-            view.verify_exit_code = run
-                .try_get("verify_exit_code")
-                .map_err(|_| ApiError::internal_error())?;
-            view.verify_output = run
-                .try_get("verify_output")
-                .map_err(|_| ApiError::internal_error())?;
-            let decisions = sqlx::query(
-                "SELECT id, source, actor_account_id, verdict, feedback, findings, created_at \
-                 FROM review_decisions WHERE run_id = $1 \
-                 ORDER BY created_at DESC, id DESC LIMIT 50",
-            )
-            .bind(run_id)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(|error| database_error(&error))?;
-            let reviewer = decisions.iter().find(|row| {
-                row.try_get::<String, _>("source").ok().as_deref() == Some("reviewer_agent")
-            });
-            if let Some(reviewer) = reviewer {
+            view.attempt_number = Some(run.attempt_number);
+            view.branch_name = run.branch_name;
+            view.commit_sha = run.head_commit;
+            view.merge_commit = run.merge_commit;
+            if let Some(step) = projections.remove(&run_id).and_then(|view| view.verify) {
+                view.verify_command = step.command;
+                view.verify_exit_code = step.exit_code;
+                view.verify_output = step.output;
+                view.verify_timed_out = step.timed_out;
+                view.verify_duration_ms = step.duration_ms;
+                view.verify_output_truncated = step.output_truncated;
+            }
+            if let Some(reviewer) = reviewers.remove(&run_id) {
                 view.reviewer_verdict = reviewer
                     .try_get("verdict")
                     .map_err(|_| ApiError::internal_error())?;
@@ -2360,18 +2546,11 @@ pub async fn list_features_in_conn(
                     .try_get::<Value, _>("findings")
                     .map_err(|_| ApiError::internal_error())?;
             }
-            let human = decisions
-                .iter()
-                .find(|row| row.try_get::<String, _>("source").ok().as_deref() == Some("human"));
-            let merge_command_id: Option<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM worker_commands WHERE run_id = $1 AND kind = 'merge_run' \
-                 ORDER BY created_at DESC, id DESC LIMIT 1",
-            )
-            .bind(run_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|error| database_error(&error))?;
+            let human = humans.get(&run_id);
             if let Some(human) = human {
+                let merge_command_id: Option<Uuid> = human
+                    .try_get("merge_command_id")
+                    .map_err(|_| ApiError::internal_error())?;
                 let verdict: String = human
                     .try_get("verdict")
                     .map_err(|_| ApiError::internal_error())?;
@@ -2403,13 +2582,19 @@ pub async fn list_features_in_conn(
                     decided_at: timestamp_from_datetime(created_at)?,
                 });
             }
-            view.can_decide =
-                status == "review" && run_status == "waiting_for_approval" && human.is_none();
+            view.can_decide = status == "review"
+                && run_status == "waiting_for_approval"
+                && human.is_none()
+                && !already_decided.contains(&run_id);
             view.can_request_changes = view.can_decide && session_active;
         }
         features.push(view);
     }
-    Ok(features)
+    Ok(FeaturePage {
+        items: features,
+        has_more: next_cursor.is_some(),
+        next_cursor,
+    })
 }
 
 /// Applies one per-feature autonomy review decision through the shared human review service.
@@ -2514,11 +2699,7 @@ pub(crate) async fn decide_feature_in_tx(
             .try_get("verdict")
             .map_err(|_| ApiError::internal_error())?;
         if existing_verdict == request.decision.review_verdict() {
-            let features = list_features_in_conn(tx.as_mut(), project_id, session_id).await?;
-            let feature = features
-                .into_iter()
-                .find(|feature| feature.task_id == task_id)
-                .ok_or_else(ApiError::internal_error)?;
+            let feature = decided_feature(tx.as_mut(), project_id, session_id, task_id).await?;
             let merge_command_id: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM worker_commands WHERE run_id = $1 AND kind = 'merge_run' \
                  ORDER BY created_at DESC, id DESC LIMIT 1",
@@ -2812,11 +2993,7 @@ pub(crate) async fn decide_feature_in_tx(
         now,
     )
     .await?;
-    let features = list_features_in_conn(tx.as_mut(), project_id, session_id).await?;
-    let feature = features
-        .into_iter()
-        .find(|feature| feature.task_id == task_id)
-        .ok_or_else(ApiError::internal_error)?;
+    let feature = decided_feature(tx.as_mut(), project_id, session_id, task_id).await?;
     Ok(TaskWrite::Recorded(
         Box::new(FeatureDecisionResponse {
             session_id,
@@ -3125,6 +3302,25 @@ fn report_content_hash(report: &Value) -> String {
     format!("sha256:{}", crate::artifacts::sha256_hex(&bytes))
 }
 
+// Count all matching statuses and take the detail page in the same statement.
+// Only IDs, timestamps and statuses need to be materialized for the full window.
+const REPORT_PAGE: &str = "
+    , counts AS (
+        SELECT jsonb_object_agg(status, n) AS by_status
+        FROM (SELECT status, count(*) AS n FROM matching GROUP BY status) grouped
+    ), page AS (
+        SELECT id FROM matching ORDER BY created_at, id LIMIT 200
+    )";
+
+fn report_counts(rows: &[sqlx::postgres::PgRow]) -> ApiResult<BTreeMap<String, i64>> {
+    let Some(row) = rows.first() else {
+        return Ok(BTreeMap::new());
+    };
+    row.try_get::<sqlx::types::Json<BTreeMap<String, i64>>, _>("by_status")
+        .map(|counts| counts.0)
+        .map_err(|error| database_error(&error))
+}
+
 async fn build_report_body_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     session: &AutonomySessionRow,
@@ -3135,13 +3331,16 @@ async fn build_report_body_in_tx(
     gate: &ProposalGateSnapshot,
     now: OffsetDateTime,
 ) -> ApiResult<Value> {
-    let tasks = sqlx::query(
-        "SELECT id, title, status, kind, priority, role_key, attempts_used, \
-                autonomy_session_id, created_at, updated_at \
+    let tasks = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH matching AS (
+         SELECT id, status, created_at \
          FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
            AND ((created_at >= $2 AND created_at <= $3) OR (updated_at >= $2 AND updated_at <= $3)) \
-         ORDER BY created_at ASC, id ASC LIMIT 200",
-    )
+         ) {REPORT_PAGE}
+         SELECT id, title, status, kind, priority, role_key, attempts_used,
+                autonomy_session_id, created_at, updated_at, counts.by_status
+         FROM tasks JOIN page USING (id) CROSS JOIN counts ORDER BY created_at, id"
+    )))
     .bind(session.project_id)
     .bind(window_start)
     .bind(window_end)
@@ -3149,20 +3348,12 @@ async fn build_report_body_in_tx(
     .await
     .map_err(|error| database_error(&error))?;
     let mut task_rows = Vec::with_capacity(tasks.len());
-    let mut status_counts = serde_json::Map::new();
+    let status_counts = report_counts(&tasks)?;
+    let tasks_in_window = status_counts.values().sum::<i64>();
     for row in &tasks {
         let status: String = row
             .try_get("status")
             .map_err(|_| ApiError::internal_error())?;
-        *status_counts
-            .entry(status.clone())
-            .or_insert_with(|| json!(0_i64)) = json!(
-            status_counts
-                .get(&status)
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                + 1
-        );
         let autonomy_session_id: Option<Uuid> = row
             .try_get("autonomy_session_id")
             .map_err(|_| ApiError::internal_error())?;
@@ -3179,15 +3370,22 @@ async fn build_report_body_in_tx(
             "updated_at": timestamp_from_datetime(row.try_get::<OffsetDateTime, _>("updated_at").map_err(|_| ApiError::internal_error())?)?,
         }));
     }
-    let runs = sqlx::query(
-        "SELECT r.id, r.task_id, r.status, r.attempt_number, r.failure_class, r.failure_reason, \
-                r.verify_exit_code, r.started_at, r.finished_at, r.created_at \
+    // Legacy verification detection uses output presence. Keep the text in Postgres.
+    let columns = RUN_COLUMNS.replace(
+        "verify_output,",
+        "CASE WHEN verify_output IS NOT NULL THEN ''::text END AS verify_output,",
+    );
+    let runs = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH matching AS (
+         SELECT r.id, r.status, r.created_at \
          FROM runs r JOIN tasks t ON t.id = r.task_id \
          WHERE t.project_id = $1 AND ( \
             (r.created_at >= $2 AND r.created_at <= $3) \
             OR (r.finished_at IS NOT NULL AND r.finished_at >= $2 AND r.finished_at <= $3) \
-         ) ORDER BY r.created_at ASC, r.id ASC LIMIT 200",
-    )
+         )) {REPORT_PAGE}
+         SELECT {columns}, counts.by_status
+         FROM runs JOIN page USING (id) CROSS JOIN counts ORDER BY created_at, id"
+    )))
     .bind(session.project_id)
     .bind(window_start)
     .bind(window_end)
@@ -3195,33 +3393,44 @@ async fn build_report_body_in_tx(
     .await
     .map_err(|error| database_error(&error))?;
     let mut run_rows = Vec::with_capacity(runs.len());
-    let mut runs_by_status = serde_json::Map::new();
-    for row in &runs {
+    let runs_by_status = report_counts(&runs)?;
+    let runs_in_window = runs_by_status.values().sum::<i64>();
+    let records = runs
+        .iter()
+        .map(map_run_row)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::from)?;
+    let mut projections = crate::runs::projection::page_results(tx.as_mut(), &records, 0)
+        .await
+        .map_err(|error| database_error(&error))?;
+    for (row, run) in runs.iter().zip(records) {
         let status: String = row
             .try_get("status")
             .map_err(|_| ApiError::internal_error())?;
-        *runs_by_status
-            .entry(status.clone())
-            .or_insert_with(|| json!(0_i64)) = json!(
-            runs_by_status
-                .get(&status)
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                + 1
-        );
-        run_rows.push(json!({
-            "id": row.try_get::<Uuid, _>("id").map_err(|_| ApiError::internal_error())?,
-            "task_id": row.try_get::<Uuid, _>("task_id").map_err(|_| ApiError::internal_error())?,
+        let verify = projections
+            .remove(&run.id)
+            .and_then(|projection| projection.verify);
+        let mut detail = json!({
+            "id": run.id,
+            "task_id": run.task_id,
             "status": status,
-            "attempt_number": row.try_get::<i32, _>("attempt_number").map_err(|_| ApiError::internal_error())?,
+            "attempt_number": run.attempt_number,
             "failure_class": row.try_get::<Option<String>, _>("failure_class").map_err(|_| ApiError::internal_error())?,
             "failure_reason": row.try_get::<Option<String>, _>("failure_reason").map_err(|_| ApiError::internal_error())?,
-            "verify_exit_code": row.try_get::<Option<i32>, _>("verify_exit_code").map_err(|_| ApiError::internal_error())?,
-            "started_at": row.try_get::<Option<OffsetDateTime>, _>("started_at").map_err(|_| ApiError::internal_error())?.map(timestamp_from_datetime).transpose()?,
-            "finished_at": row.try_get::<Option<OffsetDateTime>, _>("finished_at").map_err(|_| ApiError::internal_error())?.map(timestamp_from_datetime).transpose()?,
-        }));
+            "verify_exit_code": verify.as_ref().and_then(|v| v.exit_code),
+            "started_at": run.started_at.map(timestamp_from_datetime).transpose()?,
+            "finished_at": run.finished_at.map(timestamp_from_datetime).transpose()?,
+        });
+        if let Some(timed_out) = verify.as_ref().and_then(|v| v.timed_out) {
+            detail["verify_timed_out"] = json!(timed_out);
+        }
+        if let Some(duration) = verify.and_then(|v| v.duration_ms) {
+            detail["verify_duration_ms"] = json!(duration);
+        }
+        run_rows.push(detail);
     }
-    let reviews = sqlx::query(
+    // Probe one extra row for truncation without counting the entire review history.
+    let mut reviews = sqlx::query(
         "SELECT rd.id, rd.run_id, rd.task_id, rd.source, rd.verdict, rd.feedback, \
                 rd.feedback_signature, rd.created_at \
          FROM review_decisions rd JOIN runs r ON r.id = rd.run_id \
@@ -3229,7 +3438,7 @@ async fn build_report_body_in_tx(
          WHERE t.project_id = $1 AND ( \
             (r.created_at >= $2 AND r.created_at <= $3) \
             OR (r.finished_at IS NOT NULL AND r.finished_at >= $2 AND r.finished_at <= $3) \
-         ) ORDER BY rd.created_at ASC, rd.id ASC LIMIT 100",
+         ) ORDER BY rd.created_at ASC, rd.id ASC LIMIT 101",
     )
     .bind(session.project_id)
     .bind(window_start)
@@ -3237,6 +3446,8 @@ async fn build_report_body_in_tx(
     .fetch_all(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
+    let reviews_truncated = reviews.len() > 100;
+    reviews.truncate(100);
     let mut review_rows = Vec::with_capacity(reviews.len());
     for row in &reviews {
         review_rows.push(json!({
@@ -3251,22 +3462,36 @@ async fn build_report_body_in_tx(
         }));
     }
     let feature_rows = sqlx::query(
-        "SELECT t.id, t.title, t.status, t.autonomy_proposal_id, t.branch_name, \
-                (SELECT r.id FROM runs r WHERE r.task_id = t.id \
-                 ORDER BY r.attempt_number DESC, r.created_at DESC, r.id DESC LIMIT 1) AS run_id, \
-                (SELECT r.status FROM runs r WHERE r.task_id = t.id \
-                 ORDER BY r.attempt_number DESC, r.created_at DESC, r.id DESC LIMIT 1) AS run_status, \
-                (SELECT rd.verdict FROM review_decisions rd JOIN runs r3 ON r3.id = rd.run_id \
-                 WHERE r3.task_id = t.id AND rd.source = 'human' \
-                 ORDER BY rd.created_at DESC, rd.id DESC LIMIT 1) AS human_decision \
-         FROM tasks t WHERE t.project_id = $1 AND t.autonomy_session_id = $2 \
-           AND t.deleted_at IS NULL ORDER BY t.created_at ASC, t.id ASC LIMIT 200",
+        "SELECT t.*, r.id AS run_id, r.status AS run_status, human.verdict AS human_decision
+         FROM (
+             SELECT id, title, status, autonomy_proposal_id, branch_name, created_at,
+                    count(*) OVER () AS features_count
+             FROM tasks WHERE project_id = $1 AND autonomy_session_id = $2 AND deleted_at IS NULL
+             ORDER BY created_at, id LIMIT 200
+         ) t
+         LEFT JOIN LATERAL (
+             SELECT id, status FROM runs WHERE task_id = t.id
+             ORDER BY attempt_number DESC, created_at DESC, id DESC LIMIT 1
+         ) r ON true
+         LEFT JOIN LATERAL (
+             SELECT verdict FROM (
+                 SELECT id, source, verdict, created_at FROM review_decisions WHERE run_id = r.id
+                 ORDER BY created_at DESC, id DESC LIMIT 50
+             ) recent WHERE source = 'human' ORDER BY created_at DESC, id DESC LIMIT 1
+         ) human ON true
+         ORDER BY t.created_at, t.id",
     )
     .bind(session.project_id)
     .bind(session.id)
     .fetch_all(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
+    let features_count = feature_rows
+        .first()
+        .map(|row| row.try_get::<i64, _>("features_count"))
+        .transpose()
+        .map_err(|error| database_error(&error))?
+        .unwrap_or(0);
     let mut feature_rows_json = Vec::with_capacity(feature_rows.len());
     for row in &feature_rows {
         feature_rows_json.push(json!({
@@ -3341,13 +3566,17 @@ async fn build_report_body_in_tx(
             "ends_at": timestamp_from_datetime(window_end)?,
         },
         "summary": {
-            "tasks_in_window": task_rows.len(),
+            "tasks_in_window": tasks_in_window,
+            "tasks_truncated": tasks_in_window > task_rows.len() as i64,
             "tasks_by_status": status_counts,
-            "runs_in_window": run_rows.len(),
+            "runs_in_window": runs_in_window,
+            "runs_truncated": runs_in_window > run_rows.len() as i64,
+            "reviews_truncated": reviews_truncated,
             "runs_by_status": runs_by_status,
             "proposals_count": proposal_views.len(),
             "human_queue_depth": gate.human_queue_depth,
-            "features_count": feature_rows_json.len(),
+            "features_count": features_count,
+            "features_truncated": features_count > feature_rows_json.len() as i64,
         },
         "tasks": task_rows,
         "runs": run_rows,

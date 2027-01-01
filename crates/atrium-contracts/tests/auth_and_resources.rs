@@ -938,10 +938,18 @@ fn run_review_artifact_loop_audit_health_dtos() {
         verify_command: Some("cargo test".to_owned()),
         verify_exit_code: None,
         verify_output: None,
+        verify_timed_out: Some(true),
+        verify_duration_ms: Some(0),
+        verify_output_truncated: Some(false),
         usage: Some(TokenUsage {
             input_tokens: 100,
             output_tokens: 50,
             cost_micros: 1200,
+        }),
+        usage_status: Some(RunUsageStatus {
+            input_tokens: UsageCompleteness::Known,
+            output_tokens: UsageCompleteness::Partial,
+            cost_micros: UsageCompleteness::Partial,
         }),
         escalation: Some(RunEscalationView {
             reason: "new_hypothesis_after_substantive_failure".to_owned(),
@@ -958,6 +966,18 @@ fn run_review_artifact_loop_audit_health_dtos() {
         revision: 2,
     };
     assert_roundtrip(&run);
+    let mut legacy = serde_json::to_value(&run).unwrap();
+    assert_eq!(legacy["usage_status"]["output_tokens"], "partial");
+    for field in [
+        "usage_status",
+        "verify_timed_out",
+        "verify_duration_ms",
+        "verify_output_truncated",
+    ] {
+        legacy.as_object_mut().unwrap().remove(field);
+    }
+    let restored: RunView = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap(), legacy);
 
     let decision = ReviewDecisionView {
         id: id(REVIEW_DECISION_ID),
@@ -1019,13 +1039,15 @@ fn run_review_artifact_loop_audit_health_dtos() {
             exit_code: Some(0),
             output: Some("ok".to_owned()),
             passed: true,
-            timed_out: false,
+            timed_out: Some(false),
             duration_ms: Some(1234),
+            output_truncated: Some(false),
         }),
         review: Some(summary),
         agent_model: Some("fixture/agent-model".to_owned()),
         reviewer_model: Some("fixture/reviewer-model".to_owned()),
         usage: run.usage,
+        usage_status: run.usage_status,
         failure: Some(FailureSummaryView {
             class: FailureClass::TaskAttributable,
             reason: FailureReason::VerifyFailed,
@@ -1036,14 +1058,30 @@ fn run_review_artifact_loop_audit_health_dtos() {
         artifacts: Vec::new(),
     };
     assert_roundtrip(&evidence);
+    let legacy_verify: VerifyResultView =
+        serde_json::from_value(serde_json::json!({"passed": true, "exit_code": 0})).unwrap();
+    assert_eq!(legacy_verify.timed_out, None);
+    assert_eq!(legacy_verify.duration_ms, None);
+    assert_eq!(legacy_verify.output_truncated, None);
+    assert_eq!(
+        serde_json::to_value(&legacy_verify).unwrap(),
+        serde_json::json!({"passed": true, "exit_code": 0})
+    );
     let mut legacy = serde_json::to_value(&evidence).unwrap();
+    legacy.as_object_mut().unwrap().remove("usage_status");
+    let restored: RunEvidenceView = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(restored.usage_status, None);
+    assert_eq!(serde_json::to_value(restored).unwrap(), legacy);
     legacy["failure"]
         .as_object_mut()
         .unwrap()
         .remove("merge_reconciliation_required");
     assert_eq!(
         serde_json::from_value::<RunEvidenceView>(legacy).unwrap(),
-        evidence
+        RunEvidenceView {
+            usage_status: None,
+            ..evidence.clone()
+        }
     );
     let detail = RunDetailView { run, evidence };
     assert_roundtrip(&detail);

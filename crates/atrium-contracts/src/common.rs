@@ -225,8 +225,8 @@ impl<T> CursorPage<T> {
 /// Usage/cost accounting carried by run evidence and worker results.
 ///
 /// Monetary values use integer micro-units (`cost_micros`) rather than floating-point money.
-/// Unreported runtime values are represented as zero with server-side bounds/tests documenting
-/// the limitation; no float money appears on the wire.
+/// Unreported values use zero for compatibility. On run views consult `usage_status`
+/// to distinguish a complete count, a reported subtotal and an unknown amount.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TokenUsage {
     /// Input/prompt tokens reported by the runtime (0 when unavailable).

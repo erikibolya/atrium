@@ -7,6 +7,8 @@ use axum::http::StatusCode;
 
 #[path = "delivery.rs"]
 mod delivery;
+#[path = "worker_preview/render.rs"]
+mod render;
 #[path = "../support/studio_browser.rs"]
 mod studio_browser;
 

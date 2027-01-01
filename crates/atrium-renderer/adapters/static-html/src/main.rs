@@ -685,7 +685,7 @@ fn mime_for(relative: &str) -> &'static str {
         Some("gif") => "image/gif",
         Some("ico") => "image/x-icon",
         Some("json") => "application/json",
-        Some("txt") => "text/plain",
+        Some("txt" | "md" | "markdown") => "text/plain",
         Some("xml") => "application/xml",
         Some("woff") => "font/woff",
         Some("woff2") => "font/woff2",

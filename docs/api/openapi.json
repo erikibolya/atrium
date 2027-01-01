@@ -11230,6 +11230,11 @@
             "type": "string"
           },
           {
+            "const": "verification_unavailable",
+            "description": "An essential verification dependency or service was unavailable.",
+            "type": "string"
+          },
+          {
             "const": "verify_dirty_tree",
             "description": "The verify command left the worktree dirty.",
             "type": "string"
@@ -13738,6 +13743,56 @@
         },
         "type": "object"
       },
+      "OpsActionReasonCode": {
+        "description": "Typed reason code required on every Ops admin action.",
+        "oneOf": [
+          {
+            "const": "incident",
+            "description": "Active incident response.",
+            "type": "string"
+          },
+          {
+            "const": "maintenance",
+            "description": "Planned maintenance window.",
+            "type": "string"
+          },
+          {
+            "const": "deploy",
+            "description": "Deploy/drain/restart operation.",
+            "type": "string"
+          },
+          {
+            "const": "stuck_lease",
+            "description": "Stuck or expired worker lease recovery.",
+            "type": "string"
+          },
+          {
+            "const": "worker_compromised",
+            "description": "Worker compromised or untrusted.",
+            "type": "string"
+          },
+          {
+            "const": "token_leak",
+            "description": "Credential/token leak remediation.",
+            "type": "string"
+          },
+          {
+            "const": "session_risk",
+            "description": "Suspicious or risky session remediation.",
+            "type": "string"
+          },
+          {
+            "const": "backup_restore",
+            "description": "Backup verification or restore drill.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "Any other documented operator reason.",
+            "type": "string"
+          }
+        ]
+      },
       "OpsProjectAllowlistView": {
         "description": "Safe project reference for worker allowlists.",
         "properties": {
@@ -14022,6 +14077,82 @@
           "used_slots",
           "version",
           "wire_status",
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "OpsWorkerProjectAllowRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /api/v1/ops/actions/workers/{worker_id}/project-allowlist`.\n\nExtends one existing bound worker's agent-token project allowlist by exactly one active\nproject whose loop is paused or stopped. The operator explicitly confirms both the exact\nproject and worker names; the worker identity, token secret, scopes, expiry and team grants\nare never changed and the project loop is not started.",
+        "properties": {
+          "confirm_project_name": {
+            "description": "Exact selected project name (trimmed, case-sensitive) for explicit confirmation.",
+            "type": "string"
+          },
+          "confirm_worker_name": {
+            "description": "Exact worker name (trimmed, case-sensitive) for explicit confirmation.",
+            "type": "string"
+          },
+          "note": {
+            "description": "Optional bounded operator note (redacted before audit/logging).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Active target project outside the worker's current allowlist."
+          },
+          "reason_code": {
+            "$ref": "#/components/schemas/OpsActionReasonCode",
+            "description": "Typed reason code for the action (required)."
+          }
+        },
+        "required": [
+          "confirm_project_name",
+          "confirm_worker_name",
+          "project_id",
+          "reason_code"
+        ],
+        "type": "object"
+      },
+      "OpsWorkerProjectAllowResponse": {
+        "description": "Response for worker project-allowlist extension actions.",
+        "properties": {
+          "added": {
+            "description": "True when a new `agent_token_projects` row was inserted.",
+            "type": "boolean"
+          },
+          "allowlist_count": {
+            "description": "Total projects now allowed for the bound agent token.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Project added to (or already present in) the bound agent-token allowlist."
+          },
+          "project_name": {
+            "description": "Safe project name.",
+            "type": "string"
+          },
+          "replayed": {
+            "description": "True when the project was already allowed and no row was inserted.",
+            "type": "boolean"
+          },
+          "worker_id": {
+            "$ref": "#/components/schemas/WorkerId",
+            "description": "Existing worker id (identity is unchanged)."
+          }
+        },
+        "required": [
+          "added",
+          "allowlist_count",
+          "project_id",
+          "project_name",
+          "replayed",
           "worker_id"
         ],
         "type": "object"
@@ -19787,6 +19918,17 @@
             ],
             "description": "Token/cost usage."
           },
+          "usage_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunUsageStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Per-counter completeness. Older servers may omit this field."
+          },
           "verify": {
             "anyOf": [
               {
@@ -20677,6 +20819,29 @@
         ],
         "type": "object"
       },
+      "RunUsageStatus": {
+        "description": "Interpretation of the matching `usage` fields, when available.",
+        "properties": {
+          "cost_micros": {
+            "$ref": "#/components/schemas/UsageCompleteness",
+            "description": "Completeness of the cost in integer micro-units."
+          },
+          "input_tokens": {
+            "$ref": "#/components/schemas/UsageCompleteness",
+            "description": "Completeness of the input token count."
+          },
+          "output_tokens": {
+            "$ref": "#/components/schemas/UsageCompleteness",
+            "description": "Completeness of the output token count."
+          }
+        },
+        "required": [
+          "cost_micros",
+          "input_tokens",
+          "output_tokens"
+        ],
+        "type": "object"
+      },
       "RunView": {
         "description": "Run read model.",
         "properties": {
@@ -20910,10 +21075,30 @@
             ],
             "description": "Token/cost usage."
           },
+          "usage_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunUsageStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Per-counter completeness. Older servers may omit this field."
+          },
           "verify_command": {
             "description": "Verify command that was executed.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "verify_duration_ms": {
+            "description": "Verification wall time in milliseconds, when recorded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -20929,6 +21114,20 @@
             "description": "Bounded/redacted verify output summary.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "verify_output_truncated": {
+            "description": "Whether the worker or this response shortened the output. Omitted when unknown.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "verify_timed_out": {
+            "description": "Whether verification exceeded its deadline, when recorded. A timeout overrides exit zero.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -22191,7 +22390,7 @@
         "type": "string"
       },
       "TokenUsage": {
-        "description": "Usage/cost accounting carried by run evidence and worker results.\n\nMonetary values use integer micro-units (`cost_micros`) rather than floating-point money.\nUnreported runtime values are represented as zero with server-side bounds/tests documenting\nthe limitation; no float money appears on the wire.",
+        "description": "Usage/cost accounting carried by run evidence and worker results.\n\nMonetary values use integer micro-units (`cost_micros`) rather than floating-point money.\nUnreported values use zero for compatibility. On run views consult `usage_status`\nto distinguish a complete count, a reported subtotal and an unknown amount.",
         "properties": {
           "cost_micros": {
             "description": "Monetary cost in integer micro-units.",
@@ -23576,6 +23775,26 @@
         ],
         "type": "object"
       },
+      "UsageCompleteness": {
+        "description": "Completeness of one usage counter across the billed model phases.",
+        "oneOf": [
+          {
+            "const": "known",
+            "description": "Every phase reported a complete amount, including explicit zero.",
+            "type": "string"
+          },
+          {
+            "const": "partial",
+            "description": "The amount is the subtotal of the available observations.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "No amount was reported. Ignore the numeric placeholder in `usage`.",
+            "type": "string"
+          }
+        ]
+      },
       "ValidationIssue": {
         "description": "One deterministic validation issue placed in `details.issues`.",
         "properties": {
@@ -23762,19 +23981,19 @@
         "description": "Verify outcome counts for runs in the resolved window.",
         "properties": {
           "failed": {
-            "description": "Runs whose record has a non-zero `verify_exit_code`.",
+            "description": "Runs with a nonzero `verify_exit_code` or a verification timeout in the latest stored task receipt.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "not_run": {
-            "description": "Runs with no recorded verify exit code (verify not run or not recorded).",
+            "description": "Runs with neither a recorded verification exit code nor a verification timeout.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "passed": {
-            "description": "Runs whose record has `verify_exit_code = 0`.",
+            "description": "Runs with `verify_exit_code = 0` and no recorded verification timeout.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -23828,14 +24047,23 @@
               "null"
             ]
           },
+          "output_truncated": {
+            "description": "Truncation reported by the worker or applied to this copy. Absent when unknown.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "passed": {
-            "description": "True when the command exited zero.",
+            "description": "True when the command exited zero without a recorded timeout.",
             "type": "boolean"
           },
           "timed_out": {
-            "default": false,
-            "description": "True when the command exceeded its timeout.",
-            "type": "boolean"
+            "description": "Whether the command timed out. Absent when the receipt has no timing flag.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -27693,6 +27921,92 @@
         "summary": "Revoke a pending invite",
         "tags": [
           "invites"
+        ]
+      }
+    },
+    "/api/v1/ops/actions/workers/{worker_id}/project-allowlist": {
+      "post": {
+        "description": "Interactive global owner/admin cookie session with CSRF only; PATs, agent tokens and ordinary accounts are denied. Requires a typed reason, explicit project and worker name confirmations, Idempotency-Key replay support, and a single valid unrevoked/unexpired bound agent token with no team restriction and worker:claim scope. The target project must be active with a paused or stopped loop. Adds only one agent_token_projects row; never starts the loop, rotates the token, or changes scopes, expiry or worker identity.",
+        "operationId": "ops_worker_project_allowlist",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "worker_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpsWorkerProjectAllowRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpsWorkerProjectAllowResponse"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "X-Atrium-Idempotent-Replay": {
+                "description": "Present on an exact replay",
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "404": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "409": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "422": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Allow one additional paused/stopped project for an existing worker without token rotation",
+        "tags": [
+          "ops"
         ]
       }
     },

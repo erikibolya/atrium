@@ -165,8 +165,8 @@ pub use reviews::{
 };
 pub use runs::{
     FailureSummaryView, RunCancelRequest, RunCancelResponse, RunDetailView, RunEventListQuery,
-    RunEventPage, RunEventView, RunEvidenceView, RunListQuery, RunPage, RunUsageView, RunView,
-    VerifyResultView,
+    RunEventPage, RunEventView, RunEvidenceView, RunListQuery, RunPage, RunUsageStatus,
+    RunUsageView, RunView, UsageCompleteness, VerifyResultView,
 };
 pub use schema::{
     export_all, export_capture_schema, export_errors_schema, export_events_schema, export_openapi,

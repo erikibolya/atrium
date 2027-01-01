@@ -44,7 +44,10 @@ fn register<'a>(state: &'a SharedState, job: &Job, cancel: &Cancellation) -> Opt
         .checked_add(i64::try_from(job.lease_ttl_ms).ok()?)?;
     let lease = ActiveCommand {
         lease_id: LeaseId::from_uuid(job.lease_id),
-        lease_expires_at: Timestamp::from_unix_millis(expiry).ok()?,
+        lease_deadline: super::local_lease_deadline(
+            Timestamp::from_unix_millis(expiry).ok()?,
+            job.lease_ttl_ms,
+        ),
         started_at,
         progress: 0.0,
         cancellation: cancel.clone(),

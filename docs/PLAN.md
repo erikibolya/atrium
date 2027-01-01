@@ -6,6 +6,15 @@ requirements](tasks/BLOCKERS.md) are tracked separately.
 
 ## Working model
 
+- [x] **Reliability follow-up (local branch)**: full workspace and desktop checks
+  of lease expiry, delivery replay, review evidence, [usage](tasks/AT-S02.md),
+  Autonomy report versions and verification availability (worker stderr retained,
+  exit 75 or `ATRIUM_VERIFY_UNAVAILABLE:` classified as infrastructure with
+  exponential backoff, and Ops resume preserving a future absolute deadline)
+  passed locally (2027-01-01). See
+  [targeted checks](TESTING.md#reliability-follow-up). Release and deployment
+  require separate approval.
+
 - [x] **Desktop workspaces (local)**: use one project switcher and consistent headers
   across Hub, Design, Brief and Capture. Keep the roster alongside Hub navigation,
   place the current tab summary above its results and preserve filters on return.
@@ -39,6 +48,9 @@ requirements](tasks/BLOCKERS.md) are tracked separately.
   receipt once and retain reviewed plans when only some children fit. Release
   idle estimates for prerequisites and readmit the original command. Invalidate
   the single-use escalation when its retry loses funding.
+- [x] **[Subscription quota](tasks/AT-S13.md#measurement-contract) (local)**:
+  preserve valid Go windows independently. Keep missing readings out of phase
+  totals and estimates, and check replay through PostgreSQL and the Hub.
 - [x] **[Worker presence](tasks/lease-delivery.md#operational-limits) (local)**:
   use the configured heartbeat threshold for scheduling, claims and diagnostics.
   Verify all five command kinds at the cutoff and require a fresh heartbeat
@@ -249,6 +261,9 @@ Tasks:
   (bubblewrap/Docker/process rules), time/CPU/memory/address-space/file limits, source snapshot
   sanitization, no secrets, infrastructure classification; unit/containment tests.
 - [x] **P4-03 `static-html` adapter**: manifest validation, preview assets, security sanitization.
+- [x] **P4-02/03 Studio publication (local)**: validate upload receipts, publish manifest-relative
+  paths for both default and custom prefixes, and serve Markdown assets as plain text. Rebuild
+  one variant, replay both deliveries and reopen the saved previews with fresh server state.
 - [x] **P4-04 `playwright-web` adapter**: build/serve project profile, headless Chromium render
   at viewports, screenshot/PDF/HTML output, Tailwind/build from source, offline safety.
 - [x] **P4-05 `blazor-static` adapter**: .NET toolchain bridge, Razor component rendering,
@@ -397,6 +412,8 @@ Wave 2 (teams/routing): [x] P9-05 teams as runtime scope + worker capability rou
 worker capacity control plane (no-restart overrides + cleanup); [x] P9-06 autonomy safeguards.
 - [x] **P9-05b disk protection**: worker and host space checks, safe Cargo cleanup,
   bounded compiler cache and Ops heartbeat telemetry. See [P9](tasks/P9.md).
+  - [x] Isolate the host-pressure tests from local disk usage. Exercise active
+    leases, cleanup and recovery on temporary volumes above and below 20% free.
 - [ ] Enable the physical host sampler and optional WSL TRIM on a live installation
   after operator approval. Verify fresh telemetry, recovery and existing leases in Ops.
 Wave 3 (lifecycle/learning): [x] P9-07 audit controls (finding status/dismiss/restore,

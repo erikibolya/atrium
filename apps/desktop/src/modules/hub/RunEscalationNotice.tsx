@@ -1,7 +1,7 @@
 import { Badge } from "@atrium/ui";
 import type { HubMessageKey } from "./catalog";
 import { useHubI18n } from "./i18n";
-import type { RunEscalationView, RunEventView, TokenUsage } from "./types";
+import type { RunEscalationView, RunEventView, RunView } from "./types";
 
 const ESCALATION_REASON_KEYS: Record<string, HubMessageKey> = {
   new_hypothesis_after_substantive_failure:
@@ -115,12 +115,12 @@ export function RunEscalationNotice({
   escalation,
   runId,
   events,
-  usage,
+  usageSource,
 }: {
   escalation: RunEscalationView;
   runId?: string;
   events?: RunEventView[];
-  usage?: TokenUsage;
+  usageSource: Pick<RunView, "usage" | "usage_status">;
 }) {
   const i18n = useHubI18n();
   const { t } = i18n;
@@ -145,8 +145,9 @@ export function RunEscalationNotice({
         : "runs.escalationRecordedNote";
   const showTrigger =
     Boolean(escalation.trigger_run_id) && escalation.trigger_run_id !== runId;
-  const actualCostMicros =
-    phase === "applied" ? usage?.cost_micros : undefined;
+  const costStatus = usageSource.usage_status?.cost_micros;
+  const actualCostMicros = phase === "applied" && (costStatus == null || costStatus === "known")
+    ? usageSource.usage?.cost_micros : undefined;
 
   return (
     <div

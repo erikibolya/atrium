@@ -34,14 +34,14 @@ use atrium_contracts::domain::ProtocolFailureClass;
 use atrium_contracts::ids::{CommandId, LeaseId, WorkerId};
 use atrium_contracts::renderer::RendererRegistration;
 use atrium_contracts::time::Timestamp;
-use atrium_contracts::validation::Validate;
+use atrium_contracts::validation::{JsonSize, Validate};
 use atrium_contracts::worker::{
     ActiveLease, ClaimRequest, CommandEnvelope, CommandError, CommandKind, CommandResultPayload,
     CommandResultRequest, CommandResultStatus, DiskPressure, GitCapability, HeartbeatRequest,
-    LeaseExtendRequest, OpencodeCapability, RegisterRequest, RegisterResponse, RunTaskResult,
-    SandboxMode, ToolchainInfo, ToolchainPathClass, WORKER_PROTOCOL_VERSION, WorkerCapabilities,
-    WorkerDesiredState, WorkerDisk, WorkerEventBatchRequest, WorkerLoad, WorkerRunEvent,
-    WorkerRunEventType, WorkerRuntimeStatus,
+    LeaseExtendRequest, LeaseExtendResponse, OpencodeCapability, RegisterRequest, RegisterResponse,
+    RunTaskResult, SandboxMode, ToolchainInfo, ToolchainPathClass, WORKER_PROTOCOL_VERSION,
+    WorkerCapabilities, WorkerDesiredState, WorkerDisk, WorkerEventBatchRequest, WorkerLoad,
+    WorkerRunEvent, WorkerRunEventType, WorkerRuntimeStatus,
 };
 use atrium_core::redaction::RedactionConfig;
 use serde_json::{Value, json};
@@ -66,7 +66,14 @@ use crate::update::sync_bridge::{CheckoutSyncJobOutcome, WorkerCheckoutSyncBridg
 use crate::worktree::{WorktreeConfig, WorktreeService};
 
 mod capture_chat;
+mod findings;
+#[cfg(test)]
+#[allow(dead_code)] // Shared fixture for the P2-02 transport tests.
+mod lease_tests;
 mod live;
+mod result_metadata;
+
+use result_metadata::{retain_failure_evidence, sanitize_ai_usage_metadata};
 
 const EVENT_BATCH_SIZE: usize = 25;
 const EVENT_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
@@ -79,7 +86,11 @@ const HANDLER_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 // Pinned verification may need two seconds each for abort and usage collection,
 // three for the managed process, then a final ownership check and Git removal.
 const PINNED_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
-const COMMAND_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+// A 429 still applies to the final usage report. Allow a pinned handler to
+// drain, a rate limit to elapse and one HTTP request to finish within the
+// service's 60 s stop window. Other shutdown work shares this time.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
+const SHORT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn millis_u64(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -633,8 +644,10 @@ impl PhaseBudgetGate for LeaseRenewalInputs {
         Box::pin(async move {
             // A long verify may have crossed several periodic renewals. Freeze
             // the current lease window once for this preflight and all retries.
-            let window = self.phase_window().min(DEFAULT_REQUEST_TIMEOUT);
-            let deadline = tokio::time::Instant::now() + window;
+            let deadline = self
+                .live_deadline()
+                .ok_or(PhaseAuthorizationError::Cancelled)?
+                .min(tokio::time::Instant::now() + DEFAULT_REQUEST_TIMEOUT);
             tokio::select! {
                 biased;
                 () = self.cancellation.cancelled() => Err(PhaseAuthorizationError::Cancelled),
@@ -653,7 +666,7 @@ pub struct CommandContext {
     pub command: Arc<CommandEnvelope>,
     /// Bound worker id.
     pub worker_id: WorkerId,
-    /// Current lease expiry (updated best-effort by the renewal loop on the shared state).
+    /// Effective initial expiry. Subsequent lease loss is signaled through `cancellation`.
     pub lease_expires_at: Timestamp,
     /// Event sink for streamed progress/evidence events.
     pub events: EventSink,
@@ -834,7 +847,7 @@ impl From<ConfigError> for RuntimeError {
 
 struct ActiveCommand {
     lease_id: LeaseId,
-    lease_expires_at: Timestamp,
+    lease_deadline: tokio::time::Instant,
     started_at: Timestamp,
     progress: f64,
     cancellation: Cancellation,
@@ -843,6 +856,7 @@ struct ActiveCommand {
 #[derive(Default)]
 struct SharedState {
     active: StdMutex<HashMap<CommandId, ActiveCommand>>,
+    server_clock: StdMutex<Option<LeaseClock>>,
     fatal: StdMutex<Option<FatalKind>>,
     claiming_allowed: AtomicBool,
     // Cover the gap between a side lane starting a claim and its lease
@@ -851,6 +865,29 @@ struct SharedState {
 }
 
 impl SharedState {
+    fn observe_server_time(&self, sent: tokio::time::Instant, server: Timestamp) {
+        let received = tokio::time::Instant::now();
+        let local = timestamp_now();
+        let age = local.unix_millis() - server.unix_millis();
+        // Synchronized clocks place the server timestamp inside the HTTP
+        // exchange. With skew, use the earliest possible sampling instant.
+        let synchronized =
+            u64::try_from(age).is_ok_and(|ms| ms <= millis_u64(received - sent).saturating_add(1));
+        if let Ok(mut clock) = self.server_clock.lock() {
+            *clock = Some(if synchronized {
+                LeaseClock {
+                    anchor: received,
+                    server_time: local,
+                }
+            } else {
+                LeaseClock {
+                    anchor: sent,
+                    server_time: server,
+                }
+            });
+        }
+    }
+
     fn set_claiming_allowed(&self, allowed: bool) {
         self.claiming_allowed.store(allowed, Ordering::SeqCst);
     }
@@ -895,6 +932,28 @@ impl SharedState {
         self.active.lock().map_or(0, |active| active.len())
     }
 
+    // Test the clock under the same lock as renewal. If this observes expiry,
+    // acknowledge can no longer extend that lease, even before cancellation wakes
+    // the other tasks. An old request must never cancel a replacement lease.
+    fn live_deadline(
+        &self,
+        command_id: CommandId,
+        lease_id: LeaseId,
+        cancellation: &Cancellation,
+    ) -> Option<tokio::time::Instant> {
+        let deadline = self.active.lock().ok().and_then(|active| {
+            let command = active.get(&command_id)?;
+            (command.lease_id == lease_id
+                && Arc::ptr_eq(&command.cancellation.reason, &cancellation.reason)
+                && tokio::time::Instant::now() < command.lease_deadline)
+                .then_some(command.lease_deadline)
+        });
+        if deadline.is_none() {
+            cancellation.cancel(CommandCancelReason::LeaseLost);
+        }
+        deadline.filter(|_| !cancellation.is_cancelled())
+    }
+
     fn cancel_command(&self, command_id: CommandId, reason: CommandCancelReason) -> bool {
         let cancellation = self.active.lock().ok().and_then(|active| {
             active
@@ -921,14 +980,6 @@ impl SharedState {
         );
         for cancellation in cancellations {
             cancellation.cancel(reason);
-        }
-    }
-
-    fn update_lease_expiry(&self, command_id: CommandId, expires_at: Timestamp) {
-        if let Ok(mut active) = self.active.lock()
-            && let Some(lease) = active.get_mut(&command_id)
-        {
-            lease.lease_expires_at = expires_at;
         }
     }
 
@@ -1120,7 +1171,9 @@ impl WorkerRuntime {
         let worker_key = self.config.load_or_create_worker_key()?;
         let _ = self.services.cleanup_stale_artifacts_on_startup();
         let state = Arc::new(SharedState::default());
-        let registration = self.register_with_backoff(&worker_key, &shutdown).await?;
+        let registration = self
+            .register_with_backoff(&worker_key, &shutdown, &state)
+            .await?;
         let worker_id = registration.worker_id;
         let registration_change = self.services.capacity_control().apply_overrides(
             registration.capacity_override,
@@ -1537,6 +1590,12 @@ impl WorkerRuntime {
         state.set_claiming_allowed(false);
         state.cancel_all(CommandCancelReason::Shutdown);
         shutdown.cancel(CommandCancelReason::Shutdown);
+        let drain_deadline = tokio::time::Instant::now()
+            + if state.fatal().is_none() {
+                SHUTDOWN_DRAIN_TIMEOUT
+            } else {
+                SHORT_DRAIN_TIMEOUT
+            };
         while sweeps.join_next().await.is_some() {}
         if let Some(mut handle) = login_task
             && tokio::time::timeout(Duration::from_secs(5), &mut handle)
@@ -1571,7 +1630,6 @@ impl WorkerRuntime {
             cleanup_handle.abort();
             let _ = cleanup_handle.await;
         }
-        let drain_deadline = tokio::time::Instant::now() + COMMAND_DRAIN_TIMEOUT;
         loop {
             if active_tasks.is_empty() {
                 break;
@@ -1639,6 +1697,7 @@ impl WorkerRuntime {
         &self,
         worker_key: &str,
         shutdown: &Cancellation,
+        state: &SharedState,
     ) -> Result<RegisterResponse, RuntimeError> {
         let mut backoff = INITIAL_BACKOFF;
         loop {
@@ -1675,6 +1734,7 @@ impl WorkerRuntime {
                     issues.len()
                 )));
             }
+            let sent = tokio::time::Instant::now();
             match self.client.register(&request).await {
                 Ok(response) => {
                     if response.protocol_version != WORKER_PROTOCOL_VERSION {
@@ -1682,6 +1742,7 @@ impl WorkerRuntime {
                             "server accepted an unexpected protocol version".to_owned(),
                         ));
                     }
+                    state.observe_server_time(sent, response.server_time);
                     return Ok(response);
                 }
                 Err(error) if error.is_protocol_unsupported() => {
@@ -1731,6 +1792,7 @@ impl WorkerRuntime {
             supported_kinds: self.capabilities.command_kinds.clone(),
             wait_ms: 0,
         };
+        let requested_at = tokio::time::Instant::now();
         match self.client.claim(&request).await {
             Ok(Some(response)) => {
                 let command = response.command;
@@ -1742,17 +1804,67 @@ impl WorkerRuntime {
                     );
                     return ClaimLoopAction::RetryAfter(self.config.poll_interval());
                 }
+                // Older servers can send a much longer stored expiry. The server
+                // sweeps at the earlier of that expiry and claim time + one TTL.
+                let lease_duration_ms = u64::try_from(
+                    command.expires_at.unix_millis() - command.issued_at.unix_millis(),
+                )
+                .unwrap_or_default()
+                .min(lease_ttl_ms)
+                .clamp(1, 3_600_000);
+                let expiry_ms = command.issued_at.unix_millis()
+                    + i64::try_from(lease_duration_ms).unwrap_or_default();
+                let Ok(lease_expires_at) = Timestamp::from_unix_millis(expiry_ms) else {
+                    return ClaimLoopAction::RetryAfter(self.config.poll_interval());
+                };
+                let clock = state
+                    .server_clock
+                    .lock()
+                    .ok()
+                    .and_then(|sample| *sample)
+                    .filter(|sample| {
+                        sample.at(command.issued_at)
+                            <= tokio::time::Instant::now() + Duration::from_millis(1)
+                    })
+                    .unwrap_or(LeaseClock {
+                        anchor: requested_at,
+                        server_time: command.issued_at,
+                    });
+                let lease_deadline = clock.deadline(lease_expires_at, lease_duration_ms);
+                if lease_deadline <= tokio::time::Instant::now() {
+                    warn!(command_id = %command.command_id, "claim already expired; refusing to execute");
+                    return ClaimLoopAction::RetryAfter(self.config.poll_interval());
+                }
                 let cancellation = Cancellation::new();
                 let started_at = timestamp_now();
                 let lease_entry = ActiveCommand {
                     lease_id: command.lease_id,
-                    lease_expires_at: command.expires_at,
+                    lease_deadline,
                     started_at,
                     progress: 0.0,
                     cancellation: cancellation.clone(),
                 };
-                if let Ok(mut active) = state.active.lock() {
-                    active.insert(command.command_id, lease_entry);
+                // The spawned future can be aborted before its first poll.
+                let slot = CommandSlot {
+                    state: Arc::clone(state),
+                    command_id: command.command_id,
+                    cancellation,
+                    completed: false,
+                };
+                let previous = {
+                    let Ok(mut active) = state.active.lock() else {
+                        return ClaimLoopAction::RetryAfter(self.config.poll_interval());
+                    };
+                    if active
+                        .get(&command.command_id)
+                        .is_some_and(|entry| entry.lease_id == command.lease_id)
+                    {
+                        return ClaimLoopAction::RetryAfter(self.config.poll_interval());
+                    }
+                    active.insert(command.command_id, lease_entry)
+                };
+                if let Some(previous) = previous {
+                    previous.cancellation.cancel(CommandCancelReason::LeaseLost);
                 }
                 info!(
                     worker_id = %worker_id,
@@ -1761,33 +1873,18 @@ impl WorkerRuntime {
                     attempt = command.attempt,
                     "worker claimed command"
                 );
-                let client = self.client.clone();
-                let services = Arc::clone(&self.services);
-                let handler = Arc::clone(&self.handler);
-                let state_for_task = Arc::clone(state);
-                let shutdown_for_task = shutdown.clone();
-                let lease_duration_ms = command
-                    .expires_at
-                    .unix_millis()
-                    .saturating_sub(command.issued_at.unix_millis())
-                    .max(1);
-                let lease_duration_ms = u64::try_from(lease_duration_ms)
-                    .unwrap_or(lease_ttl_ms)
-                    .min(lease_ttl_ms);
-                active_tasks.spawn(async move {
-                    run_command_task(CommandTaskInputs {
-                        client,
-                        command,
-                        worker_id,
-                        services,
-                        handler,
-                        state: state_for_task,
-                        shutdown: shutdown_for_task,
-                        cancellation,
-                        lease_duration_ms,
-                    })
-                    .await;
-                });
+                active_tasks.spawn(run_command_task(CommandTaskInputs {
+                    client: self.client.clone(),
+                    command,
+                    worker_id,
+                    services: Arc::clone(&self.services),
+                    handler: Arc::clone(&self.handler),
+                    slot,
+                    shutdown: shutdown.clone(),
+                    lease_duration_ms,
+                    lease_expires_at,
+                    clock,
+                }));
                 ClaimLoopAction::Claimed
             }
             Ok(None) => {
@@ -1867,8 +1964,10 @@ impl WorkerRuntime {
             opencode_live: self.services.probes.snapshot(),
         };
         let _ = lease_ttl_ms;
+        let sent = tokio::time::Instant::now();
         match self.client.heartbeat(&request).await {
             Ok(response) => {
+                state.observe_server_time(sent, response.server_time);
                 if response.revoked {
                     warn!(worker_id = %worker_id, "worker registration was revoked by server");
                     state.set_fatal(FatalKind::Revoked);
@@ -2184,16 +2283,49 @@ enum HeartbeatAction {
     Stop,
 }
 
+struct CommandSlot {
+    state: Arc<SharedState>,
+    command_id: CommandId,
+    cancellation: Cancellation,
+    completed: bool,
+}
+
+impl Drop for CommandSlot {
+    fn drop(&mut self) {
+        // A later claim may already own this command ID. Only release our slot.
+        if let Ok(mut active) = self.state.active.lock()
+            && let std::collections::hash_map::Entry::Occupied(entry) =
+                active.entry(self.command_id)
+            && Arc::ptr_eq(&entry.get().cancellation.reason, &self.cancellation.reason)
+        {
+            entry.remove();
+        }
+        if !self.completed {
+            self.cancellation.cancel(CommandCancelReason::LeaseLost);
+        }
+    }
+}
+
+// Dropping a bare JoinHandle detaches the task, even during unwinding.
+struct CommandChild(JoinHandle<()>);
+
+impl Drop for CommandChild {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct CommandTaskInputs {
     client: WorkerClient,
     command: CommandEnvelope,
     worker_id: WorkerId,
     services: Arc<WorkerServices>,
     handler: Arc<dyn CommandHandler>,
-    state: Arc<SharedState>,
+    slot: CommandSlot,
     shutdown: Cancellation,
-    cancellation: Cancellation,
     lease_duration_ms: u64,
+    lease_expires_at: Timestamp,
+    clock: LeaseClock,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2204,11 +2336,14 @@ async fn run_command_task(inputs: CommandTaskInputs) {
         worker_id,
         services,
         handler,
-        state,
+        mut slot,
         shutdown,
-        cancellation,
         lease_duration_ms,
+        lease_expires_at,
+        clock,
     } = inputs;
+    let state = Arc::clone(&slot.state);
+    let cancellation = slot.cancellation.clone();
     let command_id = command.command_id;
     let lease_id = command.lease_id;
     let lease_token = command.lease_token.clone();
@@ -2223,7 +2358,7 @@ async fn run_command_task(inputs: CommandTaskInputs) {
         sequence: Arc::new(Mutex::new(0)),
         redaction,
     };
-    let mut batcher_handle = tokio::spawn(event_batcher_task(EventBatcherInputs {
+    let mut batcher = CommandChild(tokio::spawn(event_batcher_task(EventBatcherInputs {
         client: client.clone(),
         command_id,
         worker_id,
@@ -2233,35 +2368,37 @@ async fn run_command_task(inputs: CommandTaskInputs) {
         cancellation: cancellation.clone(),
         state: Arc::clone(&state),
         shutdown: shutdown.clone(),
-    }));
+    })));
     let renewal = Arc::new(LeaseRenewalInputs {
         client: client.clone(),
         command_id,
         lease_id,
+        clock,
         request: LeaseExtendRequest {
             worker_id,
             lease_token,
-            extend_ms: lease_duration_ms.clamp(50, 3_600_000),
+            extend_ms: lease_duration_ms,
         },
-        lease_expires_at_ms: command.expires_at.unix_millis(),
         state: Arc::clone(&state),
         cancellation: cancellation.clone(),
         shutdown: shutdown.clone(),
     });
-    let renewal_handle = tokio::spawn(lease_renewal_task(Arc::clone(&renewal)));
+    if renewal.live_deadline().is_none() {
+        return;
+    }
+    let _renewal = CommandChild(tokio::spawn(lease_renewal_task(Arc::clone(&renewal))));
 
     let context = CommandContext {
         command: Arc::new(command.clone()),
         worker_id,
-        lease_expires_at: command.expires_at,
+        lease_expires_at,
         events: events.clone(),
         cancellation: cancellation.clone(),
         services: Arc::clone(&services),
         phase_budget_gate: Some(renewal),
     };
     drop(events);
-    let handler_future = handler.handle(context);
-    tokio::pin!(handler_future);
+    let mut handler_future = handler.handle(context);
     let handler_result = tokio::select! {
         biased;
         result = &mut handler_future => Some(result),
@@ -2288,6 +2425,8 @@ async fn run_command_task(inputs: CommandTaskInputs) {
         }
     };
 
+    // A completed custom future may still own the last event sender.
+    drop(handler_future);
     if let Some(result) = handler_result {
         let cancelled = cancellation.is_cancelled() || shutdown.is_cancelled();
         if !cancelled {
@@ -2295,7 +2434,7 @@ async fn run_command_task(inputs: CommandTaskInputs) {
                 biased;
                 () = cancellation.cancelled() => false,
                 () = shutdown.cancelled() => false,
-                joined = &mut batcher_handle => joined.is_ok(),
+                joined = &mut batcher.0 => joined.is_ok(),
             };
             if flush_ok && !cancellation.is_cancelled() && !shutdown.is_cancelled() {
                 let finished_at = result_finished_at(started_at);
@@ -2370,11 +2509,7 @@ async fn run_command_task(inputs: CommandTaskInputs) {
         );
     }
 
-    renewal_handle.abort();
-    if !batcher_handle.is_finished() {
-        batcher_handle.abort();
-    }
-    state.remove(command_id);
+    slot.completed = true;
 }
 
 fn result_finished_at(started_at: Timestamp) -> Timestamp {
@@ -2441,44 +2576,28 @@ fn cancelled_usage_error(reason: Option<CommandCancelReason>) -> CommandError {
     CommandError::new(code, ProtocolFailureClass::Infrastructure, false, message)
 }
 
-fn cancelled_usage_error_with_details(
+fn downgrade_to_cancelled_usage(
+    status: &mut CommandResultStatus,
+    result: &mut Option<CommandResultPayload>,
+    previous: &mut Option<CommandError>,
     reason: Option<CommandCancelReason>,
-    previous: Option<CommandError>,
-) -> CommandError {
+) {
+    // The handler may already have returned a task failure when ownership
+    // was lost. Keep the evidence and metering but withdraw that outcome,
+    // including the nested reason an older server would act on first.
+    *status = CommandResultStatus::Cancelled;
     let mut error = cancelled_usage_error(reason);
-    if let Some(previous) = previous {
-        for (key, value) in previous.details {
+    if let Some(previous) = previous.take() {
+        error.details = previous.details;
+    }
+    if let Some(CommandResultPayload::RunTask(run)) = result
+        && let Some(failure) = run.failure.take()
+    {
+        for (key, value) in failure.diagnostics {
             error.details.entry(key).or_insert(value);
         }
     }
-    error
-}
-
-fn downgrade_to_cancelled_usage(
-    mut result: CommandExecutionResult,
-    reason: Option<CommandCancelReason>,
-) -> CommandExecutionResult {
-    if result.status != CommandResultStatus::Cancelled || result.error.is_none() {
-        result.status = CommandResultStatus::Cancelled;
-        result.error = Some(cancelled_usage_error_with_details(
-            reason,
-            result.error.take(),
-        ));
-    }
-    result
-}
-
-fn downgrade_request_to_cancelled_usage(
-    request: &mut CommandResultRequest,
-    reason: Option<CommandCancelReason>,
-) {
-    if request.status != CommandResultStatus::Cancelled || request.error.is_none() {
-        request.status = CommandResultStatus::Cancelled;
-        request.error = Some(cancelled_usage_error_with_details(
-            reason,
-            request.error.take(),
-        ));
-    }
+    *previous = Some(error);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2491,10 +2610,15 @@ async fn submit_late_usage_result(
     cancellation: &Cancellation,
     state: &Arc<SharedState>,
     shutdown: &Cancellation,
-    result: CommandExecutionResult,
+    mut result: CommandExecutionResult,
 ) {
     let reason = effective_cancel_reason(cancellation, shutdown);
-    let result = downgrade_to_cancelled_usage(result, reason);
+    downgrade_to_cancelled_usage(
+        &mut result.status,
+        &mut result.result,
+        &mut result.error,
+        reason,
+    );
     let finished_at = result_finished_at(started_at);
     let request = build_result_request(command, worker_id, started_at, finished_at, result);
     info!(
@@ -2509,6 +2633,25 @@ async fn submit_late_usage_result(
 const MAX_RESULT_ENVELOPE_BYTES: usize = 262_144;
 /// Keep worker submissions below the server cap with headroom for server-side redaction growth.
 const RESULT_ENVELOPE_TARGET_BYTES: usize = MAX_RESULT_ENVELOPE_BYTES - 8 * 1024;
+
+pub(crate) const VERIFY_MIDDLE_MARKER: &str = "\n...[verify output middle truncated]...\n";
+
+pub(crate) fn head_tail_chars(text: &str, max_chars: usize, marker: &str) -> String {
+    let total = text.chars().count();
+    let marker_chars = marker.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= marker_chars {
+        return text.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - marker_chars;
+    let head_chars = keep / 3;
+    let tail_chars = keep - head_chars;
+    let head: String = text.chars().take(head_chars).collect();
+    let tail: String = text.chars().skip(total - tail_chars).collect();
+    format!("{head}{marker}{tail}")
+}
 
 fn bound_chars(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
@@ -2541,42 +2684,6 @@ fn sanitize_command_error(error: &mut CommandError) {
     }
 }
 
-/// Keeps only the known billed phase usage fields while preserving their exact reported values
-/// (including explicit zero and completeness flags). Unknown keys inside `ai_usage` are
-/// non-usage metadata and must never create extra spend rows or bloat the result payload.
-fn sanitize_ai_usage_metadata(stats: &mut serde_json::Map<String, Value>) {
-    let Some(raw) = stats.remove("ai_usage") else {
-        return;
-    };
-    let Some(phases) = raw.as_object() else {
-        return;
-    };
-    let mut sanitized = serde_json::Map::new();
-    for phase in ["agent", "reviewer"] {
-        let Some(Value::Object(usage)) = phases.get(phase) else {
-            continue;
-        };
-        let mut kept = serde_json::Map::new();
-        for key in [
-            "input_tokens",
-            "output_tokens",
-            "cost_micros",
-            "cost_known",
-            "tokens_known",
-        ] {
-            if let Some(value) = usage.get(key) {
-                kept.insert(key.to_owned(), value.clone());
-            }
-        }
-        if !kept.is_empty() {
-            sanitized.insert(phase.to_owned(), Value::Object(kept));
-        }
-    }
-    if !sanitized.is_empty() {
-        stats.insert("ai_usage".to_owned(), Value::Object(sanitized));
-    }
-}
-
 fn sanitize_run_task_result(result: &mut RunTaskResult) {
     bound_optional_text(&mut result.base_branch, 255);
     bound_optional_text(&mut result.base_commit, 128);
@@ -2604,8 +2711,9 @@ fn sanitize_run_task_result(result: &mut RunTaskResult) {
     if let Some(verify) = result.verify.as_mut() {
         verify.command = bound_chars(verify.command.trim(), 4_000);
         drop_verify = verify.command.is_empty();
-        if !drop_verify {
-            bound_text_in_place(&mut verify.output, 16_384);
+        if !drop_verify && verify.output.chars().count() > 16_384 {
+            verify.output = head_tail_chars(&verify.output, 16_384, VERIFY_MIDDLE_MARKER);
+            verify.output_truncated = true;
         }
     }
     if drop_verify {
@@ -2619,16 +2727,27 @@ fn sanitize_run_task_result(result: &mut RunTaskResult) {
     }
 
     if let Some(reviewer) = result.reviewer.as_mut() {
-        bound_optional_text(&mut reviewer.feedback, 16_000);
-        bound_optional_text(&mut reviewer.summary, 2_000);
+        let redactor = RedactionConfig::default();
+        for (field, limit) in [
+            (&mut reviewer.feedback, 16_000),
+            (&mut reviewer.summary, 2_000),
+        ] {
+            if let Some(value) = field {
+                *value = atrium_core::ReviewFeedbackPolicy::bounded_evidence(
+                    &redactor.redact_text(value),
+                    limit,
+                );
+            }
+        }
         bound_optional_text(&mut reviewer.session_id, 512);
         bound_optional_text(&mut reviewer.model, 256);
         reviewer.findings.retain_mut(|finding| {
-            finding.file = bound_chars(&finding.file, 1_024);
+            finding.file = redactor.redact_text(&finding.file);
             if finding.line == Some(0) {
                 finding.line = None;
             }
-            finding.message = bound_chars(finding.message.trim(), 4_000);
+            finding.message = redactor.redact_text(finding.message.trim());
+            *finding = finding.bounded(1_024, 4_000);
             !finding.message.is_empty()
         });
         if reviewer.verdict.is_none() && reviewer.failure.is_none() {
@@ -2674,6 +2793,12 @@ fn sanitize_run_task_result(result: &mut RunTaskResult) {
 }
 
 fn result_envelope_size(request: &CommandResultRequest) -> usize {
+    let wire = serde_json::to_vec(request).map_or(usize::MAX, |bytes| bytes.len());
+    if wire > RESULT_ENVELOPE_TARGET_BYTES {
+        return wire;
+    }
+    // The queue measures the stored receipt *after* redaction. Many short
+    // assignments can grow more than the transport headroom when redacted.
     let value = json!({
         "lease_id": request.lease_id,
         "worker_id": request.worker_id,
@@ -2686,124 +2811,116 @@ fn result_envelope_size(request: &CommandResultRequest) -> usize {
         "usage": request.usage,
         "artifacts": request.artifacts,
     });
-    serde_json::to_vec(&value).map_or(usize::MAX, |bytes| bytes.len())
+    let stored = RedactionConfig::default().redact_json_value(&value);
+    wire.max(JsonSize::measure(&stored).map_or(usize::MAX, JsonSize::required))
 }
 
-fn trim_run_task_lists_to_fit(request: &mut CommandResultRequest) {
-    loop {
-        if result_envelope_size(request) <= RESULT_ENVELOPE_TARGET_BYTES {
-            return;
-        }
-        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
-            return;
-        };
-        let changed_len = result.changed_files.len();
-        let commits_len = result.commits.len();
-        if changed_len == 0 && commits_len == 0 {
-            return;
-        }
+fn trim_run_task_lists(result: &mut RunTaskResult) -> bool {
+    let changed = result.changed_files.len();
+    let commits = result.commits.len();
+    if changed > 200 {
+        result.changed_files.truncate(200);
+    } else if commits > 50 {
+        result.commits.truncate(50);
+    } else if changed == 0 && commits == 0 {
+        return false;
+    } else {
         let changed_bytes =
-            serde_json::to_vec(&result.changed_files).map_or(usize::MAX, |bytes| bytes.len());
-        let commits_bytes =
-            serde_json::to_vec(&result.commits).map_or(usize::MAX, |bytes| bytes.len());
-        if changed_len > 200 {
-            result.changed_files.truncate(200);
-        } else if commits_len > 50 {
-            result.commits.truncate(50);
-        } else if changed_bytes >= commits_bytes && changed_len > 0 {
-            result.changed_files.truncate(changed_len / 2);
-        } else if commits_len > 0 {
-            result.commits.truncate(commits_len / 2);
+            serde_json::to_vec(&result.changed_files).map_or(usize::MAX, |v| v.len());
+        let commit_bytes = serde_json::to_vec(&result.commits).map_or(usize::MAX, |v| v.len());
+        if changed > 0 && changed_bytes >= commit_bytes {
+            result.changed_files.truncate(changed / 2);
         } else {
-            result.changed_files.clear();
+            result.commits.truncate(commits / 2);
         }
     }
+    true
 }
 
-fn retain_session_evidence(details: &mut serde_json::Map<String, Value>) {
-    // The server checks all copies of the diagnostics before releasing a
-    // reservation without an entry. Preserve contradictory evidence as well
-    // as a negative preflight result when shortening a large Git report.
-    details.retain(|key, _| {
-        matches!(
-            key.as_str(),
-            "model_session_started"
-                | "session_id"
-                | "reviewer_session_id"
-                | "reviewer_attempts"
-                | "reviewer_session_ids"
-                | "usage"
-                | "ai_usage"
-        )
-    });
+fn compact_run_task(result: &mut RunTaskResult) {
+    if let Some(agent) = result.agent.as_mut() {
+        agent.stats.retain(|key, value| {
+            key == "ai_usage"
+                || (matches!(key.as_str(), "role_key" | "agent_id")
+                    && value.as_str().is_some_and(|s| s.len() <= 64))
+        });
+    }
+    if let Some(failure) = result.reviewer.as_mut().and_then(|r| r.failure.as_mut()) {
+        retain_failure_evidence(&mut failure.details);
+    }
+    if let Some(failure) = result.failure.as_mut() {
+        retain_failure_evidence(&mut failure.diagnostics);
+        bound_text_in_place(&mut failure.message, 1_000);
+    }
+    bound_optional_text(&mut result.diff_summary, 4_000);
+    bound_optional_text(&mut result.diff_stat, 2_000);
+    bound_optional_text(&mut result.summary, 2_000);
 }
 
 fn fit_result_request(mut request: CommandResultRequest) -> CommandResultRequest {
+    let Some(CommandResultPayload::RunTask(run)) = &mut request.result else {
+        return request;
+    };
+    if let Some(reviewer) = &mut run.reviewer {
+        findings::bound_significant(reviewer);
+    }
     if result_envelope_size(&request) <= RESULT_ENVELOPE_TARGET_BYTES {
         return request;
+    }
+    if let Some(error) = &mut request.error {
+        retain_failure_evidence(&mut error.details);
     }
     if let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() {
-        // Non-usage runtime metadata is not needed for settlement/evidence; drop oversized
-        // extras first while preserving the exact billed agent/reviewer usage metadata.
-        if let Some(agent) = result.agent.as_mut() {
-            agent.stats.retain(|key, _| key == "ai_usage");
+        compact_run_task(result);
+    }
+    while result_envelope_size(&request) > RESULT_ENVELOPE_TARGET_BYTES {
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            return request;
+        };
+        if request.artifacts.len().max(result.artifacts.len()) > 50 {
+            request.artifacts.truncate(50);
+            result.artifacts.truncate(50);
+        } else if !trim_run_task_lists(result) {
+            break;
         }
-        if let Some(reviewer) = result.reviewer.as_mut() {
-            bound_optional_text(&mut reviewer.feedback, 4_000);
-            bound_optional_text(&mut reviewer.summary, 1_000);
-            reviewer.findings.truncate(50);
-            for finding in &mut reviewer.findings {
-                finding.file = bound_chars(&finding.file, 512);
-                finding.message = bound_chars(&finding.message, 1_000);
-            }
-            if let Some(failure) = reviewer.failure.as_mut() {
-                retain_session_evidence(&mut failure.details);
-            }
-        }
-        if let Some(failure) = result.failure.as_mut() {
-            retain_session_evidence(&mut failure.diagnostics);
-            failure.message = bound_chars(&failure.message, 1_000);
-        }
-        if let Some(verify) = result.verify.as_mut() {
-            verify.output = bound_chars(&verify.output, 4_000);
-        }
-        result.diff_summary = result
-            .diff_summary
-            .as_deref()
-            .map(|text| bound_chars(text, 4_000));
-        result.diff_stat = result
-            .diff_stat
-            .as_deref()
-            .map(|text| bound_chars(text, 2_000));
-        result.summary = result
-            .summary
-            .as_deref()
-            .map(|text| bound_chars(text, 2_000));
     }
     if result_envelope_size(&request) <= RESULT_ENVELOPE_TARGET_BYTES {
         return request;
     }
-    trim_run_task_lists_to_fit(&mut request);
-    if result_envelope_size(&request) <= RESULT_ENVELOPE_TARGET_BYTES {
-        return request;
-    }
+    request.artifacts.clear();
     if let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() {
-        result.audit_report = None;
         result.artifacts.clear();
         result.diff_summary = None;
         result.diff_stat = None;
         result.summary = None;
-        if let Some(verify) = result.verify.as_mut() {
-            verify.output.clear();
-            verify.output_truncated = true;
-        }
-        if let Some(reviewer) = result.reviewer.as_mut() {
-            reviewer.feedback = None;
-            reviewer.summary = None;
-            reviewer.findings.clear();
-        }
     }
-    trim_run_task_lists_to_fit(&mut request);
+    // Review feedback, summary and findings feed the rejection gate. Keep
+    // all three intact whenever trimming the optional evidence suffices.
+    findings::fit_comments(&mut request);
+    // Only shorten verification if removing optional evidence and Git lists was insufficient.
+    // Measure the serialized result after each cut: JSON escaping and UTF-8 vary in size.
+    while result_envelope_size(&request) > RESULT_ENVELOPE_TARGET_BYTES {
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            break;
+        };
+        let Some(verify) = result.verify.as_mut().filter(|v| !v.output.is_empty()) else {
+            // A plan or audit report must be delivered whole. A failed
+            // transport with its original metering is safer than an incomplete
+            // success or an over-limit receipt the server cannot settle.
+            request.status = CommandResultStatus::Failed;
+            request.result = usage_only_run_task_result(result).map(CommandResultPayload::RunTask);
+            request.error = Some(CommandError::new(
+                "output_limit",
+                ProtocolFailureClass::Infrastructure,
+                false,
+                "Required run evidence exceeds the result size limit.",
+            ));
+            break;
+        };
+        let keep = verify.output.chars().count() / 2;
+        verify.output = head_tail_chars(&verify.output, keep, VERIFY_MIDDLE_MARKER);
+        verify.output_truncated = true;
+    }
     request
 }
 
@@ -2887,9 +3004,9 @@ fn build_result_request(
     request
 }
 
-// Only a graceful process exit may interrupt the wait for a completion that
-// cannot fit in the drain window. The next iteration sends the first cancelled
-// usage report. Rate limits and retries of that report always keep their delay.
+// Only a graceful process exit may interrupt a long transient backoff to
+// replace an undelivered outcome with the first cancellation. Rate limits
+// and retries of the cancellation itself always keep their delay.
 async fn wait_for_usage_retry(
     delay: Duration,
     state: &SharedState,
@@ -2903,7 +3020,7 @@ async fn wait_for_usage_retry(
             if state.fatal().is_some() || shutdown.reason() != Some(CommandCancelReason::Shutdown) {
                 return false;
             }
-            if !can_downgrade || retry_at.saturating_duration_since(tokio::time::Instant::now()) < COMMAND_DRAIN_TIMEOUT {
+            if !can_downgrade || retry_at.saturating_duration_since(tokio::time::Instant::now()) < SHORT_DRAIN_TIMEOUT {
                 tokio::time::sleep_until(retry_at).await;
             }
         }
@@ -2911,6 +3028,7 @@ async fn wait_for_usage_retry(
     state.fatal().is_none()
 }
 
+#[allow(clippy::too_many_lines)]
 async fn submit_result_with_retry(
     client: &WorkerClient,
     command_id: CommandId,
@@ -2926,6 +3044,9 @@ async fn submit_result_with_retry(
         if state.fatal().is_some() || tokio::time::Instant::now() >= deadline {
             return;
         }
+        // A retry can wake before the lease timer on a busy executor. Downgrade
+        // to the same idempotent late-usage path as an explicit lease rejection.
+        let _ = state.live_deadline(command_id, request.lease_id, cancellation);
         let cancel_reason = effective_cancel_reason(cancellation, shutdown);
         if let Some(reason) = cancel_reason {
             // Never deliver a stale success/failure once cancellation was observed. Only actual
@@ -2936,9 +3057,12 @@ async fn submit_result_with_retry(
             {
                 return;
             }
-            if request.status != CommandResultStatus::Cancelled {
-                downgrade_request_to_cancelled_usage(&mut request, Some(reason));
-            }
+            downgrade_to_cancelled_usage(
+                &mut request.status,
+                &mut request.result,
+                &mut request.error,
+                Some(reason),
+            );
         }
         match client.submit_result(command_id, &request).await {
             Ok(response) => {
@@ -3020,31 +3144,82 @@ async fn submit_result_with_retry(
     }
 }
 
+// Anchor each acknowledged server expiry to the monotonic clock once. A subsequent
+// wall-clock adjustment or a legacy expiry must never buy more than one extension.
+fn local_lease_deadline(expiry: Timestamp, max_ms: u64) -> tokio::time::Instant {
+    let remaining = expiry.unix_millis() - timestamp_now().unix_millis();
+    tokio::time::Instant::now()
+        + Duration::from_millis(u64::try_from(remaining).unwrap_or_default().min(max_ms))
+}
+
+// Freeze the registration/heartbeat sample for this command. Processing before
+// issue costs no lease time; transport after issue counts against every expiry.
+#[derive(Clone, Copy)]
+struct LeaseClock {
+    anchor: tokio::time::Instant,
+    server_time: Timestamp,
+}
+
+impl LeaseClock {
+    fn at(self, expiry: Timestamp) -> tokio::time::Instant {
+        let server_ms = expiry
+            .unix_millis()
+            .saturating_sub(self.server_time.unix_millis());
+        let elapsed = Duration::from_millis(u64::try_from(server_ms).unwrap_or_default());
+        self.anchor.checked_add(elapsed).unwrap_or(self.anchor)
+    }
+
+    fn deadline(self, expiry: Timestamp, max_ms: u64) -> tokio::time::Instant {
+        self.at(expiry)
+            .min(tokio::time::Instant::now() + Duration::from_millis(max_ms))
+    }
+}
+
 struct LeaseRenewalInputs {
     client: WorkerClient,
     command_id: CommandId,
     lease_id: LeaseId,
+    clock: LeaseClock,
     request: LeaseExtendRequest,
-    lease_expires_at_ms: i64,
     state: Arc<SharedState>,
     cancellation: Cancellation,
     shutdown: Cancellation,
 }
 
 impl LeaseRenewalInputs {
-    fn phase_window(&self) -> Duration {
-        let Some(expiry) = self.state.active.lock().ok().and_then(|active| {
-            active
-                .get(&self.command_id)
-                .filter(|command| command.lease_id == self.lease_id)
-                .map(|command| command.lease_expires_at)
-        }) else {
-            return Duration::ZERO;
+    fn live_deadline(&self) -> Option<tokio::time::Instant> {
+        self.state
+            .live_deadline(self.command_id, self.lease_id, &self.cancellation)
+    }
+
+    // Both periodic and phase-specific checks renew the same server lease.
+    // A reply received after expiry must not revive the command.
+    fn acknowledge(&self, reply: &LeaseExtendResponse) -> bool {
+        if reply.lease_id != self.lease_id {
+            return false;
+        }
+        let next = self
+            .clock
+            .deadline(reply.expires_at, self.request.extend_ms);
+        let Ok(mut active) = self.state.active.lock() else {
+            return false;
         };
-        let remaining = expiry
-            .unix_millis()
-            .saturating_sub(timestamp_now().unix_millis());
-        Duration::from_millis(u64::try_from(remaining).unwrap_or_default())
+        let Some(lease) = active.get_mut(&self.command_id) else {
+            return false;
+        };
+        let now = tokio::time::Instant::now();
+        if lease.lease_id != self.lease_id
+            || !Arc::ptr_eq(&lease.cancellation.reason, &self.cancellation.reason)
+            || now >= lease.lease_deadline
+            || now >= next
+            || self.cancellation.is_cancelled()
+            || self.shutdown.is_cancelled()
+        {
+            return false;
+        }
+        // Responses from parallel renewals can arrive in either order.
+        lease.lease_deadline = lease.lease_deadline.max(next);
+        true
     }
 
     async fn check_phase(
@@ -3056,18 +3231,15 @@ impl LeaseRenewalInputs {
         use tokio::time::Instant;
 
         let mut retries = 3;
-        while Instant::now() < deadline && !self.phase_window().is_zero() {
+        while Instant::now() < deadline {
+            self.live_deadline().ok_or(Cancelled)?;
             match self
                 .client
                 .renew_lease_for_phase(self.lease_id, &self.request, Some(phase))
                 .await
             {
                 Ok(reply) => {
-                    if reply.lease_id != self.lease_id
-                        || reply.expires_at <= timestamp_now()
-                        || Instant::now() >= deadline
-                        || self.phase_window().is_zero()
-                    {
+                    if Instant::now() >= deadline || !self.acknowledge(&reply) {
                         return Err(Unavailable);
                     }
                     return Ok(());
@@ -3128,47 +3300,56 @@ impl LeaseRenewalInputs {
 }
 
 async fn lease_renewal_task(inputs: Arc<LeaseRenewalInputs>) {
+    use tokio::time::{Instant, sleep_until};
+
     let command_id = inputs.command_id;
     let cancellation = &inputs.cancellation;
-    let mut lease_expires_at_ms = inputs.lease_expires_at_ms;
-    let interval = Duration::from_millis((inputs.request.extend_ms / 2).max(25));
-    let mut renew_at = tokio::time::Instant::now() + interval;
-    loop {
+    let next_renewal = |deadline: Instant| {
+        let now = Instant::now();
+        now + deadline.saturating_duration_since(now) / 2
+    };
+    let mut renew_at = None;
+    while let Some(deadline) = inputs.live_deadline() {
+        let wake = renew_at.unwrap_or_else(|| next_renewal(deadline));
         tokio::select! {
             biased;
             () = cancellation.cancelled() => return,
-            () = tokio::time::sleep_until(renew_at) => {}
+            () = sleep_until(wake.min(deadline)) => {}
         }
-        if cancellation.is_cancelled() {
-            return;
-        }
-        match inputs
-            .client
-            .renew_lease(inputs.lease_id, &inputs.request)
-            .await
-        {
-            Ok(response) => {
-                lease_expires_at_ms = response.expires_at.unix_millis();
-                inputs
-                    .state
-                    .update_lease_expiry(command_id, response.expires_at);
+        // A preflight may have renewed while we slept or while HTTP was in
+        // flight. Re-read the shared deadline before declaring the lease lost.
+        let renewal = inputs.client.renew_lease(inputs.lease_id, &inputs.request);
+        tokio::pin!(renewal);
+        let renewed = loop {
+            let Some(current_deadline) = inputs.live_deadline() else {
+                return;
+            };
+            // A phase extension can outlive the original timer. Continue
+            // the same HTTP request so its acknowledgement or explicit
+            // rejection cannot be discarded or replaced by another POST.
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return,
+                () = sleep_until(current_deadline) => {}
+                result = &mut renewal => break result,
+            }
+        };
+        match renewed {
+            Ok(response) if inputs.acknowledge(&response) => {
                 debug!(command_id = %command_id, "lease renewed");
-                renew_at = tokio::time::Instant::now() + interval;
+                renew_at = None;
+            }
+            Ok(_) => {
+                warn!(command_id = %command_id, "ignoring invalid or stale renewal response");
+                renew_at = Some(Instant::now() + INITIAL_BACKOFF);
             }
             Err(error) if inputs.cancel_on_rejection(&error) => return,
             Err(error) => {
                 warn!(command_id = %command_id, error = %safe_error(&error), "lease renewal failed; will retry before expiry");
-                let now_ms = timestamp_now().unix_millis();
-                if now_ms >= lease_expires_at_ms {
-                    cancellation.cancel(CommandCancelReason::LeaseLost);
-                    return;
-                }
-                let remaining_ms = u64::try_from(lease_expires_at_ms - now_ms).unwrap_or(1);
                 let delay = error
                     .retry_after_ms()
-                    .map_or(Duration::from_millis(200), Duration::from_millis)
-                    .min(Duration::from_millis(remaining_ms.max(1)));
-                renew_at = tokio::time::Instant::now() + delay;
+                    .map_or(INITIAL_BACKOFF, Duration::from_millis);
+                renew_at = Some(Instant::now().checked_add(delay).unwrap_or(deadline));
             }
         }
     }
@@ -3288,7 +3469,12 @@ async fn flush_event_batch(
     let mut retries = 0usize;
     let mut backoff = INITIAL_BACKOFF;
     loop {
-        if cancellation.is_cancelled() {
+        if shutdown.is_cancelled()
+            || state.fatal().is_some()
+            || state
+                .live_deadline(command_id, lease_id, cancellation)
+                .is_none()
+        {
             return false;
         }
         match client.append_events(command_id, &request).await {
@@ -3367,11 +3553,14 @@ fn sanitize_event_payload(redaction: &RedactionConfig, payload: &Value) -> Value
     } else {
         json!({ "value": redacted })
     };
-    let serialized = serde_json::to_vec(&object_value).unwrap_or_default();
-    if serialized.len() <= MAX_EVENT_PAYLOAD_BYTES {
+    let size = JsonSize::measure(&object_value);
+    if size
+        .as_ref()
+        .is_ok_and(|s| s.required() <= MAX_EVENT_PAYLOAD_BYTES)
+    {
         return object_value;
     }
-    let original_bytes = u64::try_from(serialized.len()).unwrap_or(u64::MAX);
+    let original_bytes = size.map_or(usize::MAX, |s| s.compact);
     json!({
         "truncated": true,
         "original_bytes": original_bytes,
@@ -3490,4 +3679,626 @@ fn spawn_signal_listener(shutdown: Cancellation) -> JoinHandle<()> {
         info!("worker received shutdown signal");
         shutdown.cancel(CommandCancelReason::Shutdown);
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::assert_is_empty)]
+mod verify_compaction {
+    use super::*;
+
+    #[test]
+    fn dense_arrays_and_decimal_expansion_cannot_block_event_delivery() {
+        let redaction = RedactionConfig::default();
+        for data in [
+            json!({"samples":vec![false;10_000]}),
+            json!({"samples":vec![1.2e-300;220]}),
+            json!({"samples":vec![1.2e300;220]}),
+        ] {
+            let bytes = serde_json::to_vec(&data).unwrap().len();
+            assert!(bytes < 60 * 1024);
+            let event = sanitize_event_payload(&redaction, &data);
+            assert_eq!(event["type"], "payload_truncated");
+            assert_eq!(event["truncated"], true);
+            assert_eq!(event["original_bytes"], bytes);
+        }
+        let normal = json!({"message":",:".repeat(29_000), "samples":[0,1.2,0.2]});
+        assert_eq!(sanitize_event_payload(&redaction, &normal), normal);
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn oversized_request(details: Value) -> CommandResultRequest {
+        let mut error = CommandError::new(
+            "reviewer_config_failed",
+            ProtocolFailureClass::Infrastructure,
+            false,
+            "provider.auth mentioned in free text",
+        );
+        error.details = details.as_object().unwrap().clone();
+        let mut result: RunTaskResult = serde_json::from_value(json!({
+            "changed_files": (0..851).map(|i| format!("{i}/{}", "x".repeat(312))).collect::<Vec<_>>(),
+            "verify": {"command":"test", "exit_code":0, "timed_out":false, "duration_ms":42,
+                "output":format!("START{}END", "ž".repeat(7992))},
+            "agent":{"stats":{"role_key":"programmer","ai_usage":{"reviewer":{"cost_micros":0,"tokens_known":false}}}},
+            "reviewer":{"failure":error},
+            "failure":{"reason":"reviewer_config_failed", "classification":"infrastructure",
+                "message":error.message, "diagnostics":details}
+        })).unwrap();
+        sanitize_run_task_result(&mut result);
+        let request = CommandResultRequest {
+            worker_id: WorkerId::parse("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e0d").unwrap(),
+            lease_id: LeaseId::parse("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e11").unwrap(),
+            lease_token: "test".into(),
+            idempotency_key: "test".into(),
+            started_at: timestamp_now(),
+            finished_at: timestamp_now(),
+            status: CommandResultStatus::Failed,
+            result: Some(CommandResultPayload::RunTask(result)),
+            error: Some(error),
+            usage: None,
+            artifacts: vec![],
+        };
+        assert!(result_envelope_size(&request) > RESULT_ENVELOPE_TARGET_BYTES);
+        request
+    }
+
+    fn fitted(request: CommandResultRequest) -> RunTaskResult {
+        let request = fit_result_request(request);
+        request.validate().unwrap();
+        assert!(result_envelope_size(&request) <= RESULT_ENVELOPE_TARGET_BYTES);
+        assert!(serde_json::to_vec(&request).unwrap().len() <= RESULT_ENVELOPE_TARGET_BYTES);
+        let Some(CommandResultPayload::RunTask(result)) = request.result else {
+            panic!()
+        };
+        result
+    }
+
+    #[test]
+    fn keeps_typed_configuration_and_session_evidence_in_both_failures() {
+        for details in [
+            json!({"configuration_error_code":"provider.auth", "stage":"reviewer",
+            "reviewer_attempts":2,"reviewer_session_ids":["a","b"],"model_session_started":true,
+            "session_id":"b", "usage":{"cost_micros":0}}),
+            json!({"opencode_error_code":"ProviderConfigError", "phase":"implementation"}),
+            json!({"provider_auth_required":true}),
+        ] {
+            let result = fitted(oversized_request(details.clone()));
+            assert_eq!(
+                result.failure.unwrap().diagnostics,
+                *details.as_object().unwrap()
+            );
+            assert_eq!(
+                result.reviewer.unwrap().failure.unwrap().details,
+                *details.as_object().unwrap()
+            );
+            let stats = result.agent.unwrap().stats;
+            assert_eq!(stats["role_key"], "programmer");
+            assert_eq!(
+                stats["ai_usage"]["reviewer"],
+                json!({"cost_micros":0,"tokens_known":false})
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_free_text_and_malformed_diagnostics() {
+        let result = fitted(oversized_request(json!({"provider_auth_required":"true",
+            "stage":["reviewer"], "output_summary":"provider.auth", "opencode_error_code":"ProviderError",
+            "configuration_error_code":format!("provider.auth{}", " ".repeat(500))})));
+        assert!(result.failure.unwrap().diagnostics.is_empty());
+        assert!(result.reviewer.unwrap().failure.unwrap().details.is_empty());
+    }
+
+    #[test]
+    fn large_git_lists_leave_verify_intact_even_on_success() {
+        for success in [true, false] {
+            let mut request = oversized_request(json!({}));
+            let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+                panic!()
+            };
+            if success {
+                request.status = CommandResultStatus::Succeeded;
+                request.error = None;
+                result.failure = None;
+                result.reviewer = None;
+            }
+            let expected = result.verify.clone();
+            let paths = result.changed_files.clone();
+            let result = fitted(request);
+            assert!(paths.starts_with(&result.changed_files));
+            let verify = result.verify.unwrap();
+            assert_eq!(verify.output.chars().count(), 8000);
+            assert!(!verify.output_truncated);
+            assert_eq!(Some(verify), expected);
+        }
+    }
+
+    #[test]
+    fn oversized_outer_error_keeps_usage_and_configuration_without_displacing_verification() {
+        let details = json!({
+            "configuration_error_code":"provider.auth", "stage":"reviewer",
+            "model_session_started":false, "reviewer_attempts":1, "reviewer_session_ids":["r"],
+            "ai_usage":{"agent":{"input_tokens":11,"output_tokens":0,"tokens_known":false}}
+        });
+        let mut request = oversized_request(details.clone());
+        request
+            .error
+            .as_mut()
+            .unwrap()
+            .details
+            .insert("context".into(), json!("x".repeat(300_000)));
+        let request = fit_result_request(request);
+        assert!(serde_json::to_vec(&request).unwrap().len() <= RESULT_ENVELOPE_TARGET_BYTES);
+        assert_eq!(
+            request.error.unwrap().details,
+            *details.as_object().unwrap()
+        );
+        let Some(CommandResultPayload::RunTask(result)) = request.result else {
+            panic!()
+        };
+        assert_eq!(
+            result.failure.unwrap().diagnostics,
+            *details.as_object().unwrap()
+        );
+        let verify = result.verify.unwrap();
+        assert!(!verify.output_truncated);
+        assert_eq!(verify.output.chars().count(), 8_000);
+    }
+
+    #[test]
+    fn huge_session_details_keep_evidence_of_a_started_model_without_unbounded_data() {
+        let request = oversized_request(json!({
+            "configuration_error_code":"provider.config", "model_session_started":false,
+            "reviewer_session_ids":["x".repeat(100_000)], "reviewer_attempts":1,
+            "session_id":"y".repeat(100_000),
+            "usage":{"input_tokens":0,"output_tokens":17,"cost_micros":null,"debug":"z".repeat(100_000)}
+        }));
+        let result = fitted(request);
+        let diag = result.failure.unwrap().diagnostics;
+        assert_eq!(diag["configuration_error_code"], "provider.config");
+        assert_eq!(diag["model_session_started"], false);
+        assert_eq!(diag["reviewer_attempts"], 1);
+        assert!(!diag["reviewer_session_ids"].as_array().unwrap().is_empty());
+        assert!(!diag["session_id"].is_null());
+        assert_eq!(diag["usage"]["input_tokens"], 0);
+        assert_eq!(diag["usage"]["output_tokens"], 17);
+        assert!(diag["usage"]["cost_micros"].is_null());
+    }
+
+    #[test]
+    fn oversized_artifact_copies_and_malformed_usage_cannot_evict_verification() {
+        let mut request = oversized_request(json!({
+            "model_session_started":false, "reviewer_attempts":1,
+            "ai_usage":{"reviewer":{"input_tokens":null,"output_tokens":5,"cost_micros":0,
+                "cost_known":false, "tokens_known":false, "debug":"a".repeat(90_000)}}
+        }));
+        let artifact: atrium_contracts::worker::WorkerArtifactRef = serde_json::from_value(json!({
+            "kind":"log", "path":format!("log/{}", "a".repeat(450)), "size_bytes":7,
+            "sha256":format!("sha256:{}", "a".repeat(64)), "mime":"text/plain"
+        }))
+        .unwrap();
+        request.artifacts = vec![artifact; 512];
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            panic!()
+        };
+        result.artifacts.clone_from(&request.artifacts);
+        result.agent.as_mut().unwrap().stats["ai_usage"]["reviewer"]["input_tokens"] =
+            json!("x".repeat(300_000));
+        sanitize_run_task_result(result);
+        let expected = result.verify.clone();
+        let result = fitted(request);
+        assert_eq!(result.verify, expected);
+        let stats = result.agent.unwrap().stats;
+        assert!(stats["ai_usage"]["reviewer"]["input_tokens"].is_null());
+        assert_eq!(stats["ai_usage"]["reviewer"]["cost_micros"], 0);
+        assert_eq!(stats["ai_usage"]["reviewer"]["tokens_known"], false);
+        let diag = result.failure.unwrap().diagnostics;
+        assert_eq!(diag["ai_usage"]["reviewer"]["output_tokens"], 5);
+        assert_eq!(diag["ai_usage"]["reviewer"]["cost_known"], false);
+        assert!(diag["ai_usage"]["reviewer"].get("debug").is_none());
+    }
+
+    #[test]
+    fn server_redaction_growth_is_counted_before_delivery() {
+        let mut request = oversized_request(json!({}));
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            panic!()
+        };
+        result.changed_files = vec!["password=x ".repeat(80); 256];
+        let expected = result.verify.clone();
+        let redacted_len = |r: &CommandResultRequest| {
+            let value = RedactionConfig::default().redact_json_value(&json!(r));
+            serde_json::to_vec(&value).unwrap().len()
+        };
+        assert!(serde_json::to_vec(&request).unwrap().len() <= RESULT_ENVELOPE_TARGET_BYTES);
+        assert!(redacted_len(&request) > MAX_RESULT_ENVELOPE_BYTES);
+        let request = fit_result_request(request);
+        assert!(redacted_len(&request) <= RESULT_ENVELOPE_TARGET_BYTES);
+        let Some(CommandResultPayload::RunTask(result)) = request.result else {
+            panic!()
+        };
+        assert_eq!(result.verify, expected);
+        assert!(!result.changed_files.is_empty());
+    }
+
+    #[test]
+    fn oversized_git_lists_do_not_remove_a_late_review_blocker() {
+        let mut request = oversized_request(json!({}));
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            panic!()
+        };
+        let reviewer = result.reviewer.as_mut().unwrap();
+        reviewer.failure = None;
+        reviewer.verdict = Some(atrium_contracts::domain::ReviewVerdict::Reject);
+        reviewer.session_id = Some("review".into());
+        reviewer.feedback = Some(format!(
+            "{} Requires deployment-owner evidence.",
+            "OK. ".repeat(1_200)
+        ));
+        reviewer.findings = (0..60)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "file":"code.rs", "severity":if i == 59 { "blocker" } else { "minor" },
+                    "message": format!("{i} requires attention")
+                }))
+                .unwrap()
+            })
+            .collect();
+        let expected = reviewer.clone();
+        let result = fitted(request);
+        assert_eq!(result.reviewer.unwrap(), expected);
+    }
+
+    #[test]
+    fn oversized_minor_comments_do_not_change_the_same_blocker() {
+        let mut request = oversized_request(json!({}));
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            panic!()
+        };
+        let reviewer = result.reviewer.as_mut().unwrap();
+        reviewer.failure = None;
+        reviewer.verdict = Some(atrium_contracts::domain::ReviewVerdict::Reject);
+        reviewer.session_id = Some("review".into());
+        reviewer.findings = vec![
+            serde_json::from_value(json!({
+                "file":"code.rs", "severity":"blocker", "message":"b".repeat(3000)
+            }))
+            .unwrap(),
+        ];
+        let expected = reviewer.findings[0].clone();
+        reviewer.findings.extend((1..=100).map(|line| {
+            serde_json::from_value::<atrium_contracts::domain::ReviewFinding>(json!({
+                "file":"code.rs", "line":line, "severity":"minor", "message":"x".repeat(3000)
+            }))
+            .unwrap()
+        }));
+        let findings = fitted(request).reviewer.unwrap().findings;
+        assert_eq!(findings.len(), 101);
+        assert_eq!(findings[0].message.len(), expected.message.len());
+        assert_eq!(findings[0], expected);
+        assert!(findings[100].message.contains("[truncated]"));
+    }
+
+    fn rejection_signature(result: RunTaskResult) -> String {
+        let reviewer = result.reviewer.unwrap();
+        let findings = reviewer
+            .findings
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        atrium_core::ReviewFeedbackSignature::compute_parts(
+            reviewer.verdict.map(Into::into),
+            None,
+            reviewer.summary.as_deref(),
+            &findings,
+            None,
+            reviewer.feedback.as_deref(),
+        )
+        .unwrap()
+    }
+
+    fn bounded_rejection(
+        output: &str,
+        message: &str,
+        feedback: &str,
+        summary: &str,
+    ) -> RunTaskResult {
+        let mut request = oversized_request(json!({}));
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            panic!()
+        };
+        result.changed_files.clear();
+        result.verify.as_mut().unwrap().output = output.to_owned();
+        let reviewer = result.reviewer.as_mut().unwrap();
+        reviewer.failure = None;
+        reviewer.session_id = Some("review".into());
+        reviewer.verdict = Some(atrium_contracts::domain::ReviewVerdict::Reject);
+        reviewer.summary = Some(summary.to_owned());
+        reviewer.feedback = Some(feedback.to_owned());
+        reviewer.findings = (1..=60)
+            .map(|line| {
+                serde_json::from_value(json!({
+                    "file":"code.rs", "line":line, "severity":"major", "message":message
+                }))
+                .unwrap()
+            })
+            .collect();
+        sanitize_run_task_result(result);
+        fitted(request)
+    }
+
+    #[test]
+    fn significant_review_identity_does_not_depend_on_verify_output() {
+        let message = "b".repeat(4_000);
+        let verbose = "🚦".repeat(16_384);
+        let short = bounded_rejection("ok", &message, "Fix the retry.", "Review");
+        let long = bounded_rejection(&verbose, &message, "Fix the retry.", "Review");
+        for result in [&short, &long] {
+            assert_eq!(result.reviewer.as_ref().unwrap().findings.len(), 60);
+        }
+        assert_eq!(long.verify.as_ref().unwrap().output, verbose);
+        assert_eq!(rejection_signature(short), rejection_signature(long));
+    }
+
+    #[test]
+    fn significant_review_identity_normalizes_whitespace_before_excerpting() {
+        let signature = |separator| {
+            let message = format!("Fix{separator}the retry. {} end", "x".repeat(4_100));
+            rejection_signature(bounded_rejection("ok", &message, "Feedback", "Review"))
+        };
+        assert_eq!(signature(" "), signature(" \t\n  "));
+    }
+
+    #[test]
+    fn significant_review_identity_keeps_the_ends_of_overlong_feedback_and_summary() {
+        let signature = |feedback, summary| {
+            rejection_signature(bounded_rejection(
+                "ok",
+                "Fix the retry.",
+                &format!("{} {feedback}", "f".repeat(16_010)),
+                &format!("{} {summary}", "s".repeat(2_010)),
+            ))
+        };
+        let original = signature("one", "one");
+        assert_ne!(original, signature("two", "one"));
+        assert_ne!(original, signature("one", "two"));
+    }
+
+    #[test]
+    fn significant_review_excerpts_retain_the_concrete_owner_request() {
+        let owner = "Requires deployment-owner evidence: signed Linux manifest";
+        let message = format!("{}. {owner}. {}", "x".repeat(16_111), "q".repeat(200));
+        let result = bounded_rejection("ok", &message, &message, &message);
+        let review = result.reviewer.unwrap();
+        for text in [
+            review.feedback.unwrap(),
+            review.summary.unwrap(),
+            review.findings[59].message.clone(),
+        ] {
+            assert!(atrium_core::ReviewFeedbackPolicy::requires_human_evidence(
+                &text
+            ));
+            assert!(text.contains(owner), "the owner needs the actual request");
+        }
+    }
+
+    #[test]
+    fn bounded_review_strings_preserve_owner_evidence_and_distinct_locations() {
+        let mut request = oversized_request(json!({}));
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            panic!()
+        };
+        let reviewer = result.reviewer.as_mut().unwrap();
+        reviewer.failure = None;
+        reviewer.verdict = Some(atrium_contracts::domain::ReviewVerdict::Reject);
+        reviewer.session_id = Some("review".into());
+        let long = format!(
+            "{}. Requires deployment-owner evidence.",
+            "z".repeat(16_111)
+        );
+        reviewer.summary = Some(long.clone());
+        reviewer.feedback = Some(long.clone());
+        reviewer.findings = ["a", "a", "b"]
+            .map(|end| {
+                serde_json::from_value(json!({
+            "file":format!("{}{end}.rs", "x".repeat(1_100)), "severity":"blocker", "message":long
+        })).unwrap()
+            })
+            .to_vec();
+        sanitize_run_task_result(result);
+        let reviewer = fitted(request).reviewer.unwrap();
+        assert_eq!(reviewer.findings[0], reviewer.findings[1]);
+        assert_ne!(reviewer.findings[1], reviewer.findings[2]);
+        for text in [
+            reviewer.feedback.unwrap(),
+            reviewer.summary.unwrap(),
+            reviewer.findings[0].message.clone(),
+        ] {
+            assert!(atrium_core::ReviewFeedbackPolicy::requires_human_evidence(
+                &text
+            ));
+        }
+    }
+
+    #[test]
+    fn oversized_findings_keep_separate_blockers_and_owner_evidence_even_in_the_middle() {
+        use atrium_contracts::domain::{ReviewFindingSeverity, ReviewVerdict};
+
+        let mut request = oversized_request(json!({}));
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            panic!()
+        };
+        let expected = result.verify.clone();
+        let reviewer = result.reviewer.as_mut().unwrap();
+        reviewer.failure = None;
+        reviewer.verdict = Some(ReviewVerdict::Reject);
+        reviewer.session_id = Some("review".into());
+        let common = "🚦".repeat(1_700);
+        reviewer.findings = (0..200)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "file":"code.rs", "severity": if i >= 197 { "blocker" } else { "minor" },
+                    "message": format!("{common}. {}. {common}", match i {
+                        197 | 198 => "Requires deployment-owner evidence",
+                        _ => "Another correction"
+                    })
+                }))
+                .unwrap()
+            })
+            .collect();
+        let result = fitted(request);
+        assert_eq!(result.verify, expected);
+        let findings = result.reviewer.unwrap().findings;
+        assert_eq!(findings.len(), 200);
+        assert_eq!(findings[197], findings[198]);
+        assert_ne!(findings[198], findings[199]);
+        for (i, finding) in findings.iter().enumerate() {
+            assert_eq!(finding.file, "code.rs");
+            assert_eq!(finding.severity == ReviewFindingSeverity::Blocker, i >= 197);
+            if i < 197 {
+                assert!(finding.message.contains("[truncated]"));
+            } else {
+                let expected = if i == 199 {
+                    "Another correction"
+                } else {
+                    "Requires deployment-owner evidence"
+                };
+                assert_eq!(finding.message, format!("{common}. {expected}. {common}"));
+            }
+            assert_eq!(
+                atrium_core::ReviewFeedbackPolicy::requires_human_evidence(&finding.message),
+                matches!(i, 197 | 198)
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_findings_keep_the_rejection_and_its_structured_diagnosis() {
+        let advice =
+            json!({"action":"external_dependency", "guidance":"A test instance is required."});
+        let mut request = oversized_request(json!({"review_diagnosis":advice}));
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            panic!()
+        };
+        result.failure.as_mut().unwrap().reason =
+            atrium_contracts::domain::FailureReason::ReviewRejected;
+        let reviewer = result.reviewer.as_mut().unwrap();
+        reviewer.failure = None;
+        reviewer.session_id = Some("review".into());
+        reviewer.verdict = Some(atrium_contracts::domain::ReviewVerdict::Reject);
+        reviewer.findings = vec![
+            serde_json::from_value(json!({
+                "severity":"major", "file":"file.rs", "message":"🚦".repeat(4_000)
+            }))
+            .unwrap();
+            100
+        ];
+        reviewer.feedback = Some("The integration check never ran.".into());
+        let expected = result.verify.clone();
+        let result = fitted(request);
+        assert_eq!(result.verify, expected);
+        let reviewer = result.reviewer.unwrap();
+        assert!(!reviewer.findings.is_empty());
+        assert_eq!(
+            reviewer.feedback.as_deref(),
+            Some("The integration check never ran.")
+        );
+        assert_eq!(
+            result.failure.unwrap().diagnostics["review_diagnosis"],
+            advice
+        );
+    }
+
+    #[test]
+    fn phase_with_no_counters_stays_unknown_instead_of_falling_back_to_zero() {
+        let mut request = oversized_request(json!({}));
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            panic!()
+        };
+        result.agent.as_mut().unwrap().stats["ai_usage"] = json!({
+            "reviewer":{"unexpected_field":"ignored"}, "other":{"cost_micros": 9}
+        });
+        sanitize_run_task_result(result);
+        let stats = fitted(request).agent.unwrap().stats;
+        assert_eq!(stats["ai_usage"], json!({"reviewer":{}}));
+    }
+
+    fn with_required_plan(count: usize) -> CommandResultRequest {
+        let mut request = oversized_request(json!({"configuration_error_code":"provider.auth"}));
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            panic!()
+        };
+        // All four texts are individually valid. Together these required checks
+        // can fill a receipt even after removing every optional field.
+        let text = "ž".repeat(1_000);
+        let checks = (0..count)
+            .map(|i| {
+                json!({
+                    "key":format!("check{i}"), "source":text, "initial":text,
+                    "expected":text, "test":text, "owners":[]
+                })
+            })
+            .collect::<Vec<_>>();
+        result.orchestrator_plan = Some(
+            serde_json::from_value(json!({
+                "schema_version":2, "disposition":"blocked", "summary":"Missing prerequisite",
+                "evidence":"No test instance.", "rules":[], "checks":checks
+            }))
+            .unwrap(),
+        );
+        request.validate().unwrap();
+        request
+    }
+
+    #[test]
+    fn last_resort_verify_cut_keeps_both_endpoints_inside_serialized_budget() {
+        let request = with_required_plan(30);
+        let result = fitted(request);
+        assert_eq!(result.orchestrator_plan.unwrap().checks.len(), 30);
+        let verify = result.verify.unwrap();
+        assert!(verify.output_truncated);
+        assert!(verify.output.starts_with("START") && verify.output.ends_with("END"));
+        assert_eq!(
+            result.failure.unwrap().diagnostics["configuration_error_code"],
+            "provider.auth"
+        );
+    }
+
+    #[test]
+    fn required_plan_that_cannot_fit_never_produces_a_partial_success_or_task_failure() {
+        let mut request = with_required_plan(32);
+        request.status = CommandResultStatus::Succeeded;
+        request.error = None;
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            panic!()
+        };
+        result.reviewer = None;
+        result.failure = None;
+        result.verify = None;
+        let expected = result.agent.clone();
+        let request = fit_result_request(request);
+        request.validate().unwrap();
+        assert!(result_envelope_size(&request) <= RESULT_ENVELOPE_TARGET_BYTES);
+        assert_eq!(request.status, CommandResultStatus::Failed);
+        let error = request.error.unwrap();
+        assert_eq!(error.code, "output_limit");
+        assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+        let Some(CommandResultPayload::RunTask(result)) = request.result else {
+            panic!()
+        };
+        assert!(result.orchestrator_plan.is_none());
+        assert_eq!(result.agent, expected);
+    }
+
+    #[test]
+    fn sanitizing_oversize_verify_marks_and_preserves_endpoints() {
+        let mut result: RunTaskResult = serde_json::from_value(json!({"verify":{
+            "command":"test", "exit_code":1, "timed_out":false, "duration_ms":42,
+            "output":format!("START{}END", "ž".repeat(17000))}}))
+        .unwrap();
+        sanitize_run_task_result(&mut result);
+        let verify = result.verify.unwrap();
+        assert!(verify.output_truncated);
+        assert!(verify.output.chars().count() <= 16384);
+        assert!(verify.output.starts_with("START") && verify.output.ends_with("END"));
+    }
 }

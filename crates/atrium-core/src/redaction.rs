@@ -237,12 +237,15 @@ impl<'a> PreparedRedaction<'a> {
         let marker = self.marker();
         let mut text = redact_pem_blocks(input, marker);
         text = replace_known_secrets(&text, &self.known_secrets, marker);
-        text = redact_url_credentials(&text, marker);
-        text = redact_key_value_patterns(&text, marker);
-        text = redact_token_patterns(&text, marker);
+        // Match literal secrets before scrubbing, then parse the exact text that
+        // will be emitted. A CR after `pwd=` used to terminate the scan but was
+        // replaced by a non-space character before a second pass on the server.
         if self.config.scrub_control_chars {
             text = scrub_control_chars(&text);
         }
+        text = redact_url_credentials(&text, marker);
+        text = redact_key_value_patterns(&text, marker);
+        text = redact_token_patterns(&text, marker);
         if let Some(max_chars) = self.config.max_chars {
             text = truncate_chars(&text, max_chars);
         }
@@ -1338,6 +1341,23 @@ mod tests {
             .without_control_char_scrubbing()
             .redact_text("a\u{0007}b");
         assert_eq!(raw, "a\u{0007}b");
+    }
+
+    #[test]
+    fn control_char_scrubbing_does_not_expose_a_value_until_the_next_pass() {
+        for separator in ["\r", "\u{000b}", "\u{000c}"] {
+            let input = format!("pwd={separator}TEST_ControlValue keep");
+            let output = redact_text(&input);
+            assert_eq!(output, "pwd=[REDACTED] keep");
+            assert_eq!(redact_text(&output), output);
+        }
+        let config = RedactionConfig::new().with_known_secret("line\rbreak");
+        assert_eq!(config.redact_text("a line\rbreak b"), "a [REDACTED] b");
+        let header = "Authorization: Bearer TEST_Value\r\nHost: localhost";
+        assert_eq!(
+            config.redact_text(header),
+            "Authorization: [REDACTED]\nHost: localhost"
+        );
     }
 
     #[test]

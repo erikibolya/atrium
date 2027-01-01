@@ -15,7 +15,7 @@
 //! deterministic feedback gate or policy merge enqueue and returns the contract response. A run
 //! that is not awaiting review or already completed returns `409 conflict`.
 
-use atrium_contracts::common::{ActorKind, ActorRef, Metadata, TokenUsage};
+use atrium_contracts::common::{ActorKind, ActorRef, Metadata};
 use atrium_contracts::domain::{
     FailureClass as WireFailureClass, FailureReason as WireFailureReason,
     RunStatus as WireRunStatus,
@@ -33,7 +33,6 @@ use atrium_contracts::reviews::{
 use atrium_contracts::runs::{
     RunCancelRequest, RunCancelResponse, RunDetailView, RunEventListQuery, RunEventPage,
     RunEventView, RunEvidenceView, RunPage, RunPromptCitationView, RunPromptEvidenceView, RunView,
-    VerifyResultView,
 };
 use atrium_contracts::validation::Validate;
 use axum::Router;
@@ -45,7 +44,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::access::{
-    MutationCredential, authorize_project, authorize_project_conn, load_run_authorized,
+    Actor, MutationCredential, authorize_project, authorize_project_conn, load_run_authorized,
     lock_task_authorized, map_queue_error, require_actor,
 };
 use crate::api::http::{
@@ -63,6 +62,7 @@ use crate::queue::{
     QueueService, ReviewDecisionRecord, ReviewDecisionSource, ReviewDecisionVerdict, RunRecord,
     lock_run_in_tx, parse_run_status,
 };
+use crate::runs::projection::{self, ResultFields};
 use sqlx::Row;
 
 const RUN_LIST_LIMIT_DEFAULT: u32 = 50;
@@ -78,33 +78,14 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/runs/{run_id}/review", post(submit_review))
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
-pub(crate) fn usage_view(
-    tokens_in: Option<i64>,
-    tokens_out: Option<i64>,
-    cost_usd: Option<f64>,
-) -> Option<TokenUsage> {
-    if tokens_in.is_none() && tokens_out.is_none() && cost_usd.is_none() {
-        return None;
-    }
-    let input_tokens = u64::try_from(tokens_in.unwrap_or(0).max(0)).unwrap_or(0);
-    let output_tokens = u64::try_from(tokens_out.unwrap_or(0).max(0)).unwrap_or(0);
-    let cost_micros = cost_usd
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .map_or(0, |value| (value * 1_000_000.0).round() as u64);
-    Some(TokenUsage {
-        input_tokens,
-        output_tokens,
-        cost_micros,
-    })
-}
-
-/// Converts a persisted run row into the contract read model.
-pub(crate) fn run_view(run: &RunRecord, project_id: Uuid) -> ApiResult<RunView> {
+/// Use the same verification and usage as the accompanying evidence. A raw
+/// historical run row can contain a later failure in the output column.
+pub(crate) fn run_view(
+    run: &RunRecord,
+    project_id: Uuid,
+    projected: &projection::RunProjection,
+) -> ApiResult<RunView> {
+    let verify = projected.verify.as_ref();
     Ok(RunView {
         id: RunId::from_uuid(run.id),
         task_id: TaskId::from_uuid(run.task_id),
@@ -129,10 +110,14 @@ pub(crate) fn run_view(run: &RunRecord, project_id: Uuid) -> ApiResult<RunView> 
             .merge_evidence_held_at
             .map(timestamp_from_datetime)
             .transpose()?,
-        verify_command: run.verify_command.clone(),
-        verify_exit_code: run.verify_exit_code,
-        verify_output: run.verify_output.clone(),
-        usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),
+        verify_command: verify.and_then(|v| v.command.clone()),
+        verify_exit_code: verify.and_then(|v| v.exit_code),
+        verify_output: verify.and_then(|v| v.output.clone()),
+        verify_timed_out: verify.and_then(|v| v.timed_out),
+        verify_duration_ms: verify.and_then(|v| v.duration_ms),
+        verify_output_truncated: verify.and_then(|v| v.output_truncated),
+        usage: projected.usage,
+        usage_status: projected.usage_status,
         escalation: crate::runs::run_escalation_view(run),
         agent_model: run.agent_model.clone(),
         agent_model_source: run.agent_model_source.clone(),
@@ -220,41 +205,6 @@ fn run_event_view(
     })
 }
 
-fn find_task_result_value(value: &Value) -> Option<&Value> {
-    if value.get("changed_files").is_some()
-        || value.get("summary").is_some()
-        || value.get("reviewer").is_some()
-    {
-        return Some(value);
-    }
-    for key in ["result", "run_task", "payload"] {
-        if let Some(found) = value.get(key).and_then(find_task_result_value) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn extract_run_summaries(result: &Value) -> (Option<String>, Option<String>) {
-    let Some(inner) = find_task_result_value(result) else {
-        return (None, None);
-    };
-    let summary = inner
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(|text| text.chars().take(4_000).collect());
-    let reviewer_summary = inner
-        .get("reviewer")
-        .and_then(|reviewer| reviewer.get("summary"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(|text| text.chars().take(4_000).collect());
-    (summary, reviewer_summary)
-}
-
 fn parse_prompt_citations(raw: Option<&str>) -> Vec<RunPromptCitationView> {
     raw.and_then(|text| serde_json::from_str::<Vec<RunPromptCitationView>>(text).ok())
         .unwrap_or_default()
@@ -316,61 +266,6 @@ async fn load_prompt_evidence(
     }))
 }
 
-#[derive(Default)]
-struct LatestResultFields {
-    changed_files: Vec<String>,
-    diff_stat: Option<String>,
-    timed_out: bool,
-    duration_ms: Option<u64>,
-    agent_model: Option<String>,
-    reviewer_model: Option<String>,
-}
-
-fn extract_latest_result_fields(result: &Value) -> LatestResultFields {
-    let inner = find_task_result_value(result).unwrap_or(result);
-    let changed_files = inner
-        .get("changed_files")
-        .and_then(Value::as_array)
-        .map_or_else(Vec::new, |items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .take(200)
-                .map(|item| item.chars().take(512).collect::<String>())
-                .collect()
-        });
-    let diff_stat = inner
-        .get("diff_stat")
-        .or_else(|| inner.get("diff_summary"))
-        .and_then(Value::as_str)
-        .map(|text| text.chars().take(4_000).collect());
-    let timed_out = inner
-        .get("timed_out")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let duration_ms = inner.get("duration_ms").and_then(Value::as_u64);
-    let agent_model = crate::runs::evidence::runtime_model_evidence(
-        inner
-            .get("agent")
-            .and_then(|agent| agent.get("model"))
-            .and_then(Value::as_str),
-    );
-    let reviewer_model = crate::runs::evidence::runtime_model_evidence(
-        inner
-            .get("reviewer")
-            .and_then(|reviewer| reviewer.get("model"))
-            .and_then(Value::as_str),
-    );
-    LatestResultFields {
-        changed_files,
-        diff_stat,
-        timed_out,
-        duration_ms,
-        agent_model,
-        reviewer_model,
-    }
-}
-
 #[allow(clippy::too_many_lines)]
 async fn build_run_detail(
     state: &AppState,
@@ -385,45 +280,26 @@ async fn build_run_detail(
         .map_err(map_queue_error)?;
     let artifacts = crate::artifacts::list_artifacts_for_run(state.pool(), run.id).await?;
 
-    let latest_result_row: Option<Value> = sqlx::query_scalar(
-        "SELECT result FROM worker_commands \
-         WHERE run_id = $1 AND kind = 'run_task' AND result IS NOT NULL \
-         ORDER BY created_at DESC, id DESC LIMIT 1",
-    )
-    .bind(run.id)
-    .fetch_optional(state.pool())
-    .await
-    .map_err(|error| database_error(&error))?;
-    let LatestResultFields {
+    let (projected, latest_result_row) =
+        projection::load_run(state.pool(), run, crate::queue::MAX_VERIFY_OUTPUT_CHARS)
+            .await
+            .map_err(|error| database_error(&error))?;
+    let ResultFields {
         changed_files,
         diff_stat,
-        timed_out,
-        duration_ms,
+        summary,
+        reviewer_summary,
         agent_model,
         reviewer_model,
     } = latest_result_row
         .as_ref()
-        .map_or_else(LatestResultFields::default, extract_latest_result_fields);
+        .map_or_default(projection::result_fields);
     let failure =
         crate::runs::failure::failure_summary(state.pool(), run, latest_result_row.as_ref())
             .await
             .map_err(map_queue_error)?;
-    let (summary, reviewer_summary) = latest_result_row
-        .as_ref()
-        .map_or((None, None), extract_run_summaries);
     let prompt = load_prompt_evidence(state, run.id).await?;
-
-    let verify = (run.verify_command.is_some()
-        || run.verify_exit_code.is_some()
-        || run.verify_output.is_some())
-    .then(|| VerifyResultView {
-        command: run.verify_command.clone(),
-        exit_code: run.verify_exit_code,
-        output: run.verify_output.clone(),
-        passed: run.verify_exit_code == Some(0),
-        timed_out,
-        duration_ms,
-    });
+    let view = run_view(run, project_id, &projected)?;
 
     let latest_decision = decisions.last().map(review_decision_view).transpose()?;
     let reviewer_decision = decisions
@@ -480,16 +356,17 @@ async fn build_run_detail(
         summary,
         reviewer_summary,
         prompt,
-        verify,
+        verify: projected.verify,
         review,
         agent_model,
         reviewer_model,
-        usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),
+        usage: projected.usage,
+        usage_status: projected.usage_status,
         failure,
         artifacts,
     };
     Ok(RunDetailView {
-        run: run_view(run, project_id)?,
+        run: view,
         evidence,
     })
 }
@@ -587,28 +464,62 @@ async fn list_project_runs(
         .fetch_all(state.pool())
         .await
         .map_err(|error| database_error(&error))?;
+    let page = run_page(
+        &state,
+        &actor,
+        project_id,
+        &rows,
+        limit,
+        &scope,
+        crate::queue::MAX_VERIFY_OUTPUT_CHARS,
+    )
+    .await?;
+    json_ok(&page, None)
+}
+
+/// All HTTP and MCP collections use the same authorized rows and ordering.
+pub(crate) async fn run_page(
+    state: &AppState,
+    actor: &Actor<'_>,
+    project_id: Uuid,
+    rows: &[sqlx::postgres::PgRow],
+    limit: u32,
+    scope: &str,
+    output_limit: usize,
+) -> ApiResult<RunPage> {
     let page_size = usize::try_from(limit).map_err(|_| ApiError::internal_error())?;
     let has_more = rows.len() > page_size;
-    let mut items = Vec::with_capacity(rows.len().min(page_size));
-    let mut last_cursor = None;
-    for row in rows.iter().take(page_size) {
-        let run = map_run_row(row).map_err(map_queue_error)?;
-        last_cursor = Some(CursorPosition {
-            key: datetime_micros(run.created_at)?,
-            id: run.id,
-        });
-        items.push(run_view(&run, project_id)?);
+    let runs = rows
+        .iter()
+        .take(page_size)
+        .map(map_run_row)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_queue_error)?;
+    let projections = projection::page_results(state.pool(), &runs, output_limit)
+        .await
+        .map_err(|error| database_error(&error))?;
+    let mut items = Vec::with_capacity(runs.len());
+    for run in &runs {
+        let projected = projections
+            .get(&run.id)
+            .ok_or_else(ApiError::internal_error)?;
+        items.push(run_view(run, project_id, projected)?);
     }
     actor.scope_run_views(state.pool(), &mut items).await?;
-    let next_cursor = if has_more {
-        last_cursor
-            .map(|position| encode_cursor(&scope, position))
-            .transpose()?
-    } else {
-        None
-    };
-    let page = RunPage::new(items, next_cursor);
-    json_ok(&page, None)
+    let next_cursor = runs
+        .last()
+        .filter(|_| has_more)
+        .map(|run| {
+            encode_cursor(
+                scope,
+                CursorPosition {
+                    key: datetime_micros(run.created_at)?,
+                    id: run.id,
+                },
+            )
+        })
+        .transpose()?;
+    Ok(RunPage::new(items, next_cursor))
 }
 
 async fn get_run(
@@ -778,7 +689,11 @@ async fn cancel_run(
         .map_err(map_queue_error)?
     };
     let project_id = locks.task.project_id;
-    let mut view = run_view(&run, project_id)?;
+    let (projected, _) =
+        projection::load_run(tx.as_mut(), &run, crate::queue::MAX_VERIFY_OUTPUT_CHARS)
+            .await
+            .map_err(|error| database_error(&error))?;
+    let mut view = run_view(&run, project_id, &projected)?;
     actor
         .scope_run_views(tx.as_mut(), std::slice::from_mut(&mut view))
         .await?;

@@ -170,6 +170,8 @@ async fn worker_usage_metadata_preserves_partial_tokens_without_fabricating_miss
     assert_eq!(agent_phase["cost_micros"], 60);
     assert_eq!(agent_phase["cost_known"], true);
     assert_eq!(agent_phase["tokens_known"], false);
+    assert_eq!(agent_phase["input_tokens_known"], true);
+    assert_eq!(agent_phase["output_tokens_known"], false);
     let reviewer_phase = ai_usage.get("reviewer").expect("reviewer phase");
     assert_eq!(reviewer_phase["input_tokens"], 30);
     assert_eq!(reviewer_phase["output_tokens"], 10);
@@ -1345,6 +1347,8 @@ async fn reviewer_correction_accumulates_partial_subtotals_without_faking_comple
     assert_eq!(phase["output_tokens"], 4);
     assert_eq!(phase["cost_micros"], 0);
     assert_eq!(phase["tokens_known"], false);
+    assert_eq!(phase["input_tokens_known"], true);
+    assert_eq!(phase["output_tokens_known"], false);
     assert_eq!(phase["cost_known"], false);
 }
 

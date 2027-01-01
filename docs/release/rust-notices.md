@@ -394,7 +394,7 @@ snapshots; tests assert the Linux and Windows digests and expected rejection.
   `unicode-normalization`, `unicode-properties`. All have detected license
   files. Review SQLite, root certificate data and other non-Rust content too.
 - Desktop Linux: 403 external packages, 12 gaps,
-  `d986fa0101dfb0ea916110c59a93b936b214b9af9d951e144d315f4494563bc7`.
+  `79c64a2c246e33711fda7698e5d38a2c8bffedb07798abef247fe2f94a5a479b`.
   Combined terms: `aws-lc-rs`, `aws-lc-sys`,
   `brotli`, `dpi`, `encoding_rs`, `ring`, `unicode-ident`. LLVM exceptions:
   `linux-raw-sys`, `rustix`, `target-lexicon`. Missing alternatives:
@@ -403,7 +403,7 @@ snapshots; tests assert the Linux and Windows digests and expected rejection.
   `c1ddb396be5cbaf72d81fdcbd7a689eb804c3a68bc76a3a189ff0c3785331977`.
   Same six combined terms as workspace Linux.
 - Desktop Windows: 302 external packages, 9 gaps,
-  `9e7bd942660893cf4d3341083725c8242cc67e7e2de0616ae54e941d31134619`.
+  `2fe0bf6cdfc10c2deeea15e9d81eea997e00b54010a630292eb00ead3831ac29`.
   Same seven combined terms and two missing alternatives as desktop Linux.
 
 Windows snapshots were generated on x86-64 Linux with Cargo and rustc
@@ -412,7 +412,7 @@ The two Linux caches needed 37 additional lock-verified archives in total.
 Workspace lock SHA-256:
 `fbc358dbbc4d51802a2942768ce2852a24df6e0f8265922958562a3829cfad71`;
 desktop lock SHA-256:
-`5414dfe5be6fcdaac15aca681665db26d5ef129db242cbe636d1153e51ddd3ff`.
+`810c67be97f4d368a8bbd10d0843d498fb3a8969f7c1b9766e48a0b79f457e20`.
 
 **Open outside the gap counts:** the bindings archive contains `WebView2Loader.dll`,
 `WebView2Loader.dll.lib` and `WebView2LoaderStatic.lib` for x64, x86 and

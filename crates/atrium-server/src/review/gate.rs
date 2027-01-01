@@ -185,16 +185,26 @@ pub(crate) async fn prior_recovery_unblocks<'e>(
     Ok(count)
 }
 
+/// Compare all message words, but preserve literal paths and line numbers.
+/// The retry prompt must recognize the same duplicates as the gate.
+pub(crate) fn finding_identity<'a>(
+    file: &'a str,
+    line: Option<u32>,
+    message: &'a str,
+) -> (&'a str, Option<u32>, Vec<&'a str>) {
+    (file, line, message.split_whitespace().collect())
+}
+
 /// Counts distinct blocker-severity findings (independent blockers split/block the task).
 #[must_use]
 pub(crate) fn count_independent_blockers(findings: &[ReviewFinding]) -> u32 {
     let mut unique = BTreeSet::new();
     for finding in findings {
         if finding.severity == ReviewFindingSeverity::Blocker {
-            unique.insert((
-                finding.file.as_str(),
+            unique.insert(finding_identity(
+                &finding.file,
                 finding.line,
-                finding.message.as_str(),
+                &finding.message,
             ));
         }
     }

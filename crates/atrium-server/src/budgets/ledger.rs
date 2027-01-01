@@ -579,6 +579,8 @@ fn usage_phase(source: &str) -> Option<&'static str> {
 /// over a whole-run hold. If a distinct model call already settled, only a
 /// second unlinked reservation on this run can justify *additional* spend.
 /// A released reservation can still receive late actuals without reopening it.
+/// A task-only hold created after this run finished cannot belong to it.
+/// Use the server's finish time: delivery can arrive well into the next run.
 async fn generic_spend_candidate(
     tx: &mut Transaction<'_, Postgres>,
     task_id: Uuid,
@@ -596,7 +598,9 @@ async fn generic_spend_candidate(
            AND ($3::text IS NULL OR phase IN ($3, 'run'))
            AND (status = 'active' OR ($4 AND status IN ('released', 'consumed')))
            AND (run_id = $2 OR (NOT $4 AND task_id = $1 AND run_id IS NULL
-                                AND reservation_key NOT LIKE 'run-estimate:%'))
+                                AND reservation_key NOT LIKE 'run-estimate:%'
+                                AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = $2
+                                                AND r.finished_at < budget_reservations.created_at)))
          ORDER BY CASE WHEN run_id = $2 THEN 0 ELSE 1 END,
                   CASE WHEN status = 'active' THEN 0 ELSE 1 END,
                   CASE WHEN phase = $3 THEN 0 WHEN phase = 'run' THEN 1 ELSE 2 END,
@@ -1177,6 +1181,8 @@ pub async fn record_run_spend_in_tx(
                      updated_at = $4, run_id = $3 \
                  WHERE project_id = $1 AND task_id = $2 AND run_id IS NULL AND phase = 'run' \
                    AND status = 'active' AND reservation_key NOT LIKE 'run-estimate:%' \
+                   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = $3 \
+                                   AND r.finished_at < budget_reservations.created_at) \
                    AND EXISTS (SELECT 1 FROM budget_reservations owner \
                                WHERE owner.spend_entry_id = $5 AND owner.phase = 'run') \
                  RETURNING id \

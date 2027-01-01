@@ -334,6 +334,17 @@ pub struct AutonomySessionView {
     /// Feature cards for the session review surface (present on session detail reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<AutonomyFeatureView>>,
+    /// Continuation for GET .../features when the inline page is incomplete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features_next_cursor: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct FeaturePage {
+    pub items: Vec<AutonomyFeatureView>,
+    pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// `POST .../sessions/{session_id}/stop` optional request body.
@@ -445,6 +456,9 @@ pub struct AutonomyReportRow {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewReportRequest {
+    /// Version displayed to the reviewer; older clients omit this check.
+    #[serde(default)]
+    pub expected_version: Option<u32>,
     /// Optional bounded review note.
     #[serde(default)]
     pub note: Option<String>,
@@ -618,6 +632,15 @@ pub struct AutonomyFeatureView {
     /// Bounded verify output excerpt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_output: Option<String>,
+    /// Timeout takes precedence over exit zero when recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_timed_out: Option<bool>,
+    /// Verification wall time in milliseconds, when recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_duration_ms: Option<u64>,
+    /// The output was shortened by the worker or the server, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_output_truncated: Option<bool>,
     /// Latest reviewer-agent verdict (`approve`/`reject`/`error`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer_verdict: Option<String>,
