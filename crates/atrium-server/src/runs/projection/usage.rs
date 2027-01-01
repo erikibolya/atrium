@@ -5,6 +5,7 @@ use atrium_contracts::common::TokenUsage;
 use atrium_contracts::runs::{RunUsageStatus, UsageCompleteness};
 use serde_json::Value;
 
+use super::LedgerUsage;
 use crate::budgets::hook::{
     billed_phase_values, legacy_usage, parse_reported_usage_with_flags, token_completeness,
 };
@@ -53,6 +54,19 @@ impl Counters {
         self.cost.add(usage.cost_micros, cost_complete);
     }
 
+    /// Ledger rows keep only a combined token flag. An incomplete zero can be
+    /// a missing-side placeholder; positive subtotals and known zeroes are
+    /// real observations. A matching receipt restores per-side precision.
+    fn observe_ledger(&mut self, row: &LedgerUsage) {
+        let observed = |amount: u64, known: bool| (known || amount > 0).then_some(amount);
+        self.input
+            .add(observed(row.tokens_in, row.tokens_known), row.tokens_known);
+        self.output
+            .add(observed(row.tokens_out, row.tokens_known), row.tokens_known);
+        self.cost
+            .add(observed(row.cost_micros, row.cost_known), row.cost_known);
+    }
+
     fn finish(self) -> (TokenUsage, RunUsageStatus) {
         (
             TokenUsage {
@@ -72,8 +86,45 @@ impl Counters {
 pub(super) fn project(
     run: &RunRecord,
     receipt: Option<&Value>,
-    late_usage: Option<&Value>,
+    ledger: &[LedgerUsage],
 ) -> Option<(TokenUsage, RunUsageStatus)> {
+    if !ledger.is_empty() {
+        let mut counters = Counters::default();
+        let mut matched = vec![false; ledger.len()];
+        let has_source: std::collections::BTreeSet<&str> =
+            ledger.iter().map(|row| row.source.as_str()).collect();
+        if let Some(receipt) = receipt {
+            let phases: Vec<_> = billed_phase_values(receipt).collect();
+            let legacy = phases.is_empty().then(|| legacy_usage(receipt)).flatten();
+            for (source, raw) in phases
+                .into_iter()
+                .chain(legacy.map(|raw| ("run_usage", raw)))
+            {
+                let (usage, cost_complete, tokens_complete) = parse_reported_usage_with_flags(raw);
+                let index = ledger.iter().enumerate().position(|(index, row)| {
+                    !matched[index]
+                        && row.source == source
+                        && row.tokens_in == usage.input_tokens.unwrap_or(0)
+                        && row.tokens_out == usage.output_tokens.unwrap_or(0)
+                        && row.cost_micros == usage.cost_micros.unwrap_or(0)
+                        && row.tokens_known == tokens_complete
+                        && row.cost_known == cost_complete
+                });
+                if let Some(index) = index {
+                    matched[index] = true;
+                    counters.observe(raw);
+                } else if !has_source.contains(source) {
+                    counters.observe(raw);
+                }
+            }
+        }
+        for (index, row) in ledger.iter().enumerate() {
+            if !matched[index] {
+                counters.observe_ledger(row);
+            }
+        }
+        return Some(counters.finish());
+    }
     if let Some(receipt) = receipt {
         let mut counters = Counters::default();
         let mut phases = billed_phase_values(receipt).peekable();
@@ -88,11 +139,7 @@ pub(super) fn project(
             return Some(counters.finish());
         }
     }
-    from_columns(run.tokens_in, run.tokens_out, run.cost_usd).or_else(|| {
-        let mut counters = Counters::default();
-        counters.observe(late_usage?);
-        Some(counters.finish())
-    })
+    from_columns(run.tokens_in, run.tokens_out, run.cost_usd)
 }
 
 // Historical rows can predate worker receipts or have only some columns set.

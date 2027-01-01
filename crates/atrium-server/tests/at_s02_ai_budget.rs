@@ -1284,6 +1284,165 @@ async fn keyed_first_allows_only_a_distinct_reserved_call_to_arrive_generically(
 }
 
 #[tokio::test]
+async fn terminal_receipt_projects_all_billed_same_phase_model_calls_once() {
+    let Some(db) = migrated_test_db_or_skip("terminal_receipt_same_phase_calls").await else {
+        return;
+    };
+    let app = TestApp::new(&db);
+    let pool = db.pool();
+    let now = fixed_now();
+    let first = ReportedUsage::known(40, 20, 60);
+    for (label, second, expected) in [
+        ("differing", ReportedUsage::known(50, 30, 70), [90, 50, 130]),
+        ("identical", ReportedUsage::known(40, 20, 60), [80, 40, 120]),
+    ] {
+        let (_, project, task) =
+            seed_project_task(pool, &format!("s02-receipt-ledger-{label}")).await;
+        configure_priced_ai_budget(pool, project).await;
+        set_limits(pool, project, Some(10_000), now).await;
+        let worker = seed_worker_at(pool, &format!("s02-receipt-{label}"), now).await;
+        SupervisorService::new(pool.clone())
+            .tick(now)
+            .await
+            .expect("supervisor tick");
+        let queue = QueueService::new(pool.clone());
+        let claimed = queue
+            .claim_next(&ClaimContext {
+                worker_id: worker,
+                allowed_project_ids: vec![project],
+                supported_kinds: vec![CommandKind::RunTask],
+                available_slots: 1,
+                now: now + Duration::seconds(1),
+            })
+            .await
+            .expect("claim")
+            .expect("claimed run");
+        let run = claimed.run.as_ref().expect("run").id;
+        for (index, (key, usage)) in [
+            (format!("agent:receipt-{label}-a"), first),
+            (format!("agent:receipt-{label}-b"), second),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut tx = pool.begin().await.unwrap();
+            let reserved = reserve_model_call_in_tx(
+                &mut tx,
+                &reservation_request(
+                    project,
+                    task,
+                    Some(run),
+                    &key,
+                    priced_agent_estimate(),
+                    now + Duration::seconds(2),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reserved.decision(), CoreDecision::Allow);
+            let settled = settle_model_call_in_tx(
+                &mut tx,
+                &ModelCallSettlementRequest {
+                    reservation_key: key,
+                    usage,
+                    source: None,
+                    occurred_at: now + Duration::seconds(3 + i64::try_from(index).unwrap()),
+                    actor: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(!settled.replayed);
+            tx.commit().await.unwrap();
+        }
+        let viewer = p3_04_support::usage_viewer(&app, project, &format!("receipt-{label}")).await;
+        assert_known_run_usage(&app, &viewer, project, task, run, expected).await;
+        let mut result = approved_result_with_ai_usage(second.cost_micros.unwrap(), 0);
+        let ai_usage = result["agent"]["stats"]["ai_usage"]
+            .as_object_mut()
+            .expect("ai usage");
+        ai_usage.remove("reviewer");
+        ai_usage.insert(
+            "agent".to_owned(),
+            json!({
+                "input_tokens": second.input_tokens.unwrap(),
+                "output_tokens": second.output_tokens.unwrap(),
+                "cost_micros": second.cost_micros.unwrap(),
+                "cost_known": true,
+                "tokens_known": true
+            }),
+        );
+        let request = CompleteCommandRequest {
+            command_id: claimed.command.id,
+            worker_id: worker,
+            lease_id: claimed.lease_id,
+            lease_token: claimed.lease_token.clone(),
+            idempotency_key: Some(claimed.command.idempotency_key.clone()),
+            status: CommandCompletionStatus::Succeeded,
+            result: Some(result),
+            error: None,
+            usage: None,
+            artifacts: Vec::new(),
+            started_at: Some(now + Duration::seconds(1)),
+            finished_at: Some(now + Duration::seconds(5)),
+            now: now + Duration::seconds(5),
+        };
+        let completed = queue
+            .complete_command(&request, app.state.worker_completion_hook())
+            .await
+            .expect("complete with a receipt repeating one billed call");
+        assert!(!completed.replayed);
+        let receipt = async || {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT result FROM worker_commands WHERE id=$1",
+            )
+            .bind(claimed.command.id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        };
+        let original = receipt().await;
+        assert_eq!(original["lease_id"], json!(claimed.lease_id));
+        let expected_cost = i64::try_from(expected[2]).unwrap();
+        let expected_usage = json!({
+            "input_tokens": expected[0],
+            "output_tokens": expected[1],
+            "cost_micros": expected[2]
+        });
+        let expected_status =
+            json!({"input_tokens":"known", "output_tokens":"known", "cost_micros":"known"});
+        p3_04_support::assert_run_usage(
+            &app,
+            &viewer,
+            project,
+            task,
+            run,
+            &expected_usage,
+            &expected_status,
+        )
+        .await;
+        assert_run_ledger_counts(pool, run, 2, expected_cost, label, "terminal receipt").await;
+        let replay = queue
+            .complete_command(&request, app.state.worker_completion_hook())
+            .await
+            .expect("replay terminal receipt");
+        assert!(replay.replayed);
+        assert_eq!(receipt().await, original);
+        p3_04_support::assert_run_usage(
+            &app,
+            &viewer,
+            project,
+            task,
+            run,
+            &expected_usage,
+            &expected_status,
+        )
+        .await;
+        assert_run_ledger_counts(pool, run, 2, expected_cost, label, "receipt replay").await;
+    }
+}
+
+#[tokio::test]
 async fn keyed_first_late_usage_stays_on_its_own_run_phase_and_releases_once() {
     let Some(db) = migrated_test_db_or_skip("s02_keyed_late").await else {
         return;

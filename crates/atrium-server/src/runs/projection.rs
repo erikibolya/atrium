@@ -6,8 +6,10 @@ use std::collections::HashMap;
 use atrium_contracts::common::TokenUsage;
 use atrium_contracts::runs::{RunUsageStatus, VerifyResultView};
 use atrium_core::FailureReason;
+use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgExecutor;
+use sqlx::types::Json;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 
@@ -22,26 +24,22 @@ pub(crate) struct RunProjection {
     pub usage_status: Option<RunUsageStatus>,
 }
 
-// A late delivery can settle after server cancellation or lease expiry without
-// publishing a receipt. Read only the billed sources for that attempt. On
-// those rows an incomplete zero may be a placeholder; a positive subtotal
-// or an explicitly known zero is an observation.
+// Read every billed observation for this attempt. A published receipt can
+// confirm only one of several same-phase model calls; late deliveries can
+// settle after server cancellation without publishing a receipt.
 const RUN_SOURCES: &str = "
     SELECT selected.id, latest.result,
-        CASE WHEN latest.result IS NULL OR
-            (NOT (latest.result ? 'lease_id') AND
-             latest.result->>'failure_reason' IN ('lease_expired', 'lease_lost'))
-        THEN (
-            SELECT jsonb_build_object(
-                'input_tokens', sum(s.tokens_in) FILTER (WHERE s.tokens_known OR s.tokens_in > 0),
-                'output_tokens', sum(s.tokens_out) FILTER (WHERE s.tokens_known OR s.tokens_out > 0),
-                'cost_micros', sum(s.cost_micros) FILTER (WHERE s.cost_known OR s.cost_micros > 0),
-                'tokens_known', bool_and(s.tokens_known), 'cost_known', bool_and(s.cost_known))
+        (
+            SELECT jsonb_agg(jsonb_build_object(
+                'source', s.source, 'tokens_in', s.tokens_in,
+                'tokens_out', s.tokens_out, 'cost_micros', s.cost_micros,
+                'tokens_known', s.tokens_known, 'cost_known', s.cost_known)
+                ORDER BY s.created_at, s.id)
             FROM spend_ledger s JOIN runs r ON r.id=s.run_id
             WHERE s.run_id=selected.id AND s.task_id=r.task_id AND s.attempt=r.attempt_number
               AND s.source IN ('run_usage','reviewer_usage')
             HAVING count(*) > 0
-        ) END AS late_usage
+        ) AS ledger_usage
     FROM unnest($1::uuid[]) AS selected(id)
     LEFT JOIN LATERAL (
         SELECT result FROM worker_commands
@@ -49,17 +47,48 @@ const RUN_SOURCES: &str = "
         ORDER BY created_at DESC, id DESC LIMIT 1
     ) latest ON true";
 
+/// One billed model-call or phase observation stored for this attempt.
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct LedgerUsage {
+    pub source: String,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cost_micros: u64,
+    pub tokens_known: bool,
+    pub cost_known: bool,
+}
+
 #[derive(sqlx::FromRow)]
 struct RunSource {
     id: Uuid,
     result: Option<Value>,
-    late_usage: Option<Value>,
+    ledger_usage: Option<Json<Vec<LedgerUsage>>>,
 }
 
 impl RunSource {
     fn project(&self, run: &RunRecord, output_limit: usize) -> RunProjection {
         let receipt = self.result.as_ref();
-        let (usage, usage_status) = usage::project(run, receipt, self.late_usage.as_ref()).unzip();
+        // Synthetic historical fixtures store just the inner payload. Real
+        // worker receipts carry lease_id; server recovery receipts carry only
+        // the lease failure. Both use the settled ledger for this attempt.
+        let use_ledger = receipt.is_none_or(|value| {
+            value.get("lease_id").is_some_and(|id| !id.is_null())
+                || (!value
+                    .as_object()
+                    .is_some_and(|obj| obj.contains_key("lease_id"))
+                    && matches!(
+                        value.get("failure_reason").and_then(Value::as_str),
+                        Some("lease_expired" | "lease_lost")
+                    ))
+        });
+        let ledger = if use_ledger {
+            self.ledger_usage
+                .as_ref()
+                .map_or(&[][..], |Json(rows)| rows.as_slice())
+        } else {
+            &[]
+        };
+        let (usage, usage_status) = usage::project(run, receipt, ledger).unzip();
         RunProjection {
             verify: verify_result(run, receipt, output_limit),
             usage,

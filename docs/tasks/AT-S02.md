@@ -11,9 +11,14 @@ zeroes and mark incomplete totals as partial. On late delivery, read billed
 agent and reviewer rows for the exact attempt without rewriting its receipt.
 Check both attempts after expiry, replay and a new claim in `at_s02_ai_budget`.
 
-Open verification: compare multiple same-phase model calls with a terminal
-receipt that repeats only one charge. The legacy ledger's combined token flag
-cannot identify which side of an incomplete zero was observed.
+Published worker receipts use the same attempt ledger as the read source. A
+receipt observation replaces one matching ledger row (restoring per-side
+completeness) and cannot hide other genuine same-phase model calls. Historical
+synthetic receipts without a worker lease fallback to receipt observations, then
+legacy run columns. `terminal_receipt_projects_all_billed_same_phase_model_calls_once`
+covers differing and identical second calls before and after completion and replay.
+Late ledger rows conservatively treat an incomplete zero as a missing-side
+placeholder; positive subtotals and known zeros remain observations.
 
 ## Scope
 
