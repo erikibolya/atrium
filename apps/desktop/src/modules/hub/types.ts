@@ -552,6 +552,11 @@ export interface TokenUsage {
   cost_micros?: number;
 }
 
+export type RunUsageStatus = Record<
+  "input_tokens" | "output_tokens" | "cost_micros",
+  "known" | "partial" | "unknown"
+>;
+
 export interface RunEscalationView {
   reason: string;
   failure_reason?: string;
@@ -584,7 +589,11 @@ export interface RunView {
   verify_command?: string;
   verify_exit_code?: number;
   verify_output?: string;
+  verify_timed_out?: boolean;
+  verify_duration_ms?: number;
+  verify_output_truncated?: boolean;
   usage?: TokenUsage;
+  usage_status?: RunUsageStatus;
   escalation?: RunEscalationView;
   /** Agent model snapshotted when the run was claimed (distinct from next-work settings). */
   agent_model?: string;
@@ -609,9 +618,10 @@ export interface VerifyResultView {
   command?: string;
   exit_code?: number;
   output?: string;
-  passed: boolean;
-  timed_out: boolean;
+  passed?: boolean;
+  timed_out?: boolean;
   duration_ms?: number;
+  output_truncated?: boolean;
 }
 
 export interface FailureSummaryView {
@@ -680,6 +690,7 @@ export interface RunEvidenceView {
   agent_model?: string;
   reviewer_model?: string;
   usage?: TokenUsage;
+  usage_status?: RunUsageStatus;
   failure?: FailureSummaryView;
   artifacts: ArtifactView[];
 }
@@ -1480,6 +1491,14 @@ export interface AutonomySessionView {
   created_at: string;
   updated_at: string;
   features?: AutonomyFeatureView[];
+  features_next_cursor?: string;
+}
+
+export interface AutonomyFeaturePage {
+  items: AutonomyFeatureView[];
+  /** Older servers return just the first (and only) page. */
+  has_more?: boolean;
+  next_cursor?: string;
 }
 
 export interface AutonomyFeatureDecisionView {
@@ -1513,6 +1532,9 @@ export interface AutonomyFeatureView {
   verify_command?: string;
   verify_exit_code?: number;
   verify_output?: string;
+  verify_timed_out?: boolean;
+  verify_duration_ms?: number;
+  verify_output_truncated?: boolean;
   reviewer_verdict?: string;
   reviewer_feedback?: string;
   reviewer_findings?: unknown[];
@@ -2337,6 +2359,7 @@ export interface HubApi {
     projectId: string,
     sessionId: string,
     note?: string,
+    expectedVersion?: number,
   ): Promise<AutonomyReportView>;
   regenerateAutonomyReport(
     projectId: string,
@@ -2345,7 +2368,8 @@ export interface HubApi {
   listAutonomySessionFeatures(
     projectId: string,
     sessionId: string,
-  ): Promise<AutonomyFeatureView[]>;
+    cursor?: string,
+  ): Promise<AutonomyFeaturePage>;
   decideAutonomyFeature(
     projectId: string,
     sessionId: string,

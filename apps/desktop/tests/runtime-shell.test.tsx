@@ -8,7 +8,11 @@ import { AGENT_ID, TASK_ID, makeAgent, makeModelAvailabilityPause, makeRole, mak
 import { makeStudy, makeRound, makeVariant, makeSecondVariant } from "./p6_04_fakes";
 import { App } from "../src/app/App";
 import { createFakeRuntime, createFakeSession } from "./helpers/fake-runtime";
-import { settleWorkspaceImports } from "./helpers/workspace";
+// Transform the deferred modules during collection. The real auth, deferred
+// view effects and navigation still run, without holding act open across I/O.
+import "../src/app/runtime/runtime-shell";
+import "../src/app/runtime/brief-view";
+import "../src/app/runtime/studio-view";
 import type { ProxyRequest } from "../src/lib/runtime/types";
 
 const PROJECTS = [
@@ -173,7 +177,6 @@ async function renderAuthenticated(
       locale={appProps.locale}
     />,
   );
-  await settleWorkspaceImports();
   await screen.findByRole("navigation", { name: /Workspace modules|Moduly pracovního prostoru/ });
   return { fake, ...result };
 }
@@ -1158,9 +1161,16 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     await screen.findByRole("button", {name: /Switch project .*Checkout Revamp/});
     fake.emit("atrium://deep-link", {window: "brief", project_id, brief_id: brief.id,
       brief_revision: brief.revision, node_id: "payment", screen: "steps"});
-    await user.click(await screen.findByRole("button", {name: "Create design study"}));
+    const findCreateStudy = () => waitFor(() => {
+      const editor = document.querySelector<HTMLElement>('[data-brief-step-editor="payment"]');
+      if (!editor) throw new Error("Waiting for the Payment step editor");
+      const create = within(editor).getByRole("button", { name: "Create design study" });
+      expect(create).toBeEnabled();
+      return create;
+    });
+    await user.click(await findCreateStudy());
     await waitFor(() => expect(keys).toEqual([expect.any(String)]));
-    await user.click(await screen.findByRole("button", {name: "Create design study"}));
+    await user.click(await findCreateStudy());
     const back = await screen.findByRole("link", {name: "Back to Brief step: Payment"});
     expect(keys).toEqual([keys[0], keys[0]]);
     expect(saved).toMatchObject({brief_revision: brief.revision, node_id: "payment", screen: "steps",

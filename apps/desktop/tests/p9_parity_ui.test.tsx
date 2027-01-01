@@ -1206,6 +1206,7 @@ describe("P9 autonomy and audits tabs", () => {
         PROJECT_ID,
         SESSION_ID,
         "Looks good",
+        1,
       ]),
     );
     await waitFor(() =>
@@ -1480,6 +1481,7 @@ describe("P9 autonomy and audits tabs", () => {
         autonomySchedules: [makeAutonomySchedule({ state: "draft" })],
         autonomyProposals: [makeAutonomyProposal()],
         autonomySessions: [makeAutonomySession()],
+        autonomyFeatures: [makeAutonomyFeature()],
       },
     });
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
@@ -1495,6 +1497,7 @@ describe("P9 autonomy and audits tabs", () => {
     const sessionDialog = await screen.findByRole("dialog", { name: "Session detail" });
     await waitFor(() => expect(sessionDialog.querySelector("[data-autonomy-session-detail]")).not.toBeNull());
     expect(sessionDialog.querySelector("[data-autonomy-stop-session]")).toBeNull();
+    expect(sessionDialog.querySelector("[data-autonomy-feature-approve]")).toBeNull();
     await user.click(within(sessionDialog).getByRole("button", { name: "Close" }));
     await user.click(screen.getByRole("tab", { name: /Audits/ }));
     const audits = await screen.findByRole("region", { name: "Audits" });

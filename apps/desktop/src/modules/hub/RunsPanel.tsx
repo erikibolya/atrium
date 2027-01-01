@@ -12,6 +12,8 @@ import {
   RunEscalationNotice,
   RunEscalationSkipNotice,
 } from "./RunEscalationNotice";
+import { VerifyResult } from "./VerifyResult";
+import { RunUsage, selectRunUsage } from "./RunUsage";
 import { RunFailureNotice } from "./RunFailureNotice";
 import { checkRunList, useRunEvidence } from "./useRunEvidence";
 import { HubApiError } from "./types";
@@ -355,7 +357,7 @@ function RunDetailContent({
   const i18n = useHubI18n();
   const { t } = i18n;
   const { run, evidence } = detail;
-  const usage = evidence.usage ?? run.usage;
+  const usageSource = selectRunUsage(detail);
   const durationMs = formatDuration(run.started_at, run.finished_at);
   const review = evidence.review;
 
@@ -407,7 +409,7 @@ function RunDetailContent({
           escalation={run.escalation}
           runId={run.id}
           events={events}
-          usage={usage}
+          usageSource={usageSource}
         />
       ) : (
         <RunEscalationSkipNotice runId={run.id} events={events} />
@@ -478,45 +480,13 @@ function RunDetailContent({
         </div>
       ) : null}
 
-      {evidence.verify ? (
-        <div data-verify-result={evidence.verify.passed ? "passed" : "failed"}>
-          <div className="mb-1 flex flex-wrap items-center gap-1.5">
-            <h4 className="text-xs font-semibold text-secondary">{t("runs.verify")}</h4>
-            <Badge variant={evidence.verify.passed ? "success" : "danger"}>
-              {evidence.verify.passed ? t("runs.verifyPassed") : t("runs.verifyFailed")}
-            </Badge>
-            {evidence.verify.exit_code !== undefined ? (
-              <Badge variant="outline">
-                {t("runs.exitCode", { code: evidence.verify.exit_code })}
-              </Badge>
-            ) : null}
-          </div>
-          {evidence.verify.command ? (
-            <p className="font-mono text-xs text-secondary">{evidence.verify.command}</p>
-          ) : null}
-          <h5 className="mt-1 text-xs uppercase tracking-wide text-muted">
-            {t("runs.verifyOutput")}
-          </h5>
-          <pre className="max-h-48 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-xs text-primary">
-            {evidence.verify.output ?? "—"}
-          </pre>
-        </div>
-      ) : null}
+      {evidence.verify && <VerifyResult verify={evidence.verify} />}
 
       <div className="grid gap-2 sm:grid-cols-2">
         <div className="rounded-sm border border-subtle bg-panel-raised p-2">
           <h4 className="mb-1 text-xs font-semibold text-secondary">{t("runs.usage")}</h4>
           <dl className="grid grid-cols-2 gap-1">
-            <dt className="text-muted">{t("runs.tokensIn")}</dt>
-            <dd className="text-right text-primary">
-              {i18n.formatNumber(usage?.input_tokens ?? 0)}
-            </dd>
-            <dt className="text-muted">{t("runs.tokensOut")}</dt>
-            <dd className="text-right text-primary">
-              {i18n.formatNumber(usage?.output_tokens ?? 0)}
-            </dd>
-            <dt className="text-muted">{t("runs.cost")}</dt>
-            <dd className="text-right text-primary">{i18n.formatCost(usage?.cost_micros ?? 0)}</dd>
+            <RunUsage source={usageSource} />
           </dl>
         </div>
         <div className="rounded-sm border border-subtle bg-panel-raised p-2">

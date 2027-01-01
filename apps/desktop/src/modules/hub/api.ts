@@ -39,7 +39,7 @@ import {
   type AuditRequestView,
   type AutonomyDecisionView,
   type AutonomyFeatureDecisionResponse,
-  type AutonomyFeatureView,
+  type AutonomyFeaturePage,
   type AutonomyProposalView,
   type AutonomyReportView,
   type AutonomyScheduleView,
@@ -1233,11 +1233,14 @@ export function createHubApi(transport: HubTransport): HubApi {
       return data;
     },
 
-    async markAutonomyReportReviewed(projectId, sessionId, note?): Promise<AutonomyReportView> {
+    async markAutonomyReportReviewed(projectId, sessionId, note?, expectedVersion?): Promise<AutonomyReportView> {
       const { data } = await send<AutonomyReportView>(transport, {
         method: "POST",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/autonomy/sessions/${encodeURIComponent(sessionId)}/report/reviewed`,
-        body: note ? { note } : {},
+        body: {
+          ...(note ? { note } : {}),
+          ...(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
+        },
       });
       return data;
     },
@@ -1251,12 +1254,13 @@ export function createHubApi(transport: HubTransport): HubApi {
       return data;
     },
 
-    async listAutonomySessionFeatures(projectId, sessionId): Promise<AutonomyFeatureView[]> {
-      const { data } = await send<{ items: AutonomyFeatureView[] }>(transport, {
+    async listAutonomySessionFeatures(projectId, sessionId, cursor?): Promise<AutonomyFeaturePage> {
+      const { data } = await send<AutonomyFeaturePage>(transport, {
         method: "GET",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/autonomy/sessions/${encodeURIComponent(sessionId)}/features`,
+        ...(cursor !== undefined ? { query: { cursor } } : {}),
       });
-      return data.items ?? [];
+      return data;
     },
 
     async decideAutonomyFeature(projectId, sessionId, taskId, input): Promise<AutonomyFeatureDecisionResponse> {

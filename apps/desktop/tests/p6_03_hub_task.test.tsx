@@ -42,7 +42,13 @@ function managerSession() {
   return session;
 }
 
-async function openTask(
+async function openTask(api: ReturnType<typeof createFakeHubApi>, queryClient?: QueryClient) {
+  render(<HubModule api={api} preferencesCache={memoryCache()} initialProjectId={PROJECT_ID}
+    initialTaskId={TASK_ID} {...(queryClient ? { queryClient } : {})} />);
+  return screen.findByRole("region", { name: "Overview" });
+}
+
+async function openTaskFromBoard(
   api: ReturnType<typeof createFakeHubApi>,
   user: ReturnType<typeof userEvent.setup>,
 ) {
@@ -55,12 +61,11 @@ async function openTask(
 
 describe("Hub task detail, evidence and human review", () => {
   it("explains a forbidden merge that never received a lease", async () => {
-    const user = userEvent.setup();
     const task = makeTask({ status: "blocked", kind: "audit", needs_attention_reason: "merge_not_allowed" });
     const api = createFakeHubApi({ state: {
       task, feedback: makeFeedback({ task_status: "blocked" }), runs: [],
     } });
-    await openTask(api, user);
+    await openTask(api);
     expect(await screen.findByText("Merge not allowed for this task")).toBeVisible();
     expect(screen.getByText(/No worker started the merge/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Provide evidence" })).not.toBeInTheDocument();
@@ -76,7 +81,7 @@ describe("Hub task detail, evidence and human review", () => {
         unblock_guidance: reason === "infrastructure_exhausted" ? "evidence" : undefined,
       }), runs: [],
     } });
-    await openTask(api, user);
+    await openTask(api);
     expect(await screen.findByText("Merge outcome unknown")).toBeVisible();
     expect(screen.getByText(/Check the target branch for the approved commit/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Provide evidence" }));
@@ -84,9 +89,10 @@ describe("Hub task detail, evidence and human review", () => {
     const submit = dialog.getByRole("button", { name: "Unblock task" });
     expect(submit).toBeDisabled();
     const note = "Checked dev. The approved change is missing.";
-    await user.type(dialog.getByLabelText("Evidence for the reviewer"), note);
+    await user.click(dialog.getByLabelText("Evidence for the reviewer"));
+    await user.paste(note);
     await user.click(submit);
-    expect(await screen.findByText("Task unblocked")).toBeVisible();
+    expect(await screen.findByText(/Ready\. The unblock response included no command ID/)).toBeVisible();
     expect(api.state.task.retry_guidance).toBe(note);
     expect(api.state.task.status).toBe("ready");
     expect(api.calls.some(c => c.method === "queueTask")).toBe(false);
@@ -114,9 +120,10 @@ describe("Hub task detail, evidence and human review", () => {
     expect(submit).toBeDisabled();
     await user.type(evidence, "   ");
     expect(submit).toBeDisabled();
-    await user.type(evidence, "Signed record in docs/build.txt");
+    await user.click(evidence);
+    await user.paste("Signed record in docs/build.txt");
     await user.click(submit);
-    expect(await screen.findByText("Task unblocked")).toBeVisible();
+    expect(await screen.findByText(/Ready\. The unblock response included no command ID/)).toBeVisible();
     expect(api.calls.find(c => c.method === "unblockTask")?.args).toEqual([TASK_ID, {
       expected_revision: 4, grant_extra_attempts: 0, reset_signature_streak: false,
       reason: "Guidance: Signed record in docs/build.txt",
@@ -136,7 +143,7 @@ describe("Hub task detail, evidence and human review", () => {
     const api = createFakeHubApi({ state: {
       task: makeTask({ status: "blocked", needs_attention_reason: "scope_budget_escalation" }), feedback, runs: [],
     } });
-    await openTask(api, user);
+    await openTask(api);
     expect(screen.getByText(/Split the remaining findings/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Split task" }));
     const dialog = within(await screen.findByRole("dialog"));
@@ -166,18 +173,19 @@ describe("Hub task detail, evidence and human review", () => {
       task: makeTask({ status: "blocked", needs_attention_reason: "agent_budget", attempts_used: 3 }),
       feedback: makeFeedback({ task_status: "blocked", unblock_guidance: "revised_scope" }), runs: [],
     } });
-    await openTask(api, user);
+    await openTask(api);
     await user.click(screen.getByRole("button", { name: "Revise scope" }));
     const dialog = within(await screen.findByRole("dialog"));
     const submit = dialog.getByRole("button", { name: "Unblock task" });
-    await user.type(dialog.getByLabelText("Revised scope"), "Only restore keyboard access.");
+    await user.click(dialog.getByLabelText("Revised scope"));
+    await user.paste("Only restore keyboard access.");
     const grant = dialog.getByLabelText("Grant extra attempts");
     expect(grant).toHaveValue(0);
     expect(submit).toBeDisabled();
     await user.clear(grant);
     await user.type(grant, "1");
     await user.click(submit);
-    expect(await screen.findByText("Task unblocked")).toBeVisible();
+    expect(await screen.findByText(/Ready\. The unblock response included no command ID/)).toBeVisible();
     expect(api.state.task.max_attempts).toBe(4);
     expect(api.state.task.retry_guidance).toBe("Only restore keyboard access.");
   });
@@ -191,7 +199,7 @@ describe("Hub task detail, evidence and human review", () => {
         scopes: ["project:read", "task:read", "task:write", "task:review"] } }),
       task: makeTask({ status: "blocked", needs_attention_reason: "external_dependency" }), feedback, runs: [],
     } });
-    await openTask(api, user);
+    await openTask(api);
     expect(screen.queryByRole("button", { name: /Provide evidence|Unblock task/ })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Split task" }));
     expect(within(await screen.findByRole("dialog")).queryByRole("checkbox")).toBeNull();
@@ -202,12 +210,12 @@ describe("Hub task detail, evidence and human review", () => {
     const task = makeTask({ status: "blocked", needs_attention_reason: "scope_budget_escalation" });
     const api = createFakeHubApi({ state: { task, feedback: makeFeedback({ task_status: "blocked" }), runs: [] } });
     const queryClient = new QueryClient();
-    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
-    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await openTask(api, queryClient);
     await user.click(await screen.findByRole("button", { name: button }));
     const dialog = within(await screen.findByRole("dialog"));
     const split = button === "Split task";
-    await user.type(dialog.getByLabelText(split ? "Child titles" : "Revised scope"), "Fix keyboard access.");
+    await user.click(dialog.getByLabelText(split ? "Child titles" : "Revised scope"));
+    await user.paste("Fix keyboard access.");
     const submit = dialog.getByRole("button", { name: split ? "Split task" : "Unblock task" });
     expect(submit).toBeEnabled();
     await act(async () => { queryClient.setQueryData(queryKeys.task(TASK_ID), { ...task, revision: 5 }); });
@@ -225,18 +233,20 @@ describe("Hub task detail, evidence and human review", () => {
       task: makeTask({ status: "blocked", needs_attention_reason: "configuration_failure", max_attempts: 99 }),
       feedback: makeFeedback({ task_status: "blocked", unblock_guidance: "extra_attempts" }), runs: [],
     } });
-    await openTask(api, user);
+    await openTask(api);
     await user.click(screen.getByRole("button", { name: "Unblock task" }));
     const dialog = within(await screen.findByRole("dialog"));
     const submit = dialog.getByRole("button", { name: "Unblock task" });
     const grant = dialog.getByLabelText("Grant extra attempts");
-    await user.type(dialog.getByLabelText("Unblock reason"), "Operator approved.");
+    await user.click(dialog.getByLabelText("Unblock reason"));
+    await user.paste("Operator approved.");
     await user.clear(grant);
     await user.type(grant, "1");
     const scope = dialog.getByLabelText("Revised scope");
     expect(scope).toHaveValue("");
     expect(submit).toBeDisabled();
-    await user.type(scope, "Fix keyboard access.");
+    await user.click(scope);
+    await user.paste("Fix keyboard access.");
     await user.clear(grant);
     expect(dialog.getByLabelText("Unblock reason")).toHaveValue("Operator approved.");
     await user.type(grant, "2");
@@ -245,7 +255,7 @@ describe("Hub task detail, evidence and human review", () => {
     await user.clear(grant);
     await user.type(grant, "1");
     await user.click(submit);
-    expect(await screen.findByText("Task unblocked")).toBeVisible();
+    expect(await screen.findByText(/Ready\. The unblock response included no command ID/)).toBeVisible();
     expect(api.state.task.max_attempts).toBe(100);
     expect(api.state.task.retry_guidance).toBe("Fix keyboard access.");
     expect(api.calls.find(c => c.method === "unblockTask")?.args[1]).toMatchObject({
@@ -266,8 +276,7 @@ describe("Hub task detail, evidence and human review", () => {
         makeTask({ id: `existing-${i}`, parent_id: TASK_ID, title: `Existing ${i}` }))],
     } });
     const queryClient = new QueryClient();
-    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
-    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await openTask(api, queryClient);
     await screen.findByText("Existing 17");
     await user.click(screen.getByRole("button", { name: "Split task" }));
     const dialog = within(await screen.findByRole("dialog"));
@@ -295,8 +304,7 @@ describe("Hub task detail, evidence and human review", () => {
   });
 
   it("lets a member edit without offering manager-only deletion", async () => {
-    const user = userEvent.setup();
-    const detail = await openTask(createFakeHubApi(), user);
+    const detail = await openTask(createFakeHubApi());
     expect(within(detail).getByRole("button", { name: "Edit task" })).toBeVisible();
     expect(within(detail).queryByRole("button", { name: "More task actions" })).toBeNull();
   });
@@ -305,8 +313,7 @@ describe("Hub task detail, evidence and human review", () => {
     const user = userEvent.setup({ delay: null });
     const api = createFakeHubApi({ state: { session: managerSession(), runs: [] } });
     const queryClient = new QueryClient();
-    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
-    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await openTask(api, queryClient);
     await user.click(await screen.findByRole("button", { name: "More task actions" }));
     await user.click(await screen.findByRole("menuitem", { name: "Delete permanently" }));
     const dialog = within(await screen.findByRole("dialog"));
@@ -324,8 +331,7 @@ describe("Hub task detail, evidence and human review", () => {
     const user = userEvent.setup({ delay: null });
     const api = createFakeHubApi({ state: { runs: [] } });
     const queryClient = new QueryClient();
-    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
-    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await openTask(api, queryClient);
     await user.click(await screen.findByRole("button", { name: "Edit task" }));
     const dialog = within(await screen.findByRole("dialog"));
     await user.type(dialog.getByLabelText("Title"), " (draft)");
@@ -339,7 +345,7 @@ describe("Hub task detail, evidence and human review", () => {
   it("keeps the task readable and its permanent actions away from the retry controls", async () => {
     const user = userEvent.setup();
     const api = createFakeHubApi({ state: { session: managerSession(), runs: [] } });
-    const detail = await openTask(api, user);
+    const detail = await openTask(api);
     expect(within(detail).queryByRole("button", { name: "Delete permanently" })).toBeNull();
     const technical = within(detail).getByText("Technical details");
     expect(within(detail).getByText("feat/receipt-pdf")).not.toBeVisible();
@@ -367,8 +373,7 @@ describe("Hub task detail, evidence and human review", () => {
     const task = makeTask();
     const api = createFakeHubApi({ state: { session: managerSession(), task, runs: [] } });
     const queryClient = new QueryClient();
-    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
-    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await openTask(api, queryClient);
     if (label.startsWith("Delete")) {
       await user.click(await screen.findByRole("button", { name: "More task actions" }));
       await user.click(await screen.findByRole("menuitem", { name: label }));
@@ -401,8 +406,7 @@ describe("Hub task detail, evidence and human review", () => {
     const api = createFakeHubApi({ state: { task, runs: [] } });
     api.getTaskFeedback = async () => makeFeedback({ task_revision: 4, retry_guidance: "Old guidance" });
     const queryClient = new QueryClient();
-    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
-    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await openTask(api, queryClient);
     await user.click(await screen.findByRole("button", { name: "Edit retry guidance" }));
     const dialog = within(await screen.findByRole("dialog"));
     const field = dialog.getByLabelText("Retry guidance");
@@ -453,7 +457,7 @@ describe("Hub task detail, evidence and human review", () => {
         throw new HubApiError(409, { code: "revision_conflict", details: { revision: 5 } });
       };
       api.updateTask = api.updateRetryGuidance = api.deleteTask = api.permanentlyDeleteTask = conflict;
-      const detail = within(await openTask(api, user));
+      const detail = within(await openTaskFromBoard(api, user));
       const deleting = label.startsWith("Delete");
       if (deleting) {
         await user.click(detail.getByRole("button", { name: "More task actions" }));
@@ -548,10 +552,13 @@ describe("Hub task detail, evidence and human review", () => {
     expect(within(detail).getByText("Submitted by Alex Example")).toBeVisible();
     await user.click(within(detail).getByRole("button", {name:"Approve and queue"}));
     await waitFor(() => expect(api.state.task.status).toBe("ready"));
-    expect(screen.queryByText("Awaiting your approval")).toBeNull();
+    await waitFor(() => {
+      expect(detail.querySelector("[data-task-status]")).toHaveAttribute("data-task-status", "ready");
+      expect(screen.queryByText("Awaiting your approval")).toBeNull();
+    });
     cleanup();
     const other = createFakeHubApi({state:{task:{...task,pending_approver_id:"another-account"}}});
-    const readonly = await openTask(other,user);
+    const readonly = await openTask(other);
     expect(within(readonly).getByText("Awaiting approval")).toBeVisible();
     expect(within(readonly).queryByRole("button",{name:/Approve and queue|Queue task/})).toBeNull();
   });
@@ -562,13 +569,13 @@ describe("Hub task detail, evidence and human review", () => {
     const task = makeTask({ status: "review" });
     const api = createFakeHubApi({ state: { task } });
     const queryClient = new QueryClient();
-    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
-    await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }));
+    await openTask(api, queryClient);
     await user.click(await screen.findByRole("button", { name: label }));
     const dialog = within(await screen.findByRole("dialog"));
     const note = dialog.getByLabelText("Review feedback");
     const submit = dialog.getByRole("button", { name: "Submit decision" });
-    await user.type(note, "Only for this revision");
+    await user.click(note);
+    await user.paste("Only for this revision");
     expect(submit).toBeEnabled();
     const detail = api.state.runDetail;
     const newer = { ...detail.run, revision: detail.run.revision + 1 };
@@ -597,7 +604,7 @@ describe("Hub task detail, evidence and human review", () => {
       api.state.runDetail.run.revision++;
       throw new HubApiError(409, { code: "revision_conflict" });
     };
-    await openTask(api, user);
+    await openTask(api);
     await user.click(await screen.findByRole("button", { name: "Approve" }));
     const dialog = within(await screen.findByRole("dialog"));
     await user.type(dialog.getByLabelText("Review feedback"), "Check first");
@@ -614,7 +621,7 @@ describe("Hub task detail, evidence and human review", () => {
   it("renders task fields, feedback history, run evidence and records a human approval", async () => {
     const user = userEvent.setup();
     const api = createFakeHubApi({ state: { task: makeTask({ status: "review" }) } });
-    const detail = await openTask(api, user);
+    const detail = await openTaskFromBoard(api, user);
 
     expect(detail).toHaveAttribute("data-hub-view", "task");
     expect(detail).toHaveClass("bg-canvas");
@@ -693,7 +700,7 @@ describe("Hub task detail, evidence and human review", () => {
   it("requires feedback for reject and request-changes decisions", async () => {
     const user = userEvent.setup();
     const api = createFakeHubApi({ state: { task: makeTask({ status: "review" }) } });
-    await openTask(api, user);
+    await openTask(api);
     await screen.findAllByText("Awaiting human decision");
 
     await user.click(screen.getByRole("button", { name: "Reject" }));
@@ -702,7 +709,8 @@ describe("Hub task detail, evidence and human review", () => {
     const submit = within(dialog).getByRole("button", { name: "Submit decision" });
     expect(submit).toBeDisabled();
     expect(within(dialog).getByText(/Feedback is required to reject or request changes\./)).toBeInTheDocument();
-    await user.type(within(dialog).getByLabelText("Review feedback"), "Footer still overlaps at 1440px.");
+    await user.click(within(dialog).getByLabelText("Review feedback"));
+    await user.paste("Footer still overlaps at 1440px.");
     expect(submit).toBeEnabled();
     await user.click(submit);
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -717,14 +725,15 @@ describe("Hub task detail, evidence and human review", () => {
     // Request changes flow requires feedback too (fresh run awaiting a human decision).
     cleanup();
     const changesApi = createFakeHubApi({ state: { task: makeTask({ status: "review" }) } });
-    await openTask(changesApi, user);
+    await openTask(changesApi);
     await screen.findAllByText("Awaiting human decision");
     await user.click(screen.getByRole("button", { name: "Request changes" }));
     dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Request changes?")).toBeInTheDocument();
     const submitChanges = within(dialog).getByRole("button", { name: "Submit decision" });
     expect(submitChanges).toBeDisabled();
-    await user.type(within(dialog).getByLabelText("Review feedback"), "Add a regression test.");
+    await user.click(within(dialog).getByLabelText("Review feedback"));
+    await user.paste("Add a regression test.");
     await user.click(submitChanges);
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     const calls = changesApi.calls.filter((call) => call.method === "submitReview");
@@ -739,7 +748,7 @@ describe("Hub task detail, evidence and human review", () => {
     const api = createFakeHubApi({
       state: { task: makeTask({ status: "backlog", revision: 4 }) },
     });
-    await openTask(api, user);
+    await openTask(api);
 
     // Queue task.
     expect(screen.getByRole("button", { name: "Queue task" })).toBeInTheDocument();
@@ -782,7 +791,7 @@ describe("Hub task detail, evidence and human review", () => {
         runs: [],
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     expect(screen.getByText(/Retry budget exhausted\./)).toBeInTheDocument();
 
     // Split dialog.
@@ -791,7 +800,8 @@ describe("Hub task detail, evidence and human review", () => {
     expect(within(dialog).getByText("Split into child tasks")).toBeInTheDocument();
     const splitSubmit = within(dialog).getByRole("button", { name: "Split task" });
     expect(splitSubmit).toBeDisabled();
-    await user.type(within(dialog).getByLabelText("Child titles"), "Fix footer overlap\nAdd regression test");
+    await user.click(within(dialog).getByLabelText("Child titles"));
+    await user.paste("Fix footer overlap\nAdd regression test");
     expect(splitSubmit).toBeEnabled();
     await user.click(splitSubmit);
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -805,15 +815,16 @@ describe("Hub task detail, evidence and human review", () => {
     // Unblock dialog with reason, extra attempts and streak reset.
     await user.click(screen.getByRole("button", { name: "Unblock task" }));
     dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("Reset the task and return it to Ready.")).toBeInTheDocument();
-    await user.type(within(dialog).getByLabelText("Unblock reason"), "Human verified the failure.");
+    expect(within(dialog).getByText(/Request a return to Ready/)).toBeInTheDocument();
+    await user.click(within(dialog).getByLabelText("Unblock reason"));
+    await user.paste("Human verified the failure.");
     const extra = within(dialog).getByLabelText("Grant extra attempts");
     await user.clear(extra);
     await user.type(extra, "5");
     await user.click(within(dialog).getByLabelText("Reset the count of consecutive identical reviews"));
     await user.click(within(dialog).getByRole("button", { name: "Unblock task" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    expect(await screen.findByText("Task unblocked")).toBeInTheDocument();
+    expect(await screen.findByText(/Ready\. The unblock response included no command ID/)).toBeInTheDocument();
     const unblockCall = api.calls.find((call) => call.method === "unblockTask");
     expect(unblockCall?.args[1]).toMatchObject({
       reset_signature_streak: true,
@@ -863,7 +874,7 @@ describe("Hub task detail, evidence and human review", () => {
         runs: [],
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const button = screen.getByRole("button", { name: "Continue with +2 attempts" });
     await user.click(button);
     const dialog = await screen.findByRole("dialog");
@@ -1005,14 +1016,15 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     await screen.findAllByText("Awaiting human decision");
     await user.click(screen.getByRole("button", { name: "Stop run" }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Stop this run?")).toBeInTheDocument();
     expect(within(dialog).getByText("Requests cancellation of the active run.")).toBeInTheDocument();
     expect(within(dialog).getByText("The task will be blocked until you queue it again.")).toBeVisible();
-    await user.type(within(dialog).getByLabelText("Stop reason"), "Operator stopped it.");
+    await user.click(within(dialog).getByLabelText("Stop reason"));
+    await user.paste("Operator stopped it.");
     await user.click(within(dialog).getByRole("button", { name: "Stop run" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(await screen.findByText("Run cancellation requested")).toBeInTheDocument();
@@ -1042,7 +1054,7 @@ describe("Hub task detail, evidence and human review", () => {
     api.cancelRun = async () => {
       throw new HubApiError(409, { code: "conflict", details: { reason_code: "merge_started" } });
     };
-    await openTask(api, user);
+    await openTask(api);
     await user.click(await screen.findByRole("button", { name: "Stop run" }));
     const dialog = within(await screen.findByRole("dialog"));
     await user.type(dialog.getByLabelText("Stop reason"), "Check first");
@@ -1074,7 +1086,7 @@ describe("Hub task detail, evidence and human review", () => {
     const api = createFakeHubApi({ state: { task, projectTasks: [task, dependency] } });
     const getTask = api.getTask;
     api.getTask = async id => id === dependency.id ? dependency : getTask(id);
-    const detail = await openTask(api, user);
+    const detail = await openTask(api);
     const list = await within(detail).findByRole("list", { name: "Dependencies" });
     expect(list).toHaveTextContent("Cancelled");
     expect(list).toHaveTextContent("Remove or replace this dependency to continue.");
@@ -1112,7 +1124,7 @@ describe("Hub task detail, evidence and human review", () => {
         ],
       },
     });
-    const detail = await openTask(api, user);
+    const detail = await openTask(api);
     const dependencies = await waitFor(() => {
       const list = detail.querySelector("[data-task-dependencies]") as HTMLElement | null;
       expect(list).not.toBeNull();
@@ -1173,7 +1185,7 @@ describe("Hub task detail, evidence and human review", () => {
         projectTasks: [autonomyTask],
       },
     });
-    const detail = await openTask(api, user);
+    const detail = await openTaskFromBoard(api, user);
     await waitFor(() =>
       expect(detail.querySelector('[data-review-autonomy-only="true"]')).not.toBeNull(),
     );
@@ -1184,7 +1196,6 @@ describe("Hub task detail, evidence and human review", () => {
     expect(within(detail).queryByRole("button", { name: "Request changes" })).toBeNull();
   });
   it("shows automatic takeover reason and next step for lease expiry in run evidence", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const failedRun = {
       ...baseDetail.run,
@@ -1224,7 +1235,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const failure = await waitFor(() => {
       const node = document.querySelector(
         '[data-run-failure="infrastructure"]',
@@ -1252,7 +1263,6 @@ describe("Hub task detail, evidence and human review", () => {
   });
 
   it("shows non-connectivity infrastructure guidance for a queued replacement", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const failedRun = {
       ...baseDetail.run,
@@ -1294,7 +1304,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const failure = await waitFor(() => {
       const node = document.querySelector(
         '[data-run-recovery="auto_takeover"]',
@@ -1314,7 +1324,6 @@ describe("Hub task detail, evidence and human review", () => {
   });
 
   it("shows non-connectivity guidance for a scheduled merge infrastructure retry", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const runningRun = {
       ...baseDetail.run,
@@ -1346,7 +1355,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const failure = await waitFor(() => {
       const node = document.querySelector(
         '[data-run-recovery="merge_retry"]',
@@ -1367,7 +1376,6 @@ describe("Hub task detail, evidence and human review", () => {
   });
 
   it("distinguishes a scheduled merge retry from automatic takeover", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const runningRun = {
       ...baseDetail.run,
@@ -1399,7 +1407,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const failure = await waitFor(() => {
       const node = document.querySelector('[data-run-recovery="merge_retry"]') as HTMLElement | null;
       expect(node).not.toBeNull();
@@ -1419,7 +1427,6 @@ describe("Hub task detail, evidence and human review", () => {
   });
 
   it("shows budget blocking separately from automatic takeover and merge retry", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const failedRun = {
       ...baseDetail.run,
@@ -1466,7 +1473,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const failure = await waitFor(() => {
       const node = document.querySelector(
         '[data-run-recovery="budget_blocked"]',
@@ -1492,7 +1499,6 @@ describe("Hub task detail, evidence and human review", () => {
   });
 
   it("clears a stale merge recovery notice once the retried merge completes on the same run", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const completedRun = {
       ...baseDetail.run,
@@ -1540,7 +1546,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     await waitFor(() =>
       expect(document.querySelectorAll("[data-run-events] li").length).toBe(4),
     );
@@ -1550,7 +1556,6 @@ describe("Hub task detail, evidence and human review", () => {
   });
 
   it("supersedes an earlier recovery notice with a later merge conflict failure", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const failedRun = {
       ...baseDetail.run,
@@ -1607,7 +1612,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const failure = await waitFor(() => {
       const node = document.querySelector(
         '[data-run-failure="task_attributable"]',
@@ -1631,7 +1636,6 @@ describe("Hub task detail, evidence and human review", () => {
   });
 
   it("keeps a run's takeover outcome independent of later task blocking", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const failedRun = {
       ...baseDetail.run,
@@ -1679,7 +1683,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const failure = await waitFor(() => {
       const node = document.querySelector(
         '[data-run-recovery="auto_takeover"]',
@@ -1699,7 +1703,6 @@ describe("Hub task detail, evidence and human review", () => {
   });
 
   it("shows no_action guidance instead of automatic takeover when no replacement was scheduled", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const failedRun = {
       ...baseDetail.run,
@@ -1744,7 +1747,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const failure = await waitFor(() => {
       const node = document.querySelector(
         '[data-run-recovery="no_action"]',
@@ -1783,7 +1786,6 @@ describe("Hub task detail, evidence and human review", () => {
   });
 
   it("infers no_action for a legacy recovery event without a replacement command", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const failedRun = {
       ...baseDetail.run,
@@ -1828,7 +1830,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const failure = await waitFor(() => {
       const node = document.querySelector(
         '[data-run-recovery="no_action"]',
@@ -1851,7 +1853,6 @@ describe("Hub task detail, evidence and human review", () => {
   });
 
   it("shows expired provider sign-in as a configuration failure with a reconnect action", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const failedRun = {
       ...baseDetail.run,
@@ -1910,14 +1911,14 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     expect(document.querySelector("[data-task-attention-reason]")).toHaveTextContent("Provider sign-in expired");
     expect(document.querySelector("[data-task-attention-reason]")).toHaveAttribute("data-reason-code", "provider_auth_required");
     const taskNextStep = document.querySelector(
       "[data-task-attention-next-step]",
     ) as HTMLElement;
-    expect(taskNextStep).toHaveTextContent("Connect again");
-    expect(taskNextStep).toHaveTextContent("resume the project loop");
+    expect(taskNextStep).toHaveTextContent("Reconnect OpenAI");
+    expect(taskNextStep).toHaveTextContent(/Unblock task.*Ready.*budget.*selected scope.*authorized.*resume/);
     expect(taskNextStep).toHaveTextContent("No task attempt was consumed");
     expect(taskNextStep).not.toHaveTextContent("Fix the project or task configuration");
     const failure = await waitFor(() => {
@@ -1931,14 +1932,13 @@ describe("Hub task detail, evidence and human review", () => {
     const runNextStep = failure.querySelector(
       '[data-run-failure-next-step="true"]',
     ) as HTMLElement;
-    expect(runNextStep).toHaveTextContent("Connect again");
+    expect(runNextStep).toHaveTextContent("Reconnect OpenAI");
     expect(runNextStep).toHaveTextContent("No task attempt was consumed");
-    expect(catalogs.en["task.attentionNextStep.provider_auth_required"]).toContain("Connect again");
-    expect(catalogs.cs["task.attentionNextStep.provider_auth_required"]).toContain("Connect again");
+    expect(catalogs.en["task.attentionNextStep.provider_auth_required"]).toContain("Reconnect OpenAI");
+    expect(catalogs.cs["task.attentionNextStep.provider_auth_required"]).toContain("Znovu připojit OpenAI");
   });
 
   it("uses the structured provider-auth diagnostic for Hub guidance without message text", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const failedRun = {
       ...baseDetail.run,
@@ -1965,7 +1965,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const failure = await waitFor(() => {
       const node = document.querySelector(
         '[data-run-failure="configuration"]',
@@ -1976,12 +1976,11 @@ describe("Hub task detail, evidence and human review", () => {
     const runNextStep = failure.querySelector(
       '[data-run-failure-next-step="true"]',
     ) as HTMLElement;
-    expect(runNextStep).toHaveTextContent("Connect again");
+    expect(runNextStep).toHaveTextContent("Reconnect OpenAI");
     expect(runNextStep).toHaveTextContent("No task attempt was consumed");
   });
 
   it("ignores freeform expired sign-in text without structured provider-auth diagnostics", async () => {
-    const user = userEvent.setup();
     const baseDetail = makeRunDetail();
     const failedRun = {
       ...baseDetail.run,
@@ -2009,7 +2008,7 @@ describe("Hub task detail, evidence and human review", () => {
         }),
       },
     });
-    await openTask(api, user);
+    await openTask(api);
     const failure = await waitFor(() => {
       const node = document.querySelector(
         '[data-run-failure="configuration"]',
@@ -2021,7 +2020,7 @@ describe("Hub task detail, evidence and human review", () => {
       '[data-run-failure-next-step="true"]',
     ) as HTMLElement;
     expect(runNextStep).toHaveTextContent("Fix the project or task configuration");
-    expect(runNextStep).not.toHaveTextContent("Connect again");
+    expect(runNextStep).not.toHaveTextContent("Reconnect OpenAI");
   });
 
 });
