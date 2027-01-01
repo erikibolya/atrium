@@ -553,8 +553,10 @@ describe("P9 parity HubApi client (teams, roles, agents, budgets, boosts, schedu
     const fetchedReport = await api.getAutonomyReport(PROJECT_ID, SESSION_ID, 1);
     expect(fetchedReport.version).toBe(1);
     expect(calls.at(-1)?.url.searchParams.get("version")).toBe("1");
-    await api.markAutonomyReportReviewed(PROJECT_ID, SESSION_ID, "Looks good");
-    expect(calls.at(-1)).toMatchObject({ method: "POST", body: { note: "Looks good" } });
+    await api.markAutonomyReportReviewed(PROJECT_ID, SESSION_ID, "Looks good", fetchedReport.version);
+    expect(calls.at(-1)).toMatchObject({ method: "POST", body: { note: "Looks good", expected_version: 1 } });
+    await api.markAutonomyReportReviewed(PROJECT_ID, SESSION_ID, undefined, 1);
+    expect(calls.at(-1)?.body).toEqual({ expected_version: 1 });
     expect(calls.at(-1)?.url.pathname).toBe(
       `/api/v1/projects/${PROJECT_ID}/autonomy/sessions/${SESSION_ID}/report/reviewed`,
     );
@@ -569,7 +571,11 @@ describe("P9 parity HubApi client (teams, roles, agents, budgets, boosts, schedu
       }),
     });
     const features = await api.listAutonomySessionFeatures(PROJECT_ID, SESSION_ID);
-    expect(features).toHaveLength(1);
+    expect(features.items).toHaveLength(1);
+    expect(features.items[0]).toEqual(feature);
+    expect(calls.at(-1)?.url.searchParams.has("cursor")).toBe(false);
+    await api.listAutonomySessionFeatures(PROJECT_ID, SESSION_ID, "after/+?=");
+    expect(calls.at(-1)?.url.searchParams.get("cursor")).toBe("after/+?=");
     expect(calls.at(-1)?.url.pathname).toBe(
       `/api/v1/projects/${PROJECT_ID}/autonomy/sessions/${SESSION_ID}/features`,
     );

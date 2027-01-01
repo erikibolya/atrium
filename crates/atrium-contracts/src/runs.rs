@@ -15,6 +15,29 @@ use crate::validation::{Validate, ValidationIssue, push_bounds, push_optional_te
 /// Token usage alias used by run read models.
 pub type RunUsageView = TokenUsage;
 
+/// Completeness of one usage counter across the billed model phases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageCompleteness {
+    /// Every phase reported a complete amount, including explicit zero.
+    Known,
+    /// The amount is the subtotal of the available observations.
+    Partial,
+    /// No amount was reported. Ignore the numeric placeholder in `usage`.
+    Unknown,
+}
+
+/// Interpretation of the matching `usage` fields, when available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunUsageStatus {
+    /// Completeness of the input token count.
+    pub input_tokens: UsageCompleteness,
+    /// Completeness of the output token count.
+    pub output_tokens: UsageCompleteness,
+    /// Completeness of the cost in integer micro-units.
+    pub cost_micros: UsageCompleteness,
+}
+
 /// Visible escalation context attached to a run (triggering or escalated attempt).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunEscalationView {
@@ -93,9 +116,21 @@ pub struct RunView {
     /// Bounded/redacted verify output summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_output: Option<String>,
+    /// Whether verification exceeded its deadline, when recorded. A timeout overrides exit zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_timed_out: Option<bool>,
+    /// Verification wall time in milliseconds, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_duration_ms: Option<u64>,
+    /// Whether the worker or this response shortened the output. Omitted when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_output_truncated: Option<bool>,
     /// Token/cost usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// Per-counter completeness. Older servers may omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_status: Option<RunUsageStatus>,
     /// Optional bounded escalation context (reason, model, estimated cost) for this run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation: Option<RunEscalationView>,
@@ -148,14 +183,17 @@ pub struct VerifyResultView {
     /// Bounded/redacted output summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    /// True when the command exited zero.
+    /// True when the command exited zero without a recorded timeout.
     pub passed: bool,
-    /// True when the command exceeded its timeout.
-    #[serde(default)]
-    pub timed_out: bool,
+    /// Whether the command timed out. Absent when the receipt has no timing flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
     /// Duration in integer milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Truncation reported by the worker or applied to this copy. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_truncated: Option<bool>,
 }
 
 /// Failure summary carried in run evidence.
@@ -269,6 +307,9 @@ pub struct RunEvidenceView {
     /// Token/cost usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// Per-counter completeness. Older servers may omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_status: Option<RunUsageStatus>,
     /// Failure summary when failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureSummaryView>,

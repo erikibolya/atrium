@@ -9,22 +9,309 @@ mod support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use atrium_contracts::validation::JsonSize;
 use atrium_core::{RunStateMachine, RunStatus, TaskKind, TaskStatus};
 use atrium_server::queue::{
     AppendWorkerEventsRequest, CancelTaskRequest, ClaimContext, CommandCompletionHook,
     CommandCompletionStatus, CommandKind, CompleteCommandRequest, CompletionContext,
     CompletionHookFuture, CreateTaskInput, EventQuery, MAX_EVENT_BATCH_SIZE, MAX_PAYLOAD_BYTES,
-    MAX_RESULT_BYTES, QueueActor, QueueConfig, QueueError, QueueService, QueueTaskRequest,
-    RunTransitionInput, TaskTransitionInput, WorkerEventInput, append_event_in_tx, lock_run_in_tx,
-    lock_task_in_tx, transition_run_in_tx, transition_task_in_tx,
+    MAX_RESULT_BYTES, NewEvent, QueueActor, QueueConfig, QueueError, QueueService,
+    QueueTaskRequest, RunTransitionInput, TaskTransitionInput, WorkerEventInput,
+    append_event_in_tx, lock_run_in_tx, lock_task_in_tx, transition_run_in_tx,
+    transition_task_in_tx,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use support::db::migrated_test_db_or_skip;
+use support::db::{TestDatabase, migrated_test_db_or_skip};
 
 const BASE_UNIX: i64 = 1_800_000_000;
+
+#[tokio::test]
+async fn queue_bytes_match_postgres_jsonb_text_and_compact_wire() {
+    let db = TestDatabase::create_migrated().await.expect("PostgreSQL");
+    for data in [
+        serde_json::json!({}),
+        serde_json::json!([]),
+        serde_json::json!([{},[],{"a":[1,2,null,true,false],"b":{}},["",[]]]),
+        serde_json::json!({"é,:\",\\":"Výstup 🧭\u{1}\u{8}\u{c}\t\r\n\\/:,\"", "checks":",:".repeat(29_000)}),
+        serde_json::json!({"samples":vec![false;10_000]}),
+        serde_json::json!([
+            i64::MIN,
+            u64::MAX,
+            0,
+            0.0,
+            1.0,
+            1.23,
+            1.0e-5,
+            1.0e-6,
+            1.000_000_000_000_000_2e16
+        ]),
+        serde_json::json!(-0.0),
+        serde_json::json!([
+            1.23e-300,
+            -1.2e300,
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1)
+        ]),
+    ] {
+        let size = JsonSize::measure(&data).unwrap();
+        let stored: i32 = sqlx::query_scalar("SELECT octet_length($1::jsonb::text)")
+            .bind(&data)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(size.compact, serde_json::to_vec(&data).unwrap().len());
+        assert_eq!(size.jsonb_text, usize::try_from(stored).unwrap());
+        assert_eq!(size.required(), size.compact.max(size.jsonb_text));
+    }
+    db.cleanup().await.unwrap();
+}
+
+// PostgreSQL expands 1e17 to 100000000000000000. Decoding the latter as a
+// serde_json::Value produces an integer even though the submitted value was a float.
+fn measurements() -> serde_json::Value {
+    serde_json::json!({"values": [1.0e17, 1, 1.23e-300, -1.2e300, 0.0]})
+}
+
+#[tokio::test]
+async fn event_replay_compares_the_stored_decimal_without_rounding_or_changing_scale() {
+    let db = TestDatabase::create_migrated().await.expect("PostgreSQL");
+    let pool = db.pool();
+    let service = QueueService::new(pool.clone());
+    let (account, project) = seed_project(pool, "replay-decimals").await;
+    create_ready_task(&service, project, account, "Decimals", at(0)).await;
+    let worker = insert_worker(pool, "decimal-worker", at(0)).await;
+    let claim = service
+        .claim_next(&ctx(worker, project, at(1)))
+        .await
+        .unwrap()
+        .unwrap();
+    let events = AppendWorkerEventsRequest {
+        command_id: claim.command.id,
+        worker_id: worker,
+        lease_id: claim.lease_id,
+        lease_token: claim.lease_token.clone(),
+        events: vec![WorkerEventInput {
+            worker_seq: 1,
+            event_type: "run.log".into(),
+            occurred_at: at(2),
+            payload: measurements(),
+        }],
+        now: at(3),
+    };
+    assert_eq!(
+        service
+            .append_worker_events(&events)
+            .await
+            .unwrap()
+            .appended,
+        1
+    );
+    let mut extended = events.clone();
+    extended.events.push(WorkerEventInput {
+        worker_seq: 2,
+        event_type: "run.log".into(),
+        occurred_at: at(3),
+        payload: serde_json::json!({"more": true}),
+    });
+    let ack = service
+        .append_worker_events(&extended)
+        .await
+        .expect("replay and append");
+    assert_eq!((ack.appended, ack.accepted_up_to), (1, 2));
+    let ack = service
+        .append_worker_events(&events)
+        .await
+        .expect("old prefix");
+    assert_eq!((ack.appended, ack.accepted_up_to), (0, 2));
+    for changed in different_measurements() {
+        extended.events[0].payload = changed;
+        assert!(matches!(
+            service.append_worker_events(&extended).await,
+            Err(QueueError::IdempotencyConflict(_))
+        ));
+    }
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE command_id=$1 AND worker_seq IS NOT NULL",
+    )
+    .bind(claim.command.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 2);
+    db.cleanup().await.unwrap();
+}
+
+fn different_measurements() -> [serde_json::Value; 2] {
+    let mut changed_number = measurements();
+    changed_number["values"][0] = serde_json::json!(100_000_000_000_000_001_u64);
+    let mut changed_scale = measurements();
+    changed_scale["values"][1] = serde_json::json!(1.0);
+    [changed_number, changed_scale]
+}
+
+#[tokio::test]
+async fn command_replay_compares_the_stored_decimal_without_rounding_or_changing_scale() {
+    let db = TestDatabase::create_migrated().await.expect("PostgreSQL");
+    let pool = db.pool();
+    let service = QueueService::new(pool.clone());
+    let (account, project) = seed_project(pool, "replay-result").await;
+    create_ready_task(&service, project, account, "Decimals", at(0)).await;
+    let worker = insert_worker(pool, "decimal-worker", at(0)).await;
+    let claim = service
+        .claim_next(&ctx(worker, project, at(1)))
+        .await
+        .unwrap()
+        .unwrap();
+    let request = CompleteCommandRequest {
+        command_id: claim.command.id,
+        worker_id: worker,
+        lease_id: claim.lease_id,
+        lease_token: claim.lease_token,
+        idempotency_key: Some(claim.command.idempotency_key),
+        status: CommandCompletionStatus::Succeeded,
+        result: Some(measurements()),
+        error: None,
+        usage: None,
+        artifacts: vec![],
+        started_at: Some(at(1)),
+        finished_at: Some(at(4)),
+        now: at(5),
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook = Hook::new(calls.clone());
+    let original = service.complete_command(&request, &hook).await.unwrap();
+    assert!(!original.replayed);
+    let replay = service.complete_command(&request, &hook).await.unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.stored_result, original.stored_result);
+    for changed in different_measurements() {
+        let mut conflict = request.clone();
+        conflict.result = Some(changed);
+        assert!(matches!(
+            service.complete_command(&conflict, &hook).await,
+            Err(QueueError::Conflict(_))
+        ));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE target_id=$1 AND action='queue.command_completed'",
+    )
+    .bind(claim.command.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn dedupe_key_is_bound_to_the_event_actor_resource_and_schema() {
+    let db = TestDatabase::create_migrated().await.expect("PostgreSQL");
+    let (owner, project) = seed_project(db.pool(), "event-references").await;
+    let mut tx = db.pool().begin().await.unwrap();
+    let event = NewEvent::new(
+        "run.log",
+        Some(project),
+        QueueActor::System,
+        serde_json::json!({}),
+        at(1),
+    )
+    .with_resource("project", project.to_string(), Some(1))
+    .with_dedupe_key("original");
+    let saved = append_event_in_tx(&mut tx, &event).await.unwrap();
+    for different in [
+        NewEvent {
+            actor: QueueActor::User(owner),
+            ..event.clone()
+        },
+        NewEvent {
+            schema_version: Some(2),
+            ..event.clone()
+        },
+        NewEvent {
+            resource_kind: Some("environment".into()),
+            ..event.clone()
+        },
+        NewEvent {
+            resource_id: Some(Uuid::now_v7().to_string()),
+            ..event.clone()
+        },
+        NewEvent {
+            resource_revision: Some(2),
+            ..event.clone()
+        },
+    ] {
+        assert!(matches!(
+            append_event_in_tx(&mut tx, &different).await,
+            Err(QueueError::IdempotencyConflict(_))
+        ));
+    }
+    let later = NewEvent {
+        occurred_at: at(9),
+        schema_version: Some(1),
+        ..event
+    };
+    assert_eq!(append_event_in_tx(&mut tx, &later).await.unwrap(), saved);
+    tx.commit().await.unwrap();
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_event_dedupe_keeps_the_transaction_usable_and_detects_conflicts() {
+    let db = TestDatabase::create_migrated().await.expect("PostgreSQL");
+    let pool = db.pool();
+    let (_, project) = seed_project(pool, "event-race").await;
+    for conflicting in [false, true] {
+        let event = NewEvent::new(
+            "run.log",
+            Some(project),
+            QueueActor::System,
+            measurements(),
+            at(1),
+        )
+        .with_dedupe_key(format!("event-{conflicting}"));
+        let mut first = pool.begin().await.unwrap();
+        let mut second = pool.begin().await.unwrap();
+        let original = append_event_in_tx(&mut first, &event).await.unwrap();
+        let mut other = event.clone();
+        if conflicting {
+            other.payload["values"][1] = serde_json::json!(1.0);
+        }
+        let ((), outcome) = tokio::join!(
+            async {
+                support::db::wait_for_row_waiter(&mut first, "concurrent event insert").await;
+                first.commit().await.unwrap();
+            },
+            append_event_in_tx(&mut second, &other),
+        );
+        if conflicting {
+            assert!(
+                matches!(outcome, Err(QueueError::IdempotencyConflict(_))),
+                "{outcome:?}"
+            );
+        } else {
+            assert_eq!(outcome.unwrap().seq, original.seq);
+        }
+        let replay = append_event_in_tx(&mut second, &event)
+            .await
+            .expect("sequential replay");
+        assert_eq!(replay.seq, original.seq);
+        second.commit().await.unwrap();
+    }
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE project_id=$1 AND type='run.log'")
+            .bind(project)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 2);
+    db.cleanup().await.unwrap();
+}
 
 fn at(seconds: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(BASE_UNIX + seconds).expect("fixed timestamp")
@@ -453,6 +740,21 @@ async fn worker_events_ingest_dedupe_order_bound_redact_and_reject_lost_lease() 
             .expect_err("oversized payload"),
         QueueError::PayloadTooLarge { max_bytes } if max_bytes == MAX_PAYLOAD_BYTES
     ));
+    // The UTF-8 bytes fit on the wire, but the array separators in jsonb::text
+    // would exceed the event CHECK constraint. Reject before consuming seq 3.
+    oversized.events[0].payload = serde_json::json!({"samples": vec![false; 10_000]});
+    assert!(
+        serde_json::to_vec(&oversized.events[0].payload)
+            .unwrap()
+            .len()
+            < MAX_PAYLOAD_BYTES
+    );
+    assert!(matches!(
+        service.append_worker_events(&oversized).await,
+        Err(QueueError::PayloadTooLarge {
+            max_bytes: MAX_PAYLOAD_BYTES
+        })
+    ));
 
     // New sequence continues cleanly; replaying an earlier prefix is ignored.
     let progress = AppendWorkerEventsRequest {
@@ -734,6 +1036,26 @@ async fn complete_command_idempotency_conflict_hook_rollback_and_cancel() {
             .expect_err("oversized result"),
         QueueError::PayloadTooLarge { max_bytes } if max_bytes == MAX_RESULT_BYTES
     ));
+    for data in [
+        serde_json::json!({"samples": vec![false; 40_000]}),
+        serde_json::json!({"samples": vec![1.23e-300; 900]}),
+        serde_json::json!({"samples": vec![-1.2e300; 900]}),
+    ] {
+        assert!(serde_json::to_vec(&data).unwrap().len() < MAX_RESULT_BYTES);
+        let bytes: i32 = sqlx::query_scalar("SELECT octet_length($1::jsonb::text)")
+            .bind(&data)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(usize::try_from(bytes).unwrap() > MAX_RESULT_BYTES);
+        oversized.result = Some(data);
+        assert!(matches!(
+            service.complete_command(&oversized, &hook).await,
+            Err(QueueError::PayloadTooLarge {
+                max_bytes: MAX_RESULT_BYTES
+            })
+        ));
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // Successful completion runs the hook once inside the result transaction.

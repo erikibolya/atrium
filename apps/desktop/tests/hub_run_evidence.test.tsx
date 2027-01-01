@@ -57,6 +57,29 @@ function setup() {
 }
 
 describe("Hub run evidence", () => {
+  it.each(["Overview", "Runs"] as const)("shows cancelled lease loss without recovery events in %s", async surface => {
+    const { api, open } = setup();
+    const run = makeRun({ status: "cancelled", verify_exit_code: 1, verify_output: "Assertion failed." });
+    api.state.runs = [run];
+    api.state.runDetail.run = run;
+    api.state.task.status = "ready";
+    api.state.runEvents = [];
+    api.state.runDetail.evidence.review = undefined;
+    api.state.runDetail.evidence.reviewer_summary = undefined;
+    api.state.runDetail.evidence.verify = {
+      command: run.verify_command, exit_code: 1, output: "Assertion failed.", passed: false,
+    };
+    api.state.runDetail.evidence.failure = {
+      class: "infrastructure", reason: "lease_lost", message: "Command was cancelled because the lease was lost.",
+    };
+    const panel = await open(surface);
+    const notice = panel.querySelector("[data-run-failure]");
+    expect(notice).toHaveAttribute("data-run-failure", "infrastructure");
+    expect(notice).toHaveAttribute("data-run-failure-reason", "lease_lost");
+    expect(notice).toHaveTextContent("Command was cancelled because the lease was lost.");
+    expect(notice).not.toHaveTextContent(/merge retry|verify_failed|target branch/i);
+  });
+
   it.each(["reconnect", "decision"] as const)(
     "keeps a stop draft but waits for fresh history as well as detail after %s", async change => {
       const { api, bridge, open, user, client } = setup();

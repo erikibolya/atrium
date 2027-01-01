@@ -4,6 +4,22 @@ Status: implemented; core/worker/server/desktop verified locally without paid mo
 all AI-budget, worker/server end-to-end and design-generation suites against real PostgreSQL 17 with
 no skipped fixtures.
 
+## Local reliability follow-up
+
+Run detail, evidence and lists expose `usage_status` per counter. Preserve known
+zeroes and mark incomplete totals as partial. On late delivery, read billed
+agent and reviewer rows for the exact attempt without rewriting its receipt.
+Check both attempts after expiry, replay and a new claim in `at_s02_ai_budget`.
+
+Published worker receipts use the same attempt ledger as the read source. A
+receipt observation replaces one matching ledger row (restoring per-side
+completeness) and cannot hide other genuine same-phase model calls. Historical
+synthetic receipts without a worker lease fallback to receipt observations, then
+legacy run columns. `terminal_receipt_projects_all_billed_same_phase_model_calls_once`
+covers differing and identical second calls before and after completion and replay.
+Late ledger rows conservatively treat an incomplete zero as a missing-side
+placeholder; positive subtotals and known zeros remain observations.
+
 ## Scope
 
 Estimate the whole run (agent plus reviewer, except audits) deterministically before launch, reserve

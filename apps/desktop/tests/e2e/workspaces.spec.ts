@@ -196,7 +196,7 @@ for (const mode of ["scope", "evidence"]) {
     expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
     await submit.click();
     await expect(dialog).toHaveCount(0);
-    await expect(detail.getByText(split ? "Vytvořen 1 podúkol" : "Úkol odblokován")).toBeVisible();
+    await expect(detail.getByText(split ? "Vytvořen 1 podúkol" : /Připraveno\..*ID příkazu/)).toBeVisible();
     await detail.getByRole("button", { name: "Zpět na tabuli" }).click();
     await expect(board.getByRole("tab", { name: `Blokované: ${split ? 1 : 0}` })).toHaveAttribute("aria-selected", "true");
     if (!split) await board.locator('[data-board-tab="queued"]').click();

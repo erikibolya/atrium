@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{ConfigError, WorkerConfig};
 
+#[cfg(test)]
+#[allow(dead_code)] // The shared HTTP fixture has controls used only by P2-02.
+mod guard;
 mod host;
 #[cfg(all(test, target_os = "linux"))]
 mod update_space;
@@ -25,6 +28,8 @@ const PORT: &str = "ATRIUM_WORKER_SCCACHE_PORT";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Policy {
+    #[cfg(test)]
+    local_sample: Option<(u64, u64)>,
     #[cfg(target_os = "linux")]
     update_root: Option<PathBuf>,
     clean: u64,
@@ -143,6 +148,8 @@ impl Policy {
                 })
         });
         Ok(Self {
+            #[cfg(test)]
+            local_sample: None,
             #[cfg(target_os = "linux")]
             update_root,
             clean: clean * GIB,
@@ -173,6 +180,10 @@ impl Policy {
     }
 
     pub(crate) fn measure(&self, config: &WorkerConfig) -> WorkerDisk {
+        #[cfg(test)]
+        if let Some(sample) = self.local_sample {
+            return self.measure_with(config, |_| Ok(sample));
+        }
         self.measure_with(config, space)
     }
 

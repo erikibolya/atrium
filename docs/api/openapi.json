@@ -11230,6 +11230,11 @@
             "type": "string"
           },
           {
+            "const": "verification_unavailable",
+            "description": "An essential verification dependency or service was unavailable.",
+            "type": "string"
+          },
+          {
             "const": "verify_dirty_tree",
             "description": "The verify command left the worktree dirty.",
             "type": "string"
@@ -19913,6 +19918,17 @@
             ],
             "description": "Token/cost usage."
           },
+          "usage_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunUsageStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Per-counter completeness. Older servers may omit this field."
+          },
           "verify": {
             "anyOf": [
               {
@@ -20803,6 +20819,29 @@
         ],
         "type": "object"
       },
+      "RunUsageStatus": {
+        "description": "Interpretation of the matching `usage` fields, when available.",
+        "properties": {
+          "cost_micros": {
+            "$ref": "#/components/schemas/UsageCompleteness",
+            "description": "Completeness of the cost in integer micro-units."
+          },
+          "input_tokens": {
+            "$ref": "#/components/schemas/UsageCompleteness",
+            "description": "Completeness of the input token count."
+          },
+          "output_tokens": {
+            "$ref": "#/components/schemas/UsageCompleteness",
+            "description": "Completeness of the output token count."
+          }
+        },
+        "required": [
+          "cost_micros",
+          "input_tokens",
+          "output_tokens"
+        ],
+        "type": "object"
+      },
       "RunView": {
         "description": "Run read model.",
         "properties": {
@@ -21036,10 +21075,30 @@
             ],
             "description": "Token/cost usage."
           },
+          "usage_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunUsageStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Per-counter completeness. Older servers may omit this field."
+          },
           "verify_command": {
             "description": "Verify command that was executed.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "verify_duration_ms": {
+            "description": "Verification wall time in milliseconds, when recorded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -21055,6 +21114,20 @@
             "description": "Bounded/redacted verify output summary.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "verify_output_truncated": {
+            "description": "Whether the worker or this response shortened the output. Omitted when unknown.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "verify_timed_out": {
+            "description": "Whether verification exceeded its deadline, when recorded. A timeout overrides exit zero.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -22317,7 +22390,7 @@
         "type": "string"
       },
       "TokenUsage": {
-        "description": "Usage/cost accounting carried by run evidence and worker results.\n\nMonetary values use integer micro-units (`cost_micros`) rather than floating-point money.\nUnreported runtime values are represented as zero with server-side bounds/tests documenting\nthe limitation; no float money appears on the wire.",
+        "description": "Usage/cost accounting carried by run evidence and worker results.\n\nMonetary values use integer micro-units (`cost_micros`) rather than floating-point money.\nUnreported values use zero for compatibility. On run views consult `usage_status`\nto distinguish a complete count, a reported subtotal and an unknown amount.",
         "properties": {
           "cost_micros": {
             "description": "Monetary cost in integer micro-units.",
@@ -23702,6 +23775,26 @@
         ],
         "type": "object"
       },
+      "UsageCompleteness": {
+        "description": "Completeness of one usage counter across the billed model phases.",
+        "oneOf": [
+          {
+            "const": "known",
+            "description": "Every phase reported a complete amount, including explicit zero.",
+            "type": "string"
+          },
+          {
+            "const": "partial",
+            "description": "The amount is the subtotal of the available observations.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "No amount was reported. Ignore the numeric placeholder in `usage`.",
+            "type": "string"
+          }
+        ]
+      },
       "ValidationIssue": {
         "description": "One deterministic validation issue placed in `details.issues`.",
         "properties": {
@@ -23888,19 +23981,19 @@
         "description": "Verify outcome counts for runs in the resolved window.",
         "properties": {
           "failed": {
-            "description": "Runs whose record has a non-zero `verify_exit_code`.",
+            "description": "Runs with a nonzero `verify_exit_code` or a verification timeout in the latest stored task receipt.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "not_run": {
-            "description": "Runs with no recorded verify exit code (verify not run or not recorded).",
+            "description": "Runs with neither a recorded verification exit code nor a verification timeout.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "passed": {
-            "description": "Runs whose record has `verify_exit_code = 0`.",
+            "description": "Runs with `verify_exit_code = 0` and no recorded verification timeout.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -23954,14 +24047,23 @@
               "null"
             ]
           },
+          "output_truncated": {
+            "description": "Truncation reported by the worker or applied to this copy. Absent when unknown.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "passed": {
-            "description": "True when the command exited zero.",
+            "description": "True when the command exited zero without a recorded timeout.",
             "type": "boolean"
           },
           "timed_out": {
-            "default": false,
-            "description": "True when the command exceeded its timeout.",
-            "type": "boolean"
+            "description": "Whether the command timed out. Absent when the receipt has no timing flag.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [

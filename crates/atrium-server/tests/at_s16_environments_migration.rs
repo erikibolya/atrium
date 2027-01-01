@@ -10,7 +10,7 @@ use support::db::{empty_test_db_or_skip, migrated_test_db_or_skip};
 
 const DEV_MIGRATION_COUNT: usize = 55;
 const ENVIRONMENT_MIGRATION_VERSIONS: std::ops::RangeInclusive<i64> = 57..=66;
-const TOTAL_MIGRATION_COUNT: usize = 100;
+const TOTAL_MIGRATION_COUNT: usize = 101;
 
 async fn applied_migrations(pool: &PgPool) -> Vec<(i64, Vec<u8>, bool)> {
     sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version ASC")
@@ -87,6 +87,20 @@ async fn assert_acceptance_and_design_schema(pool: &PgPool) {
     .await
     .unwrap();
     assert!(dependencies, "missing dependency admission state");
+    let command_availability: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM information_schema.columns WHERE table_schema='public' \
+            AND table_name='worker_commands' AND column_name='available_at' \
+            AND data_type='timestamp with time zone' AND is_nullable='YES') \
+         AND EXISTS(SELECT FROM pg_constraint WHERE conname='runs_failure_reason_check' \
+            AND pg_get_constraintdef(oid) LIKE '%verification_unavailable%')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        command_availability,
+        "missing command availability or verification reason schema"
+    );
 }
 
 async fn assert_environment_schema(pool: &PgPool) {

@@ -1,5 +1,16 @@
 import type { HubLocale } from "./types";
 
+const providerAuthRecovery = {
+  en: "Check the OpenAI connection on the affected worker. If needed, ask the owner to use Notifications → Reconnect OpenAI for that worker. " +
+    "If still blocked for sign-in, choose Unblock task with the loop stopped. Confirm Ready status, budget and selected scope. " +
+    "Only an authorized operator should decide whether to resume the loop for the approved scope. Never resume the whole queue for one task. " +
+    "No task attempt was consumed and no review rejection was created.",
+  cs: "Ověřte připojení k OpenAI na dotčeném workeru. V případě potřeby požádejte vlastníka, aby pro tento worker zvolil Oznámení → Znovu připojit OpenAI. " +
+    "Pokud úkol stále blokuje přihlášení, při zastavené smyčce zvolte Odblokovat úkol. Ověřte stav Připraveno, rozpočet a vybraný rozsah. " +
+    "Pouze se souhlasem pro tento rozsah může oprávněná osoba zvážit obnovení smyčky. Kvůli jednomu úkolu neobnovujte celou frontu. " +
+    "Úkol nepřišel o pokus a nevzniklo zamítavé hodnocení.",
+};
+
 /**
  * Hub message catalogs (EN/CS from day one). Components must read every visible string
  * through these catalogs; Czech is typed as a complete record so missing keys fail typecheck.
@@ -320,8 +331,7 @@ const en = {
     "Resolve the merge conflict on the task or target branch, then unblock the task.",
   "task.attentionNextStep.configuration_failure":
     "Fix the project or task configuration, then unblock the task.",
-  "task.attentionNextStep.provider_auth_required":
-    "OpenCode provider sign-in expired or was revoked. Reconnect OpenAI/ChatGPT in OpenCode (Connect again), then resume the project loop and unblock the task. No task attempt was consumed and no review rejection was created.",
+  "task.attentionNextStep.provider_auth_required": providerAuthRecovery.en,
   "task.attentionNextStep.max_attempts":
     "Review the failure evidence and retry guidance, adjust the task if needed, then grant attempts and unblock.",
   "task.attentionNextStep.budget_exhausted":
@@ -369,7 +379,7 @@ const en = {
   "task.action.cancelConsequence3": "This action cannot be undone from the Hub.",
   "task.action.cancelDone": "Task cancelled",
   "task.action.unblockTitle": "Unblock task",
-  "task.action.unblockDesc": "Reset the task and return it to Ready.",
+  "task.action.unblockDesc": "Request a return to Ready. Budget limits may block the task again or delay queueing.",
   "task.action.unblockReason": "Unblock reason",
   "task.action.provideEvidence": "Provide evidence",
   "task.action.evidence": "Evidence for the reviewer",
@@ -386,7 +396,10 @@ const en = {
   "task.action.grantRange": "Enter a whole number between 0 and {count}.",
   "task.action.unblockExtraAttempts": "Grant extra attempts",
   "task.action.unblockResetStreak": "Reset the count of consecutive identical reviews",
-  "task.action.unblockDone": "Task unblocked",
+  "task.action.unblockBlocked": "Task is blocked: {reason}",
+  "task.action.unblockStatus": "Task status: {status}",
+  "task.action.unblockCommand": "Ready. Command ID returned by unblock: {command}. Check the current queue and budget.",
+  "task.action.unblockNoCommand": "Ready. The unblock response included no command ID. Check the queue and budget for possible waits.",
   "task.action.splitTitle": "Split into child tasks",
   "task.action.splitDesc": "Enter one title per line. Each child starts in Backlog.",
   "task.action.splitChildren": "Child titles",
@@ -511,7 +524,16 @@ const en = {
   "runs.verify": "Verify",
   "runs.verifyPassed": "Verify passed",
   "runs.verifyFailed": "Verify failed",
+  "runs.verifyResultUnknown": "Verify result unknown",
   "runs.verifyOutput": "Verify output",
+  "runs.verifyTimedOut": "Timed out: {value}",
+  "runs.verifyDuration": "Duration: {ms} ms",
+  "runs.verifyTruncated": "Output truncated: {value}",
+  "runs.verifyUnknown": "Unknown",
+  "runs.verifyYes": "Yes",
+  "runs.verifyNo": "No",
+  "runs.verifyMissing": "Output unavailable",
+  "runs.verifyBlank": "Output is blank",
   "runs.exitCode": "Exit code {code}",
   "runs.escalatedBadge": "Escalated",
   "runs.escalationRecordedBadge": "Escalation recorded",
@@ -553,6 +575,7 @@ const en = {
   "runs.knowledgeCitations": "Knowledge citations",
   "runs.changedFiles": "Changed files",
   "runs.usage": "Usage",
+  "runs.partialSubtotal": "{value} (Partial subtotal)",
   "runs.tokensIn": "Input tokens",
   "runs.tokensOut": "Output tokens",
   "runs.cost": "Cost",
@@ -601,8 +624,7 @@ const en = {
     "This is an infrastructure failure, not a task failure. The task was requeued on the infrastructure budget; check the worker and infrastructure health if it repeats.",
   "runs.failureNextStep.configuration":
     "Fix the project or task configuration, then resume the task.",
-  "runs.failureNextStep.provider_auth_required":
-    "The OpenAI/ChatGPT provider sign-in has expired or was revoked. Reconnect it in OpenCode (Connect again), then resume the project loop and unblock the task. No task attempt was consumed and no review rejection was created.",
+  "runs.failureNextStep.provider_auth_required": providerAuthRecovery.en,
   "runs.failureNextStep.task":
     "Review the failure details and retry guidance, fix the cause, then queue the task again.",
   "runs.loading": "Loading run…",
@@ -1388,6 +1410,7 @@ const en = {
   "autonomy.regenerateReport": "Regenerate report",
   "autonomy.reportRegenerated": "Report regenerated",
   "autonomy.features": "Features",
+  "autonomy.loadMoreFeatures": "Load more",
   "autonomy.featureEmpty": "No autonomy-linked features for this session.",
   "autonomy.featureRun": "Run {status} · attempt {attempt}",
   "autonomy.approveFeature": "Approve and merge",
@@ -2083,8 +2106,7 @@ const cs: Record<HubMessageKey, string> = {
     "Vyřešte konflikt sloučení na větvi úkolu nebo cílové větvi, poté úkol odblokujte.",
   "task.attentionNextStep.configuration_failure":
     "Opravte konfiguraci projektu nebo úkolu, poté úkol odblokujte.",
-  "task.attentionNextStep.provider_auth_required":
-    "Přihlášení k poskytovateli OpenCode vypršelo nebo bylo zrušeno. Znovu se přihlaste k OpenAI/ChatGPT v OpenCode (Connect again), poté obnovte smyčku projektu a úkol odblokujte. Nebyl spotřebován žádný pokus úkolu ani vytvořeno falešné zamítnutí recenze.",
+  "task.attentionNextStep.provider_auth_required": providerAuthRecovery.cs,
   "task.attentionNextStep.max_attempts":
     "Projděte důkazy selhání a doporučení k opakování, v případě potřeby upravte úkol, poté přidejte pokusy a odblokujte.",
   "task.attentionNextStep.budget_exhausted":
@@ -2132,7 +2154,7 @@ const cs: Record<HubMessageKey, string> = {
   "task.action.cancelConsequence3": "Tuto akci nelze v Hubu vrátit zpět.",
   "task.action.cancelDone": "Úkol zrušen",
   "task.action.unblockTitle": "Odblokovat úkol",
-  "task.action.unblockDesc": "Obnoví úkol a vrátí jej do stavu Připraveno.",
+  "task.action.unblockDesc": "Požádáte o návrat do stavu Připraveno. Rozpočtové limity mohou úkol znovu zablokovat nebo odložit jeho zařazení do fronty.",
   "task.action.unblockReason": "Důvod odblokování",
   "task.action.provideEvidence": "Doplnit podklady",
   "task.action.evidence": "Podklady pro hodnotitele",
@@ -2149,7 +2171,10 @@ const cs: Record<HubMessageKey, string> = {
   "task.action.grantRange": "Zadejte celé číslo od 0 do {count}.",
   "task.action.unblockExtraAttempts": "Přidat další pokusy",
   "task.action.unblockResetStreak": "Vynulovat počítadlo stejných hodnocení za sebou",
-  "task.action.unblockDone": "Úkol odblokován",
+  "task.action.unblockBlocked": "Úkol je blokovaný: {reason}",
+  "task.action.unblockStatus": "Stav úkolu: {status}",
+  "task.action.unblockCommand": "Připraveno. ID příkazu z odpovědi na odblokování: {command}. Ověřte aktuální frontu a rozpočet.",
+  "task.action.unblockNoCommand": "Připraveno. Odpověď na odblokování neobsahovala ID příkazu. Ve frontě a rozpočtu ověřte, zda úkol čeká.",
   "task.action.splitTitle": "Rozdělit na podúkoly",
   "task.action.splitDesc": "Zadejte jeden název na řádek. Podúkoly se uloží do backlogu.",
   "task.action.splitChildren": "Názvy podúkolů",
@@ -2274,7 +2299,16 @@ const cs: Record<HubMessageKey, string> = {
   "runs.verify": "Ověření",
   "runs.verifyPassed": "Ověření prošlo",
   "runs.verifyFailed": "Ověření selhalo",
+  "runs.verifyResultUnknown": "Výsledek ověření není znám",
   "runs.verifyOutput": "Výstup ověření",
+  "runs.verifyTimedOut": "Časový limit překročen: {value}",
+  "runs.verifyDuration": "Doba trvání: {ms} ms",
+  "runs.verifyTruncated": "Výstup zkrácen: {value}",
+  "runs.verifyUnknown": "Neznámo",
+  "runs.verifyYes": "Ano",
+  "runs.verifyNo": "Ne",
+  "runs.verifyMissing": "Výstup není dostupný",
+  "runs.verifyBlank": "Výstup je prázdný",
   "runs.exitCode": "Návratový kód {code}",
   "runs.escalatedBadge": "Eskalováno",
   "runs.escalationRecordedBadge": "Eskalace zaznamenána",
@@ -2316,6 +2350,7 @@ const cs: Record<HubMessageKey, string> = {
   "runs.knowledgeCitations": "Citace znalostí",
   "runs.changedFiles": "Změněné soubory",
   "runs.usage": "Spotřeba",
+  "runs.partialSubtotal": "{value} (Částečný mezisoučet)",
   "runs.tokensIn": "Vstupní tokeny",
   "runs.tokensOut": "Výstupní tokeny",
   "runs.cost": "Náklady",
@@ -2364,8 +2399,7 @@ const cs: Record<HubMessageKey, string> = {
     "Jde o selhání infrastruktury, nikoli úkolu. Úkol byl znovu zařazen v rámci infrastrukturního rozpočtu; při opakování zkontrolujte stav workeru a infrastruktury.",
   "runs.failureNextStep.configuration":
     "Opravte konfiguraci projektu nebo úkolu a poté úkol obnovte.",
-  "runs.failureNextStep.provider_auth_required":
-    "Přihlášení k poskytovateli OpenAI/ChatGPT vypršelo nebo bylo zrušeno. Znovu se přihlaste v OpenCode (Connect again), poté obnovte smyčku projektu a úkol odblokujte. Nebyl spotřebován žádný pokus úkolu ani vytvořeno falešné zamítnutí recenze.",
+  "runs.failureNextStep.provider_auth_required": providerAuthRecovery.cs,
   "runs.failureNextStep.task":
     "Projděte podrobnosti selhání a doporučení k opakování, opravte příčinu a poté úkol znovu zařaďte.",
   "runs.loading": "Načítání běhu…",
@@ -3152,6 +3186,7 @@ const cs: Record<HubMessageKey, string> = {
   "autonomy.regenerateReport": "Vygenerovat report znovu",
   "autonomy.reportRegenerated": "Report vygenerován znovu",
   "autonomy.features": "Funkce",
+  "autonomy.loadMoreFeatures": "Načíst další",
   "autonomy.featureEmpty": "Žádné funkce navázané na autonomii pro tuto relaci.",
   "autonomy.featureRun": "Běh {status} · pokus {attempt}",
   "autonomy.approveFeature": "Schválit a sloučit",

@@ -14,13 +14,16 @@ import {
   Textarea,
 } from "@atrium/ui";
 import type { HubMessageKey, TranslateParams } from "./catalog";
-import { isNetworkError, isRevokedError, localizedError } from "./errors";
+import { blocksResubmission, isNetworkError, isRevokedError, localizedError, requireResponseMatch } from "./errors";
+import { HubApiError } from "./types";
 import { useHubI18n } from "./i18n";
+import { FeatureVerification } from "./VerifyResult";
 import type { HubPermissions } from "./permissions";
 import type {
   AutonomyCadence,
   AutonomyDecisionView,
   AutonomyFeatureDecision,
+  AutonomyFeaturePage,
   AutonomyFeatureView,
   AutonomyProposalView,
   AutonomyReportView,
@@ -104,6 +107,28 @@ function toIsoOrNull(raw: string): string | null {
   return new Date(parsed).toISOString();
 }
 
+function checkFeaturePage(
+  page: AutonomyFeaturePage,
+  sessionId: string,
+  existing: AutonomyFeatureView[],
+  cursors: ReadonlySet<string>,
+) {
+  requireResponseMatch(Array.isArray(page?.items) && page.items.length <= 200);
+  const next = page.next_cursor;
+  requireResponseMatch(page.has_more === true
+    ? typeof next === "string" && !!next.trim() && !cursors.has(next) && page.items.length > 0
+    : (page.has_more === false || page.has_more === undefined) && next === undefined);
+  const ids = new Set(existing.map(feature => feature.task_id));
+  for (const item of page.items) {
+    requireResponseMatch(item?.session_id === sessionId && typeof item.task_id === "string" &&
+      !!item.task_id.trim() && !ids.has(item.task_id) && typeof item.title === "string" &&
+      typeof item.status === "string" && typeof item.can_decide === "boolean" &&
+      typeof item.can_request_changes === "boolean" &&
+      (item.run_id == null || (typeof item.run_id === "string" && !!item.run_id.trim())));
+    ids.add(item.task_id);
+  }
+}
+
 export function AutonomyPanel({
   api,
   projectId,
@@ -154,6 +179,41 @@ export function AutonomyPanel({
   const [featureError, setFeatureError] = React.useState<string | null>(null);
 
   const canManage = permissions.canManageAutonomy;
+  const canDecide = permissions.canDecideAutonomyFeature;
+  const sessionGeneration = React.useRef(0);
+  const featureCursors = React.useRef(new Set<string>());
+  const [pageLoading, setPageLoading] = React.useState(false);
+  const [pageError, setPageError] = React.useState<unknown>(null);
+
+  const resetSession = React.useCallback((id: string | null) => {
+    sessionGeneration.current += 1;
+    featureCursors.current.clear();
+    setPageLoading(false);
+    setPageError(null);
+    setActiveSessionId(id);
+    setSessionDetail(null);
+    setSessionLoading(false);
+    setSessionError(null);
+    setReport(null);
+    setReportLoading(false);
+    setReportError(null);
+    setReviewNote("");
+    setStopMode(false);
+    setStopDetail("");
+    setStopError(null);
+    setFeatureDecision(null);
+    setFeatureNote("");
+    setFeatureError(null);
+  }, []);
+
+  React.useLayoutEffect(() => {
+    resetSession(null);
+    return () => { sessionGeneration.current += 1; };
+  }, [api, projectId, resetSession]);
+
+  React.useEffect(() => {
+    if (!canDecide) setFeatureDecision(null);
+  }, [canDecide]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -193,9 +253,6 @@ export function AutonomyPanel({
     setDecisions([]);
     setNotice(null);
     setActionError(null);
-    setActiveSessionId(null);
-    setSessionDetail(null);
-    setReport(null);
   }, [projectId]);
 
   const replaceSchedule = (updated: AutonomyScheduleView) => {
@@ -348,44 +405,90 @@ export function AutonomyPanel({
   };
 
   const openSession = (sessionId: string) => {
-    setActiveSessionId(sessionId);
-    setSessionDetail(null);
-    setSessionError(null);
-    setReport(null);
-    setReportError(null);
-    setReviewNote("");
-    setStopMode(false);
-    setStopDetail("");
-    setStopError(null);
+    resetSession(sessionId);
+    const generation = sessionGeneration.current;
     setSessionLoading(true);
     api
       .getAutonomySession(projectId, sessionId)
       .then(async (session) => {
-        let features = session.features;
-        if (!features) {
-          features = await api
-            .listAutonomySessionFeatures(projectId, sessionId)
-            .catch(() => []);
-        }
-        setSessionDetail({ ...session, features: features ?? [] });
+        if (generation !== sessionGeneration.current) return;
+        requireResponseMatch(session?.id === sessionId && session.project_id === projectId);
+        const page = session.features === undefined
+          ? await api.listAutonomySessionFeatures(projectId, sessionId)
+          : { items: session.features, has_more: session.features_next_cursor !== undefined,
+              next_cursor: session.features_next_cursor };
+        if (generation !== sessionGeneration.current) return;
+        checkFeaturePage(page, sessionId, [], featureCursors.current);
+        if (page.next_cursor) featureCursors.current.add(page.next_cursor);
+        setSessionDetail({ ...session, features: page.items, features_next_cursor: page.next_cursor });
       })
-      .catch((caught: unknown) => setSessionError(caught))
-      .finally(() => setSessionLoading(false));
+      .catch((caught: unknown) => {
+        if (generation === sessionGeneration.current) setSessionError(caught);
+      })
+      .finally(() => {
+        if (generation === sessionGeneration.current) setSessionLoading(false);
+      });
+  };
+
+  const loadMoreFeatures = async () => {
+    const cursor = sessionDetail?.features_next_cursor;
+    if (!activeSessionId || !sessionDetail || !cursor || pageLoading) return;
+    const generation = sessionGeneration.current;
+    setPageLoading(true);
+    setPageError(null);
+    try {
+      const page = await api.listAutonomySessionFeatures(projectId, activeSessionId, cursor);
+      if (generation !== sessionGeneration.current) return;
+      checkFeaturePage(page, activeSessionId, sessionDetail.features ?? [], featureCursors.current);
+      if (page.next_cursor) featureCursors.current.add(page.next_cursor);
+      // A decision may have updated a card while the next page was loading.
+      setSessionDetail(current => current?.features_next_cursor === cursor ? {
+        ...current,
+        features: [...(current.features ?? []), ...page.items],
+        features_next_cursor: page.next_cursor,
+      } : current);
+    } catch (caught) {
+      if (generation === sessionGeneration.current) setPageError(caught);
+    } finally {
+      if (generation === sessionGeneration.current) setPageLoading(false);
+    }
+  };
+
+  const applyReport = (updated: AutonomyReportView) => {
+    requireResponseMatch(updated?.session_id === activeSessionId && updated.project_id === projectId &&
+      typeof updated.id === "string" && !!updated.id.trim() &&
+      Number.isSafeInteger(updated.version) && updated.version > 0);
+    setReport(updated);
+    setReviewNote("");
+  };
+
+  const reportFailure = (caught: unknown) => {
+    setReport(null);
+    setReportError(caught);
   };
 
   const loadReport = () => {
-    if (!activeSessionId) return;
+    if (!activeSessionId || pending || reportLoading) return;
+    const generation = sessionGeneration.current;
+    setReport(null);
     setReportLoading(true);
     setReportError(null);
     api
       .getAutonomyReport(projectId, activeSessionId)
-      .then((result) => setReport(result))
-      .catch((caught: unknown) => setReportError(caught))
-      .finally(() => setReportLoading(false));
+      .then((result) => {
+        if (generation === sessionGeneration.current) applyReport(result);
+      })
+      .catch((caught: unknown) => {
+        if (generation === sessionGeneration.current) reportFailure(caught);
+      })
+      .finally(() => {
+        if (generation === sessionGeneration.current) setReportLoading(false);
+      });
   };
 
   const regenerateReport = () => {
-    if (!activeSessionId || !canManage || pending) return;
+    if (!activeSessionId || !canManage || pending || reportLoading) return;
+    const generation = sessionGeneration.current;
     setPending("regenerate-report");
     setActionError(null);
     setNotice(null);
@@ -393,7 +496,8 @@ export function AutonomyPanel({
     api
       .regenerateAutonomyReport(projectId, activeSessionId)
       .then((updated) => {
-        setReport(updated);
+        if (generation !== sessionGeneration.current) return;
+        applyReport(updated);
         setSessionDetail((previous) =>
           previous
             ? {
@@ -416,7 +520,9 @@ export function AutonomyPanel({
         );
         setNotice({ key: "autonomy.reportRegenerated" });
       })
-      .catch((caught: unknown) => setReportError(caught))
+      .catch((caught: unknown) => {
+        if (generation === sessionGeneration.current) reportFailure(caught);
+      })
       .finally(() => setPending(null));
   };
 
@@ -430,9 +536,11 @@ export function AutonomyPanel({
   };
 
   const handleFeatureDecision = () => {
-    if (!featureDecision || !activeSessionId || !canManage || pending) return;
+    if (!featureDecision || !activeSessionId || !canDecide || pending) return;
+    const generation = sessionGeneration.current;
     const { feature, decision } = featureDecision;
-    if (!feature.run_id) return;
+    if (!feature.run_id || feature.session_id !== activeSessionId ||
+        !sessionDetail?.features?.includes(feature)) return;
     const note = featureNote.trim();
     if (decision !== "approve" && !note) {
       setFeatureError(t("autonomy.featureNoteRequired"));
@@ -455,6 +563,10 @@ export function AutonomyPanel({
         run_id: feature.run_id,
       })
       .then((result) => {
+        if (generation !== sessionGeneration.current) return;
+        requireResponseMatch(result?.session_id === activeSessionId && result.task_id === feature.task_id &&
+          result.run_id === feature.run_id && result.feature?.session_id === activeSessionId &&
+          result.feature.task_id === feature.task_id && result.feature.run_id === feature.run_id);
         setSessionDetail((previous) =>
           previous
             ? {
@@ -469,27 +581,42 @@ export function AutonomyPanel({
         setFeatureNote("");
         setNotice({ key: doneKey });
       })
-      .catch((caught: unknown) => setFeatureError(localizedError(i18n, caught)))
+      .catch((caught: unknown) => {
+        if (generation !== sessionGeneration.current) return;
+        if (blocksResubmission(caught) || (caught instanceof HubApiError && caught.status === 409)) {
+          resetSession(activeSessionId);
+          setSessionError(caught);
+        } else {
+          setFeatureError(localizedError(i18n, caught));
+        }
+      })
       .finally(() => setPending(null));
   };
 
   const markReviewed = () => {
-    if (!activeSessionId || !canManage || pending) return;
+    if (!activeSessionId || !canManage || pending || !report || reportLoading) return;
+    const generation = sessionGeneration.current;
     setPending("review-report");
     setActionError(null);
     setNotice(null);
     api
-      .markAutonomyReportReviewed(projectId, activeSessionId, reviewNote.trim() || undefined)
+      .markAutonomyReportReviewed(projectId, activeSessionId, reviewNote.trim() || undefined, report.version)
       .then((updated) => {
-        setReport(updated);
+        if (generation !== sessionGeneration.current) return;
+        requireResponseMatch(updated?.id === report.id && updated.version === report.version &&
+          typeof updated.reviewed_at === "string" && !!updated.reviewed_at.trim());
+        applyReport(updated);
         setNotice({ key: "autonomy.reviewedDone" });
       })
-      .catch((caught: unknown) => setActionError(caught))
+      .catch((caught: unknown) => {
+        if (generation === sessionGeneration.current) reportFailure(caught);
+      })
       .finally(() => setPending(null));
   };
 
   const handleStopSession = () => {
     if (!activeSessionId || !canManage || pending) return;
+    const generation = sessionGeneration.current;
     setStopError(null);
     setPending("stop-session");
     setActionError(null);
@@ -497,15 +624,17 @@ export function AutonomyPanel({
     api
       .stopAutonomySession(projectId, activeSessionId, stopDetail.trim() || undefined)
       .then((updated) => {
-        setSessionDetail(updated);
+        if (generation !== sessionGeneration.current) return;
+        requireResponseMatch(updated?.id === activeSessionId && updated.project_id === projectId);
+        openSession(activeSessionId);
         setSessions((previous) =>
           previous.map((session) => (session.id === updated.id ? updated : session)),
         );
-        setStopMode(false);
-        setStopDetail("");
         setNotice({ key: "autonomy.stopDone" });
       })
-      .catch((caught: unknown) => setStopError(localizedError(i18n, caught)))
+      .catch((caught: unknown) => {
+        if (generation === sessionGeneration.current) setStopError(localizedError(i18n, caught));
+      })
       .finally(() => setPending(null));
   };
 
@@ -1194,13 +1323,7 @@ export function AutonomyPanel({
       <Dialog
         open={activeSessionId !== null}
         onOpenChange={(open) => {
-          if (!open) {
-            setActiveSessionId(null);
-            setSessionDetail(null);
-            setReport(null);
-            setReportError(null);
-            setStopMode(false);
-          }
+          if (!open) resetSession(null);
         }}
       >
         <DialogContent className="max-h-[85vh] max-w-lg overflow-y-auto">
@@ -1213,10 +1336,15 @@ export function AutonomyPanel({
               {t("settings.loading")}
             </p>
           ) : null}
-          {sessionError ? (
-            <p role="alert" className="text-xs text-danger">
-              {localizedError(i18n, sessionError)}
-            </p>
+          {sessionError && activeSessionId ? (
+            <div>
+              <p role="alert" className="text-xs text-danger">
+                {localizedError(i18n, sessionError)}
+              </p>
+              <Button variant="secondary" size="xs" onClick={() => openSession(activeSessionId)}>
+                {t("common.retry")}
+              </Button>
+            </div>
           ) : null}
           {sessionDetail ? (
             <div className="grid gap-2 text-xs" data-autonomy-session-detail={sessionDetail.id}>
@@ -1247,9 +1375,9 @@ export function AutonomyPanel({
                   size="xs"
                   data-autonomy-load-report="true"
                   onClick={loadReport}
-                  disabled={reportLoading || !sessionDetail.report_version}
+                  disabled={pending !== null || reportLoading || !sessionDetail.report_version}
                 >
-                  {reportLoading ? t("common.loading") : t("autonomy.loadReport")}
+                  {reportLoading ? t("common.loading") : reportError ? t("common.retry") : t("autonomy.loadReport")}
                 </Button>
                 {canManage ? (
                   <Button
@@ -1362,6 +1490,7 @@ export function AutonomyPanel({
                           {feature.commit_sha ? ` · ${feature.commit_sha}` : ""}
                         </p>
                       ) : null}
+                      <FeatureVerification feature={feature} />
                       {feature.reviewer_verdict || feature.reviewer_feedback ? (
                         <p className="text-secondary">
                           {feature.reviewer_verdict
@@ -1385,7 +1514,7 @@ export function AutonomyPanel({
                           {feature.decision.note ? ` — ${feature.decision.note}` : ""}
                         </p>
                       ) : null}
-                      {feature.can_decide && canManage ? (
+                      {feature.can_decide && feature.run_id && canDecide ? (
                         <div className="flex flex-wrap gap-1.5">
                           <Button
                             variant="primary"
@@ -1421,6 +1550,12 @@ export function AutonomyPanel({
                     </div>
                   ))
                 )}
+                {pageError ? <p role="alert" className="text-danger">{localizedError(i18n, pageError)}</p> : null}
+                {sessionDetail.features_next_cursor ? (
+                  <Button variant="secondary" size="xs" disabled={pageLoading} onClick={loadMoreFeatures}>
+                    {pageLoading ? t("common.loading") : pageError ? t("common.retry") : t("autonomy.loadMoreFeatures")}
+                  </Button>
+                ) : null}
               </div>
 
               {reportError ? (
@@ -1488,7 +1623,7 @@ export function AutonomyPanel({
       </Dialog>
 
       <Dialog
-        open={featureDecision !== null}
+        open={canDecide && featureDecision !== null}
         onOpenChange={(open) => {
           if (!open) {
             setFeatureDecision(null);

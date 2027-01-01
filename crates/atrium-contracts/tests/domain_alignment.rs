@@ -123,6 +123,7 @@ fn failure_and_review_enums_match_core_serialization() {
             core::FailureReason::ArtifactIoFailed,
             core::FailureReason::Infrastructure,
             core::FailureReason::VerifyFailed,
+            core::FailureReason::VerificationUnavailable,
             core::FailureReason::VerifyDirtyTree,
             core::FailureReason::EmptyDiff,
             core::FailureReason::OpencodeFailed,

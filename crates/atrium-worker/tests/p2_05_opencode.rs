@@ -377,6 +377,94 @@ async fn basic_auth_header_sent_and_secret_never_echoed() {
 }
 
 #[tokio::test]
+async fn long_reviewer_json_survives_transcript_redaction_and_http_limits() {
+    let secret = "TEST_ReviewerSecret_789";
+    let feedback = "Ž".repeat(5_000);
+    let server = FakeOpenCodeServer::start(FakeServerConfig {
+        summary: serde_json::json!({
+            "verdict": "reject",
+            "feedback": format!("{feedback} {secret} tail"),
+            "findings": [{"file":"src/lib.rs", "severity":"blocker", "message":"Fix the retry."}]
+        })
+        .to_string(),
+        ..FakeServerConfig::default()
+    })
+    .await
+    .expect("start fake server");
+    let config = OpenCodeConfig::new(server.base_url()).with_known_secret(secret);
+    let client = OpenCodeClient::new(config.clone()).expect("client");
+    let transcript = client
+        .fetch_transcript("ses_fake_1", &CancelToken::new())
+        .await
+        .expect("review transcript");
+    assert!(!transcript.summary.contains(secret));
+    let verdict: Value = serde_json::from_str(&transcript.summary).expect("complete verdict JSON");
+    assert_eq!(verdict["verdict"], "reject");
+    let expected = format!("{feedback} {REDACTED} tail");
+    assert_eq!(verdict["feedback"].as_str(), Some(expected.as_str()));
+    assert_eq!(verdict["findings"][0]["message"], "Fix the retry.");
+
+    let mut limited = config;
+    limited.max_response_bytes = 8_192;
+    let error = OpenCodeClient::new(limited)
+        .expect("limited client")
+        .fetch_transcript("ses_fake_1", &CancelToken::new())
+        .await
+        .expect_err("HTTP limit still applies");
+    assert!(error.to_string().contains("8192 byte cap"));
+}
+
+#[tokio::test]
+async fn structured_transcript_preserves_large_reports_and_fenced_plans_only_on_success() {
+    let findings = vec![serde_json::json!({"message": "x".repeat(2_000)}); 40];
+    let report = serde_json::json!({"summary": "audit", "findings": findings}).to_string();
+    let plan = format!("```json\n{{\"evidence\":\"{}\"}}\n```", "p".repeat(8_000));
+    for (answer, cap) in [(&report, 64 * 1024), (&plan, 4096)] {
+        let server = FakeOpenCodeServer::start(FakeServerConfig {
+            summary: answer.clone(),
+            ..FakeServerConfig::default()
+        })
+        .await
+        .expect("start fake server");
+        let mut config = OpenCodeConfig::new(server.base_url());
+        config.max_diagnostic_bytes = cap;
+        let transcript = OpenCodeClient::new(config)
+            .expect("client")
+            .fetch_transcript("ses_fake_1", &CancelToken::new())
+            .await
+            .expect("structured transcript");
+        assert_eq!(&transcript.summary, answer, "structured answer changed");
+    }
+
+    for scenario in [FakeServerScenario::Success, FakeServerScenario::AgentError] {
+        let server = FakeOpenCodeServer::start(FakeServerConfig {
+            summary: if matches!(scenario, FakeServerScenario::Success) {
+                "plain text ".repeat(500)
+            } else {
+                report.clone()
+            },
+            scenario,
+            error_message: "failure ".repeat(500),
+            ..FakeServerConfig::default()
+        })
+        .await
+        .expect("start fake server");
+        let mut config = OpenCodeConfig::new(server.base_url());
+        config.max_diagnostic_bytes = 128;
+        let transcript = OpenCodeClient::new(config)
+            .expect("client")
+            .fetch_transcript("ses_fake_1", &CancelToken::new())
+            .await
+            .expect("diagnostic transcript");
+        assert!(transcript.summary.len() <= 128);
+        if scenario == FakeServerScenario::AgentError {
+            assert_eq!(transcript.outcome, Some(SessionOutcome::Failed));
+            assert!(transcript.error.expect("provider error").message.len() <= 128);
+        }
+    }
+}
+
+#[tokio::test]
 async fn secrets_are_redacted_in_events_errors_and_summaries() {
     let secret = "TEST_ProviderSecret_789";
     let token = "atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz";

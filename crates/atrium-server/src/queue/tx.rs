@@ -40,6 +40,8 @@ use crate::queue::rows::{
 };
 use crate::visual::notifications::{TaskNotice, notify_block_in_tx, notify_in_tx};
 
+mod decision;
+
 pub(crate) async fn pending_approver(
     tx: &mut Transaction<'_, Postgres>,
     task: Uuid,
@@ -194,8 +196,8 @@ impl NewEvent {
 /// Appends one immutable event inside an existing transaction.
 ///
 /// The payload is recursively redacted and size-capped before insert. When `dedupe_key` matches an
-/// existing row with identical type and payload, the existing row is returned (idempotent replay);
-/// a differing payload is a typed [`QueueError::IdempotencyConflict`].
+/// existing event with the same actor, links, schema and payload, the original timestamp and
+/// sequence are returned. Changing any of those fields is an [`QueueError::IdempotencyConflict`].
 ///
 /// # Errors
 ///
@@ -208,20 +210,10 @@ pub async fn append_event_in_tx(
     crate::queue::model::validate_event_type(&event.event_type)?;
     let payload = normalize_object_payload(&event.payload, MAX_PAYLOAD_BYTES)?;
     let dedupe_key = event.dedupe_key.as_deref().map(str::trim);
-    if let Some(key) = dedupe_key {
-        if key.is_empty() || key.len() > 256 {
-            return Err(QueueError::Validation(
-                "Dedupe key must be 1..=256 characters.",
-            ));
-        }
-        if let Some(existing) = find_event_by_dedupe_key_in_tx(tx, key).await? {
-            if event_matches_replay(&existing, event, &payload) {
-                return Ok(existing);
-            }
-            return Err(QueueError::IdempotencyConflict(
-                "Dedupe key was reused with a different event payload.",
-            ));
-        }
+    if dedupe_key.is_some_and(|key| key.is_empty() || key.len() > 256) {
+        return Err(QueueError::Validation(
+            "Dedupe key must be 1..=256 characters.",
+        ));
     }
 
     let event_id = Uuid::now_v7();
@@ -249,7 +241,7 @@ pub async fn append_event_in_tx(
          worker_id, command_id, worker_seq, stream_id, actor_type, actor_id, resource_kind, \
          resource_id, resource_revision, payload, dedupe_key, occurred_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
-         RETURNING {EVENT_COLUMNS}"
+         ON CONFLICT DO NOTHING RETURNING {EVENT_COLUMNS}"
     );
     let result = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
         .bind(event_id)
@@ -267,51 +259,54 @@ pub async fn append_event_in_tx(
         .bind(event.resource_kind.as_deref())
         .bind(event.resource_id.as_deref())
         .bind(resource_revision)
-        .bind(Json(payload.clone()))
+        .bind(Json(&payload))
         .bind(dedupe_key)
         .bind(event.occurred_at)
-        .fetch_one(tx.as_mut())
-        .await;
-    match result {
-        Ok(row) => map_event_row(&row),
-        Err(error) if is_unique_violation(&error) => {
-            if let Some(key) = dedupe_key
-                && let Some(existing) = find_event_by_dedupe_key_in_tx(tx, key).await?
-            {
-                if event_matches_replay(&existing, event, &payload) {
-                    return Ok(existing);
-                }
-                return Err(QueueError::IdempotencyConflict(
-                    "Dedupe key was reused with a different event payload.",
-                ));
-            }
-            Err(QueueError::Conflict("Event could not be appended."))
-        }
-        Err(error) => Err(QueueError::Database(error)),
+        .fetch_optional(tx.as_mut())
+        .await?;
+    if let Some(row) = result {
+        return map_event_row(&row);
+    }
+
+    // A competing insert may have committed while we waited. A new statement
+    // gets its snapshot; ON CONFLICT kept the surrounding transaction usable.
+    let Some(key) = dedupe_key else {
+        return Err(QueueError::Conflict("Event could not be appended."));
+    };
+    let sql = format!(
+        "SELECT {EVENT_COLUMNS}, payload::text COLLATE \"C\" = $2::jsonb::text AS same_payload
+         FROM events WHERE dedupe_key=$1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(key)
+        .bind(Json(&payload))
+        .fetch_optional(tx.as_mut())
+        .await?
+        .ok_or(QueueError::Conflict("Event could not be appended."))?;
+    let existing = map_event_row(&row)?;
+    if row.try_get::<bool, _>("same_payload")? && same_event(&existing, event) {
+        Ok(existing)
+    } else {
+        Err(QueueError::IdempotencyConflict(
+            "Dedupe key was reused with a different event.",
+        ))
     }
 }
 
-fn event_matches_replay(existing: &EventRecord, event: &NewEvent, payload: &Value) -> bool {
+fn same_event(existing: &EventRecord, event: &NewEvent) -> bool {
     existing.event_type == event.event_type
-        && existing.payload == *payload
+        && existing.schema_version == event.schema_version.unwrap_or(1)
+        && existing.actor_type == event.actor.event_type()
+        && existing.actor_id == event.actor.event_id()
+        && existing.resource_kind == event.resource_kind
+        && existing.resource_id == event.resource_id
+        && existing.resource_revision == event.resource_revision
         && existing.project_id == event.project_id
         && existing.task_id == event.task_id
         && existing.run_id == event.run_id
         && existing.worker_id == event.worker_id
         && existing.command_id == event.command_id
         && existing.worker_seq == event.worker_seq
-}
-
-async fn find_event_by_dedupe_key_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    key: &str,
-) -> Result<Option<EventRecord>, QueueError> {
-    let sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE dedupe_key = $1");
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(key)
-        .fetch_optional(tx.as_mut())
-        .await?;
-    row.as_ref().map(map_event_row).transpose()
 }
 
 /// Records an audit event inside the caller's transaction.
@@ -869,13 +864,23 @@ pub async fn transition_run_in_tx(
                 .or(input.failure_message.as_deref()),
         )
     });
-    let normalized_message = normalize_verify_output(input.failure_message.as_deref());
+    // Older verify-only transitions supplied the output as the failure message.
+    // A diagnostic from a later phase must never replace command evidence, even
+    // when the command produced an empty string or timed out without an exit code.
+    let legacy_output = if failure_reason == Some(FailureReason::VerifyFailed)
+        && run.verify_command.is_none()
+        && run.verify_exit_code.is_none()
+    {
+        normalize_verify_output(input.failure_message.as_deref())
+    } else {
+        None
+    };
     let terminal = next.is_terminal();
 
     // A terminal run can no longer resume a retry. Retire its hold with the
     // terminal revision; this is not a successful input verification.
     let sql = "UPDATE runs SET status = $1, failure_class = $2, failure_reason = $3, \
-         verify_output = COALESCE($4, verify_output), \
+         verify_output = COALESCE(verify_output, $4), \
          merge_evidence_held_at = CASE WHEN $5 THEN NULL ELSE merge_evidence_held_at END, \
          finished_at = CASE WHEN $5 THEN $6 ELSE finished_at END, \
          revision = revision + 1, updated_at = $6 \
@@ -885,7 +890,7 @@ pub async fn transition_run_in_tx(
         .bind(next.as_str())
         .bind(failure_class.map(atrium_core::FailureClass::as_str))
         .bind(failure_reason.map(FailureReason::as_str))
-        .bind(normalized_message.as_deref())
+        .bind(legacy_output.as_deref())
         .bind(terminal)
         .bind(input.now)
         .bind(run.id)
@@ -3041,8 +3046,7 @@ pub async fn insert_review_decision_in_tx(
             "Review policy snapshot must be a JSON object.",
         ));
     }
-    let findings = crate::queue::model::normalize_json_value(&input.findings, 131_072)?;
-    let policy_snapshot = normalize_object_payload(&input.policy_snapshot, MAX_PAYLOAD_BYTES)?;
+    let (findings, policy_snapshot) = decision::evidence(input)?;
     let feedback = input.feedback.as_deref().map(|text| {
         let redacted = atrium_core::redaction::RedactionConfig::default()
             .with_max_chars(16_000)
@@ -3251,9 +3255,10 @@ fn loop_timestamp_payload(value: OffsetDateTime) -> Option<String> {
 /// `stopped_by_human`) and keeps the deadline as history. Any non-stopped transition clears the
 /// stop metadata. Transitioning to `active` sets the repeated-failure streak scope (`started_at`)
 /// when coming from a non-active state, applies an explicit `deadline_at` when supplied, and
-/// otherwise preserves a still-future deadline (shifted by the paused duration for `paused`) while
-/// clearing an elapsed deadline. A restricted task keeps its absolute deadline across pauses;
-/// after expiry a new deadline must be explicitly supplied before resuming the selected task.
+/// otherwise preserves a still-future deadline (absolute across `stopped`; shifted by the paused
+/// duration for `paused`) while clearing an elapsed deadline. A restricted task keeps its absolute
+/// deadline across pauses; after expiry a new deadline must be explicitly supplied before resuming
+/// the selected task.
 ///
 /// # Errors
 ///
@@ -3409,8 +3414,9 @@ pub async fn apply_project_loop_transition_in_tx(
                             deadline
                         }
                     }),
-                    ProjectLoopState::Active | ProjectLoopState::Draining => locked.deadline_at,
-                    ProjectLoopState::Stopped => None,
+                    ProjectLoopState::Active
+                    | ProjectLoopState::Draining
+                    | ProjectLoopState::Stopped => locked.deadline_at,
                 };
                 candidate.filter(|deadline| *deadline > now)
             }

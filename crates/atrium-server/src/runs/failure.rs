@@ -10,6 +10,7 @@ use atrium_contracts::worker::{CommandError, RunTaskFailure};
 use atrium_core::{
     AttemptBudget, FailureReason, RunFailureClassifier, RunStatus, TaskStatus,
     is_configuration_agent_error_code, is_provider_auth_error_code,
+    verification_unavailable_retry_delay_ms,
 };
 use serde_json::{Map, Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -64,9 +65,9 @@ pub(crate) const PROVIDER_AUTH_REQUIRED_REASON: &str = "provider_auth_required";
 /// Number of consecutive global configuration failures before the project loop is paused.
 pub(crate) const MAX_CONSECUTIVE_CONFIGURATION_FAILURES: u32 = 3;
 /// Bounded operator next step for an expired/revoked provider sign-in.
-pub(crate) const PROVIDER_AUTH_NEXT_STEP: &str = "The OpenAI/ChatGPT provider sign-in has expired or was revoked. Reconnect it in OpenCode (Connect again), then resume the project loop and unblock the task. No task attempt was consumed.";
+pub(crate) const PROVIDER_AUTH_NEXT_STEP: &str = "Check the affected worker's provider sign-in. If needed, reconnect it in OpenCode (Connect again). With the loop stopped, unblock the task and check Ready status, budget and selected scope. Only resume the approved scope with authorization. No task attempt was consumed.";
 /// Bounded operator next step for a repeated global provider configuration failure.
-pub(crate) const PROVIDER_CONFIG_NEXT_STEP: &str = "The global OpenCode provider configuration is invalid or incomplete. Fix the provider configuration in OpenCode, then resume the project loop and unblock the task. No task attempt was consumed.";
+pub(crate) const PROVIDER_CONFIG_NEXT_STEP: &str = "Fix the provider configuration in OpenCode. With the loop stopped, unblock the task and check Ready status, budget and selected scope. Only resume the approved scope with authorization. No task attempt was consumed.";
 
 /// Source of a configuration failure, used to separate project-local configuration blocks from
 /// global provider auth/configuration failures that affect every task in the project.
@@ -92,6 +93,36 @@ impl ConfigurationKind {
     #[must_use]
     pub(crate) const fn is_global(self) -> bool {
         !matches!(self, Self::Local)
+    }
+
+    fn from_details(details: &Map<String, Value>) -> Self {
+        if diagnostics_provider_auth(details) {
+            Self::ProviderAuth
+        } else if diagnostics_configuration_agent_error(details) {
+            Self::ProviderConfig
+        } else {
+            Self::Local
+        }
+    }
+
+    /// Old workers sometimes compacted only one copy of the diagnostics.
+    /// A specific sign-in marker takes priority over a generic config marker.
+    pub(super) fn with_receipt(self, result: &Value) -> Self {
+        let inner = super::projection::task_result(result);
+        [
+            result.pointer("/error/details"),
+            inner.pointer("/failure/diagnostics"),
+            inner.pointer("/reviewer/failure/details"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .map(Self::from_details)
+        .fold(self, |kind, other| match (kind, other) {
+            (Self::ProviderAuth, _) | (_, Self::ProviderAuth) => Self::ProviderAuth,
+            (Self::ProviderConfig, _) | (_, Self::ProviderConfig) => Self::ProviderConfig,
+            _ => Self::Local,
+        })
     }
 }
 
@@ -137,13 +168,7 @@ pub(crate) fn diagnostics_configuration_agent_error(details: &Map<String, Value>
 /// mention auth words without being an upstream provider configuration failure.
 #[must_use]
 pub(crate) fn command_error_configuration_kind(error: &CommandError) -> ConfigurationKind {
-    if diagnostics_provider_auth(&error.details) {
-        return ConfigurationKind::ProviderAuth;
-    }
-    if diagnostics_configuration_agent_error(&error.details) {
-        return ConfigurationKind::ProviderConfig;
-    }
-    ConfigurationKind::Local
+    ConfigurationKind::from_details(&error.details)
 }
 
 /// Classifies an upstream provider auth/config failure from `RunTaskFailure` structured worker
@@ -151,45 +176,22 @@ pub(crate) fn command_error_configuration_kind(error: &CommandError) -> Configur
 /// never from freeform text.
 #[must_use]
 pub(crate) fn run_task_failure_configuration_kind(failure: &RunTaskFailure) -> ConfigurationKind {
-    if diagnostics_provider_auth(&failure.diagnostics) {
-        return ConfigurationKind::ProviderAuth;
-    }
-    if diagnostics_configuration_agent_error(&failure.diagnostics) {
-        return ConfigurationKind::ProviderConfig;
-    }
-    ConfigurationKind::Local
-}
-
-fn object_has_provider_auth_diagnostics(value: Option<&Value>) -> bool {
-    value
-        .and_then(Value::as_object)
-        .is_some_and(diagnostics_provider_auth)
+    ConfigurationKind::from_details(&failure.diagnostics)
 }
 
 /// True when a stored `run_task` command result envelope carries structured provider-auth
 /// diagnostics (task failure or reviewer failure). Freeform message text is never consulted.
 #[must_use]
 pub(crate) fn stored_result_provider_auth_required(result: &Value) -> bool {
-    let inner = result.get("result").unwrap_or(result);
-    let candidates = [
-        result.get("error").and_then(|error| error.get("details")),
-        inner
-            .get("failure")
-            .and_then(|failure| failure.get("diagnostics")),
-        inner
-            .get("reviewer")
-            .and_then(|reviewer| reviewer.get("failure"))
-            .and_then(|failure| failure.get("details")),
-    ];
-    candidates
-        .into_iter()
-        .any(|details| object_has_provider_auth_diagnostics(details))
+    ConfigurationKind::Local
+        .with_receipt(result)
+        .is_provider_auth()
 }
 
 /// Extracts the bounded failure message from a stored `run_task` command result envelope.
 #[must_use]
 pub(crate) fn stored_result_failure_message(result: &Value) -> Option<String> {
-    let inner = result.get("result").unwrap_or(result);
+    let inner = super::projection::task_result(result);
     let message = inner
         .get("failure")
         .and_then(|failure| failure.get("message"))
@@ -212,6 +214,29 @@ pub(crate) fn stored_result_failure_message(result: &Value) -> Option<String> {
         .filter(|text| !text.trim().is_empty())
 }
 
+// Cancelled runs have no failure columns. Older run_task receipts can still
+// contain the withdrawn handler failure alongside the final delivery error.
+fn cancelled_lease_loss(status: RunStatus, receipt: &Value) -> Option<FailureSummaryView> {
+    let error = receipt.get("error")?;
+    if status != RunStatus::Cancelled
+        || receipt.get("status")?.as_str()? != "cancelled"
+        || error.get("code")?.as_str()? != FailureReason::LeaseLost.as_str()
+    {
+        return None;
+    }
+    Some(FailureSummaryView {
+        class: atrium_core::FailureClass::Infrastructure.into(),
+        reason: FailureReason::LeaseLost.into(),
+        message: error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(|text| redact_bounded(text, 1_000))
+            .filter(|text| !text.trim().is_empty()),
+        provider_auth_required: false,
+        merge_reconciliation_required: false,
+    })
+}
+
 /// HTTP and MCP need the same diagnosis even if the latest event page is
 /// incomplete. Only the server's command history establishes a merge attempt.
 pub(crate) async fn failure_summary(
@@ -220,7 +245,7 @@ pub(crate) async fn failure_summary(
     result: Option<&Value>,
 ) -> Result<Option<FailureSummaryView>, QueueError> {
     let (Some(class), Some(reason)) = (run.failure_class, run.failure_reason) else {
-        return Ok(None);
+        return Ok(result.and_then(|receipt| cancelled_lease_loss(run.status, receipt)));
     };
     let merge_reconciliation_required = class.is_infrastructure()
         && crate::queue::tx::unconfirmed_merge(pool, run.task_id, Some(run.id)).await?;
@@ -228,7 +253,12 @@ pub(crate) async fn failure_summary(
         class: class.into(),
         reason: reason.into(),
         message: result.and_then(stored_result_failure_message),
-        provider_auth_required: run_provider_auth_required_for_evidence(pool, run.id, result)
+        provider_auth_required: matches!(
+            reason,
+            FailureReason::ReviewerConfigFailed
+                | FailureReason::ConfigurationFailed
+                | FailureReason::OpencodeFailed
+        ) && run_provider_auth_required_for_evidence(pool, run.id, result)
             .await?,
         merge_reconciliation_required,
     }))
@@ -695,6 +725,24 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
     {
         next_command_id = enqueue_retry_in_tx(tx, &mut updated_task, actor, now).await?;
     }
+    let retry_delay_ms = (reason == FailureReason::VerificationUnavailable
+        && next_command_id.is_some())
+    .then(|| verification_unavailable_retry_delay_ms(updated_task.infra_attempts));
+    let retry_available_at =
+        if let (Some(command_id), Some(delay_ms)) = (next_command_id, retry_delay_ms) {
+            let available_at = now + time::Duration::milliseconds(delay_ms);
+            sqlx::query(
+                "UPDATE worker_commands SET available_at = $1 \
+             WHERE id = $2 AND status = 'queued'",
+            )
+            .bind(available_at)
+            .bind(command_id)
+            .execute(tx.as_mut())
+            .await?;
+            Some(available_at)
+        } else {
+            None
+        };
     let outcome = if next_command_id.is_some() {
         "auto_takeover"
     } else if resolution.is_blocked() {
@@ -720,8 +768,14 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
             "task_status": updated_task.status.as_str(),
             "run_status": updated_run.status.as_str(),
             "next_command_id": next_command_id,
+            "retry_delay_ms": retry_delay_ms,
+            "retry_available_at_ms": retry_available_at.and_then(|at| {
+                i64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
+            }),
             "next_step": if outcome == "budget_blocked" {
                 "Infrastructure budget is exhausted and the task is blocked for a human. Check the worker/connection, then unblock the task."
+            } else if outcome == "auto_takeover" && retry_delay_ms.is_some() {
+                "The task was requeued automatically without consuming a task attempt; the verification step will retry after the backoff."
             } else if outcome == "auto_takeover" {
                 "The task was requeued automatically without consuming a task attempt; a worker will take over."
             } else if let Some(reason) = waiting_for_evidence {
@@ -752,6 +806,7 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
             "attempts_used": updated_task.attempts_used,
             "infra_attempts": updated_task.infra_attempts,
             "next_command_id": next_command_id,
+            "retry_delay_ms": retry_delay_ms,
         }),
     )
     .await?;
@@ -890,6 +945,42 @@ pub(crate) async fn record_merge_infra_attempt_in_tx(
 mod tests {
     use super::*;
     use atrium_contracts::domain::FailureReason as WireFailureReason;
+
+    #[test]
+    fn cancelled_lease_loss_requires_the_final_delivery_code() {
+        let mut receipt = json!({
+            "status":"cancelled",
+            "error":{"code":"cancelled","message":"lease_lost","details":{"provider_auth_required":true}},
+            "result":{"failure":{"reason":"lease_lost","message":"obsolete"},
+                      "reviewer":{"failure":{"message":"obsolete reviewer"}}}
+        });
+        assert!(cancelled_lease_loss(RunStatus::Cancelled, &receipt).is_none());
+        receipt["error"]["code"] = json!("lease_lost");
+        receipt["error"]["message"] = Value::Null;
+        let summary = cancelled_lease_loss(RunStatus::Cancelled, &receipt).unwrap();
+        assert_eq!(summary.reason, WireFailureReason::LeaseLost);
+        assert_eq!(summary.message, None);
+        assert!(!summary.provider_auth_required && !summary.merge_reconciliation_required);
+        for status in [RunStatus::Failed, RunStatus::Succeeded, RunStatus::Running] {
+            assert!(cancelled_lease_loss(status, &receipt).is_none());
+        }
+        receipt["status"] = json!("failed");
+        assert!(cancelled_lease_loss(RunStatus::Cancelled, &receipt).is_none());
+        let expiry = json!({"failure_reason":"lease_lost"});
+        assert!(cancelled_lease_loss(RunStatus::Cancelled, &expiry).is_none());
+    }
+
+    #[test]
+    fn recovery_guidance_checks_readiness_before_resuming() {
+        for step in [PROVIDER_AUTH_NEXT_STEP, PROVIDER_CONFIG_NEXT_STEP] {
+            let step = step.to_ascii_lowercase();
+            let unblock = step.find("unblock").unwrap();
+            let resume = step.find("resume").unwrap();
+            assert!(unblock < resume, "{step}");
+            assert!(step[unblock..resume].contains("ready"));
+            assert!(step[unblock..resume].contains("budget"));
+        }
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]

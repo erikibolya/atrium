@@ -63,8 +63,7 @@ describe("P9-08 permanent delete confirmation UI", () => {
         }),
       },
     });
-    render(<HubModule api={api} preferencesCache={memoryCache()} />);
-    await screen.findByText("Add receipt PDF export");
+    render(<HubModule api={api} preferencesCache={memoryCache()} initialProjectId={PROJECT_ID} />);
     const settings = await openProjectSettings(user);
 
     await user.click(within(settings).getByRole("button", { name: "Delete permanently" }));

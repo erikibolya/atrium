@@ -51,7 +51,7 @@ import type { HubPermissions } from "./permissions";
 import { AcceptancePanel, acceptanceReason } from "./AcceptancePanel";
 import { attentionLabel } from "./attention";
 import { localizedRoleName } from "./model-display";
-import { TaskRecoveryDialog, recoveryOptions, type RecoveryTarget } from "./TaskRecovery";
+import { TaskRecoveryDialog, UnblockNotice, recoveryOptions, type RecoveryTarget } from "./TaskRecovery";
 import { Submission } from "./Submission";
 import { PermanentDeleteDialog } from "./PermanentDeleteDialog";
 import { RemediationChatPanel } from "./RemediationChatPanel";
@@ -61,6 +61,8 @@ import {
   RunEscalationNotice,
   RunEscalationSkipNotice,
 } from "./RunEscalationNotice";
+import { VerifyResult } from "./VerifyResult";
+import { RunUsage, selectRunUsage } from "./RunUsage";
 import { RunFailureNotice } from "./RunFailureNotice";
 import { checkRunList, useRunEvidence } from "./useRunEvidence";
 import { checkProjectTasks, useTaskDeployments } from "./taskData";
@@ -80,6 +82,7 @@ import {
   type TaskStatus,
   type TaskView,
   type UnblockRequest,
+  type UnblockResponse,
   type UpdateTaskInput,
 } from "./types";
 
@@ -253,7 +256,7 @@ export function TaskDetail({
 
   const [pendingAction, setPendingAction] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<unknown>(null);
-  const [notice, setNotice] = React.useState<Notice | null>(null);
+  const [notice, setNotice] = React.useState<Notice | { unblock: UnblockResponse } | null>(null);
   const [proofOpen, setProofOpen] = React.useState(false);
   const proofId = React.useId();
   const [selectedRunId, setSelectedRunId] = React.useState<string | undefined>(undefined);
@@ -313,6 +316,9 @@ export function TaskDetail({
       await action();
     } catch (caught) {
       setActionError(caught);
+      if (key === "unblock" && caught instanceof HubApiError && caught.status === 409) {
+        reloadAfterMutation();
+      }
     } finally {
       setPendingAction(null);
     }
@@ -516,6 +522,7 @@ export function TaskDetail({
 
   const openRecovery = (mode: RecoveryTarget["mode"]) => {
     setActionError(null);
+    setNotice(null);
     setRecovery({ ...options, mode });
   };
   const recoveryChanged = recovery !== null && (actionDenied || pendingSnapshot || recovery.taskId !== task.id ||
@@ -528,7 +535,7 @@ export function TaskDetail({
       const result = await api.unblockTask(task.id, input);
       setTaskCache(result.task);
       setRecovery(null);
-      setNotice({ key: "task.action.unblockDone" });
+      setNotice({ unblock: result });
       reloadAfterMutation();
     });
   };
@@ -783,16 +790,18 @@ export function TaskDetail({
 
       <div className="min-h-0 flex-1 overflow-auto p-3">
         <div className="mx-auto grid max-w-5xl grid-cols-1 gap-3">
-          {notice ? (
-            <div
-              role="status"
-              aria-live="polite"
-              data-task-notice={notice.key}
-              className="rounded-md border border-success-border bg-success-bg px-3 py-2 text-xs text-success"
-            >
-              {t(notice.key, notice.params)}
-            </div>
-          ) : null}
+          <div role="status" aria-live="polite" data-task-live="true" className="empty:sr-only">
+            {notice && "unblock" in notice ? (
+              !pendingSnapshot && <UnblockNotice result={notice.unblock} task={task} reason={reasonLabel} />
+            ) : notice ? (
+              <div
+                data-task-notice={notice.key}
+                className="rounded-md border border-success-border bg-success-bg px-3 py-2 text-xs text-success"
+              >
+                {t(notice.key, notice.params)}
+              </div>
+            ) : null}
+          </div>
           {actionError && !cancelTarget && !recovery && !reviewTarget && !taskDialog ? (
             <div
               role="alert"
@@ -1822,7 +1831,7 @@ function RunEvidencePanel({
 }) {
   const { t } = i18n;
   const { run, evidence } = detail;
-  const usage = evidence.usage ?? run.usage;
+  const usageSource = selectRunUsage(detail);
   const durationMs = formatDuration(run.started_at, run.finished_at);
   const review = evidence.review;
 
@@ -1852,7 +1861,7 @@ function RunEvidencePanel({
               escalation={run.escalation}
               runId={run.id}
               events={events}
-              usage={usage}
+              usageSource={usageSource}
             />
           </div>
         ) : (
@@ -1930,43 +1939,13 @@ function RunEvidencePanel({
           </div>
         ) : null}
 
-        {evidence.verify ? (
-          <div className="mt-3" data-verify-result={evidence.verify.passed ? "passed" : "failed"}>
-            <div className="mb-1 flex flex-wrap items-center gap-1.5">
-              <h4 className="text-xs font-semibold text-secondary">{t("runs.verify")}</h4>
-              <Badge variant={evidence.verify.passed ? "success" : "danger"}>
-                {evidence.verify.passed ? t("runs.verifyPassed") : t("runs.verifyFailed")}
-              </Badge>
-              {evidence.verify.exit_code !== undefined ? (
-                <Badge variant="outline">
-                  {t("runs.exitCode", { code: evidence.verify.exit_code })}
-                </Badge>
-              ) : null}
-            </div>
-            {evidence.verify.command ? (
-              <p className="font-mono text-xs text-secondary">{evidence.verify.command}</p>
-            ) : null}
-            <h5 className="mt-1 text-xs uppercase tracking-wide text-muted">{t("runs.verifyOutput")}</h5>
-            <pre className="max-h-48 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-xs text-primary">
-              {evidence.verify.output ?? "—"}
-            </pre>
-          </div>
-        ) : null}
+        {evidence.verify && <VerifyResult verify={evidence.verify} className="mt-3" />}
 
         <div className="mt-3 grid gap-2 sm:grid-cols-2">
           <div className="rounded-sm border border-subtle bg-panel-raised p-2">
             <h4 className="mb-1 text-xs font-semibold text-secondary">{t("runs.agentStats")}</h4>
             <dl className="grid grid-cols-2 gap-1 text-xs">
-              <dt className="text-muted">{t("runs.tokensIn")}</dt>
-              <dd className="text-right text-primary">
-                {i18n.formatNumber(usage?.input_tokens ?? 0)}
-              </dd>
-              <dt className="text-muted">{t("runs.tokensOut")}</dt>
-              <dd className="text-right text-primary">
-                {i18n.formatNumber(usage?.output_tokens ?? 0)}
-              </dd>
-              <dt className="text-muted">{t("runs.cost")}</dt>
-              <dd className="text-right text-primary">{i18n.formatCost(usage?.cost_micros ?? 0)}</dd>
+              <RunUsage source={usageSource} />
               <dt className="text-muted">{t("runs.eventsCount", { count: events.length })}</dt>
               <dd className="text-right text-primary">
                 {t("task.field.attemptsValue", {

@@ -264,7 +264,8 @@ describe("Hub navigation and partial loading", () => {
     expect(within(remaining).getByText("Second project")).toBeVisible();
     expect(confirm.queryByLabelText(/Replacement project/)).toBeNull();
     expect(confirm.getByRole("alert")).toHaveTextContent("Could not load archived projects");
-    await user.type(confirm.getByLabelText("Type the exact name to confirm"), "Checkout Revamp");
+    await user.click(confirm.getByLabelText("Type the exact name to confirm"));
+    await user.paste("Checkout Revamp");
     await user.click(confirm.getByRole("button", { name: "Delete permanently" }));
     await waitFor(() => expect(api.state.projects).toMatchObject([{ id: "second", status: "active" }]));
     expect(api.calls.find(c => c.method === "permanentlyDeleteProject")?.args).toEqual([
@@ -612,7 +613,8 @@ describe("Hub task authoring and editing", () => {
     await screen.findByText("Add receipt PDF export");
     await user.click(screen.getByRole("button", {name:"New task"}));
     const dialog = within(await screen.findByRole("dialog",{name:"New task"}));
-    await user.type(dialog.getByLabelText("Message"), "Pilot task\nCheck the worker.");
+    await user.click(dialog.getByLabelText("Message"));
+    await user.paste("Pilot task\nCheck the worker.");
     await user.click(dialog.getByRole("button",{name:"Advanced"}));
     await user.selectOptions(dialog.getByLabelText("Role"), "programmer");
     await user.type(dialog.getByLabelText("Acceptance criteria (optional)"),"Tests pass");
@@ -635,15 +637,11 @@ describe("Hub task authoring and editing", () => {
     await user.click(screen.getByRole("button", { name: "New task" }));
     const dialog = await screen.findByRole("dialog", { name: "New task" });
     expect(within(dialog).queryByLabelText("Title")).not.toBeInTheDocument();
-    await user.type(
-      within(dialog).getByLabelText("Message"),
-      "Ship audit report\nWrite the audit summary.",
-    );
+    await user.click(within(dialog).getByLabelText("Message"));
+    await user.paste("Ship audit report\nWrite the audit summary.");
     await user.click(within(dialog).getByRole("button", { name: "Advanced" }));
-    await user.type(
-      within(dialog).getByLabelText("Acceptance criteria (optional)"),
-      "Report lists all findings.",
-    );
+    await user.click(within(dialog).getByLabelText("Acceptance criteria (optional)"));
+    await user.paste("Report lists all findings.");
     await user.selectOptions(within(dialog).getByLabelText("Kind"), "audit");
     const priority = within(dialog).getByLabelText("Priority");
     await user.clear(priority);
@@ -678,10 +676,8 @@ describe("Hub task authoring and editing", () => {
     await user.click(screen.getByRole("button", { name: "New task" }));
     const dialog = await screen.findByRole("dialog", { name: "New task" });
     expect(within(dialog).queryByLabelText("Title")).not.toBeInTheDocument();
-    await user.type(
-      within(dialog).getByLabelText("Message"),
-      "Export receipts for last month",
-    );
+    await user.click(within(dialog).getByLabelText("Message"));
+    await user.paste("Export receipts for last month");
     const file = new File(["receipt-image"], "receipt.png", { type: "image/png" });
     await user.upload(within(dialog).getByLabelText("Attach files"), file);
     await waitFor(() =>
@@ -711,7 +707,6 @@ describe("Hub task authoring and editing", () => {
   }, 20000);
 
   it("shows task attachments in task detail", async () => {
-    const user = userEvent.setup();
     const api = createFakeHubApi();
     api.state.artifacts = [
       {
@@ -726,9 +721,7 @@ describe("Hub task authoring and editing", () => {
         created_at: "2026-12-15T11:00:00.000Z",
       },
     ];
-    render(<HubModule api={api} preferencesCache={memoryCache()} />);
-    await screen.findByText("Add receipt PDF export");
-    await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
+    render(<HubModule api={api} initialProjectId={PROJECT_ID} initialTaskId={TASK_ID} preferencesCache={memoryCache()} />);
     const detail = await screen.findByRole("region", { name: "Overview" });
     const section = await within(detail).findByRole("heading", { name: "Attachments" });
     expect(section.parentElement).toHaveTextContent("receipt.png");
@@ -762,13 +755,16 @@ describe("Hub task authoring and editing", () => {
     let dialog = await screen.findByRole("dialog", { name: "Edit task" });
     const titleInput = within(dialog).getByLabelText("Title");
     await user.clear(titleInput);
-    await user.type(titleInput, "Edited receipt task");
+    await user.click(titleInput);
+    await user.paste("Edited receipt task");
     const descriptionInput = within(dialog).getByLabelText("Description");
     await user.clear(descriptionInput);
-    await user.type(descriptionInput, "Updated description");
+    await user.click(descriptionInput);
+    await user.paste("Updated description");
     const acceptanceInput = within(dialog).getByLabelText("Acceptance criteria");
     await user.clear(acceptanceInput);
-    await user.type(acceptanceInput, "Updated acceptance");
+    await user.click(acceptanceInput);
+    await user.paste("Updated acceptance");
     const priorityInput = within(dialog).getByLabelText("Priority");
     await user.clear(priorityInput);
     await user.type(priorityInput, "9");
@@ -795,7 +791,8 @@ describe("Hub task authoring and editing", () => {
     dialog = await screen.findByRole("dialog", { name: "Edit retry guidance" });
     const guidance = within(dialog).getByLabelText("Retry guidance");
     await user.clear(guidance);
-    await user.type(guidance, "Check the new regression test.");
+    await user.click(guidance);
+    await user.paste("Check the new regression test.");
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Edit retry guidance" })).not.toBeInTheDocument(),
@@ -834,7 +831,8 @@ describe("Hub project creation, settings and lifecycle", () => {
     await user.click(await screen.findByRole("menuitem", { name: "New project" }));
     const dialog = await screen.findByRole("dialog", { name: "Create project" });
     await user.type(within(dialog).getByLabelText("Project name"), "Payments v2");
-    await user.type(within(dialog).getByLabelText("Repository URL (optional)"), "https://github.com/acme/payments");
+    await user.click(within(dialog).getByLabelText("Repository URL (optional)"));
+    await user.paste("https://github.com/acme/payments");
     const branch = within(dialog).getByLabelText("Default branch");
     await user.clear(branch);
     await user.type(branch, "main");
@@ -892,16 +890,19 @@ describe("Hub project creation, settings and lifecycle", () => {
 
     const nameInput = within(dialog).getByLabelText("Project name");
     await user.clear(nameInput);
-    await user.type(nameInput, "Checkout Revamp 2");
+    await user.click(nameInput);
+    await user.paste("Checkout Revamp 2");
     const repoInput = within(dialog).getByLabelText("Repository URL (optional)");
     await user.clear(repoInput);
-    await user.type(repoInput, "https://github.com/acme/checkout-v2");
+    await user.click(repoInput);
+    await user.paste("https://github.com/acme/checkout-v2");
     const branchInput = within(dialog).getByLabelText("Default branch");
     await user.clear(branchInput);
     await user.type(branchInput, "main");
     const verifyInput = within(dialog).getByLabelText("Verify command (optional)");
     await user.clear(verifyInput);
-    await user.type(verifyInput, "npm run verify:ci");
+    await user.click(verifyInput);
+    await user.paste("npm run verify:ci");
     await user.selectOptions(within(dialog).getByLabelText("Review policy"), "full_autonomy");
     await user.click(within(dialog).getByRole("button", { name: "Save project" }));
 

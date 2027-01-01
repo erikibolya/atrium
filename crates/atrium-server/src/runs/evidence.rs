@@ -8,6 +8,7 @@
 //! payloads again before insert.
 
 use atrium_contracts::common::TokenUsage;
+use atrium_contracts::validation::JsonSize;
 use atrium_contracts::worker::{CommandError, ReviewerOutcome, RunTaskResult, WorkerArtifactRef};
 use atrium_core::redaction::{RedactionConfig, bound_text};
 use serde_json::{Map, Value, json};
@@ -98,11 +99,10 @@ fn error_json(error: &CommandError) -> Value {
 
 fn bounded_json(value: &Value, max_bytes: usize) -> Value {
     let redacted = RedactionConfig::default().redact_json_value(value);
-    let bytes = serde_json::to_vec(&redacted).map_or(usize::MAX, |bytes| bytes.len());
-    if bytes <= max_bytes {
-        redacted
-    } else {
-        json!({ "truncated": true, "bytes": bytes })
+    match JsonSize::measure(&redacted) {
+        Ok(size) if size.required() <= max_bytes => redacted,
+        Ok(size) => json!({ "truncated": true, "bytes": size.compact }),
+        Err(_) => json!({ "truncated": true }),
     }
 }
 
@@ -144,15 +144,24 @@ fn reviewer_json(reviewer: &ReviewerOutcome) -> Value {
     })
 }
 
+/// Bound the redacted text, counting any additional truncation at this surface.
+/// Redaction itself (including a shorter replacement) is not a truncation.
+pub(crate) fn verify_output(text: &str, limit: usize) -> (String, bool) {
+    let redacted = RedactionConfig::default().redact_text(text);
+    let truncated = redacted.chars().nth(limit).is_some();
+    (bound_text(&redacted, limit), truncated)
+}
+
 fn verify_json(result: &RunTaskResult) -> Option<Value> {
     result.verify.as_ref().map(|verify| {
+        let (output, truncated) = verify_output(&verify.output, 8_000);
         json!({
             "command": redact_bounded(&verify.command, 4_000),
             "exit_code": verify.exit_code,
             "timed_out": verify.timed_out,
             "duration_ms": verify.duration_ms,
-            "output_truncated": verify.output_truncated,
-            "output": redact_bounded(&verify.output, 8_000),
+            "output_truncated": verify.output_truncated || truncated,
+            "output": output,
         })
     })
 }
@@ -209,6 +218,12 @@ fn compact_evidence_payload(
         if let Some(verify) = result.verify.as_ref() {
             map.insert("verify_exit_code".to_owned(), json!(verify.exit_code));
             map.insert("verify_timed_out".to_owned(), Value::Bool(verify.timed_out));
+            map.insert("verify_duration_ms".to_owned(), json!(verify.duration_ms));
+            map.insert(
+                "verify_output_truncated".to_owned(),
+                json!(verify.output_truncated),
+            );
+            map.insert("verify_output_omitted".to_owned(), Value::Bool(true));
         }
         if let Some(reviewer) = result.reviewer.as_ref() {
             map.insert(
@@ -404,8 +419,7 @@ fn evidence_payload(
     map.insert("artifacts".to_owned(), Value::Array(artifacts));
 
     let redacted = RedactionConfig::default().redact_json_value(&Value::Object(map));
-    let bytes = serde_json::to_vec(&redacted).map_or(usize::MAX, |bytes| bytes.len());
-    if bytes <= MAX_EVIDENCE_BYTES {
+    if JsonSize::measure(&redacted).is_ok_and(|size| size.required() <= MAX_EVIDENCE_BYTES) {
         redacted
     } else {
         compact_evidence_payload(parsed, result, task, run)

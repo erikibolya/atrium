@@ -527,6 +527,55 @@ fn static_config_value(entries: &[(&str, serde_json::Value)]) -> Metadata {
 }
 
 #[test]
+fn static_html_markdown_is_plain_text_without_reclassifying_unknown_binaries() {
+    let root = unique_temp("static-markdown");
+    let source = root.join("source");
+    fs::create_dir_all(root.join("out")).unwrap();
+    let markdown = "# Checkout\n\nPříliš žluťoučký kůň.\n";
+    let names = ["README.md", "notes.markdown", "Guide.MD", "About.MarkDown"];
+    write_tree(
+        &source,
+        &[("index.html", "<html><body>Checkout</body></html>")],
+    );
+    for name in names {
+        fs::write(source.join(name), markdown).unwrap();
+    }
+    fs::write(source.join("unknown.bin"), [0xff, 0x00, 0x80]).unwrap();
+    let request = request(
+        "9f2c1ab",
+        RenderAction::Render,
+        RendererAdapter::StaticHtml,
+        Metadata::new(),
+    );
+    let (messages, stderr, code) = run_adapter_direct(&root, &request);
+    assert_eq!(code, 0, "{stderr}");
+    let Some(AdapterMessage::Result { manifest }) = messages.last() else {
+        panic!("expected render result: {:?}", messages.last());
+    };
+    manifest.validate_against(&request).unwrap();
+    let artifact = |name: &str| {
+        let path = format!("variants/desktop/{name}");
+        manifest.artifacts.iter().find(|a| a.path == path).unwrap()
+    };
+    assert_eq!(artifact("unknown.bin").mime, "application/octet-stream");
+    for name in names {
+        let file = artifact(name);
+        assert_eq!(file.kind, RenderArtifactKind::Asset);
+        assert_eq!(file.mime, "text/plain", "{name}");
+        assert_eq!(file.size_bytes, markdown.len() as u64);
+        assert_eq!(
+            file.sha256.as_str(),
+            atrium_core::renderer::sha256_wire(markdown.as_bytes())
+        );
+        assert_eq!(
+            fs::read(root.join("out").join(&file.path)).unwrap(),
+            markdown.as_bytes()
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn static_html_direct_protocol_conformance_and_error_messages() {
     let root = unique_temp("static-direct");
     let workspace = root.join("work");

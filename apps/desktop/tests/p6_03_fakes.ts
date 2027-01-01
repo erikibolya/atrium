@@ -1225,6 +1225,22 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
   };
   const originalBoard = clone(state.board);
   const calls: Array<{ method: string; args: unknown[] }> = [];
+  function findReport(sessionId: string, version?: number) {
+    const report = state.autonomyReports
+      .filter(item => item.session_id === sessionId && (version === undefined || item.version === version))
+      .sort((a, b) => b.version - a.version)[0];
+    if (!report) throw new HubApiError(404, { code: "not_found", message: "Report not found." });
+    return report;
+  }
+
+  function featurePage(sessionId: string, cursor?: string) {
+    const features = state.autonomyFeatures.filter(feature => feature.session_id === sessionId);
+    const start = cursor === undefined ? 0 : Number(cursor);
+    const items = features.slice(start, start + 200);
+    const end = start + items.length;
+    return { items, has_more: end < features.length, next_cursor: end < features.length ? String(end) : undefined };
+  }
+
   const api: FakeHubApi = {
     state,
     calls,
@@ -3101,9 +3117,11 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       calls.push({ method: "getAutonomySession", args: [projectId, sessionId] });
       const session = state.autonomySessions.find((item) => item.id === sessionId);
       if (!session) throw new HubApiError(404, { code: "not_found", message: "Session not found." });
+      const page = featurePage(sessionId);
       return clone({
         ...session,
-        features: state.autonomyFeatures.filter((feature) => feature.session_id === sessionId),
+        features: page.items,
+        features_next_cursor: page.next_cursor,
       });
     },
     async stopAutonomySession(projectId, sessionId, detail) {
@@ -3119,17 +3137,14 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     },
     async getAutonomyReport(projectId, sessionId, version) {
       calls.push({ method: "getAutonomyReport", args: [projectId, sessionId, version] });
-      const report = state.autonomyReports.find(
-        (item) =>
-          item.session_id === sessionId && (version === undefined || item.version === version),
-      );
-      if (!report) throw new HubApiError(404, { code: "not_found", message: "Report not found." });
-      return clone(report);
+      return clone(findReport(sessionId, version));
     },
-    async markAutonomyReportReviewed(projectId, sessionId, note) {
-      calls.push({ method: "markAutonomyReportReviewed", args: [projectId, sessionId, note] });
-      const report = state.autonomyReports.find((item) => item.session_id === sessionId);
-      if (!report) throw new HubApiError(404, { code: "not_found", message: "Report not found." });
+    async markAutonomyReportReviewed(projectId, sessionId, note, expectedVersion) {
+      calls.push({ method: "markAutonomyReportReviewed", args: [projectId, sessionId, note, expectedVersion] });
+      const report = findReport(sessionId);
+      if (expectedVersion !== undefined && expectedVersion !== report.version) {
+        throw new HubApiError(409, { code: "conflict", message: "Report version changed." });
+      }
       if (!report.reviewed_at) {
         report.reviewed_at = "2026-12-16T11:00:00.000Z";
         report.reviewed_by = state.session.account.id;
@@ -3139,10 +3154,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     },
     async regenerateAutonomyReport(projectId, sessionId) {
       calls.push({ method: "regenerateAutonomyReport", args: [projectId, sessionId] });
-      const latest = state.autonomyReports
-        .filter((item) => item.session_id === sessionId)
-        .sort((a, b) => b.version - a.version)[0];
-      if (!latest) throw new HubApiError(404, { code: "not_found", message: "Report not found." });
+      const latest = findReport(sessionId);
       const next: AutonomyReportView = {
         ...clone(latest),
         id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(20 + latest.version).padStart(2, "0")}`,
@@ -3161,9 +3173,9 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       }
       return clone(next);
     },
-    async listAutonomySessionFeatures(projectId, sessionId) {
-      calls.push({ method: "listAutonomySessionFeatures", args: [projectId, sessionId] });
-      return clone(state.autonomyFeatures.filter((feature) => feature.session_id === sessionId));
+    async listAutonomySessionFeatures(projectId, sessionId, cursor) {
+      calls.push({ method: "listAutonomySessionFeatures", args: [projectId, sessionId, cursor] });
+      return clone(featurePage(sessionId, cursor));
     },
     async decideAutonomyFeature(projectId, sessionId, taskId, input) {
       calls.push({

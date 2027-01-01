@@ -7,8 +7,39 @@ import { localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
 import {
   HubApiError, type ReviewFinding, type SplitTaskRequest, type TaskFeedbackView,
-  type TaskView, type UnblockRequest,
+  type TaskView, type UnblockRequest, type UnblockResponse,
 } from "./types";
+
+export function UnblockNotice({ result, task, reason }: {
+  result: UnblockResponse;
+  task: TaskView;
+  reason?: string;
+}) {
+  const { t } = useHubI18n();
+  const snapshot = result.task;
+  if (snapshot.id !== task.id || snapshot.project_id !== task.project_id ||
+      snapshot.revision !== task.revision || snapshot.status !== task.status ||
+      snapshot.needs_attention_reason !== task.needs_attention_reason) return null;
+
+  // On replay the task is current, but the command ID belongs to the original event.
+  const command = result.next_command_id?.trim();
+  const blocked = task.status === "blocked";
+  const message = blocked && reason
+    ? t("task.action.unblockBlocked", { reason })
+    : task.status !== "ready"
+      ? t("task.action.unblockStatus", { status: t(`status.${task.status}`) })
+      : command
+        ? t("task.action.unblockCommand", { command })
+        : t("task.action.unblockNoCommand");
+  return (
+    <div data-task-notice="unblock"
+      className={`rounded-md border px-3 py-2 text-xs [overflow-wrap:anywhere] ${blocked
+        ? "border-warning-border bg-warning-bg text-warning"
+        : "border-default bg-panel text-primary"}`}>
+      {message}
+    </div>
+  );
+}
 
 // Match the server's split keys without folding case in non-ASCII characters.
 function splitKey(value: string) {
@@ -79,7 +110,8 @@ export function TaskRecoveryDialog({ target, stale, working, error, onClose, onU
   const guided = evidence || target.needsScope || (target.guidance === "extra_attempts" && grant > 0);
   const note = guided ? instructions : auditNote;
   const missingGrant = target.exhausted && grant === 0;
-  const conflict = stale || (error instanceof HubApiError && error.code === "revision_conflict");
+  const conflict = stale || (error instanceof HubApiError &&
+    (error.code === "revision_conflict" || (!split && error.status === 409)));
   const invalid = split
     ? duplicate || overLimit || (!lines.length && !selected.length) || selected.length > target.remaining
     : !Number.isInteger(grant) || grant < 0 || grant > target.maxGrant || missingGrant ||

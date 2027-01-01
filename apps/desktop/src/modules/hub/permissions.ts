@@ -24,6 +24,7 @@ export interface HubPermissions {
   canManageSettings: boolean;
   /** Manager-level autonomy schedule/session/proposal actions. */
   canManageAutonomy: boolean;
+  canDecideAutonomyFeature: boolean;
   canQueueTask: boolean;
   canWriteTask: boolean;
   canDeleteTask: boolean;
@@ -47,6 +48,7 @@ const NO_PERMISSIONS: HubPermissions = {
   canManageProject: false,
   canManageSettings: false,
   canManageAutonomy: false,
+  canDecideAutonomyFeature: false,
   canQueueTask: false,
   canWriteTask: false,
   canDeleteTask: false,
@@ -134,6 +136,12 @@ export function derivePermissions(
       mutatingAllowed &&
       isManager &&
       (session.principal.kind === "session" || principalHasScope(session, "project:write")),
+    // Feature decisions use TaskReview. PATs also pass the project route policy.
+    canDecideAutonomyFeature:
+      mutatingAllowed && isMember && !!project?.id &&
+      principalHasScope(session, "project:read") &&
+      principalHasScope(session, "project:write") &&
+      principalHasScope(session, "task:review"),
     canArchiveProject:
       mutatingAllowed &&
       isManager &&

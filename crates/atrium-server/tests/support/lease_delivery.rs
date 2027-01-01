@@ -18,6 +18,9 @@ use atrium_worker::runtime::{
 use axum::response::IntoResponse;
 use std::time::Duration;
 
+#[path = "lease_delivery/expiry.rs"]
+mod expiry;
+
 struct EmitTwoBatches;
 
 impl CommandHandler for EmitTwoBatches {
@@ -152,6 +155,27 @@ async fn deploy_gap_and_post_commit_timeouts_preserve_sequence_and_result() {
     let url = format!("http://{}", socket.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
 
+    let (runtime, root) = configure_worker(&url, &token.token, EmitTwoBatches);
+    let shutdown = Cancellation::new();
+    let stop = shutdown.clone();
+    let worker = tokio::spawn(async move { runtime.run_with_shutdown(stop).await });
+    let delivered = tokio::time::timeout(Duration::from_secs(90), proxy.replay.notified()).await;
+    shutdown.cancel(CommandCancelReason::Shutdown);
+    worker.await.unwrap().expect("worker shutdown");
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_delivery(&app.pool, command).await;
+    delivered.expect("result replay acknowledged");
+    assert_eq!(proxy.events.load(Ordering::SeqCst), 13);
+    assert_eq!(proxy.results.load(Ordering::SeqCst), 12);
+    db.cleanup().await.unwrap();
+}
+
+fn configure_worker(
+    url: &str,
+    token: &str,
+    handler: impl CommandHandler,
+) -> (WorkerRuntime, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!("delivery-{}", Uuid::now_v7()));
     std::fs::create_dir(&root).unwrap();
     let file = root.join("test-token");
@@ -160,11 +184,11 @@ async fn deploy_gap_and_post_commit_timeouts_preserve_sequence_and_result() {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     std::io::Write::write_all(
         &mut options.write(true).create_new(true).open(&file).unwrap(),
-        token.token.as_bytes(),
+        token.as_bytes(),
     )
     .unwrap();
     let config = WorkerConfig::from_lookup(|key| match key {
-        SERVER_URL_ENV => Some(url.clone()),
+        SERVER_URL_ENV => Some(url.to_owned()),
         TOKEN_FILE_ENV => Some(file.to_string_lossy().into_owned()),
         DATA_DIR_ENV | TOOLCHAIN_PATH_ENV => Some(root.to_string_lossy().into_owned()),
         RUNTIME_ENV => Some("fake".into()),
@@ -179,31 +203,24 @@ async fn deploy_gap_and_post_commit_timeouts_preserve_sequence_and_result() {
         DEFAULT_MAX_HEADER_BYTES,
         DEFAULT_MAX_RESPONSE_BYTES,
     );
-    let runtime = WorkerRuntime::with_client(config, client, Arc::new(EmitTwoBatches)).unwrap();
-    let shutdown = Cancellation::new();
-    let stop = shutdown.clone();
-    let worker = tokio::spawn(async move { runtime.run_with_shutdown(stop).await });
-    let delivered = tokio::time::timeout(Duration::from_secs(90), proxy.replay.notified()).await;
-    shutdown.cancel(CommandCancelReason::Shutdown);
-    worker.await.unwrap().expect("worker shutdown");
-    server.abort();
-    std::fs::remove_dir_all(root).unwrap();
+    let runtime = WorkerRuntime::with_client(config, client, Arc::new(handler)).unwrap();
+    (runtime, root)
+}
+
+async fn assert_delivery(pool: &sqlx::PgPool, command: Uuid) {
     let seq: Vec<i64> = sqlx::query_scalar(
         "SELECT worker_seq FROM events WHERE command_id=$1 AND worker_seq IS NOT NULL ORDER BY seq",
     )
     .bind(command)
-    .fetch_all(&app.pool)
+    .fetch_all(pool)
     .await
     .unwrap();
     assert_eq!(seq, (1..=31).collect::<Vec<_>>());
-    delivered.expect("result replay acknowledged");
-    assert_eq!(proxy.events.load(Ordering::SeqCst), 13);
-    assert_eq!(proxy.results.load(Ordering::SeqCst), 12);
     let audit: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_events WHERE action='queue.command_completed' AND target_id=$1",
     )
     .bind(command)
-    .fetch_one(&app.pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     assert_eq!(audit, 1);
@@ -212,7 +229,7 @@ async fn deploy_gap_and_post_commit_timeouts_preserve_sequence_and_result() {
          JOIN runs r ON r.id=c.run_id WHERE c.id=$1",
     )
     .bind(command)
-    .fetch_one(&app.pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     assert_eq!(state, ("review".into(), "waiting_for_approval".into()));
@@ -220,9 +237,8 @@ async fn deploy_gap_and_post_commit_timeouts_preserve_sequence_and_result() {
         "SELECT status, result->'result'->>'summary' FROM worker_commands WHERE id=$1",
     )
     .bind(command)
-    .fetch_one(&app.pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     assert_eq!(stored, ("completed".into(), "Delivered once".into()));
-    db.cleanup().await.unwrap();
 }

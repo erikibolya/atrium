@@ -22,6 +22,7 @@ pub mod completion;
 pub(crate) mod evidence;
 pub(crate) mod failure;
 pub mod feedback;
+pub(crate) mod projection;
 pub(crate) mod result;
 
 pub use completion::RunsCompletionHook;

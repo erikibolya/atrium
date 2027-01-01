@@ -66,11 +66,14 @@ pub use escalation::{
 pub use failure::{
     FailureClass, FailureReason, MSB3026, MSB3027, PROVIDER_AUTH_ERROR_CODE,
     PROVIDER_AUTH_EXPIRED_DIAGNOSTIC, PROVIDER_CONFIG_ERROR_CODE, RunFailureClassifier,
-    agent_error_failure_reason, classify_failure, configuration_agent_error_code,
-    contains_configuration_agent_error_text, contains_missing_toolchain_marker,
-    contains_msb_lock_marker, contains_provider_auth_error_text, is_configuration_agent_error,
+    VERIFICATION_UNAVAILABLE_RETRY_BASE_MS, VERIFICATION_UNAVAILABLE_RETRY_MAX_MS,
+    VERIFY_UNAVAILABLE_EXIT_CODE, VERIFY_UNAVAILABLE_MARKER, agent_error_failure_reason,
+    classify_failure, configuration_agent_error_code, contains_configuration_agent_error_text,
+    contains_missing_toolchain_marker, contains_msb_lock_marker, contains_provider_auth_error_text,
+    contains_verify_unavailable_marker, is_configuration_agent_error,
     is_configuration_agent_error_code, is_infrastructure, is_provider_auth_error,
-    is_provider_auth_error_code, is_task_attributable_failure,
+    is_provider_auth_error_code, is_task_attributable_failure, is_verify_unavailable,
+    verification_unavailable_retry_delay_ms,
 };
 pub use fair_share::{ProjectShare, allocate, choose_next, next_rotation};
 pub use goal::ParentGoalStatusRule;

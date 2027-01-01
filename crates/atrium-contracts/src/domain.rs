@@ -172,6 +172,8 @@ wire_enum! {
         Infrastructure => "infrastructure" => Infrastructure,
         /// A real compile, build or test failure attributable to the task.
         VerifyFailed => "verify_failed" => VerifyFailed,
+        /// An essential verification dependency or service was unavailable.
+        VerificationUnavailable => "verification_unavailable" => VerificationUnavailable,
         /// The verify command left the worktree dirty.
         VerifyDirtyTree => "verify_dirty_tree" => VerifyDirtyTree,
         /// The run produced no diff while a non-empty diff is required.
@@ -321,6 +323,20 @@ pub struct ReviewFinding {
     pub severity: ReviewFindingSeverity,
     /// Finding message text.
     pub message: String,
+}
+
+impl ReviewFinding {
+    /// Shortens already redacted fields for transport or display, retaining
+    /// distinct locations and the human-evidence requirement.
+    #[must_use]
+    pub fn bounded(&self, file_limit: usize, message_limit: usize) -> Self {
+        use atrium_core::ReviewFeedbackPolicy;
+        Self {
+            file: ReviewFeedbackPolicy::bounded_location(&self.file, file_limit),
+            message: ReviewFeedbackPolicy::bounded_evidence(&self.message, message_limit),
+            ..*self
+        }
+    }
 }
 
 impl From<atrium_core::ReviewFinding> for ReviewFinding {

@@ -253,3 +253,31 @@ and six `large_futures` errors in API/review/completion, reproduced with the
 original server sources. The diagnostic `--no-deps` run also reports existing
 worker E2E future sizes and `assigning_clones` in the old invalid-token helper.
 No warnings remain on the added lines. `git diff --check` passed.
+
+## Lease clock, cancellation and shutdown follow-up
+
+The worker anchors server expiries once per command to a registration or
+heartbeat sample. Synchronized clocks use the local receive time; skewed clocks
+use the request start as the conservative origin. Claim processing before the
+server issues the lease does not consume it, while response transport after issue
+counts against the deadline. `renewal::skewed_clock_*` and
+`renewal::claim_processing_before_issue_does_not_consume_a_synchronized_lease`
+cover clocks ahead and behind the server and a synchronized delayed claim. A
+late renewal acknowledgement cannot revive an expired command.
+
+Periodic renewal and phase authorization share the same live deadline. When a
+phase gate extends the lease, the in-flight periodic HTTP request continues;
+an explicit revocation or lease-loss response is not discarded. Lost renewal
+acknowledgements, a cancelled legacy retry overriding a stale verify failure,
+and queued replacement cleanup are covered by `p2_02_worker_db::lease_delivery::expiry`
+and the eight `command_cleanup_` runtime tests. Only a cancelled result carrying
+actual usage is delivered after lease loss; revocation sends no result.
+
+Graceful shutdown waits up to 45 seconds for delivered work and uses a 5 second
+short or fatal drain. A 429 honours `Retry-After` for usage-bearing cancelled
+results, while a long transient 503 can downgrade promptly. Both paths keep the
+original 130 input, 30 output and 90 micros of usage exactly once; see
+`shutdown_during_rate_limit_waits_for_retry_after_and_preserves_cancelled_usage_once_over_http`.
+
+The final isolated workspace run on 2027-01-01 passed 3223 tests (22 ignored)
+over 2030 PostgreSQL test databases, with Clippy and formatting clean.

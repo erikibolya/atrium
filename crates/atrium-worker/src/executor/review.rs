@@ -15,6 +15,7 @@
 
 use atrium_contracts::domain::{ReviewFinding, ReviewFindingSeverity, ReviewVerdict};
 use atrium_contracts::worker::RunTaskPayload;
+use atrium_core::ReviewFeedbackPolicy;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -163,25 +164,36 @@ pub(super) fn parse_reviewer_verdict(
         if finding.line == Some(0) {
             return Err("Reviewer finding line numbers start at 1.");
         }
-        findings.push(ReviewFinding {
-            file: redactor.text(finding.file.trim(), MAX_FINDING_FILE_CHARS),
+        let redacted = ReviewFinding {
+            file: redactor.config().redact_text(finding.file.trim()),
             line: finding.line,
             severity,
-            message: redactor.text(message, MAX_FINDING_MESSAGE_CHARS),
-        });
+            message: redactor.config().redact_text(message),
+        };
+        findings.push(redacted.bounded(MAX_FINDING_FILE_CHARS, MAX_FINDING_MESSAGE_CHARS));
     }
     let summary = parsed
         .summary
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .map(|text| redactor.text(text, MAX_SUMMARY_CHARS));
+        .map(|text| {
+            ReviewFeedbackPolicy::bounded_evidence(
+                &redactor.config().redact_text(text),
+                MAX_SUMMARY_CHARS,
+            )
+        });
     let feedback = parsed
         .feedback
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .map(|text| redactor.text(text, MAX_FEEDBACK_CHARS));
+        .map(|text| {
+            ReviewFeedbackPolicy::bounded_evidence(
+                &redactor.config().redact_text(text),
+                MAX_FEEDBACK_CHARS,
+            )
+        });
     if verdict == ReviewVerdict::Reject && findings.is_empty() && feedback.is_none() {
         return Err("A reject verdict must include a finding or non-empty feedback.");
     }

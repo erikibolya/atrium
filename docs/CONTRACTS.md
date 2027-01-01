@@ -695,6 +695,13 @@ keys/branches, never host secrets):
 default. Retries reuse the stored limit, including on legacy plans. Manual
 `design.render` keeps the 180,000 ms ceiling in §7. Both use the same artifact caps.
 
+For a manual render or preview rebuild, the worker constructs the logical upload
+path as `<output_prefix>/<manifest path>`. The HTTP receipt must match the project,
+kind, MIME type, SHA-256 and byte count. The uploader returns the logical path to
+the dispatcher. After checking that path, the dispatcher uses the exact manifest
+path in `run.artifact_declared` and both copies of `artifacts` in the result.
+For example, `out/variants/desktop/index.html` becomes `variants/desktop/index.html`.
+
 The study detail may include `render_availability: { adapters, gate? }`. The
 adapter list uses wire names in a stable order. A gate is one of `loop_paused`,
 `outside_schedule`, `task_only`, `generation_only` or `project_inactive`.

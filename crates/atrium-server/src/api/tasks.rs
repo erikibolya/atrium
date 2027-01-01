@@ -16,7 +16,6 @@
 
 use std::collections::BTreeSet;
 
-use atrium_contracts::common::CursorPage;
 use atrium_contracts::domain::TaskKind as WireTaskKind;
 use atrium_contracts::domain::TaskStatus as WireTaskStatus;
 use atrium_contracts::ids::{AccountId, ProjectId, TaskId};
@@ -56,7 +55,7 @@ use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult};
 use crate::queue::dependencies::{hydrate_task_dependencies, remove_task_dependency_edges_in_tx};
-use crate::queue::rows::{TASK_AUTHOR_JOIN, TASK_COLUMNS, map_run_row, map_task_row};
+use crate::queue::rows::{TASK_AUTHOR_JOIN, TASK_COLUMNS, map_task_row};
 use crate::queue::{
     CancelTaskRequest, CreateTaskInput, NewEvent, QueueActor, QueueService, QueueTaskRequest,
     TaskRecord, UpdateTaskInput, append_event_in_tx, create_task_with_dependencies_in_tx,
@@ -1135,27 +1134,16 @@ async fn list_task_runs(
         .fetch_all(state.pool())
         .await
         .map_err(|error| database_error(&error))?;
-    let page_size = usize::try_from(limit).map_err(|_| ApiError::internal_error())?;
-    let has_more = rows.len() > page_size;
-    let mut items = Vec::with_capacity(rows.len().min(page_size));
-    let mut last_cursor = None;
-    for row in rows.iter().take(page_size) {
-        let run = map_run_row(row).map_err(map_queue_error)?;
-        last_cursor = Some(CursorPosition {
-            key: datetime_micros(run.created_at)?,
-            id: run.id,
-        });
-        items.push(crate::api::runs::run_view(&run, task.project_id)?);
-    }
-    actor.scope_run_views(state.pool(), &mut items).await?;
-    let next_cursor = if has_more {
-        last_cursor
-            .map(|position| encode_cursor(&scope, position))
-            .transpose()?
-    } else {
-        None
-    };
-    let page = CursorPage::new(items, next_cursor);
+    let page = super::run_page(
+        &state,
+        &actor,
+        task.project_id,
+        &rows,
+        limit,
+        &scope,
+        crate::queue::MAX_VERIFY_OUTPUT_CHARS,
+    )
+    .await?;
     json_ok(&page, None)
 }
 

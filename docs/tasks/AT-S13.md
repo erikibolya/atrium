@@ -14,6 +14,10 @@ Checked official documentation and published schemas. No live accounts or models
 
 ### Measurement contract
 
+- Keep each valid Go meter from a partial response, including a reported zero.
+  If none of the three known windows is valid, record the boundary as unavailable.
+  A missing window contributes no delta. Other windows can still have a complete
+  pair. A previous real snapshot remains subject to its own reset time.
 - V2 `UsageLimits.Meter.percent` declares a number in 0–100 without `multipleOf` or precision metadata. Atrium rounds automatic readings to the nearest 1 bp (0.01 percentage point), its fixed storage resolution. This says nothing about provider accuracy. Both 12.0 and 12.5 use this step and yield a 50 bp increase.
 - Each valid reading with a reset contributes an interval `[observed_ms, reset_ms)`. Merge overlapping intervals in observation order before evaluating phase deltas. A flat meter, an isolated reading or overlapping phases can extend a cycle without contributing consumption. Invalid and future readings cannot extend the cycle or alter observation spans. A reading exactly at the latest reset starts a new cycle. A late forecast may conservatively exclude a real increase near rollover.
 - Regression: 17:50 10→12% (reset 18:00), 17:55 12→12% (18:01), 18:00:10 10→12% (18:01) yield one usable sample and 2 pp total. The flat reading extends the cycle through 18:00:10.
