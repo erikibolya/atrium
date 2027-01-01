@@ -365,6 +365,17 @@ impl RunsCompletionHook {
             }
         }
         let mut repaired = parsed.clone();
+        // Legacy workers left a withdrawn task failure in cancelled retries.
+        // Keep the original receipt for replay and the verify step for evidence.
+        if repaired.status == CommandCompletionStatus::Cancelled
+            && repaired
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == FailureReason::LeaseLost.as_str())
+            && let Some(result) = repaired.run_task.as_mut()
+        {
+            result.failure = None;
+        }
         let server_branch = task
             .branch_name
             .as_deref()
@@ -422,7 +433,12 @@ impl RunsCompletionHook {
                     )
                     .await;
             }
-            if let Some(failure) = result.and_then(|result| result.failure.as_ref()) {
+            // Older workers could leave a stale nested verify failure in a
+            // cancelled usage retry. A lost renewal acknowledgement can
+            // reach the server while its lease is still active.
+            if parsed.status == CommandCompletionStatus::Failed
+                && let Some(failure) = result.and_then(|result| result.failure.as_ref())
+            {
                 self.dispatch_task_failure(
                     tx,
                     context,
@@ -573,7 +589,8 @@ impl RunsCompletionHook {
                     failure.code.trim(),
                     failure.message.trim()
                 );
-                let kind = command_error_configuration_kind(failure);
+                let kind =
+                    command_error_configuration_kind(failure).with_receipt(&context.stored_result);
                 apply_configuration_block_with_kind_in_tx(
                     tx,
                     run.id,
@@ -1178,6 +1195,13 @@ impl RunsCompletionHook {
                 .is_some_and(|verify| verify.timed_out)
         {
             reason = FailureReason::Timeout;
+        }
+        // A cancelled delivery can carry an older handler error as well as a
+        // stale nested failure. Preserve typed infrastructure reasons (e.g.
+        // lease_lost), but never turn cancellation into a rejection or a
+        // configuration block.
+        if status == CommandCompletionStatus::Cancelled && !reason.is_infrastructure() {
+            reason = FailureReason::Infrastructure;
         }
         let configuration_kind = command_error_configuration_kind(error);
         let verify_output = result
@@ -1902,8 +1926,16 @@ async fn dispatch_run_task_failure_in_tx(
         .as_deref()
         .or(diagnostic_message.as_deref())
         .or(decision_feedback.as_deref());
+    // Only model/configuration failures can carry provider diagnostics. In
+    // particular an unrelated marker cannot override timeout or lease loss.
+    let configuration_kind = match failure_reason {
+        FailureReason::ConfigurationFailed
+        | FailureReason::ReviewerConfigFailed
+        | FailureReason::OpencodeFailed => configuration_kind.with_receipt(&context.stored_result),
+        _ => ConfigurationKind::Local,
+    };
     let effective_reason =
-        if configuration_kind.is_global() && !failure_reason.class().is_configuration() {
+        if configuration_kind.is_global() && failure_reason == FailureReason::OpencodeFailed {
             FailureReason::ConfigurationFailed
         } else {
             failure_reason

@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use atrium_contracts::validation::JsonSize;
 use atrium_core::redaction::{RedactionConfig, bound_text};
 use atrium_core::{AttemptBudget, FailureClass, FailureReason, RunStatus, TaskKind, TaskStatus};
 use serde::{Deserialize, Serialize};
@@ -1474,7 +1475,8 @@ pub struct RunTransitionInput {
     pub failure_reason: Option<FailureReason>,
     /// Optional failure feedback used for lock-marker reclassification.
     pub failure_feedback: Option<String>,
-    /// Optional failure diagnostic stored in run evidence.
+    /// Failure diagnostic for classification. Only legacy `VerifyFailed` transitions
+    /// without any recorded verification can use this as a fallback for output.
     pub failure_message: Option<String>,
     /// Actor performing the transition.
     pub actor: QueueActor,
@@ -1678,8 +1680,8 @@ pub(crate) fn normalize_json_value(value: &Value, max_bytes: usize) -> Result<Va
 }
 
 fn check_json_size(value: &Value, max_bytes: usize) -> Result<(), QueueError> {
-    let serialized = serde_json::to_vec(value).map_err(|_| QueueError::Internal("json"))?;
-    if serialized.len() > max_bytes {
+    let size = JsonSize::measure(value).map_err(|_| QueueError::Internal("json"))?;
+    if size.required() > max_bytes {
         return Err(QueueError::PayloadTooLarge { max_bytes });
     }
     Ok(())

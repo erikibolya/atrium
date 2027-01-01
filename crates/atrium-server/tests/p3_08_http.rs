@@ -25,6 +25,73 @@ const NOW: &str = "2026-12-15T12:35:00.000Z";
 const FROM: &str = "2026-12-15T10:00:00.000Z";
 const TO: &str = "2026-12-15T13:00:00.000Z";
 
+#[tokio::test]
+async fn project_and_ops_count_verification_timeouts_as_failed() {
+    let Some(db) =
+        migrated_test_db_or_skip("project_and_ops_count_verification_timeouts_as_failed").await
+    else {
+        return;
+    };
+    let fx = fixture(&db).await;
+    let inserted = sqlx::query(
+        r#"INSERT INTO worker_commands
+        (id, project_id, task_id, run_id, kind, status, idempotency_key, result)
+        SELECT gen_random_uuid(), t.project_id, t.id, r.id, 'run_task', 'completed', r.id::text,
+               '{"verify":{"timed_out":true}}'::jsonb
+        FROM runs r JOIN tasks t ON t.id = r.task_id
+        WHERE t.project_id = $1 AND (r.verify_exit_code = 0 OR r.verify_exit_code IS NULL)"#,
+    )
+    .bind(fx.project)
+    .execute(db.pool())
+    .await
+    .expect("timeout receipts");
+    assert_eq!(inserted.rows_affected(), 2);
+    let owner = login(&fx.app, "owner@p308.test").await;
+    for uri in [project_uri(fx.project), ops_metrics_uri()] {
+        let read = send_json(&fx.app, Method::GET, &uri, owner.read_headers(), None).await;
+        assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+        assert_eq!(
+            read.body["runs"]["verify"],
+            serde_json::json!({
+                "passed":0, "failed":3, "not_run":0, "total":3
+            }),
+            "{uri}"
+        );
+        assert_eq!(read.body["runs"]["by_status"]["succeeded"], 1);
+        assert_eq!(read.body["runs"]["by_status"]["failed"], 2);
+    }
+    for (code, expected) in [
+        ("0", (1, 2, 0)),
+        ("-1", (0, 3, 0)),
+        ("\"0\"", (0, 2, 1)),
+        ("0.0", (0, 2, 1)),
+        ("1e100000", (0, 2, 1)),
+    ] {
+        let updated = sqlx::query(
+            "UPDATE worker_commands c SET result=$2::text::jsonb FROM runs r
+             WHERE c.project_id=$1 AND c.run_id=r.id AND r.verify_exit_code IS NULL
+             AND c.kind='run_task'",
+        )
+        .bind(fx.project)
+        .bind(format!(r#"{{"payload":{{"result":{{"verify":{{"exit_code":{code},"output":"private-verify-output"}}}}}}}}"#))
+        .execute(db.pool()).await.unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+        let (passed, failed, not_run) = expected;
+        for uri in [project_uri(fx.project), ops_metrics_uri()] {
+            let read = send_json(&fx.app, Method::GET, &uri, owner.read_headers(), None).await;
+            assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+            assert!(!read.text.contains("private-verify-output"));
+            assert_eq!(
+                read.body["runs"]["verify"],
+                serde_json::json!({
+                    "passed":passed, "failed":failed, "not_run":not_run, "total":3
+                }),
+                "{uri}: {code}"
+            );
+        }
+    }
+}
+
 struct Fixture {
     app: TestApp,
     project: Uuid,

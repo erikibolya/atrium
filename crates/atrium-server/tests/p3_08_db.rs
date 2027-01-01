@@ -24,12 +24,230 @@ use atrium_server::budgets::{
 };
 use atrium_server::metrics::MetricsService;
 use atrium_server::metrics::service::set_repeatable_read_read_only;
+use serde_json::json;
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use p3_08_support::{dt, seed_account, seed_project};
 use support::db::migrated_test_db_or_skip;
+
+#[tokio::test]
+async fn verification_metrics_follow_only_the_latest_task_receipt() {
+    let Some(db) =
+        migrated_test_db_or_skip("verification_metrics_follow_only_the_latest_task_receipt").await
+    else {
+        return;
+    };
+    let pool = db.pool();
+    let owner = seed_account(pool, "verify@example.test", "owner").await;
+    let project = seed_project(pool, "verify", "Verify", owner).await;
+    let task = insert_task(pool, project, "Verify", "ready", 0, 0, 0, None, None).await;
+    let from = "2026-12-15T10:00:00.000Z";
+    let to = "2026-12-15T11:00:00.000Z";
+    let service = MetricsService::new(pool.clone());
+    let window = query(from, to, MetricsBucket::Hour);
+    let mut passed = 0;
+    let mut failed = 0;
+    let mut not_run = 0;
+    for (attempt, exit, receipt, timeout) in [
+        (1, Some(0), json!({"verify":{"timed_out":true}}), true),
+        (
+            2,
+            None,
+            json!({"result":{"run_task":{"payload":{"verify":{"timed_out":true}}}}}),
+            true,
+        ),
+        (3, Some(0), json!({"timed_out":true}), true),
+        (4, None, json!({"timed_out":true}), false),
+        (5, Some(0), json!({"timed_out":true,"verify":{}}), false),
+        (
+            6,
+            Some(0),
+            json!({"stats":{"timed_out":true},"verify":{"timed_out":"true"}}),
+            false,
+        ),
+    ] {
+        let run = insert_run(
+            pool,
+            task,
+            attempt,
+            "cancelled",
+            None,
+            None,
+            exit,
+            None,
+            from,
+            None,
+            None,
+        )
+        .await;
+        // Earlier receipt disagrees; later merge and result-less task must be ignored.
+        for (kind, result, created) in [
+            (
+                "run_task",
+                Some(json!({"verify":{"timed_out":!timeout}})),
+                from,
+            ),
+            ("run_task", Some(receipt), to),
+            (
+                "merge_run",
+                Some(json!({"verify":{"timed_out":!timeout}})),
+                "2026-12-15T12:00:00.000Z",
+            ),
+            ("run_task", None, "2026-12-15T13:00:00.000Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO worker_commands (id, project_id, task_id, run_id, kind, status, \
+                 idempotency_key, result, created_at) VALUES ($1,$2,$3,$4,$5,'completed',$6,$7,$8)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(project)
+            .bind(task)
+            .bind(run)
+            .bind(kind)
+            .bind(format!("{run}:{created}"))
+            .bind(result)
+            .bind(dt(created))
+            .execute(pool)
+            .await
+            .expect("store receipt");
+        }
+        if timeout {
+            failed += 1;
+        } else if exit.is_some() {
+            passed += 1;
+        } else {
+            not_run += 1;
+        }
+        let runs = service
+            .load_project_metrics(project, &window, dt(to))
+            .await
+            .expect("metrics")
+            .runs;
+        let v = runs.verify;
+        assert_eq!(
+            (v.passed, v.failed, v.not_run),
+            (passed, failed, not_run),
+            "attempt {attempt}"
+        );
+        assert_eq!(runs.total_runs, passed + failed + not_run);
+    }
+}
+
+#[tokio::test]
+async fn verification_metrics_recover_only_integer_receipt_exits() {
+    let Some(db) = migrated_test_db_or_skip("verification_metrics_receipt_exits").await else {
+        return;
+    };
+    let pool = db.pool();
+    let owner = seed_account(pool, "history@example.test", "owner").await;
+    let project = seed_project(pool, "history", "History", owner).await;
+    let task = insert_task(pool, project, "History", "ready", 0, 0, 0, None, None).await;
+    let from = "2026-12-15T10:00:00.000Z";
+    let to = "2026-12-15T11:00:00.000Z";
+    let run = insert_run(
+        pool,
+        task,
+        1,
+        "cancelled",
+        None,
+        None,
+        None,
+        None,
+        from,
+        None,
+        None,
+    )
+    .await;
+    let service = MetricsService::new(pool.clone());
+    let window = query(from, to, MetricsBucket::Hour);
+    let pass = (1, 0, 0);
+    let fail = (0, 1, 0);
+    let unknown = (0, 0, 1);
+    for (number, (stored, body, expected)) in [
+        (
+            None,
+            r#"{"result":{"run_task":{"payload":{"verify":{"exit_code":0}}}}}"#,
+            pass,
+        ),
+        (
+            None,
+            r#"{"payload":{"verify":{"exit_code":2,"timed_out":false}}}"#,
+            fail,
+        ),
+        (None, r#"{"verify":{"exit_code":0,"timed_out":true}}"#, fail),
+        (Some(0), r#"{"verify":{"exit_code":1}}"#, pass),
+        (Some(2), r#"{"verify":{"exit_code":0}}"#, fail),
+        (
+            None,
+            r#"{"result":{"verify":{"exit_code":0}},"payload":{"verify":{"exit_code":2}}}"#,
+            pass,
+        ),
+        (
+            None,
+            r#"{"result":null,"run_task":{"timed_out":true,"verify":{"exit_code":0}}}"#,
+            pass,
+        ),
+        (
+            None,
+            r#"{"exit_code":0,"stats":{"verify":{"exit_code":2}}}"#,
+            unknown,
+        ),
+        (None, r#"{"verify":{"exit_code":-2147483648}}"#, fail),
+        (None, r#"{"verify":{"exit_code":2147483647}}"#, fail),
+        (None, r#"{"verify":{"exit_code":-2147483649}}"#, unknown),
+        (None, r#"{"verify":{"exit_code":2147483648}}"#, unknown),
+        (None, r#"{"verify":{"exit_code":1e100000}}"#, unknown),
+        (None, r#"{"verify":{"exit_code":0.0}}"#, unknown),
+        (None, r#"{"verify":{"exit_code":1.5}}"#, unknown),
+        (None, r#"{"verify":{"exit_code":"0"}}"#, unknown),
+        (None, r#"{"verify":{"exit_code":false}}"#, unknown),
+        (None, r#"{"verify":{"exit_code":null}}"#, unknown),
+        (
+            None,
+            r#"{"verify":{"exit_code":"0","timed_out":true}}"#,
+            fail,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query("UPDATE runs SET verify_exit_code=$2 WHERE id=$1")
+            .bind(run)
+            .bind(stored)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO worker_commands (id, project_id, task_id, run_id, kind, status,
+             idempotency_key, result, created_at)
+             VALUES ($1,$2,$3,$4,'run_task','completed',$5,$6::text::jsonb,$7)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(project)
+        .bind(task)
+        .bind(run)
+        .bind(format!("{run}:{number}"))
+        .bind(body)
+        .bind(dt(from) + time::Duration::seconds(i64::try_from(number).unwrap()))
+        .execute(pool)
+        .await
+        .unwrap();
+        let v = service
+            .load_project_metrics(project, &window, dt(to))
+            .await
+            .unwrap()
+            .runs
+            .verify;
+        assert_eq!(
+            (v.passed, v.failed, v.not_run),
+            expected,
+            "{stored:?}: {body}"
+        );
+        assert_eq!(v.total, 1);
+    }
+}
 
 fn ts(value: &str) -> Timestamp {
     Timestamp::parse(value).expect("timestamp")

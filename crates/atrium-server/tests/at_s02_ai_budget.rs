@@ -1276,6 +1276,11 @@ async fn keyed_first_allows_only_a_distinct_reserved_call_to_arrive_generically(
         "active"
     );
     assert_run_ledger_counts(pool, run, 2, 130, b, "repeat").await;
+    // Both calls were billed to this attempt. Generic confirmation of an
+    // existing model call does not constitute a third observation.
+    let app = TestApp::new(&db);
+    let session = p3_04_support::usage_viewer(&app, project, "keyed").await;
+    assert_known_run_usage(&app, &session, project, task, run, [90, 50, 130]).await;
 }
 
 #[tokio::test]
@@ -7090,6 +7095,30 @@ async fn explicit_zero_partial_phase_usage_settles_once_with_incomplete_flags() 
     assert_eq!(audits, 2);
 }
 
+async fn assert_known_run_usage(
+    app: &TestApp,
+    viewer: &p3_04_support::Session,
+    project: Uuid,
+    task: Uuid,
+    run: Uuid,
+    [input, output, cost]: [u64; 3],
+) {
+    p3_04_support::assert_run_usage(
+        app,
+        viewer,
+        project,
+        task,
+        run,
+        &json!({"input_tokens":input, "output_tokens":output, "cost_micros":cost}),
+        &json!({"input_tokens":"known", "output_tokens":"known", "cost_micros":"known"}),
+    )
+    .await;
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT tokens_in IS NULL AND tokens_out IS NULL AND cost_usd IS NULL FROM runs WHERE id=$1"
+    ).bind(run).fetch_one(&app.pool).await.unwrap();
+    assert!(unchanged, "ledger fallback must be read only");
+}
+
 #[tokio::test]
 async fn legacy_lease_late_usage_before_sweep() {
     let Some(db) = migrated_test_db_or_skip("legacy_lease_late_usage_before_sweep").await else {
@@ -7097,7 +7126,8 @@ async fn legacy_lease_late_usage_before_sweep() {
     };
     let app = TestApp::new(&db);
     let pool = db.pool();
-    let (_owner, project, _task) = seed_project_task(pool, "s02-late-lease").await;
+    let (_owner, project, task) = seed_project_task(pool, "s02-late-lease").await;
+    let viewer = p3_04_support::usage_viewer(&app, project, "before-sweep").await;
     let now = fixed_now();
     configure_priced_ai_budget(pool, project).await;
     set_limits(pool, project, Some(10_000), now).await;
@@ -7212,8 +7242,19 @@ async fn legacy_lease_late_usage_before_sweep() {
     .await
     .unwrap();
     assert!(active);
+    assert_known_run_usage(&app, &viewer, project, task, run_id, [60, 30, 90]).await;
     let recovered = queue.recover_expired(expired_at).await.unwrap();
     assert_eq!(recovered.recovered_commands[0].run_id, Some(run_id));
+    let receipt = async || {
+        sqlx::query_scalar::<_, serde_json::Value>("SELECT result FROM worker_commands WHERE id=$1")
+            .bind(claimed.command.id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let original = receipt().await;
+    assert_eq!(original["failure_reason"], "lease_lost");
+    assert_known_run_usage(&app, &viewer, project, task, run_id, [60, 30, 90]).await;
     assert!(matches!(
         queue
             .complete_command(&late_request, app.state.worker_completion_hook())
@@ -7221,6 +7262,9 @@ async fn legacy_lease_late_usage_before_sweep() {
         Err(QueueError::LeaseLost)
     ));
     assert_eq!(spend_summary(pool, project).await, (2, 90));
+    assert_known_run_usage(&app, &viewer, project, task, run_id, [60, 30, 90]).await;
+    assert_eq!(receipt().await, original);
+    assert_run_ledger_counts(pool, run_id, 2, 90, "before sweep", "replay").await;
 }
 
 #[tokio::test]
@@ -8112,6 +8156,82 @@ async fn assert_no_spend_without_lease_proof(
 }
 
 #[tokio::test]
+async fn late_aggregate_consumes_only_legacy_tranches_in_place_before_finish() {
+    use atrium_server::budgets::{RunSpendRecord, record_run_spend_in_tx};
+
+    let Some(db) = migrated_test_db_or_skip("late_legacy_tranches").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project, task) = seed_project_task(pool, "late-legacy-tranches").await;
+    let now = fixed_now();
+    set_limits(pool, project, Some(10_000), now).await;
+    let reserve = |at| async move {
+        let mut request = GateRequest::new(project, at)
+            .with_task(task)
+            .with_call_estimate(&priced_agent_estimate(), None);
+        request.reservation_phase = "run";
+        let mut tx = pool.begin().await.unwrap();
+        let hold = gate_and_reserve_in_tx(&mut tx, &request).await.unwrap();
+        tx.commit().await.unwrap();
+        hold.reservation_id.unwrap()
+    };
+    let first = reserve(now).await;
+    let second = reserve(now + Duration::seconds(1)).await;
+    let run = seed_run(pool, task, 1).await;
+    sqlx::query("UPDATE runs SET status='failed', finished_at=$2 WHERE id=$1")
+        .bind(run)
+        .bind(now + Duration::seconds(2))
+        .execute(pool)
+        .await
+        .unwrap();
+    let newer = reserve(now + Duration::seconds(3)).await;
+    for replay in [false, true] {
+        let mut tx = pool.begin().await.unwrap();
+        let outcome = record_run_spend_in_tx(
+            &mut tx,
+            RunSpendRecord {
+                project_id: project,
+                task_id: task,
+                run_id: run,
+                attempt: 1,
+                usage: Some(atrium_contracts::common::TokenUsage {
+                    input_tokens: 40,
+                    output_tokens: 20,
+                    cost_micros: 60,
+                }),
+                occurred_at: now + Duration::seconds(4),
+                source: None,
+                actor: None,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(outcome.replayed, replay);
+        let states: Vec<(String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT status, run_id, spend_entry_id FROM budget_reservations
+             WHERE id IN ($1,$2,$3) ORDER BY created_seq",
+        )
+        .bind(first)
+        .bind(second)
+        .bind(newer)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            states,
+            vec![
+                ("consumed".into(), Some(run), Some(outcome.entry.id)),
+                ("consumed".into(), Some(run), None),
+                ("active".into(), None, None),
+            ]
+        );
+        assert_run_ledger_counts(pool, run, 1, 60, "legacy", "late aggregate").await;
+    }
+}
+
+#[tokio::test]
 async fn late_usage_after_next_attempt_started_keeps_new_run_reservation_active() {
     let Some(db) = migrated_test_db_or_skip(
         "late_usage_after_next_attempt_started_keeps_new_run_reservation_active",
@@ -8178,6 +8298,33 @@ async fn late_usage_after_next_attempt_started_keeps_new_run_reservation_active(
     // Supervisor re-estimates/re-reserves a fresh run reservation and a worker starts attempt 2.
     let retry_at = now + Duration::seconds(123);
     supervisor.tick(retry_at).await.expect("retry tick");
+    // The supervisor's run-estimate is already excluded from generic matching.
+    // The model-call API also accepts a task-only agent hold before claim gives
+    // the caller a run ID. This hold did not exist while attempt 1 was running.
+    let key = "agent:late-next-attempt";
+    let mut tx = pool.begin().await.unwrap();
+    let hold = reserve_model_call_in_tx(
+        &mut tx,
+        &reservation_request(project, task, None, key, priced_agent_estimate(), retry_at),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hold.decision(), CoreDecision::Allow);
+    tx.commit().await.unwrap();
+    let assert_unbound = || async {
+        assert_eq!(
+            reservation_link_state(pool, key).await,
+            ("active".into(), None, None, false),
+            "attempt 1 must not consume a later task-only model call"
+        );
+        let bound: Option<Uuid> =
+            sqlx::query_scalar("SELECT run_id FROM budget_reservations WHERE reservation_key=$1")
+                .bind(key)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(bound, None);
+    };
     sqlx::query("UPDATE workers SET last_heartbeat_at = $2, status = 'idle' WHERE id = $1")
         .bind(worker)
         .bind(retry_at)
@@ -8211,6 +8358,7 @@ async fn late_usage_after_next_attempt_started_keeps_new_run_reservation_active(
     assert_ne!(reservation2.0, reservation1.0);
     assert_eq!(reservation2.1, Some(run2));
     assert_eq!(reservation2.2, "active");
+    assert_unbound().await;
 
     // Late delivery from attempt 1 settles actual consumption once for run 1 and must not
     // consume or corrupt attempt 2's active reservation.
@@ -8250,6 +8398,7 @@ async fn late_usage_after_next_attempt_started_keeps_new_run_reservation_active(
         .expect("run 2 ledger");
     assert_eq!(run1_rows, 2);
     assert_eq!(run2_rows, 0);
+    assert_unbound().await;
     let reservation2_after: (String, Option<Uuid>, Option<String>) = sqlx::query_as(
         "SELECT status, run_id, released_reason FROM budget_reservations WHERE id = $1",
     )
@@ -8276,6 +8425,75 @@ async fn late_usage_after_next_attempt_started_keeps_new_run_reservation_active(
             .await
             .expect("reservation 2 final");
     assert_eq!(reservation2_final, ("active".to_owned(), Some(run2)));
+    assert_unbound().await;
+    assert_run_ledger_counts(pool, run1, 2, 90, "late", "replay").await;
+    assert_run_ledger_counts(pool, run2, 0, 0, "next", "replay").await;
+    let viewer = p3_04_support::usage_viewer(&app, project, "next-attempt").await;
+    assert_known_run_usage(&app, &viewer, project, task, run1, [60, 30, 90]).await;
+    p3_04_support::assert_run_usage(
+        &app,
+        &viewer,
+        project,
+        task,
+        run2,
+        &json!(null),
+        &json!(null),
+    )
+    .await;
+
+    // A real, independently reserved call during attempt 2 must appear only
+    // on that attempt, with the original whole-run reservation still active.
+    let key2 = "agent:active-attempt-2";
+    let mut tx = pool.begin().await.unwrap();
+    let extra = reserve_model_call_in_tx(
+        &mut tx,
+        &reservation_request(
+            project,
+            task,
+            Some(run2),
+            key2,
+            priced_agent_estimate(),
+            now + Duration::seconds(132),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(extra.decision(), CoreDecision::Allow);
+    let call = settle_model_call_in_tx(
+        &mut tx,
+        &ModelCallSettlementRequest {
+            reservation_key: key2.to_owned(),
+            usage: ReportedUsage::known(12, 4, 17),
+            source: None,
+            occurred_at: now + Duration::seconds(133),
+            actor: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!call.replayed);
+    tx.commit().await.unwrap();
+    let late = chrono_like_shift(&late_request, now + Duration::seconds(134));
+    assert!(matches!(
+        queue
+            .complete_command(&late, app.state.worker_completion_hook())
+            .await,
+        Err(QueueError::LeaseLost)
+    ));
+    assert_known_run_usage(&app, &viewer, project, task, run1, [60, 30, 90]).await;
+    assert_known_run_usage(&app, &viewer, project, task, run2, [12, 4, 17]).await;
+    assert_run_ledger_counts(pool, run1, 2, 90, "late", "after second charge").await;
+    assert_run_ledger_counts(pool, run2, 1, 17, "next", "after second charge").await;
+    assert_unbound().await;
+    let still_active: bool = sqlx::query_scalar(
+        "SELECT status='active' AND run_id=$2 FROM budget_reservations WHERE id=$1",
+    )
+    .bind(reservation2.0)
+    .bind(run2)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(still_active);
 }
 
 fn chrono_like_shift(

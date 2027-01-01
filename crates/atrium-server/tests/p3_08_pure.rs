@@ -254,6 +254,7 @@ fn run_metrics_formula_handles_statuses_retries_verify_durations_and_merges() {
             status: RunStatus::Succeeded,
             attempt_number: 1,
             verify_exit_code: Some(0),
+            verify_timed_out: false,
             merged: true,
             started_at_ms: Some(1_000),
             finished_at_ms: Some(3_000),
@@ -263,6 +264,7 @@ fn run_metrics_formula_handles_statuses_retries_verify_durations_and_merges() {
             status: RunStatus::Failed,
             attempt_number: 2,
             verify_exit_code: Some(2),
+            verify_timed_out: false,
             merged: false,
             started_at_ms: Some(3_000),
             finished_at_ms: Some(8_000),
@@ -272,6 +274,7 @@ fn run_metrics_formula_handles_statuses_retries_verify_durations_and_merges() {
             status: RunStatus::Running,
             attempt_number: 1,
             verify_exit_code: None,
+            verify_timed_out: false,
             merged: false,
             started_at_ms: Some(9_000),
             finished_at_ms: None,
@@ -281,6 +284,7 @@ fn run_metrics_formula_handles_statuses_retries_verify_durations_and_merges() {
             status: RunStatus::WaitingForApproval,
             attempt_number: 3,
             verify_exit_code: None,
+            verify_timed_out: false,
             merged: false,
             started_at_ms: None,
             finished_at_ms: None,
@@ -290,6 +294,7 @@ fn run_metrics_formula_handles_statuses_retries_verify_durations_and_merges() {
             status: RunStatus::Cancelled,
             attempt_number: 1,
             verify_exit_code: None,
+            verify_timed_out: false,
             merged: false,
             started_at_ms: Some(10_000),
             finished_at_ms: Some(9_000),
@@ -299,6 +304,7 @@ fn run_metrics_formula_handles_statuses_retries_verify_durations_and_merges() {
             status: RunStatus::Starting,
             attempt_number: 1,
             verify_exit_code: None,
+            verify_timed_out: false,
             merged: false,
             started_at_ms: None,
             finished_at_ms: None,
@@ -662,4 +668,23 @@ fn worker_health_status_precedence_and_summary_are_deterministic() {
     let empty = summarize_worker_health(&[]);
     assert_eq!(empty.registered, 0);
     assert!(empty.is_consistent());
+}
+
+#[test]
+fn verification_timeout_overrides_zero_and_missing_exit_without_double_counting() {
+    let facts = [Some(0), None, Some(2)].map(|verify_exit_code| RunMetricFact {
+        task_key: 1,
+        status: RunStatus::Failed,
+        attempt_number: 1,
+        verify_exit_code,
+        verify_timed_out: true,
+        merged: false,
+        started_at_ms: None,
+        finished_at_ms: None,
+    });
+    let verify = aggregate_run_metrics(&facts).verify;
+    assert_eq!(
+        (verify.passed, verify.failed, verify.not_run, verify.total),
+        (0, 3, 0, 3)
+    );
 }

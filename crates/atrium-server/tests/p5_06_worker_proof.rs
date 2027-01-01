@@ -2301,6 +2301,15 @@ async fn proof_compare_read_api_confirmations_and_needs_attention() {
     .execute(&app.pool)
     .await
     .unwrap();
+    sqlx::query("UPDATE worker_commands SET result=$2 WHERE id=$1")
+        .bind(s.claimed.command.id)
+        .bind(json!({"result":{"verify":{
+            "command":"cargo test", "exit_code":1, "output":"tests failed",
+            "timed_out":false, "duration_ms":987, "output_truncated":true
+        }}}))
+        .execute(&app.pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE tasks SET status = 'review' WHERE id = $1")
         .bind(s.task_id)
         .execute(&app.pool)
@@ -2387,6 +2396,10 @@ async fn proof_compare_read_api_confirmations_and_needs_attention() {
     assert_eq!(compare.body["automerge_permitted"], false);
     assert_eq!(compare.body["verify"]["passed"], false);
     assert_eq!(compare.body["verify"]["exit_code"], 1);
+    assert_eq!(compare.body["verify"]["duration_ms"], 987);
+    assert_eq!(compare.body["verify"]["output_truncated"], true);
+    assert_eq!(compare.body["latest_run"]["verify_duration_ms"], 987);
+    assert_eq!(compare.body["latest_run"]["verify_output_truncated"], true);
     assert_eq!(compare.body["review"]["awaiting_human"], true);
     assert!(
         compare.body["needs_attention"]

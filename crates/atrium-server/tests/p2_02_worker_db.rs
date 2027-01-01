@@ -2649,7 +2649,8 @@ async fn lease_ownership_events_dedupe_and_idempotent_results() {
                 occurred_at: envelope.issued_at,
                 payload: json!({
                     "level": "info",
-                    "message": "log includes atr_pat_TEST_event_secret and Bearer token"
+                    "message": "log includes atr_pat_TEST_event_secret and Bearer token",
+                    "detail": "pwd=\rTEST_ControlValue keep"
                 }),
             },
         ],
@@ -2689,6 +2690,7 @@ async fn lease_ownership_events_dedupe_and_idempotent_results() {
     );
     assert_eq!(worker_events[0].worker_seq, Some(1));
     assert_eq!(worker_events[1].worker_seq, Some(2));
+    assert_eq!(worker_events[1].payload["detail"], "pwd=[REDACTED] keep");
     let replay_response = send_json(
         &app,
         Method::POST,

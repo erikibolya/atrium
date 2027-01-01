@@ -16,7 +16,6 @@ use atrium_contracts::proof::{
     VisualProofProjectView, VisualProofRoundView, VisualProofTaskSummaryView, VisualProofTaskView,
 };
 use atrium_contracts::reviews::{ReviewDecisionView, ReviewSummaryView};
-use atrium_contracts::runs::VerifyResultView;
 use atrium_contracts::validation::Validate;
 use atrium_contracts::visual::{CaptureView, NeedsAttentionReason};
 use atrium_core::prompt::{PromptCaps, VisualContext};
@@ -613,20 +612,15 @@ pub async fn load_task_proof_compare(
     if let Some(run_id) = run_id {
         let service = QueueService::new(state.pool().clone());
         if let Some(run) = service.get_run(run_id).await.map_err(map_queue_error)? {
-            latest_run_view = Some(crate::api::run_view(&run, project_id)?);
-            if run.verify_command.is_some()
-                || run.verify_exit_code.is_some()
-                || run.verify_output.is_some()
-            {
-                verify = Some(VerifyResultView {
-                    command: run.verify_command.clone(),
-                    exit_code: run.verify_exit_code,
-                    output: run.verify_output.clone(),
-                    passed: run.verify_exit_code == Some(0),
-                    timed_out: false,
-                    duration_ms: None,
-                });
-            }
+            let (projected, _) = crate::runs::projection::load_run(
+                state.pool(),
+                &run,
+                crate::queue::MAX_VERIFY_OUTPUT_CHARS,
+            )
+            .await
+            .map_err(|error| database_error(&error))?;
+            latest_run_view = Some(crate::api::run_view(&run, project_id, &projected)?);
+            verify = projected.verify;
             let decisions = service
                 .list_review_decisions_for_run(run_id)
                 .await

@@ -491,7 +491,9 @@ async fn get_session(
         .await?
         .ok_or_else(crate::error::ApiError::not_found)?;
     let mut view = service::session_view(&row)?;
-    view.features = Some(service::list_features_in_conn(&mut conn, project_id, session_id).await?);
+    let page = service::feature_page_in_conn(&mut conn, project_id, session_id, None, 200).await?;
+    view.features = Some(page.items);
+    view.features_next_cursor = page.next_cursor;
     json_ok(&view, None)
 }
 
@@ -499,6 +501,7 @@ async fn list_features(
     State(state): State<AppState>,
     principal: Principal,
     Path((project_id, session_id)): Path<(String, String)>,
+    request: Request,
 ) -> crate::error::ApiResult<Response> {
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
@@ -522,8 +525,19 @@ async fn list_features(
     {
         return Err(crate::error::ApiError::not_found());
     }
-    let items = service::list_features_in_conn(&mut conn, project_id, session_id).await?;
-    json_ok(&ListView { items }, None)
+    let params = parse_limit_query(request.uri(), &["cursor", "limit"])?;
+    let limit = parse_query_u32(&params, "limit")?.unwrap_or(200);
+    if !(1..=200).contains(&limit) {
+        return Err(query_validation_failed(vec![ValidationIssue::query(
+            "/limit",
+            "out_of_range",
+            "Limit must be between 1 and 200.",
+        )]));
+    }
+    let cursor = single_query_value(&params, "cursor")?;
+    let page =
+        service::feature_page_in_conn(&mut conn, project_id, session_id, cursor, limit).await?;
+    json_ok(&page, None)
 }
 
 async fn decide_feature(
@@ -717,11 +731,12 @@ async fn mark_report_reviewed(
     .await?;
     let body: ReviewReportRequest = read_json_body_or_default(request).await?;
     let now = state.auth().now();
-    let row = service::mark_report_reviewed_in_tx(
+    let row = service::review_report_version_in_tx(
         &mut tx,
         project_id,
         session_id,
         actor.account_id,
+        body.expected_version,
         body.note.as_deref(),
         now,
     )

@@ -22,6 +22,7 @@ use atrium_contracts::remediation_chat::{
     RemediationChatMessageView, RemediationChatOpenRequest, RemediationChatSendRequest,
     RemediationChatStatus, RemediationChatView,
 };
+use atrium_contracts::runs::VerifyResultView;
 use atrium_contracts::validation::Validate;
 use atrium_core::redaction::{RedactionConfig, bound_text};
 use axum::Router;
@@ -42,7 +43,8 @@ use crate::api::http::{
 use crate::auth::Principal;
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::queue::{QueueService, RunRecord, TaskRecord};
+use crate::queue::{RunRecord, TaskRecord, load_run_in_tx};
+use crate::runs::projection;
 
 const MAX_SEED_EVENTS: i64 = 8;
 const MAX_PROMPT_CONTEXT_CHARS: usize = 8_000;
@@ -172,28 +174,25 @@ async fn load_chat_view(
     })
 }
 
-async fn latest_run_id(pool: &PgPool, task_id: Uuid) -> ApiResult<Option<Uuid>> {
-    sqlx::query_scalar(
+async fn latest_run(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: Uuid,
+) -> ApiResult<Option<RunRecord>> {
+    let run_id = sqlx::query_scalar(
         "SELECT id FROM runs WHERE task_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(task_id)
-    .fetch_optional(pool)
+    .fetch_optional(tx.as_mut())
     .await
-    .map_err(|error| database_error(&error))
-}
-
-async fn latest_run(pool: &PgPool, run_id: Option<Uuid>) -> ApiResult<Option<RunRecord>> {
+    .map_err(|error| database_error(&error))?;
     let Some(run_id) = run_id else {
         return Ok(None);
     };
-    QueueService::new(pool.clone())
-        .get_run(run_id)
-        .await
-        .map_err(map_queue_error)
+    load_run_in_tx(tx, run_id).await.map_err(map_queue_error)
 }
 
 async fn recent_event_summaries(
-    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
     task_id: Uuid,
     run_id: Option<Uuid>,
 ) -> ApiResult<Vec<String>> {
@@ -205,7 +204,7 @@ async fn recent_event_summaries(
         .bind(task_id)
         .bind(run_id)
         .bind(MAX_SEED_EVENTS)
-        .fetch_all(pool)
+        .fetch_all(tx.as_mut())
         .await
     } else {
         sqlx::query(
@@ -214,7 +213,7 @@ async fn recent_event_summaries(
         )
         .bind(task_id)
         .bind(MAX_SEED_EVENTS)
-        .fetch_all(pool)
+        .fetch_all(tx.as_mut())
         .await
     }
     .map_err(|error| database_error(&error))?;
@@ -233,7 +232,12 @@ async fn recent_event_summaries(
     Ok(summaries)
 }
 
-fn seed_context(task: &TaskRecord, run: Option<&RunRecord>, events: &[String]) -> String {
+fn seed_context(
+    task: &TaskRecord,
+    run: Option<&RunRecord>,
+    verify: Option<&VerifyResultView>,
+    events: &[String],
+) -> String {
     let redactor = RedactionConfig::default();
     let scrub = |value: &str, limit: usize| -> String {
         bound_text(&redactor.redact_text(value.trim()), limit)
@@ -265,14 +269,30 @@ fn seed_context(task: &TaskRecord, run: Option<&RunRecord>, events: &[String]) -
         if let Some(reason) = run.failure_reason {
             sections.push(format!("Failure reason: {reason:?}"));
         }
-        if let Some(command) = run.verify_command.as_deref() {
-            sections.push(format!("Verify command: {}", scrub(command, 200)));
-        }
-        if let Some(exit) = run.verify_exit_code {
-            sections.push(format!("Verify exit code: {exit}"));
-        }
-        if let Some(output) = run.verify_output.as_deref() {
-            sections.push(format!("Verify output: {}", scrub(output, 900)));
+        if let Some(step) = verify {
+            if let Some(command) = step.command.as_deref() {
+                sections.push(format!("Verify command: {}", scrub(command, 200)));
+            }
+            if let Some(exit) = step.exit_code {
+                let qualifier = if step.timed_out == Some(true) {
+                    " (timed out; did not pass)"
+                } else {
+                    ""
+                };
+                sections.push(format!("Verify exit code: {exit}{qualifier}"));
+            }
+            if let Some(timeout) = step.timed_out {
+                sections.push(format!("Verify timed out: {timeout}"));
+            }
+            if let Some(ms) = step.duration_ms {
+                sections.push(format!("Verify duration: {ms} ms"));
+            }
+            if let Some(truncated) = step.output_truncated {
+                sections.push(format!("Verify output truncated: {truncated}"));
+            }
+            if let Some(output) = step.output.as_deref() {
+                sections.push(format!("Verify output: {}", output.trim()));
+            }
         }
         if let Some(branch) = run.branch_name.as_deref() {
             sections.push(format!("Branch: {}", scrub(branch, 120)));
@@ -386,10 +406,6 @@ async fn open_chat(
     let task = authorize_task(&state, &actor, project_id, task_id, true).await?;
     let body: RemediationChatOpenRequest = read_json_body_or_default(request).await?;
     let now = state.auth().now();
-    let run_id = latest_run_id(state.pool(), task_id).await?;
-    let run = latest_run(state.pool(), run_id).await?;
-    let events = recent_event_summaries(state.pool(), task_id, run_id).await?;
-    let context = seed_context(&task, run.as_ref(), &events);
     let mut tx = state
         .pool()
         .begin()
@@ -418,6 +434,21 @@ async fn open_chat(
     if let Some(chat_id) = existing {
         close_existing_in_tx(&mut tx, chat_id, project_id, task_id, now).await?;
     }
+    // Only fresh conversations snapshot evidence. Persist just the redacted
+    // verification projection, never the rest of the worker receipt.
+    let run = latest_run(&mut tx, task_id).await?;
+    let run_id = run.as_ref().map(|run| run.id);
+    let verify = if let Some(run) = &run {
+        actor.require_run_teams(&task, run)?;
+        let (projected, _) = projection::load_run(tx.as_mut(), run, 900)
+            .await
+            .map_err(|error| database_error(&error))?;
+        projected.verify
+    } else {
+        None
+    };
+    let events = recent_event_summaries(&mut tx, task_id, run_id).await?;
+    let context = seed_context(&task, run.as_ref(), verify.as_ref(), &events);
     let chat_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO remediation_chats \

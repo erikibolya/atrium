@@ -15,6 +15,8 @@
 
 mod p2_07_support;
 mod support;
+#[path = "p2_06_server_review_http/verify_evidence.rs"]
+mod verify_evidence;
 
 use atrium_contracts::common::TokenUsage;
 use atrium_contracts::domain::ReviewVerdict as WireVerdict;

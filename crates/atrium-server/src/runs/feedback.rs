@@ -7,8 +7,8 @@
 //! into the next attempt's prompt and `RunTaskFeedback`.
 
 use atrium_contracts::worker::{ReviewDiagnosis, RunTaskResult};
-use atrium_core::FailureReason;
 use atrium_core::prompt::PromptCaps;
+use atrium_core::{FailureReason, ReviewFeedbackPolicy};
 use serde_json::{Value, json};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
@@ -19,6 +19,9 @@ use crate::queue::{CompletionContext, QueueError, WorkerCommandRecord, parse_fai
 use crate::runs::evidence::redact_bounded;
 
 const DIAGNOSIS_OFFER: &str = "run.review_diagnosis_offered";
+const HANDOFF_CHARS: usize = 16_000;
+
+mod findings;
 
 /// Bind the optional session to this delivery, before returning its configuration.
 /// The worker must still renew its live reviewer reservation immediately before use.
@@ -130,37 +133,41 @@ fn format_previous_feedback(
     feedback: Option<&str>,
     findings: &Value,
     diagnosis: Option<&str>,
+    reviewer_summary: Option<&str>,
 ) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(advice) = diagnosis {
         parts.push(format!("Orchestrator diagnosis: {advice}"));
     }
-    // Give actionable evidence priority over a potentially long general summary.
+    // The policy can block on the summary even if a separate feedback field
+    // exists. Don't let a long list of comments hide the actual request.
+    for request in [reviewer_summary, feedback]
+        .into_iter()
+        .flatten()
+        .filter_map(ReviewFeedbackPolicy::human_evidence_request)
+    {
+        let request = redact_bounded(request, 2_000);
+        if !parts.contains(&request) {
+            parts.push(request);
+        }
+    }
     if let Ok(findings) =
         serde_json::from_value::<Vec<atrium_contracts::domain::ReviewFinding>>(findings.clone())
     {
-        for finding in findings {
-            let file = finding.file.trim();
-            let location = match (file.is_empty(), finding.line) {
-                (false, Some(line)) => format!("{file}:{line}"),
-                (false, None) => file.to_owned(),
-                (true, Some(line)) => format!("line {line}"),
-                (true, None) => "general".to_owned(),
-            };
-            parts.push(format!(
-                "- [{}] {location}: {}",
-                finding.severity.as_str(),
-                finding.message.trim()
-            ));
-        }
+        findings::append(&mut parts, &findings);
     }
-    if let Some(feedback) = feedback.map(str::trim).filter(|text| !text.is_empty()) {
-        parts.push(feedback.to_owned());
+    if let Some(feedback) = feedback.map(str::trim).filter(|text| !text.is_empty())
+        && !parts.iter().any(|part| part == feedback)
+    {
+        let left = findings::remaining(&parts);
+        if left > 0 {
+            parts.push(redact_bounded(feedback, left));
+        }
     }
     if parts.is_empty() {
         None
     } else {
-        Some(redact_bounded(&parts.join("\n"), 16_000))
+        Some(redact_bounded(&parts.join("\n"), HANDOFF_CHARS))
     }
 }
 
@@ -204,9 +211,10 @@ pub(crate) async fn load_scoped_feedback(
     let needs_attention_reason: Option<String> = task_row.try_get("needs_attention_reason")?;
 
     let decision_row = sqlx::query(
-        "SELECT run_id,feedback,feedback_signature,findings,diagnosis,reviewer_rejected,legacy FROM (
+        "SELECT run_id,feedback,feedback_signature,findings,diagnosis,reviewer_summary,reviewer_rejected,legacy FROM (
             SELECT run_id,feedback,feedback_signature,findings,
                    policy_snapshot #>> '{review_diagnosis,guidance}' AS diagnosis,
+                   policy_snapshot->>'reviewer_summary' AS reviewer_summary,
                    (source='reviewer_agent' AND verdict='reject') AS reviewer_rejected,
                    (source='system' AND verdict='reject' AND findings='[]'
                     AND policy_snapshot @> '{\"decision\":\"system_failure\",\"failure_reason\":\"review_rejected\"}') AS legacy
@@ -231,14 +239,20 @@ pub(crate) async fn load_scoped_feedback(
         reviewer_rejected = row.try_get("reviewer_rejected")?;
         let advice: Option<String> = row.try_get("diagnosis")?;
         let trusted_advice = advice.as_deref().filter(|_| reviewer_rejected);
+        let summary: Option<String> = row.try_get("reviewer_summary")?;
+        let reviewer_summary = summary.as_deref().filter(|_| reviewer_rejected);
         if row.try_get::<bool, _>("legacy")?
             && let Some(recovered) = legacy_findings(conn, task_id, row.try_get("run_id")?).await?
         {
             findings = recovered;
             reviewer_rejected = true;
         }
-        previous_feedback =
-            format_previous_feedback(feedback.as_deref(), &findings, trusted_advice);
+        previous_feedback = format_previous_feedback(
+            feedback.as_deref(),
+            &findings,
+            trusted_advice,
+            reviewer_summary,
+        );
         decision_signature = signature.filter(|value| !value.trim().is_empty());
     }
     let feedback_signature =

@@ -15,6 +15,8 @@
 
 #[path = "p7_03_support/mod.rs"]
 mod p7_03_support;
+#[path = "p9_06_autonomy_safeguards/report.rs"]
+mod report;
 #[path = "support/mod.rs"]
 mod support;
 
@@ -533,6 +535,315 @@ async fn autonomy_safeguards_migration_and_proposal_gate_links_report_regenerate
         report_v3.body["content_hash"], hash_v1,
         "changed persisted proposal state changes the report hash"
     );
+}
+
+#[tokio::test]
+async fn autonomy_features_show_only_the_latest_runs_verification_without_rewriting_history() {
+    let db = support::db::TestDatabase::create_migrated()
+        .await
+        .expect("PostgreSQL");
+    let app = TestApp::new(&db, dt("2026-03-28T09:50:00.000Z"));
+    let email = "feature-receipts@example.test";
+    let owner = seed_account(&app.pool, email, "owner").await;
+    let project = seed_project(&app.pool, "feature-receipts", "Receipts", owner).await;
+    let other = seed_project(&app.pool, "other-receipts", "Other", owner).await;
+    let actor = login(&app, email).await;
+    let start = "2026-03-28T10:05:00.000Z";
+    create_once_schedule(&app, &actor, project, "Verify records", start, 30, 0).await;
+    autonomy::tick(&app.pool, dt(start)).await.unwrap();
+    let session: Uuid = sqlx::query_scalar("SELECT id FROM autonomy_sessions WHERE project_id=$1")
+        .bind(project)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let mut runs = Vec::new();
+    for (index, label) in [
+        "Timed out",
+        "Reviewer failed",
+        "No verify",
+        "Incomplete receipt",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let task = insert_task(
+            &app.pool,
+            project,
+            label,
+            "blocked",
+            Some("programmer"),
+            Some(session),
+            start,
+        )
+        .await;
+        insert_run(
+            &app.pool,
+            task,
+            1,
+            "failed",
+            Some("task_attributable"),
+            Some("verify_failed"),
+            Some("Previous attempt"),
+            start,
+        )
+        .await;
+        let reason = [
+            "timeout",
+            "reviewer_config_failed",
+            "worktree_failed",
+            "reviewer_config_failed",
+        ][index];
+        let run = insert_run(
+            &app.pool,
+            task,
+            2,
+            "failed",
+            Some(if reason == "reviewer_config_failed" {
+                "configuration"
+            } else {
+                "infrastructure"
+            }),
+            Some(reason),
+            Some("Unrelated later diagnostic"),
+            start,
+        )
+        .await;
+        runs.push(run);
+        if index == 2 {
+            continue;
+        }
+        sqlx::query("UPDATE runs SET verify_command='verify.sh',verify_exit_code=0 WHERE id=$1")
+            .bind(run)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let receipt = if index == 3 {
+            json!({"result":{"verify":{"exit_code":0,"timed_out":false}}})
+        } else {
+            json!({"result":{"verify":{
+                "command":"verify.sh", "exit_code":0, "timed_out":index==0, "duration_ms":42,
+                "output_truncated":index==0,
+                "output":if index==0 { "partial password=TEST_ReviewSecret" } else { "" }
+            }}})
+        };
+        sqlx::query(
+            "INSERT INTO worker_commands (id, project_id, task_id, run_id, kind, status, idempotency_key, result)
+             VALUES ($1,$2,$3,$4,'run_task','failed',$5,$6)"
+        ).bind(Uuid::now_v7()).bind(project).bind(task).bind(run).bind(format!("feature:{run}"))
+            .bind(receipt).execute(&app.pool).await.unwrap();
+    }
+    let (_, legacy) = insert_feature(&app.pool, project, session, "Legacy approval", start).await;
+    runs.push(legacy);
+    insert_task(
+        &app.pool,
+        project,
+        "No run",
+        "ready",
+        Some("programmer"),
+        Some(session),
+        start,
+    )
+    .await;
+    let path = format!("/api/v1/projects/{project}/autonomy/sessions/{session}");
+    for (suffix, key) in [("", "features"), ("/features", "items")] {
+        let response = send(
+            &app,
+            Method::GET,
+            &format!("{path}{suffix}"),
+            actor.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        assert!(!response.text.contains("Unrelated later diagnostic"));
+        assert!(!response.text.contains("Previous attempt"));
+        assert!(!response.text.contains("TEST_ReviewSecret"));
+        let cards = response.body[key].as_array().unwrap();
+        assert_eq!(cards.len(), 6);
+        let card = |i: usize| {
+            cards
+                .iter()
+                .find(|c| c["run_id"] == runs[i].to_string())
+                .unwrap()
+        };
+        assert_eq!(card(0)["verify_output"], "partial password=[REDACTED]");
+        assert_eq!(card(0)["verify_exit_code"], 0);
+        assert_eq!(card(0)["verify_timed_out"], true);
+        assert_eq!(card(0)["verify_duration_ms"], 42);
+        assert_eq!(card(0)["verify_output_truncated"], true);
+        assert_eq!(card(1)["verify_output"], "");
+        assert_eq!(card(1)["verify_timed_out"], false);
+        assert_eq!(card(1)["verify_output_truncated"], false);
+        assert!(card(2).get("verify_output").is_none());
+        assert!(card(2).get("verify_timed_out").is_none());
+        assert!(card(3).get("verify_output").is_none());
+        assert_eq!(card(4)["verify_output"], "tests passed");
+        assert!(card(4).get("verify_duration_ms").is_none());
+        assert!(card(4).get("verify_timed_out").is_none());
+        assert!(card(4).get("verify_output_truncated").is_none());
+        assert_eq!(card(4)["can_decide"], true);
+        let no_run = cards.iter().find(|c| c["title"] == "No run").unwrap();
+        assert!(no_run.get("run_id").is_none());
+        assert!(no_run.get("verify_timed_out").is_none());
+        let wrong = send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/projects/{other}/autonomy/sessions/{session}{suffix}"),
+            actor.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+    }
+    let original: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM runs WHERE id=ANY($1) AND verify_output='Unrelated later diagnostic'",
+    )
+    .bind(&runs)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(original, 4);
+    db.cleanup().await.unwrap();
+}
+
+// Measure executions on one connection, including both custom and generic plans.
+async fn executions(conn: &mut sqlx::PgConnection) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COALESCE(sum(custom_plans + generic_plans),0)::bigint FROM pg_prepared_statements",
+    )
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn autonomy_features_batch_decisions_with_per_run_history_limits() {
+    let db = support::db::TestDatabase::create_migrated().await.unwrap();
+    let app = TestApp::new(&db, dt("2026-03-28T09:50:00.000Z"));
+    let email = "feature-history@example.test";
+    let owner = seed_account(&app.pool, email, "owner").await;
+    let project = seed_project(&app.pool, "feature-history", "History", owner).await;
+    let actor = login(&app, email).await;
+    let start = "2026-03-28T10:05:00.000Z";
+    create_once_schedule(&app, &actor, project, "History", start, 30, 0).await;
+    autonomy::tick(&app.pool, dt(start)).await.unwrap();
+    let session: Uuid = sqlx::query_scalar("SELECT id FROM autonomy_sessions WHERE project_id=$1")
+        .bind(project)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+
+    // Reserve all but one connection so the HTTP handler and both probes use
+    // the same PostgreSQL session, even when the pool has other idle clients.
+    let mut reserved = Vec::new();
+    for _ in 1..app.pool.options().get_max_connections() {
+        reserved.push(app.pool.acquire().await.unwrap());
+    }
+    let path = format!("/api/v1/projects/{project}/autonomy/sessions/{session}/features");
+    let mut single_cost = 0;
+    for (index, count) in [49, 50].into_iter().enumerate() {
+        let label = format!("History {count}");
+        let (task, run) = insert_feature(&app.pool, project, session, &label, start).await;
+        // The human is exactly 50th or 51st. Tied agent decisions use descending UUID.
+        sqlx::query(
+            "INSERT INTO review_decisions
+             (id,run_id,task_id,source,actor_account_id,verdict,feedback,findings,policy_snapshot,created_at)
+             SELECT lpad(($4::int + n)::text,32,'0')::uuid,$1,$2,
+                    CASE WHEN n=0 THEN 'human' ELSE 'reviewer_agent' END,
+                    CASE WHEN n=0 THEN $3::uuid END,'approve','feedback '||n,
+                    jsonb_build_array(n),'{}', '2026-03-28 10:07Z'::timestamptz
+                      + CASE WHEN n=0 THEN interval '0' ELSE interval '1 minute' END
+             FROM generate_series(0,$5::int) n"
+        ).bind(run).bind(task).bind(owner).bind(100 + i32::try_from(index).unwrap()*100)
+            .bind(count).execute(&app.pool).await.unwrap();
+        if index == 0 {
+            sqlx::query(
+                "INSERT INTO worker_commands (id,project_id,task_id,run_id,kind,status,idempotency_key,created_at)
+                 SELECT lpad(n::text,32,'0')::uuid,$1,$2,$3,
+                    CASE WHEN n=4 THEN 'run_task' ELSE 'merge_run' END,'failed','command:'||n,
+                    CASE WHEN n=3 THEN '2026-03-28 10:07Z' ELSE '2026-03-28 10:08Z' END::timestamptz
+                 FROM generate_series(1,4) n"
+            ).bind(project).bind(task).bind(run).execute(&app.pool).await.unwrap();
+            let before = executions(&mut app.pool.acquire().await.unwrap()).await;
+            let response = send(&app, Method::GET, &path, actor.read_headers(), None).await;
+            assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+            assert_eq!(response.body["items"].as_array().unwrap().len(), 1);
+            single_cost = executions(&mut app.pool.acquire().await.unwrap()).await - before;
+        }
+    }
+    sqlx::query(
+        "WITH extra AS (
+           INSERT INTO tasks (id, project_id, title, kind, status, autonomy_session_id, created_at)
+           SELECT gen_random_uuid(), $1, 'Extra '||n, 'implementation', 'review', $2,
+                  '2026-03-28 10:10Z'::timestamptz + n * interval '1 second'
+           FROM generate_series(1,199) n RETURNING id
+         )
+         INSERT INTO runs (id, task_id, attempt_number, status)
+         SELECT gen_random_uuid(), id, 1, 'waiting_for_approval' FROM extra",
+    )
+    .bind(project)
+    .bind(session)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let before = executions(&mut app.pool.acquire().await.unwrap()).await;
+    let response = send(&app, Method::GET, &path, actor.read_headers(), None).await;
+    let full_cost = executions(&mut app.pool.acquire().await.unwrap()).await - before;
+    drop(reserved);
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    assert!(single_cost > 1);
+    assert_eq!(full_cost, single_cost);
+    let cards = response.body["items"].as_array().unwrap();
+    assert_eq!(cards.len(), 200);
+    assert_eq!(cards[199]["title"], "Extra 198");
+    let card = |label: &str| cards.iter().find(|c| c["title"] == label).unwrap();
+    let decided = card("History 49");
+    assert_eq!(decided["reviewer_feedback"], "feedback 49");
+    assert_eq!(decided["reviewer_findings"], json!([49]));
+    assert_eq!(decided["decision"]["actor_account_id"], owner.to_string());
+    assert_eq!(
+        decided["decision"]["merge_command_id"],
+        Uuid::from_u128(2).to_string()
+    );
+    assert_eq!(decided["decision"]["merged"], true);
+    assert_eq!(decided["can_decide"], false);
+    assert_eq!(decided["can_request_changes"], false);
+    let hidden = card("History 50");
+    assert_eq!(hidden["reviewer_feedback"], "feedback 50");
+    assert!(hidden.get("decision").is_none());
+    assert_eq!(hidden["can_decide"], false);
+    assert_eq!(hidden["can_request_changes"], false);
+    assert_eq!(card("Extra 1")["can_decide"], true);
+    assert_eq!(card("Extra 1")["can_request_changes"], true);
+    let task = hidden["task_id"].as_str().unwrap();
+    let run = Uuid::parse_str(hidden["run_id"].as_str().unwrap()).unwrap();
+    let url = format!("{path}/{task}/decision");
+    for decision in ["approve", "reject", "approve"] {
+        let response = send_json(
+            &app,
+            Method::POST,
+            &url,
+            actor.mutation_headers(),
+            Some(&json!({"decision":decision, "run_id":run, "note":"Different note"})),
+        )
+        .await;
+        if decision == "reject" {
+            response.assert_error(StatusCode::CONFLICT, "conflict");
+        } else {
+            assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(response.body["replayed"], true);
+            assert_eq!(response.body["note"], "feedback 0");
+            assert_eq!(&response.body["feature"], hidden);
+        }
+    }
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM review_decisions WHERE run_id=$1 AND source='human'")
+            .bind(run)
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(ids, [Uuid::from_u128(0x200)]);
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]

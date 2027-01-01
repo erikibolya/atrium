@@ -5,6 +5,19 @@ feature without an automated test; no bug fix without a regression test that fai
 
 ## Test layers
 
+### Reliability follow-up
+
+- Worker `p2_02_worker_runtime` and `runtime::lease_tests` cover renewal during
+  phase checks, delayed responses, cancellation and cleanup. Server `p2_02_worker_db`
+  and `at_s02_worker_server_e2e` exercise HTTP delivery with PostgreSQL 17,
+  including retries after 429 and 503, lost acknowledgements and late usage.
+- `p2_06_server_review_http` checks stored receipts, verify output, bounded
+  findings and retry feedback. `p9_06_autonomy_safeguards` covers the 201st
+  feature, tied timestamps, scoped cursors, permissions and concurrent report review.
+- Desktop `hub_autonomy_session`, `hub_recovery_verify` and `hub_run_evidence`
+  cover stale responses, actual unblock outcomes, usage and diagnostic rendering.
+  Run the complete desktop and Rust suites before integrating this local work.
+
 ### Workspace and recovery regressions
 
 | Path | Observable result and stored evidence |

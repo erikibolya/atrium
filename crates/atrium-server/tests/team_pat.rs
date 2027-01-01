@@ -675,6 +675,28 @@ async fn run_history_evidence_and_events_require_current_and_both_historical_tea
         run(f.child, 3, f.local, f.foreign).await,
         run(f.hidden_child, 4, f.local, f.local).await,
     ];
+    for (number, id) in [allowed, hidden[0], hidden[1], hidden[2]]
+        .into_iter()
+        .enumerate()
+    {
+        let label = if id == allowed { "Local" } else { "Other team" };
+        let result = json!({"result":{"verify":{
+            "command":"verify.sh", "exit_code":0, "output":format!("{label} receipt {number}"),
+            "duration_ms":100 + number, "timed_out":false, "output_truncated":false
+        }}});
+        sqlx::query(
+            "INSERT INTO worker_commands (id,project_id,task_id,run_id,kind,status,idempotency_key,result)
+             SELECT $1,$2,task_id,id,'run_task','completed',$3,$4 FROM runs WHERE id=$5"
+        )
+        .bind(Uuid::now_v7())
+        .bind(f.project)
+        .bind(format!("team-verify:{id}"))
+        .bind(result)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
     for (offset, id) in [(1, allowed), (2, hidden[0]), (3, hidden[1])] {
         sqlx::query(
             "INSERT INTO review_decisions(id,task_id,run_id,source,verdict,created_at)
@@ -701,6 +723,8 @@ async fn run_history_evidence_and_events_require_current_and_both_historical_tea
     ] {
         let page = f.get(&path).await;
         assert_eq!(page["items"][0]["id"], allowed.to_string());
+        assert_eq!(page["items"][0]["verify_output"], "Local receipt 0");
+        assert_eq!(page["items"][0]["verify_duration_ms"], 100);
         assert_eq!(page["has_more"], false);
     }
     f.denied(
@@ -715,6 +739,8 @@ async fn run_history_evidence_and_events_require_current_and_both_historical_tea
     ] {
         let page = f.data("atrium_run_list", input).await;
         assert_eq!(page["items"][0]["id"], allowed.to_string());
+        assert_eq!(page["items"][0]["verify_output"], "Local receipt 0");
+        assert_eq!(page["items"][0]["verify_duration_ms"], 100);
         assert_eq!(page["has_more"], false);
     }
     for suffix in ["", "/evidence", "/events"] {
@@ -745,6 +771,26 @@ async fn run_history_evidence_and_events_require_current_and_both_historical_tea
     let both = f.request(Method::GET, &project, None).await;
     assert_eq!(both.status, 200);
     assert_eq!(both.body["items"].as_array().unwrap().len(), 4);
+    let mut path = format!("{project}?limit=2");
+    for page in [0, 1] {
+        let result = f.request(Method::GET, &path, None).await;
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body["has_more"], page == 0);
+        let rows = result.body["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (offset, row) in rows.iter().enumerate() {
+            let number = 3 - (page * 2 + offset);
+            let label = if number == 0 { "Local" } else { "Other team" };
+            assert_eq!(row["verify_duration_ms"], 100 + number);
+            assert_eq!(row["verify_output"], format!("{label} receipt {number}"));
+        }
+        if page == 0 {
+            let cursor = result.body["next_cursor"].as_str().unwrap();
+            path = format!("{project}?limit=2&cursor={cursor}");
+        } else {
+            assert!(result.body["next_cursor"].is_null());
+        }
+    }
     assert_eq!(
         f.request(
             Method::GET,

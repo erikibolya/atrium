@@ -4,6 +4,17 @@ Status: implemented; core/worker/server/desktop verified locally without paid mo
 all AI-budget, worker/server end-to-end and design-generation suites against real PostgreSQL 17 with
 no skipped fixtures.
 
+## Local reliability follow-up
+
+Run detail, evidence and lists expose `usage_status` per counter. Preserve known
+zeroes and mark incomplete totals as partial. On late delivery, read billed
+agent and reviewer rows for the exact attempt without rewriting its receipt.
+Check both attempts after expiry, replay and a new claim in `at_s02_ai_budget`.
+
+Open verification: compare multiple same-phase model calls with a terminal
+receipt that repeats only one charge. The legacy ledger's combined token flag
+cannot identify which side of an incomplete zero was observed.
+
 ## Scope
 
 Estimate the whole run (agent plus reviewer, except audits) deterministically before launch, reserve

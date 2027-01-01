@@ -223,6 +223,8 @@ pub struct RunMetricFact {
     pub attempt_number: u32,
     /// Verify exit code when recorded.
     pub verify_exit_code: Option<i32>,
+    /// Whether the latest stored task receipt reports a verification timeout.
+    pub verify_timed_out: bool,
     /// True when a merge commit is recorded.
     pub merged: bool,
     /// Start timestamp in Unix milliseconds.
@@ -262,10 +264,10 @@ pub fn aggregate_run_metrics(facts: &[RunMetricFact]) -> RunMetricsView {
             retry_runs = add_u64(retry_runs, 1);
         }
         max_attempt_number = max_attempt_number.max(fact.attempt_number);
-        match fact.verify_exit_code {
-            None => verify.not_run = add_u64(verify.not_run, 1),
-            Some(0) => verify.passed = add_u64(verify.passed, 1),
-            Some(_) => verify.failed = add_u64(verify.failed, 1),
+        match (fact.verify_timed_out, fact.verify_exit_code) {
+            (false, None) => verify.not_run = add_u64(verify.not_run, 1),
+            (false, Some(0)) => verify.passed = add_u64(verify.passed, 1),
+            _ => verify.failed = add_u64(verify.failed, 1),
         }
         if fact.started_at_ms.is_some() {
             started_runs = add_u64(started_runs, 1);

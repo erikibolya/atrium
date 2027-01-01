@@ -899,6 +899,8 @@ impl OpenCodeRuntime for CappedEventRuntime {
 enum Repair {
     Approved,
     Repeated,
+    VerboseRepeat,
+    LongEvidence,
     NewFinding,
     InvalidDiagnosis,
     FailedDiagnosis,
@@ -916,6 +918,16 @@ async fn self_repair_reuses_feedback_verifies_twice_and_merges_only_the_approved
 #[tokio::test]
 async fn self_repair_repeated_rejection_stops_without_a_third_attempt_or_merge() {
     Box::pin(exercise_self_repair(Repair::Repeated)).await;
+}
+
+#[tokio::test]
+async fn self_repair_repeated_review_survives_oversized_minor_comments() {
+    Box::pin(exercise_self_repair(Repair::VerboseRepeat)).await;
+}
+
+#[tokio::test]
+async fn self_repair_respects_an_owner_request_after_the_finding_text_limit() {
+    Box::pin(exercise_self_repair(Repair::LongEvidence)).await;
 }
 
 #[tokio::test]
@@ -1077,9 +1089,9 @@ async fn exercise_self_repair(case: Repair) {
     let third = case == Repair::NewFinding;
     let diagnosed = !matches!(case, Repair::Approved | Repair::OtherModel);
     let stalled = case != Repair::Approved && !third;
-    let Some(db) = migrated_test_db_or_skip("self_repair_loop").await else {
-        return;
-    };
+    let db = support::db::TestDatabase::create_migrated()
+        .await
+        .expect("PostgreSQL");
     let app = TestApp::new(&db);
     let pool = db.pool();
     let (owner, project, task, other) = scoped_repair(&app, "self-repair").await;
@@ -1094,7 +1106,7 @@ async fn exercise_self_repair(case: Repair) {
         assert!(changed.rows_affected() > 0);
     }
     let limited = matches!(case, Repair::Limit | Repair::ContendedLimit);
-    if limited {
+    if limited || matches!(case, Repair::VerboseRepeat | Repair::LongEvidence) {
         sqlx::query("UPDATE tasks SET max_attempts=2 WHERE id=$1")
             .bind(task)
             .execute(pool)
@@ -1118,15 +1130,34 @@ async fn exercise_self_repair(case: Repair) {
     let repo = fixture.repo_root.join(project.to_string());
     let feedback = "Replace the placeholder.";
     let finding = "For an empty input, return 42 instead of 0; add assert_eq!(answer(), 42).";
-    let rejection = json!({
+    let mut rejection = json!({
         "verdict": "reject", "summary": feedback, "feedback": feedback,
         "findings": [
             {"file":"src/lib.rs", "line":1, "severity":"minor", "message":"boundary case. ".repeat(160).trim()},
             {"file":"src/lib.rs", "line":1, "severity":"major", "message":finding}
         ]
     });
+    if case == Repair::VerboseRepeat {
+        rejection["findings"][1]["message"] =
+            json!(format!("{finding} {}", "more. ".repeat(480).trim()));
+    }
     let second_finding = "The exported answer is missing the documented type annotation.";
     let mut second = rejection.clone();
+    if case == Repair::VerboseRepeat {
+        let findings = second["findings"].as_array_mut().unwrap();
+        findings.extend((0..100).map(|i| {
+            json!({
+                "file":"src/lib.rs", "line":i+2, "severity":"minor", "message":"x".repeat(3000)
+            })
+        }));
+        assert!(second.to_string().len() > 262_144);
+    }
+    if case == Repair::LongEvidence {
+        second["findings"][1]["message"] = json!(format!(
+            "{finding} {}. Requires deployment-owner evidence.",
+            "x".repeat(4100)
+        ));
+    }
     if limited || matches!(case, Repair::NewFinding | Repair::External) {
         second["findings"][1]["message"] = json!(second_finding);
     }
@@ -1270,7 +1301,7 @@ async fn exercise_self_repair(case: Repair) {
              FROM tasks WHERE id=$1"
         ).bind(task).fetch_one(pool).await.unwrap();
         let expected = match case {
-            Repair::External => ("external_dependency".into(), 1, 2, 2, 2),
+            Repair::External | Repair::LongEvidence => ("external_dependency".into(), 1, 2, 2, 2),
             Repair::Limit | Repair::ContendedLimit => ("agent_budget".into(), 1, 2, 2, 2),
             _ => ("same_signature".into(), 2, 2, 2, 1),
         };
@@ -1318,7 +1349,30 @@ async fn exercise_self_repair(case: Repair) {
              FROM review_decisions WHERE task_id=$1 AND verdict='reject' ORDER BY created_at,id OFFSET 1 LIMIT 1"
         ).bind(task).fetch_one(pool).await.unwrap();
         assert_eq!(saved.0, "reviewer_agent");
-        assert_eq!(saved.1, second["findings"]);
+        match case {
+            Repair::VerboseRepeat => {
+                let receipt: serde_json::Value = sqlx::query_scalar(
+                    "SELECT result #> '{result,reviewer,findings}' FROM worker_commands
+                     WHERE task_id=$1 AND kind='run_task' ORDER BY created_at DESC,id DESC LIMIT 1",
+                )
+                .bind(task)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                assert_eq!(receipt.as_array().unwrap().len(), 102);
+                assert_eq!(receipt[1], rejection["findings"][1]);
+                assert_eq!(saved.1.as_array().unwrap().len(), 102);
+                assert_eq!(saved.1[1]["severity"], "major");
+                assert!(saved.1[1]["message"].as_str().unwrap().starts_with(finding));
+            }
+            Repair::LongEvidence => {
+                let message = saved.1[1]["message"].as_str().unwrap();
+                assert!(message.starts_with("[requires_human_evidence] "));
+                assert!(message.contains(finding));
+                assert!(message.chars().count() <= 4_000);
+            }
+            _ => assert_eq!(saved.1, second["findings"]),
+        }
         if case == Repair::ContendedLimit {
             gate.assert_authorized();
         }
@@ -1468,19 +1522,10 @@ enum Correction {
     Offline,
 }
 
-async fn check_reviewer_correction(slug: &str, scenario: Correction) {
-    let Some(db) = migrated_test_db_or_skip(slug).await else {
-        return;
-    };
-    let app = TestApp::new(&db);
-    let pool = db.pool();
-    let (owner, project, task) = seed_project_task_for_worker(pool, slug).await;
-    let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
-    // Let this one-slot worker retire after submitting a single result. This leaves
-    // any automatically scheduled retry queued for the next worker to claim.
-    let shutdown = Cancellation::new();
+// Retire the one-slot worker after a successful POST, before it can claim a retry.
+fn retire_after_result(router: axum::Router, shutdown: &Cancellation) -> axum::Router {
     let retiring = shutdown.clone();
-    let router = app.router.clone().layer(axum::middleware::from_fn(
+    router.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let retiring = retiring.clone();
             async move {
@@ -1492,7 +1537,19 @@ async fn check_reviewer_correction(slug: &str, scenario: Correction) {
                 response
             }
         },
-    ));
+    ))
+}
+
+async fn check_reviewer_correction(slug: &str, scenario: Correction) {
+    let Some(db) = migrated_test_db_or_skip(slug).await else {
+        return;
+    };
+    let app = TestApp::new(&db);
+    let pool = db.pool();
+    let (owner, project, task) = seed_project_task_for_worker(pool, slug).await;
+    let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
+    let shutdown = Cancellation::new();
+    let router = retire_after_result(app.router.clone(), &shutdown);
     let server = LiveServer::spawn(router).await;
     let fixture = WorkerFixture::new(project, &token);
     let mut final_response = match scenario {
@@ -1634,6 +1691,27 @@ async fn check_reviewer_correction(slug: &str, scenario: Correction) {
     db.cleanup().await.expect("cleanup");
 }
 
+async fn first_run(pool: &PgPool, task: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM runs WHERE task_id=$1 AND attempt_number=1")
+        .bind(task)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn assert_usage_projection(
+    app: &TestApp,
+    slug: &str,
+    project: Uuid,
+    task: Uuid,
+    run: Uuid,
+    expected: serde_json::Value,
+    status: serde_json::Value,
+) {
+    let session = p3_04_support::usage_viewer(app, project, slug).await;
+    p3_04_support::assert_run_usage(app, &session, project, task, run, &expected, &status).await;
+}
+
 #[tokio::test]
 async fn worker_runtime_preserves_partial_token_usage_without_fabricating_missing_side() {
     let Some(db) = migrated_test_db_or_skip(
@@ -1692,6 +1770,16 @@ async fn worker_runtime_preserves_partial_token_usage_without_fabricating_missin
         .expect("budget status");
     assert_eq!(status.project_spent_tokens, 140);
     assert_eq!(status.unknown_token_entries, 1);
+    assert_usage_projection(
+        &app,
+        "partial-tokens",
+        project,
+        task,
+        first_run(pool, task).await,
+        json!({"input_tokens":130, "output_tokens":10, "cost_micros":5}),
+        json!({"input_tokens":"known", "output_tokens":"partial", "cost_micros":"known"}),
+    )
+    .await;
 
     shutdown.cancel(CommandCancelReason::Shutdown);
     let outcome = tokio::time::timeout(Duration::from_secs(5), runtime_task)
@@ -1787,6 +1875,16 @@ async fn worker_runtime_posts_missing_cost_usage_once_and_preserves_zero_vs_unkn
     assert!(stored_ai_usage.get("agent").is_some());
     assert_eq!(stored_ai_usage["agent"]["cost_known"], false);
     assert_eq!(stored_ai_usage["reviewer"]["cost_known"], true);
+    assert_usage_projection(
+        &app,
+        "missing-cost",
+        project,
+        task,
+        first_run(pool, task).await,
+        json!({"input_tokens":130, "output_tokens":30, "cost_micros":0}),
+        json!({"input_tokens":"known", "output_tokens":"known", "cost_micros":"partial"}),
+    )
+    .await;
 
     let status = BudgetStatusService::new(pool.clone())
         .status(project, None, OffsetDateTime::now_utc())
@@ -1808,6 +1906,10 @@ async fn worker_runtime_posts_missing_cost_usage_once_and_preserves_zero_vs_unkn
 enum ResultMetadataMutation {
     InvalidNonUsageMetadata,
     OversizedChangedFiles,
+    OversizedReviewerError,
+    OversizedRequiredPlan,
+    DenseMetadata,
+    SmallDecimals,
 }
 
 struct MutatingResultHandler {
@@ -1819,6 +1921,19 @@ impl CommandHandler for MutatingResultHandler {
     fn handle(&self, context: CommandContext) -> HandlerFuture<'_> {
         let mutation = self.mutation;
         Box::pin(async move {
+            if matches!(mutation, ResultMetadataMutation::SmallDecimals) {
+                context
+                    .events
+                    .emit(
+                        atrium_contracts::worker::WorkerRunEventType::RunLog,
+                        json!({"samples":vec![1e-23; 2_000]}),
+                    )
+                    .await;
+                context
+                    .events
+                    .emit_log("info", "pwd=\rX ".repeat(5_000))
+                    .await;
+            }
             let mut execution = self.inner.handle(context).await;
             if let Some(CommandResultPayload::RunTask(result)) = execution.result.as_mut() {
                 match mutation {
@@ -1889,6 +2004,80 @@ impl CommandHandler for MutatingResultHandler {
                             })
                             .collect();
                     }
+                    ResultMetadataMutation::DenseMetadata => {
+                        // Compact JSON fits the transport budget, while jsonb::text
+                        // inserts a space after every comma, exceeding the SQL cap.
+                        result
+                            .agent
+                            .as_mut()
+                            .unwrap()
+                            .stats
+                            .insert("samples".to_owned(), json!(vec![false; 40_000]));
+                        result.verify.as_mut().unwrap().output = "Full verify report".into();
+                    }
+                    ResultMetadataMutation::SmallDecimals => {
+                        // 1e-23 fits when expanded by PostgreSQL. Rounding on
+                        // receipt to an adjacent float adds 16 bytes per item.
+                        result
+                            .agent
+                            .as_mut()
+                            .unwrap()
+                            .stats
+                            .insert("samples".to_owned(), json!(vec![1e-23; 9_000]));
+                    }
+                    ResultMetadataMutation::OversizedRequiredPlan => {
+                        use atrium_contracts::validation::Validate;
+                        let text = "ž".repeat(1_000);
+                        let checks = (0..32)
+                            .map(|i| {
+                                json!({
+                                    "key":format!("check{i}"), "source":text, "initial":text,
+                                    "expected":text, "test":text, "owners":[]
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        result.orchestrator_plan = Some(serde_json::from_value(json!({
+                            "schema_version":2, "disposition":"blocked", "summary":"Missing prerequisite",
+                            "evidence":"No test instance.", "rules":[], "checks":checks
+                        })).unwrap());
+                        result.validate().unwrap();
+                        assert!(serde_json::to_vec(result).unwrap().len() > 253_952);
+                    }
+                    ResultMetadataMutation::OversizedReviewerError => {
+                        use atrium_contracts::domain::{FailureReason, ProtocolFailureClass};
+                        use atrium_contracts::worker::{CommandError, RunTaskFailure};
+                        let verify = result.verify.as_mut().unwrap();
+                        assert_eq!(verify.exit_code, Some(0));
+                        verify.output = format!("first {} last", "猫".repeat(8_500));
+                        let mut error = CommandError::new(
+                            "reviewer_config_failed",
+                            ProtocolFailureClass::Infrastructure,
+                            false,
+                            "Reviewer unavailable.",
+                        );
+                        error.details.insert("stage".into(), json!("reviewer"));
+                        error
+                            .details
+                            .insert("configuration_error_code".into(), json!("provider.auth"));
+                        error.details.insert("reviewer_attempts".into(), json!(1));
+                        result.failure = Some(RunTaskFailure {
+                            reason: FailureReason::ReviewerConfigFailed,
+                            classification: error.classification,
+                            message: error.message.clone(),
+                            retryable: false,
+                            diagnostics: error.details.clone(),
+                        });
+                        let reviewer = result.reviewer.as_mut().unwrap();
+                        reviewer.verdict = None;
+                        reviewer.feedback = None;
+                        reviewer.summary = None;
+                        reviewer.failure = Some(error.clone());
+                        error
+                            .details
+                            .insert("context".into(), json!("x".repeat(300_000)));
+                        execution.status = CommandResultStatus::Failed;
+                        execution.error = Some(error);
+                    }
                 }
             }
             execution
@@ -1953,6 +2142,9 @@ async fn assert_mutation_result_settles_exact_usage(
     let app = TestApp::new(db);
     let pool = db.pool();
     let (owner, project, task) = seed_project_task_for_worker(pool, slug).await;
+    if matches!(mutation, ResultMetadataMutation::OversizedReviewerError) {
+        add_membership(pool, project, owner, "viewer", owner).await;
+    }
     let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
     let capture = ResultBodyCapture::default();
     let router = app
@@ -1962,7 +2154,8 @@ async fn assert_mutation_result_settles_exact_usage(
             capture.clone(),
             capture_result_bodies,
         ));
-    let server = LiveServer::spawn(router).await;
+    let shutdown = Cancellation::new();
+    let server = LiveServer::spawn(retire_after_result(router, &shutdown)).await;
     let fixture = WorkerFixture::new(project, &token);
     let config = fixture.config(&server.url);
 
@@ -1980,7 +2173,6 @@ async fn assert_mutation_result_settles_exact_usage(
         mutation,
     });
     let runtime = WorkerRuntime::new(config.clone(), handler).expect("worker runtime");
-    let shutdown = Cancellation::new();
     let shutdown_for_run = shutdown.clone();
     let runtime_task =
         tokio::spawn(async move { runtime.run_with_shutdown(shutdown_for_run).await });
@@ -1990,7 +2182,34 @@ async fn assert_mutation_result_settles_exact_usage(
         .tick(OffsetDateTime::now_utc())
         .await
         .expect("supervisor tick");
+    let (path, body) = wait_for_captured_result(&capture, Duration::from_secs(30)).await;
+    assert!(body.len() <= 262_144, "{mutation:?}: {} bytes", body.len());
+    if matches!(
+        mutation,
+        ResultMetadataMutation::DenseMetadata | ResultMetadataMutation::SmallDecimals
+    ) {
+        let captured: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let bytes: i32 = sqlx::query_scalar("SELECT octet_length($1::jsonb::text)")
+            .bind(captured)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(
+            bytes <= 262_144,
+            "unbounded PostgreSQL representation: {bytes} bytes"
+        );
+    }
     wait_for_ledger_rows(pool, project, 2, Duration::from_secs(30)).await;
+    let (command_uuid, run_id, stored_result, stored_size): (Uuid, Uuid, serde_json::Value, i32) =
+        sqlx::query_as(
+            "SELECT id, run_id, result, octet_length(result::text) FROM worker_commands
+             WHERE task_id = $1 AND kind = 'run_task' AND run_id IS NOT NULL",
+        )
+        .bind(task)
+        .fetch_one(pool)
+        .await
+        .expect("original command receipt");
+    assert!(stored_size <= 262_144);
     let expected_rows = vec![
         ("reviewer_usage".to_owned(), 0, 30, 10, true, true),
         ("run_usage".to_owned(), 0, 140, 20, false, true),
@@ -2003,23 +2222,26 @@ async fn assert_mutation_result_settles_exact_usage(
     assert_eq!(count_budget_events(pool, project).await, (2, 2));
     let reservation: (String, String) = sqlx::query_as(
         "SELECT status, COALESCE(released_reason, '') FROM budget_reservations \
-         WHERE project_id = $1 AND task_id = $2 ORDER BY created_at DESC LIMIT 1",
+         WHERE project_id = $1 AND task_id = $2 AND run_id = $3",
     )
     .bind(project)
     .bind(task)
+    .bind(run_id)
     .fetch_one(pool)
     .await
     .expect("reservation");
     assert_eq!(reservation, ("consumed".to_owned(), "completed".to_owned()));
 
-    let (path, body) = wait_for_captured_result(&capture, Duration::from_secs(10)).await;
     let captured: CommandResultRequest =
         serde_json::from_slice(&body).expect("captured result request");
-    assert_eq!(
-        captured.status,
-        CommandResultStatus::Succeeded,
-        "{mutation:?}: sanitized handler result remains a valid success"
-    );
+    let reviewer_error = matches!(mutation, ResultMetadataMutation::OversizedReviewerError);
+    let output_limit = matches!(mutation, ResultMetadataMutation::OversizedRequiredPlan);
+    let expected_status = if reviewer_error || output_limit {
+        CommandResultStatus::Failed
+    } else {
+        CommandResultStatus::Succeeded
+    };
+    assert_eq!(captured.status, expected_status, "{mutation:?}");
     assert_eq!(captured.usage.expect("usage").input_tokens, 170);
     let captured_value = serde_json::to_value(&captured).expect("captured request json");
     assert!(
@@ -2044,14 +2266,85 @@ async fn assert_mutation_result_settles_exact_usage(
         captured_value["result"]["agent"]["stats"]["ai_usage"]["agent"]["tokens_known"],
         true
     );
-    let stored_result: serde_json::Value = sqlx::query_scalar(
-        "SELECT result FROM worker_commands WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(task)
-    .fetch_one(pool)
-    .await
-    .expect("stored result");
     let stored_bytes = serde_json::to_vec(&stored_result).expect("serialize stored result");
+    if matches!(mutation, ResultMetadataMutation::SmallDecimals) {
+        let samples = stored_result["result"]["agent"]["stats"]["samples"]
+            .as_array()
+            .unwrap();
+        assert_eq!(samples.len(), 9_000);
+        assert!(samples.iter().all(|sample| sample.as_f64() == Some(1e-23)));
+        let payloads: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM events WHERE command_id=$1 AND worker_seq IN (1,2) ORDER BY worker_seq",
+        ).bind(command_uuid).fetch_all(pool).await.unwrap();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["samples"].as_array().unwrap().len(), 2_000);
+        assert_eq!(payloads[0]["samples"][1_999].as_f64(), Some(1e-23));
+        assert_eq!(payloads[1]["type"], "payload_truncated");
+        assert_eq!(payloads[1]["truncated"], true);
+    }
+    if output_limit {
+        assert_eq!(stored_result["error"]["code"], "output_limit");
+        let payload = &stored_result["result"];
+        assert!(payload.get("orchestrator_plan").is_none());
+        assert!(payload.get("reviewer").is_none());
+        assert_eq!(
+            payload["agent"]["stats"]["ai_usage"]["reviewer"]["input_tokens"],
+            30
+        );
+    }
+    if matches!(mutation, ResultMetadataMutation::DenseMetadata) {
+        assert_eq!(
+            stored_result["result"]["verify"]["output"],
+            "Full verify report"
+        );
+        assert!(
+            !stored_result["result"]["verify"]["output_truncated"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            stored_result["result"]["agent"]["stats"]
+                .get("samples")
+                .is_none()
+        );
+    }
+    if reviewer_error {
+        for details in [
+            &stored_result["error"]["details"],
+            &stored_result["result"]["failure"]["diagnostics"],
+            &stored_result["result"]["reviewer"]["failure"]["details"],
+        ] {
+            assert_eq!(details["configuration_error_code"], "provider.auth");
+            assert_eq!(details["stage"], "reviewer");
+            assert_eq!(details["reviewer_attempts"], 1);
+        }
+        let (run, output, attempts, attention): (Uuid, String, i32, String) = sqlx::query_as(
+            "SELECT r.id, r.verify_output, t.attempts_used, t.needs_attention_reason
+             FROM tasks t JOIN runs r ON r.task_id=t.id WHERE t.id=$1 AND t.status='blocked'
+             AND r.failure_reason='reviewer_config_failed'",
+        )
+        .bind(task)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(attention, "provider_auth_required");
+        assert_eq!(attempts, 0);
+        assert_eq!(output, format!("first {} last", "猫".repeat(8_500)));
+        let session = login(&app, &format!("{slug}@at-s02-e2e.test")).await;
+        let read = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/runs/{run}/evidence"),
+            session.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(read.status, axum::http::StatusCode::OK);
+        assert_eq!(read.body["verify"]["output"], output);
+        assert_eq!(read.body["verify"]["output_truncated"], false);
+        assert_eq!(read.body["verify"]["passed"], true);
+        assert_eq!(read.body["failure"]["provider_auth_required"], true);
+    }
     assert!(
         stored_bytes.len() <= 262_144,
         "{mutation:?}: stored result must fit server result cap ({} bytes)",
@@ -2075,13 +2368,6 @@ async fn assert_mutation_result_settles_exact_usage(
         }));
     }
 
-    let command_uuid: Uuid = sqlx::query_scalar(
-        "SELECT id FROM worker_commands WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(task)
-    .fetch_one(pool)
-    .await
-    .expect("command id");
     let command_id_text = command_uuid.to_string();
     assert_eq!(
         path,
@@ -2094,7 +2380,7 @@ async fn assert_mutation_result_settles_exact_usage(
             .submit_result(command_id, &captured)
             .await
             .expect("sanitized result replay accepted");
-        assert_eq!(replay.status, CommandResultStatus::Succeeded);
+        assert_eq!(replay.status, expected_status);
         assert_eq!(
             ledger_rows(pool, project).await,
             expected_rows,
@@ -2107,10 +2393,11 @@ async fn assert_mutation_result_settles_exact_usage(
         );
         let reservation_after_replay: (String, String) = sqlx::query_as(
             "SELECT status, COALESCE(released_reason, '') FROM budget_reservations \
-             WHERE project_id = $1 AND task_id = $2 ORDER BY created_at DESC LIMIT 1",
+             WHERE project_id = $1 AND task_id = $2 AND run_id = $3",
         )
         .bind(project)
         .bind(task)
+        .bind(run_id)
         .fetch_one(pool)
         .await
         .expect("reservation after replay");
@@ -2120,13 +2407,44 @@ async fn assert_mutation_result_settles_exact_usage(
         );
     }
     let completed_commands: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND status = 'completed'",
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND status = $2",
     )
     .bind(task)
+    .bind(if reviewer_error || output_limit {
+        "failed"
+    } else {
+        "completed"
+    })
     .fetch_one(pool)
     .await
     .expect("completed command count");
     assert_eq!(completed_commands, 1);
+    if output_limit {
+        let row = sqlx::query(
+            "SELECT t.status, t.attempts_used, t.infra_attempts, r.status AS run_status,
+                    r.failure_class, r.failure_reason,
+                    (SELECT count(*) FROM review_decisions WHERE run_id = r.id) AS decisions,
+                    (SELECT count(*) FROM worker_commands WHERE task_id = t.id
+                     AND kind = 'run_task' AND status = 'queued' AND run_id IS NULL) AS queued,
+                    (SELECT count(*) FROM budget_reservations WHERE task_id = t.id
+                     AND status = 'active' AND run_id IS NULL) AS reserved
+             FROM tasks t JOIN runs r ON r.task_id = t.id WHERE t.id = $1 AND r.id = $2",
+        )
+        .bind(task)
+        .bind(run_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<&str, _>("status"), "ready");
+        assert_eq!(row.get::<&str, _>("run_status"), "failed");
+        assert_eq!(row.get::<&str, _>("failure_class"), "infrastructure");
+        assert_eq!(row.get::<&str, _>("failure_reason"), "infrastructure");
+        assert_eq!(row.get::<i32, _>("attempts_used"), 0);
+        assert_eq!(row.get::<i32, _>("infra_attempts"), 1);
+        assert_eq!(row.get::<i64, _>("decisions"), 0);
+        assert_eq!(row.get::<i64, _>("queued"), 1);
+        assert_eq!(row.get::<i64, _>("reserved"), 1);
+    }
 
     shutdown.cancel(CommandCancelReason::Shutdown);
     let outcome = tokio::time::timeout(Duration::from_secs(10), runtime_task)
@@ -2134,6 +2452,62 @@ async fn assert_mutation_result_settles_exact_usage(
         .expect("join worker runtime")
         .expect("worker task");
     assert!(outcome.is_ok(), "worker runtime error: {outcome:?}");
+}
+
+#[tokio::test]
+async fn worker_runtime_oversized_required_plan_refunds_attempt_and_settles_once() {
+    let db = support::db::TestDatabase::create_migrated()
+        .await
+        .expect("PostgreSQL");
+    assert_mutation_result_settles_exact_usage(
+        &db,
+        ResultMetadataMutation::OversizedRequiredPlan,
+        "s02-e2e-oversized-plan",
+    )
+    .await;
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn worker_runtime_decimal_metadata_survives_http_and_postgres_without_growth() {
+    let db = support::db::TestDatabase::create_migrated()
+        .await
+        .expect("PostgreSQL");
+    assert_mutation_result_settles_exact_usage(
+        &db,
+        ResultMetadataMutation::SmallDecimals,
+        "s02-e2e-decimal-metadata",
+    )
+    .await;
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn worker_runtime_dense_json_fits_postgres_and_settles_once() {
+    let db = support::db::TestDatabase::create_migrated()
+        .await
+        .expect("PostgreSQL");
+    assert_mutation_result_settles_exact_usage(
+        &db,
+        ResultMetadataMutation::DenseMetadata,
+        "s02-e2e-dense-metadata",
+    )
+    .await;
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn worker_runtime_oversized_reviewer_error_preserves_verify_and_settles_once() {
+    let db = support::db::TestDatabase::create_migrated()
+        .await
+        .expect("PostgreSQL");
+    assert_mutation_result_settles_exact_usage(
+        &db,
+        ResultMetadataMutation::OversizedReviewerError,
+        "s02-e2e-oversized-reviewer",
+    )
+    .await;
+    db.cleanup().await.expect("cleanup");
 }
 
 #[tokio::test]
@@ -2847,23 +3221,22 @@ async fn prompt_acknowledgement_failure_preserves_usage_once_over_http() {
     assert_eq!(count_budget_events(pool, project).await, (1, 1));
 }
 
-struct CancelOnReviewerStopRuntime {
+#[derive(Clone, Copy)]
+enum CancelAt {
+    AgentPromptWithoutStats,
+    ReviewerStop,
+    ReviewerStopPartial,
+    ReviewerStopZero,
+}
+
+struct CancellingRuntime {
     inner: FakeRuntime,
     cancellation: Cancellation,
+    point: CancelAt,
     stop_calls: AtomicUsize,
 }
 
-impl CancelOnReviewerStopRuntime {
-    fn new(inner: FakeRuntime, cancellation: Cancellation) -> Self {
-        Self {
-            inner,
-            cancellation,
-            stop_calls: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl OpenCodeRuntime for CancelOnReviewerStopRuntime {
+impl OpenCodeRuntime for CancellingRuntime {
     fn start(&self, scope: RuntimeScope) -> BoxFuture<'_, OpenCodeResult<RuntimeHealth>> {
         self.inner.start(scope)
     }
@@ -2882,7 +3255,14 @@ impl OpenCodeRuntime for CancelOnReviewerStopRuntime {
         prompt: &'a str,
         cancel: CancelToken,
     ) -> BoxFuture<'a, OpenCodeResult<()>> {
-        self.inner.prompt(session_id, prompt, cancel)
+        Box::pin(async move {
+            self.inner.prompt(session_id, prompt, cancel).await?;
+            if matches!(self.point, CancelAt::AgentPromptWithoutStats) {
+                self.cancellation
+                    .cancel(CommandCancelReason::ServerRequested);
+            }
+            Ok(())
+        })
     }
 
     fn stream<'a>(
@@ -2919,7 +3299,7 @@ impl OpenCodeRuntime for CancelOnReviewerStopRuntime {
         Box::pin(async move {
             let result = self.inner.stop().await;
             let call = self.stop_calls.fetch_add(1, Ordering::SeqCst) + 1;
-            if call == 2 {
+            if call == 2 && !matches!(self.point, CancelAt::AgentPromptWithoutStats) {
                 self.cancellation
                     .cancel(CommandCancelReason::ServerRequested);
             }
@@ -2942,6 +3322,7 @@ async fn claim_and_execute_cancelled(
     config: &WorkerConfig,
     owner: Uuid,
     token: &str,
+    point: CancelAt,
 ) -> ClaimedWorkerExecution {
     let client = WorkerClient::new(config).expect("worker client");
     let registration = client
@@ -3001,14 +3382,31 @@ async fn claim_and_execute_cancelled(
     let services =
         Arc::new(WorkerServices::build(Arc::new(config.clone())).expect("worker services"));
     let cancellation = Cancellation::new();
-    let agent_script = s02_agent_script("Implemented the change.")
-        .with_usage(100, 20, 60)
+    let agent = s02_agent_script("Implemented the change.")
         .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
-    let reviewer_script = s02_reviewer_script(approve_json()).with_usage(30, 10, 30);
-    let runtime = Arc::new(CancelOnReviewerStopRuntime::new(
-        FakeRuntime::with_scripts(vec![agent_script, reviewer_script]),
-        cancellation.clone(),
-    ));
+    let reviewer = s02_reviewer_script(approve_json());
+    let (agent_script, reviewer_script) = match point {
+        CancelAt::AgentPromptWithoutStats => (
+            s02_agent_script("Interrupted.")
+                .with_stats_error(OpenCodeError::protocol("stats", "Unavailable after abort.")),
+            reviewer,
+        ),
+        CancelAt::ReviewerStop => (
+            agent.with_usage(100, 20, 60),
+            reviewer.with_usage(30, 10, 30),
+        ),
+        CancelAt::ReviewerStopPartial => (
+            agent.with_partial_usage(Some(100), None, None),
+            reviewer.with_partial_usage(Some(0), None, Some(0)),
+        ),
+        CancelAt::ReviewerStopZero => (agent.with_usage(0, 0, 0), reviewer.with_usage(0, 0, 0)),
+    };
+    let runtime = Arc::new(CancellingRuntime {
+        inner: FakeRuntime::with_scripts(vec![agent_script, reviewer_script]),
+        cancellation: cancellation.clone(),
+        point,
+        stop_calls: AtomicUsize::new(0),
+    });
     let executor = AtriumExecutor::with_runtime(runtime);
     let (events, _receiver) = EventSink::channel(
         RedactionConfig::default()
@@ -3026,11 +3424,13 @@ async fn claim_and_execute_cancelled(
     };
     let execution = executor.handle(context).await;
     assert_eq!(execution.status, CommandResultStatus::Cancelled);
-    let usage = execution.usage.expect("cancelled usage evidence");
-    assert_eq!(
-        (usage.input_tokens, usage.output_tokens, usage.cost_micros),
-        (130, 30, 90)
-    );
+    if matches!(point, CancelAt::ReviewerStop) {
+        let usage = execution.usage.expect("cancelled usage evidence");
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens, usage.cost_micros),
+            (130, 30, 90)
+        );
+    }
     assert!(
         execution.result.is_some(),
         "cancelled payload with ai_usage must be preserved"
@@ -3064,14 +3464,85 @@ fn result_request(claimed: &ClaimedWorkerExecution) -> CommandResultRequest {
 }
 
 #[tokio::test]
-async fn accepted_cancelled_usage_delivery_and_replay_are_exactly_once_over_http() {
-    let Some(db) = migrated_test_db_or_skip(
-        "accepted_cancelled_usage_delivery_and_replay_are_exactly_once_over_http",
+async fn cancelled_agent_without_stats_records_one_unknown_phase_over_http() {
+    let db = support::db::TestDatabase::create_migrated()
+        .await
+        .expect("PostgreSQL");
+    let app = TestApp::new(&db);
+    let pool = db.pool();
+    let (owner, project, task) = seed_project_task_for_worker(pool, "cancel-unknown").await;
+    let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
+    let server = LiveServer::spawn(app.router.clone()).await;
+    let fixture = WorkerFixture::new(project, &token);
+    let config = fixture.config(&server.url);
+    let claimed = claim_and_execute_cancelled(
+        pool,
+        &config,
+        owner,
+        &token,
+        CancelAt::AgentPromptWithoutStats,
     )
+    .await;
+    let client = WorkerClient::new(&config).unwrap();
+    let request = result_request(&claimed);
+    let expected = json!({"agent":{
+        "input_tokens":null, "output_tokens":null, "cost_micros":null,
+        "input_tokens_known":false, "output_tokens_known":false,
+        "tokens_known":false, "cost_known":false
+    }});
+    let result = serde_json::to_value(&request.result).unwrap();
+    assert_eq!(result["agent"]["session_id"], "fake-ses-1");
+    assert_eq!(result["agent"]["stats"]["ai_usage"], expected);
+    for _ in 0..2 {
+        let response = client
+            .submit_result(claimed.envelope.command_id, &request)
+            .await
+            .unwrap();
+        assert_eq!(response.status, CommandResultStatus::Cancelled);
+        assert_eq!(
+            ledger_rows(pool, project).await,
+            vec![("run_usage".to_owned(), 0, 0, 0, false, false)]
+        );
+        assert_eq!(count_budget_events(pool, project).await, (1, 1));
+    }
+    let stored: serde_json::Value = sqlx::query_scalar(
+        "SELECT result #> '{result,agent,stats,ai_usage}' FROM worker_commands
+         WHERE id = $1 AND status = 'cancelled'",
+    )
+    .bind(claimed.envelope.command_id.as_uuid())
+    .fetch_one(pool)
     .await
-    else {
-        return;
-    };
+    .unwrap();
+    assert_eq!(stored, expected);
+    assert_usage_projection(
+        &app,
+        "cancel-unknown",
+        project,
+        task,
+        claimed.envelope.run_id.unwrap().as_uuid(),
+        json!({"input_tokens":0, "output_tokens":0, "cost_micros":0}),
+        json!({"input_tokens":"unknown", "output_tokens":"unknown", "cost_micros":"unknown"}),
+    )
+    .await;
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn accepted_cancelled_usage_delivery_and_replay_are_exactly_once_over_http() {
+    accepted_cancellation(None).await;
+}
+
+#[tokio::test]
+async fn cancelled_receipt_cannot_reject_or_block_a_task_via_a_stale_outer_error() {
+    for code in ["verify_failed", "reviewer_config_failed"] {
+        accepted_cancellation(Some(code)).await;
+    }
+}
+
+async fn accepted_cancellation(stale_error: Option<&str>) {
+    let db = support::db::TestDatabase::create_migrated()
+        .await
+        .expect("PostgreSQL");
     let app = TestApp::new(&db);
     let pool = db.pool();
     let (owner, project, _task) =
@@ -3080,9 +3551,18 @@ async fn accepted_cancelled_usage_delivery_and_replay_are_exactly_once_over_http
     let server = LiveServer::spawn(app.router.clone()).await;
     let fixture = WorkerFixture::new(project, &token);
     let config = fixture.config(&server.url);
-    let claimed = claim_and_execute_cancelled(pool, &config, owner, &token).await;
+    let claimed =
+        claim_and_execute_cancelled(pool, &config, owner, &token, CancelAt::ReviewerStop).await;
     let client = WorkerClient::new(&config).expect("worker client");
-    let request = result_request(&claimed);
+    let mut request = result_request(&claimed);
+    if let Some(code) = stale_error {
+        request.error = Some(atrium_contracts::worker::CommandError::new(
+            code,
+            atrium_contracts::domain::ProtocolFailureClass::Task,
+            false,
+            "Old assertion failed.",
+        ));
+    }
 
     // First delivery: lease is still valid, so the server stores the cancelled result and
     // records both phases' actual usage once.
@@ -3116,6 +3596,18 @@ async fn accepted_cancelled_usage_delivery_and_replay_are_exactly_once_over_http
         .expect("command status");
     assert_eq!(status, "cancelled");
     let run_id = claimed.envelope.run_id.expect("run id").as_uuid();
+    let state: serde_json::Value = sqlx::query_scalar(
+        "SELECT jsonb_build_array(r.status,t.status,t.attempts_used,t.infra_attempts,
+            (SELECT count(*) FROM review_decisions WHERE run_id=r.id),
+            (SELECT count(*) FROM events WHERE run_id=r.id AND payload->>'event_type'='run.infrastructure_failure'),
+            (SELECT count(*) FROM worker_commands WHERE task_id=t.id AND status='queued'))
+         FROM runs r JOIN tasks t ON t.id=r.task_id WHERE r.id=$1"
+    ).bind(run_id).fetch_one(pool).await.unwrap();
+    assert_eq!(
+        state,
+        json!(["cancelled", "ready", 0, 1, 0, 1, 1]),
+        "{stale_error:?}"
+    );
     let reservation: (String, String) = sqlx::query_as(
         "SELECT status, COALESCE(released_reason, '') FROM budget_reservations \
          WHERE project_id = $1 AND task_id = $2 AND run_id = $3",
@@ -3140,17 +3632,15 @@ async fn accepted_cancelled_usage_delivery_and_replay_are_exactly_once_over_http
     .expect("replacement reservation");
     assert_eq!(replacement.0, "active");
     assert_eq!(replacement.1, None);
+    drop(server);
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]
 async fn late_cancelled_usage_delivery_and_replay_are_exactly_once_over_http() {
-    let Some(db) = migrated_test_db_or_skip(
-        "late_cancelled_usage_delivery_and_replay_are_exactly_once_over_http",
-    )
-    .await
-    else {
-        return;
-    };
+    let db = support::db::TestDatabase::create_migrated()
+        .await
+        .expect("PostgreSQL");
     let app = TestApp::new(&db);
     let pool = db.pool();
     let (owner, project, _task) = seed_project_task_for_worker(pool, "s02-e2e-cancel-late").await;
@@ -3158,12 +3648,12 @@ async fn late_cancelled_usage_delivery_and_replay_are_exactly_once_over_http() {
     let server = LiveServer::spawn(app.router.clone()).await;
     let fixture = WorkerFixture::new(project, &token);
     let config = fixture.config(&server.url);
-    let claimed = claim_and_execute_cancelled(pool, &config, owner, &token).await;
+    let claimed =
+        claim_and_execute_cancelled(pool, &config, owner, &token, CancelAt::ReviewerStop).await;
     let client = WorkerClient::new(&config).expect("worker client");
     let request = result_request(&claimed);
 
-    // Server-side cancellation clears the lease hash and releases the active reservation before
-    // the worker delivers its usage-bearing cancelled result.
+    // Server-side cancellation releases the active reservation before late accounting.
     claimed
         .queue
         .cancel_task(&CancelTaskRequest {
@@ -3216,6 +3706,118 @@ async fn late_cancelled_usage_delivery_and_replay_are_exactly_once_over_http() {
     .expect("reservation");
     assert_eq!(reservation.0, "released");
     assert_eq!(reservation.1, "cancelled");
+    let unpublished: bool = sqlx::query_scalar(
+        "SELECT c.result IS NULL AND c.status='cancelled' AND r.status='cancelled'
+             AND r.tokens_in IS NULL AND r.tokens_out IS NULL AND r.cost_usd IS NULL
+         FROM worker_commands c JOIN runs r ON r.id=c.run_id WHERE c.id=$1",
+    )
+    .bind(claimed.envelope.command_id.as_uuid())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(unpublished, "late usage cannot publish any task result");
+    assert_usage_projection(
+        &TestApp::new(&db),
+        "cancel-late",
+        project,
+        claimed.task_id,
+        claimed.envelope.run_id.unwrap().as_uuid(),
+        json!({"input_tokens":130, "output_tokens":30, "cost_micros":90}),
+        json!({"input_tokens":"known", "output_tokens":"known", "cost_micros":"known"}),
+    )
+    .await;
+    drop(server);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_expired_usage_keeps_zero_subtotals_and_unknowns_separate() {
+    for (point, expected_rows, amounts, completeness) in [
+        (
+            CancelAt::AgentPromptWithoutStats,
+            vec![("run_usage".to_owned(), 0, 0, 0, false, false)],
+            [0, 0, 0],
+            ["unknown", "unknown", "unknown"],
+        ),
+        (
+            CancelAt::ReviewerStopPartial,
+            vec![
+                ("reviewer_usage".to_owned(), 0, 0, 0, true, false),
+                ("run_usage".to_owned(), 0, 100, 0, false, false),
+            ],
+            [100, 0, 0],
+            ["partial", "unknown", "partial"],
+        ),
+        (
+            CancelAt::ReviewerStopZero,
+            vec![
+                ("reviewer_usage".to_owned(), 0, 0, 0, true, true),
+                ("run_usage".to_owned(), 0, 0, 0, true, true),
+            ],
+            [0, 0, 0],
+            ["known", "known", "known"],
+        ),
+    ] {
+        let db = support::db::TestDatabase::create_migrated()
+            .await
+            .expect("PostgreSQL");
+        let app = TestApp::new(&db);
+        let pool = db.pool();
+        let (owner, project, task) = seed_project_task_for_worker(pool, "late-expired").await;
+        let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
+        let server = LiveServer::spawn(app.router.clone()).await;
+        let fixture = WorkerFixture::new(project, &token);
+        let config = fixture.config(&server.url);
+        let claimed = claim_and_execute_cancelled(pool, &config, owner, &token, point).await;
+        let id = claimed.envelope.command_id;
+        let recovered = claimed
+            .queue
+            .recover_expired(OffsetDateTime::now_utc() + time::Duration::minutes(3))
+            .await
+            .unwrap();
+        assert_eq!(recovered.recovered_commands.len(), 1);
+        let client = WorkerClient::new(&config).unwrap();
+        let request = result_request(&claimed);
+        for _ in 0..2 {
+            let error = client
+                .submit_result(id, &request)
+                .await
+                .expect_err("recovered command");
+            assert!(matches!(error, ClientError::LeaseLost { .. }), "{error:?}");
+            assert_eq!(ledger_rows(pool, project).await, expected_rows);
+            let count = i64::try_from(expected_rows.len()).unwrap();
+            assert_eq!(count_budget_events(pool, project).await, (count, count));
+        }
+        let run: Uuid = sqlx::query_scalar(
+            "SELECT r.id FROM runs r JOIN worker_commands c ON c.run_id=r.id
+             WHERE c.id=$1 AND c.status='failed' AND c.result->>'failure_reason'='lease_expired'
+               AND NOT (c.result ? 'result') AND r.failure_reason='lease_expired'
+               AND r.tokens_in IS NULL AND r.tokens_out IS NULL AND r.cost_usd IS NULL",
+        )
+        .bind(id.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        // An independent charge for the same attempt is outside the task receipt.
+        sqlx::query(
+            "INSERT INTO spend_ledger (id, project_id, task_id, run_id, attempt, source,
+              idempotency_key, bucket_date, cost_micros, tokens_in, tokens_out, occurred_at)
+             SELECT gen_random_uuid(), $1, task_id, id, attempt_number, 'other_phase',
+                    'separate-charge', current_date, 999, 999, 999, now() FROM runs WHERE id=$2",
+        )
+        .bind(project)
+        .bind(run)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_usage_projection(
+            &app, "late-expired", project, task, run,
+            json!({"input_tokens":amounts[0], "output_tokens":amounts[1], "cost_micros":amounts[2]}),
+            json!({"input_tokens":completeness[0], "output_tokens":completeness[1], "cost_micros":completeness[2]}),
+        ).await;
+        drop(server);
+        db.cleanup().await.unwrap();
+    }
 }
 
 /// Fake runtime wrapper that pauses the reviewer's `stop` (after reviewer stats were collected)
@@ -3525,6 +4127,8 @@ async fn graceful_shutdown_preserves_agent_and_reviewer_usage_once_without_stale
 #[derive(Clone)]
 struct ResultSubmissionFault {
     attempts: Arc<AtomicUsize>,
+    rate_limited: bool,
+    first_received: Arc<std::sync::OnceLock<std::time::Instant>>,
     first_attempt: Arc<tokio::sync::Notify>,
     forwarded_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
 }
@@ -3545,22 +4149,42 @@ async fn fail_first_result_before_persistence(
         .expect("read result body");
     let attempt = fault.attempts.fetch_add(1, Ordering::SeqCst);
     if attempt == 0 {
+        fault.first_received.set(std::time::Instant::now()).unwrap();
         fault.first_attempt.notify_one();
+        let (status, code, backoff) = if fault.rate_limited {
+            (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                10_000,
+            )
+        } else {
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "dependency_unavailable",
+                30_000,
+            )
+        };
         return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            status,
             [(axum::http::header::CONTENT_TYPE, "application/json")],
             json!({
                 "error": {
-                    "code": "dependency_unavailable",
+                    "code": code,
                     "message": "Injected result failure before persistence.",
                     "request_id": "req-at-s02-injected-result-failure",
                     "retryable": true,
-                    "details": { "retry_after_ms": 30_000 }
+                    "details": { "retry_after_ms": backoff }
                 }
             })
             .to_string(),
         )
             .into_response();
+    }
+    if fault.rate_limited {
+        assert!(
+            fault.first_received.get().unwrap().elapsed() >= Duration::from_secs(10),
+            "a 429 applies to cancellation delivery too"
+        );
     }
     if let Ok(mut bodies) = fault.forwarded_bodies.lock() {
         bodies.push(bytes.to_vec());
@@ -3572,6 +4196,16 @@ async fn fail_first_result_before_persistence(
 #[tokio::test]
 async fn first_result_submission_failure_then_shutdown_during_backoff_delivers_cancelled_usage_once_over_http()
  {
+    Box::pin(result_retry_during_shutdown(false)).await;
+}
+
+#[tokio::test]
+async fn shutdown_during_rate_limit_waits_for_retry_after_and_preserves_cancelled_usage_once_over_http()
+ {
+    Box::pin(result_retry_during_shutdown(true)).await;
+}
+
+async fn result_retry_during_shutdown(rate_limited: bool) {
     let Some(db) = migrated_test_db_or_skip(
         "first_result_submission_failure_then_shutdown_during_backoff_delivers_cancelled_usage_once_over_http",
     )
@@ -3586,6 +4220,8 @@ async fn first_result_submission_failure_then_shutdown_during_backoff_delivers_c
     let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
     let fault = ResultSubmissionFault {
         attempts: Arc::new(AtomicUsize::new(0)),
+        rate_limited,
+        first_received: Arc::default(),
         first_attempt: Arc::new(tokio::sync::Notify::new()),
         forwarded_bodies: Arc::new(Mutex::new(Vec::new())),
     };
@@ -3660,9 +4296,10 @@ async fn first_result_submission_failure_then_shutdown_during_backoff_delivers_c
 
     // Cancel (graceful shutdown) while the worker is sleeping in retry backoff. The retry loop must
     // not drop the observed usage or deliver the original stale success; it must downgrade to one
-    // typed cancelled usage result and deliver it promptly instead of waiting out the 30s backoff.
+    // typed cancelled usage result. A server rate limit still applies to that result.
     shutdown.cancel(CommandCancelReason::Shutdown);
-    let outcome = tokio::time::timeout(Duration::from_secs(10), runtime_task)
+    let timeout = Duration::from_secs(if rate_limited { 16 } else { 10 });
+    let outcome = tokio::time::timeout(timeout, runtime_task)
         .await
         .expect("cancellation during retry backoff must interrupt the retry wait promptly")
         .expect("worker task");
@@ -4151,6 +4788,8 @@ async fn failed_design_generation_cancelled_during_result_retry_backoff_preserve
     let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
     let fault = ResultSubmissionFault {
         attempts: Arc::new(AtomicUsize::new(0)),
+        rate_limited: false,
+        first_received: Arc::default(),
         first_attempt: Arc::new(tokio::sync::Notify::new()),
         forwarded_bodies: Arc::new(Mutex::new(Vec::new())),
     };

@@ -134,24 +134,12 @@ pub fn merge_target_permitted(branch: &str) -> bool {
 #[must_use]
 pub fn map_command_error_reason(error: &CommandError) -> FailureReason {
     let code = error.code.trim().to_ascii_lowercase();
-    // Check structured provider diagnostics before generic code parsing so legacy
-    // `opencode_failed` errors carrying `opencode_error_code=provider.auth` remain
-    // configuration failures instead of falling into task attribution.
-    let configuration_kind = crate::runs::failure::command_error_configuration_kind(error);
-    if configuration_kind.is_global() {
-        return if matches!(
-            code.as_str(),
-            "reviewer_config_failed"
-                | "reviewer_failure"
-                | "reviewer_unavailable"
-                | "reviewer_malformed"
-                | "reviewer_mutated"
-                | "reviewer_output_invalid"
-        ) {
-            FailureReason::ReviewerConfigFailed
-        } else {
-            FailureReason::ConfigurationFailed
-        };
+    // Only legacy generic agent errors need promotion from task attribution.
+    // Keep typed errors from unrelated phases even with a provider marker.
+    if matches!(code.as_str(), "opencode_failed" | "agent_failed")
+        && crate::runs::failure::command_error_configuration_kind(error).is_global()
+    {
+        return FailureReason::ConfigurationFailed;
     }
     if let Some(reason) = crate::queue::parse_failure_reason(&code) {
         return reason;

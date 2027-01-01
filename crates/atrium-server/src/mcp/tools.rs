@@ -41,7 +41,7 @@ use atrium_contracts::reviews::{
     ReviewDecisionSource as WireReviewDecisionSource,
     ReviewDecisionVerdict as WireReviewDecisionVerdict, ReviewDecisionView, ReviewSummaryView,
 };
-use atrium_contracts::runs::{RunEvidenceView, RunPage, VerifyResultView};
+use atrium_contracts::runs::RunEvidenceView;
 use atrium_contracts::tasks::{GoalSummaryView, TaskPage, TaskView};
 use atrium_contracts::validation::{Validate, ValidationIssue};
 use atrium_contracts::{ErrorCode as ContractErrorCode, ErrorDetails, HEADER_IDEMPOTENCY_KEY};
@@ -65,7 +65,7 @@ use crate::api::http::{
     CursorPosition, database_error, datetime_from_micros, datetime_micros, decode_cursor,
     encode_cursor, escape_like_pattern, internal_error, timestamp_from_datetime,
 };
-use crate::api::{run_view, usage_view};
+use crate::api::run_view;
 use crate::artifacts::list_artifacts_for_run;
 use crate::audit::AuditRecord;
 use crate::audit_tasks::{
@@ -91,6 +91,7 @@ use crate::queue::{
     CreateTaskInput, NewEvent, QueueActor, QueueError, QueueService, TaskRecord,
     append_event_in_tx, create_task_with_dependencies_in_tx, load_task_in_tx, parse_task_status,
 };
+use crate::runs::projection::{self, ResultFields};
 
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_OUTPUT_STRING_CHARS: usize = 8000;
@@ -1250,84 +1251,17 @@ async fn run_list(
         .fetch_all(state.pool())
         .await
         .map_err(|error| database_error(&error))?;
-    let page_size =
-        usize::try_from(limit).map_err(|_| McpError::Http(ApiError::internal_error()))?;
-    let has_more = rows.len() > page_size;
-    let mut items = Vec::with_capacity(rows.len().min(page_size));
-    let mut last_cursor = None;
-    for row in rows.iter().take(page_size) {
-        let run = map_run_row(row).map_err(map_queue_error)?;
-        last_cursor = Some(CursorPosition {
-            key: datetime_micros(run.created_at)?,
-            id: run.id,
-        });
-        items.push(run_view(&run, project_id)?);
-    }
-    actor.scope_run_views(state.pool(), &mut items).await?;
-    let next_cursor = if has_more {
-        last_cursor
-            .map(|position| encode_cursor(&scope, position))
-            .transpose()?
-    } else {
-        None
-    };
-    Ok(ToolOutcome::applied(to_json(&RunPage::new(
-        items,
-        next_cursor,
-    ))?))
-}
-
-#[derive(Default)]
-struct LatestResultFields {
-    changed_files: Vec<String>,
-    diff_stat: Option<String>,
-    timed_out: bool,
-    duration_ms: Option<u64>,
-    agent_model: Option<String>,
-    reviewer_model: Option<String>,
-}
-
-fn extract_latest_result_fields(result: &Value) -> LatestResultFields {
-    let inner = result.get("result").unwrap_or(result);
-    let changed_files = inner
-        .get("changed_files")
-        .and_then(Value::as_array)
-        .map_or_else(Vec::new, |items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .take(200)
-                .map(|item| item.chars().take(512).collect::<String>())
-                .collect()
-        });
-    let diff_stat = inner
-        .get("diff_stat")
-        .or_else(|| inner.get("diff_summary"))
-        .and_then(Value::as_str)
-        .map(|text| redact_bound(text, MAX_EVIDENCE_TEXT_CHARS));
-    let timed_out = inner
-        .get("timed_out")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let duration_ms = inner.get("duration_ms").and_then(Value::as_u64);
-    let agent_model = inner
-        .get("agent")
-        .and_then(|agent| agent.get("model"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let reviewer_model = inner
-        .get("reviewer")
-        .and_then(|reviewer| reviewer.get("model"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    LatestResultFields {
-        changed_files,
-        diff_stat,
-        timed_out,
-        duration_ms,
-        agent_model,
-        reviewer_model,
-    }
+    let page = crate::api::run_page(
+        state,
+        actor,
+        project_id,
+        &rows,
+        limit,
+        &scope,
+        MAX_OUTPUT_STRING_CHARS,
+    )
+    .await?;
+    Ok(ToolOutcome::applied(to_json(&page)?))
 }
 
 fn review_source_view(source: crate::queue::ReviewDecisionSource) -> WireReviewDecisionSource {
@@ -1415,51 +1349,27 @@ async fn run_evidence_get(
     )
     .await?;
 
-    let latest_result_row: Option<Value> = sqlx::query_scalar(
-        "SELECT result FROM worker_commands \
-         WHERE run_id = $1 AND kind = 'run_task' AND result IS NOT NULL \
-         ORDER BY created_at DESC, id DESC LIMIT 1",
-    )
-    .bind(run.id)
-    .fetch_optional(state.pool())
-    .await
-    .map_err(|error| database_error(&error))?;
-    let LatestResultFields {
-        mut changed_files,
+    let (mut projected, latest_result_row) =
+        projection::load_run(state.pool(), &run, MAX_EVIDENCE_TEXT_CHARS)
+            .await
+            .map_err(|error| database_error(&error))?;
+    let ResultFields {
+        changed_files,
         diff_stat,
-        timed_out,
-        duration_ms,
+        summary,
+        reviewer_summary,
         agent_model,
         reviewer_model,
     } = latest_result_row
         .as_ref()
-        .map_or_else(LatestResultFields::default, extract_latest_result_fields);
+        .map_or_default(projection::result_fields);
     let failure =
         crate::runs::failure::failure_summary(state.pool(), &run, latest_result_row.as_ref())
             .await
             .map_err(map_queue_error)?;
-    let agent_model = agent_model.map(|text| redact_bound(&text, 256));
-    let reviewer_model = reviewer_model.map(|text| redact_bound(&text, 256));
-    for file in &mut changed_files {
-        *file = redact_bound(file, 512);
+    if let Some(step) = &mut projected.verify {
+        step.command = step.command.as_deref().map(|text| bound_text(text, 1_000));
     }
-    let verify = (run.verify_command.is_some()
-        || run.verify_exit_code.is_some()
-        || run.verify_output.is_some())
-    .then(|| VerifyResultView {
-        command: run
-            .verify_command
-            .as_deref()
-            .map(|text| redact_bound(text, 1000)),
-        exit_code: run.verify_exit_code,
-        output: run
-            .verify_output
-            .as_deref()
-            .map(|text| redact_bound(text, MAX_EVIDENCE_TEXT_CHARS)),
-        passed: run.verify_exit_code == Some(0),
-        timed_out,
-        duration_ms,
-    });
 
     let decisions = QueueService::new(state.pool().clone())
         .list_review_decisions_for_run(run.id)
@@ -1507,18 +1417,6 @@ async fn run_evidence_get(
         None
     };
 
-    let result_inner = latest_result_row
-        .as_ref()
-        .and_then(|value| value.get("result").or(Some(value)));
-    let summary = result_inner
-        .and_then(|inner| inner.get("summary"))
-        .and_then(Value::as_str)
-        .map(|text| redact_bound(text, MAX_EVIDENCE_TEXT_CHARS));
-    let reviewer_summary = result_inner
-        .and_then(|inner| inner.get("reviewer"))
-        .and_then(|reviewer| reviewer.get("summary"))
-        .and_then(Value::as_str)
-        .map(|text| redact_bound(text, MAX_EVIDENCE_TEXT_CHARS));
     let artifacts = list_artifacts_for_run(state.pool(), run.id).await?;
     let evidence = RunEvidenceView {
         run_id: RunId::from_uuid(run.id),
@@ -1531,16 +1429,15 @@ async fn run_evidence_get(
         merge_commit: run.merge_commit.clone(),
         changed_files,
         diff_stat,
-        summary: summary
-            .or_else(|| reviewer_summary.clone())
-            .map(|text| text.trim().chars().take(4_000).collect()),
-        reviewer_summary: reviewer_summary.map(|text| text.trim().chars().take(4_000).collect()),
+        summary: summary.or_else(|| reviewer_summary.clone()),
+        reviewer_summary,
         prompt: None,
-        verify,
+        verify: projected.verify,
         review,
         agent_model,
         reviewer_model,
-        usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),
+        usage: projected.usage,
+        usage_status: projected.usage_status,
         failure,
         artifacts,
     };
@@ -2454,7 +2351,10 @@ async fn run_get(
     )
     .await?;
     actor.require_run_teams(&task, &run)?;
-    let mut view = run_view(&run, task.project_id)?;
+    let (projected, _) = projection::load_run(state.pool(), &run, MAX_OUTPUT_STRING_CHARS)
+        .await
+        .map_err(|error| database_error(&error))?;
+    let mut view = run_view(&run, task.project_id, &projected)?;
     actor
         .scope_run_views(state.pool(), std::slice::from_mut(&mut view))
         .await?;

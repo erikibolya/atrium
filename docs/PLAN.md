@@ -6,6 +6,11 @@ requirements](tasks/BLOCKERS.md) are tracked separately.
 
 ## Working model
 
+- [ ] **Reliability follow-up (local branch)**: finish full workspace and desktop
+  verification of lease expiry, delivery replay, review evidence, [usage](tasks/AT-S02.md)
+  and Autonomy report versions. See [targeted checks](TESTING.md#reliability-follow-up).
+  Release and deployment require separate approval.
+
 - [x] **Desktop workspaces (local)**: use one project switcher and consistent headers
   across Hub, Design, Brief and Capture. Keep the roster alongside Hub navigation,
   place the current tab summary above its results and preserve filters on return.

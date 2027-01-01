@@ -179,6 +179,138 @@ async fn seed_chat_task(app: &TestApp, project: Uuid) -> (Uuid, Uuid) {
 }
 
 #[tokio::test]
+async fn fresh_context_projects_verification_and_preserves_saved_evidence() {
+    let Some(db) = migrated_test_db_or_skip("p913_chat_verify").await else {
+        return;
+    };
+    let app = app_with_env(&db, &[(DATABASE_URL_ENV, db.url())]);
+    let email = "p913-verify@example.test";
+    let owner = seed_account(&app.pool, email, "owner").await;
+    let project = seed_project(&app.pool, "p913-verify", "Verify", owner).await;
+    let session = login(&app, email).await;
+    let (task, run) = seed_chat_task(&app, project).await;
+    let base = format!("/api/v1/projects/{project}/tasks/{task}/remediation-chat");
+    let open = async |new: bool| {
+        let response = send_json(
+            &app,
+            Method::POST,
+            &base,
+            session.mutation_headers(),
+            Some(&json!({"new": new})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        response.body
+    };
+    let legacy = open(false).await;
+    let original = legacy["messages"][0]["content"].as_str().unwrap();
+    assert!(original.contains("Verify output: pagination test failed"));
+    assert!(!original.contains("Verify duration"));
+    assert!(!original.contains("Verify timed out"));
+    assert!(!original.contains("Verify output truncated"));
+
+    sqlx::query(
+        "UPDATE runs SET verify_exit_code=0, verify_output='reviewer diagnostic',
+        failure_class='review_rejection', failure_reason='review_rejected' WHERE id=$1",
+    )
+    .bind(run)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let receipt = json!({"result":{"summary":"private agent notes","verify":{
+        "output":format!("verified token=TEST_ReceiptSecret_999 {}end-marker", "ě".repeat(950)),
+        "timed_out":true, "duration_ms":1234, "output_truncated":false
+    }}});
+    sqlx::query(
+        "INSERT INTO worker_commands
+        (id,project_id,task_id,run_id,kind,status,idempotency_key,result)
+        VALUES ($1,$2,$3,$4,'run_task','completed','chat-verify',$5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project)
+    .bind(task)
+    .bind(run)
+    .bind(&receipt)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(open(false).await, legacy);
+    let fresh = open(true).await;
+    let context = fresh["messages"][0]["content"].as_str().unwrap();
+    assert!(!context.contains("reviewer diagnostic"));
+    assert!(!context.contains("private agent notes"));
+    assert!(!context.contains("TEST_ReceiptSecret"));
+    assert!(!context.contains("end-marker"));
+    assert!(context.contains("Verify exit code: 0 (timed out; did not pass)"));
+    assert!(context.contains("Verify duration: 1234 ms"));
+    assert!(context.contains("Verify output truncated: true"));
+    let output = context
+        .lines()
+        .find_map(|s| s.strip_prefix("Verify output: "))
+        .unwrap();
+    assert!(output.starts_with("verified "));
+    assert!(output.contains("[REDACTED]"));
+    assert_eq!(output.chars().count(), 900);
+    let saved: (String, String, Value) = sqlx::query_as(
+        "SELECT m.content,r.verify_output,w.result FROM remediation_chat_messages m
+         JOIN remediation_chats c ON c.id=m.chat_id JOIN runs r ON r.id=c.run_id
+         JOIN worker_commands w ON w.run_id=r.id WHERE c.id=$1 AND m.kind='context'",
+    )
+    .bind(Uuid::parse_str(fresh["id"].as_str().unwrap()).unwrap())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        saved,
+        (
+            context.to_owned(),
+            "reviewer diagnostic".to_owned(),
+            receipt
+        )
+    );
+
+    sqlx::query("UPDATE worker_commands SET result=$2 WHERE run_id=$1")
+        .bind(run)
+        .bind(json!({"duration_ms":44,"timed_out":false,"output_truncated":false}))
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET verify_output='legacy output' WHERE id=$1")
+        .bind(run)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let flat = open(true).await;
+    let text = flat["messages"][0]["content"].as_str().unwrap();
+    assert!(text.contains("Verify duration: 44 ms"));
+    assert!(text.contains("Verify timed out: false"));
+    assert!(text.contains("Verify output truncated: false"));
+    assert!(text.contains("Verify output: legacy output"));
+    sqlx::query(
+        "UPDATE runs SET verify_command=NULL, verify_exit_code=NULL,
+        verify_output='checkout diagnostic', failure_class='infrastructure',
+        failure_reason='worktree_failed' WHERE id=$1",
+    )
+    .bind(run)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let failed = open(true).await;
+    let text = failed["messages"][0]["content"].as_str().unwrap();
+    assert!(!text.contains("checkout diagnostic"));
+    assert!(!text.lines().any(|line| line.starts_with("Verify ")));
+    let old = send_json(
+        &app,
+        Method::GET,
+        &format!("{base}/{}", fresh["id"].as_str().unwrap()),
+        session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(old.body["messages"][0]["content"], context);
+}
+
+#[tokio::test]
 async fn remediation_chat_seed_send_close_new_authz_and_read_only_task() {
     let Some(db) = migrated_test_db_or_skip("p913_remediation_chat").await else {
         return;
@@ -445,6 +577,66 @@ async fn remediation_chat_seed_send_close_new_authz_and_read_only_task() {
     assert_eq!(fresh.body["status"], "active");
     assert_eq!(fresh.body["messages"].as_array().unwrap().len(), 1);
     assert_eq!(fresh.body["messages"][0]["kind"], "context");
+
+    // Chat accepts project-wide task scopes. The route policy excludes team
+    // PATs even when the task itself is on the allowlist.
+    let (token, token_id) = create_pat(
+        &app.pool,
+        manager,
+        &[project],
+        &["task:read", "task:write"],
+        false,
+        "chat-team",
+    )
+    .await;
+    let mut scoped = HeaderMap::new();
+    scoped.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    let visible = send_json(
+        &app,
+        Method::POST,
+        &base,
+        scoped.clone(),
+        Some(&json!({"new":true})),
+    )
+    .await;
+    assert_eq!(visible.status, StatusCode::OK, "{}", visible.text);
+    let path = format!("{base}/{}", visible.body["id"].as_str().unwrap());
+    sqlx::query(
+        "INSERT INTO personal_access_token_teams(token_id,team_id)
+        SELECT $1,team_id FROM tasks WHERE id=$2",
+    )
+    .bind(token_id)
+    .bind(task_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    for (method, url, body) in [
+        (Method::GET, path.clone(), None),
+        (Method::POST, base.clone(), Some(json!({}))),
+        (Method::POST, base.clone(), Some(json!({"new":true}))),
+        (
+            Method::POST,
+            format!("{path}/messages"),
+            Some(json!({"message":"hidden"})),
+        ),
+        (Method::POST, format!("{path}/close"), None),
+    ] {
+        send_json(&app, method, &url, scoped.clone(), body.as_ref())
+            .await
+            .assert_error(StatusCode::NOT_FOUND, "not_found");
+    }
+    let unchanged = send_json(
+        &app,
+        Method::GET,
+        &path,
+        manager_session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(unchanged.body, visible.body);
 }
 
 #[tokio::test]

@@ -171,6 +171,11 @@ impl RoleAggregation for RoleMetricsView {
     }
 }
 
+// Match runs::projection: follow only recognized object envelopes, in priority order.
+// The run_id index supports one latest-receipt lookup per candidate run. Nonzero
+// exits already fail. Keep the receipt and its potentially large output in Postgres.
+// JSONB stores numbers as numeric. Check scale and range before casting so 0.0
+// stays unknown and even a large exponent cannot overflow the integer conversion.
 const RUN_AGGREGATE_SQL: &str = "SELECT \
     COUNT(*)::bigint AS total_runs, \
     COUNT(DISTINCT r.task_id)::bigint AS tasks_with_runs, \
@@ -188,12 +193,42 @@ const RUN_AGGREGATE_SQL: &str = "SELECT \
     LEAST(COALESCE(MAX(ROUND(EXTRACT(EPOCH FROM (r.finished_at - r.started_at)) * 1000)) \
         FILTER (WHERE r.started_at IS NOT NULL AND r.finished_at IS NOT NULL \
             AND r.finished_at >= r.started_at), 0), 9223372036854775807)::bigint AS max_duration_ms, \
-    COUNT(*) FILTER (WHERE r.verify_exit_code = 0)::bigint AS verify_passed, \
-    COUNT(*) FILTER (WHERE r.verify_exit_code IS NOT NULL AND r.verify_exit_code <> 0)::bigint \
-        AS verify_failed, \
-    COUNT(*) FILTER (WHERE r.verify_exit_code IS NULL)::bigint AS verify_not_run, \
+    COUNT(*) FILTER (WHERE COALESCE(r.verify_exit_code, v.exit_code) = 0 AND v.timed_out IS NOT TRUE) AS verify_passed, \
+    COUNT(*) FILTER (WHERE COALESCE(r.verify_exit_code, v.exit_code) <> 0 OR v.timed_out) AS verify_failed, \
+    COUNT(*) FILTER (WHERE COALESCE(r.verify_exit_code, v.exit_code) IS NULL AND v.timed_out IS NOT TRUE) AS verify_not_run, \
     COUNT(*) FILTER (WHERE r.merge_commit IS NOT NULL)::bigint AS merged_runs \
  FROM runs r JOIN tasks t ON t.id = r.task_id \
+ LEFT JOIN LATERAL (
+    WITH RECURSIVE receipt(body, depth) AS (
+        (SELECT c.result, 0 FROM worker_commands c
+         WHERE c.run_id = r.id AND c.kind = 'run_task' AND c.result IS NOT NULL
+           AND COALESCE(r.verify_exit_code, 0) = 0
+         ORDER BY c.created_at DESC, c.id DESC LIMIT 1)
+        UNION ALL
+        SELECT CASE
+            WHEN jsonb_typeof(body->'result') = 'object' THEN body->'result'
+            WHEN jsonb_typeof(body->'run_task') = 'object' THEN body->'run_task'
+            WHEN jsonb_typeof(body->'payload') = 'object' THEN body->'payload'
+        END, depth + 1
+        FROM receipt WHERE body ?| ARRAY['result','run_task','payload']
+    ), latest AS (
+        SELECT body, CASE
+            WHEN r.verify_exit_code IS NULL AND jsonb_typeof(body #> '{verify,exit_code}') = 'number'
+            THEN (body #> '{verify,exit_code}')::numeric
+        END AS code
+        FROM receipt WHERE body IS NOT NULL ORDER BY depth DESC LIMIT 1
+    )
+    SELECT CASE WHEN scale(code) = 0 AND code BETWEEN -2147483648 AND 2147483647
+                THEN code::integer END AS exit_code,
+    CASE
+        WHEN body ? 'verify' THEN body #> '{verify,timed_out}' = 'true'::jsonb
+        WHEN r.verify_command IS NOT NULL OR r.verify_exit_code IS NOT NULL
+          OR (r.verify_output IS NOT NULL AND (r.failure_reason IS NULL OR r.failure_reason = 'verify_failed'))
+        THEN body->'timed_out' = 'true'::jsonb
+        ELSE false
+    END AS timed_out
+    FROM latest
+ ) v ON true
  WHERE ($1::uuid IS NULL OR t.project_id = $1) \
    AND r.created_at >= $2 AND r.created_at < $3 \
    AND ($4::uuid IS NULL OR t.team_id = $4) \
