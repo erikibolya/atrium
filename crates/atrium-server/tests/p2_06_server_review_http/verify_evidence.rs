@@ -212,14 +212,14 @@ fn fail(result: &mut RunTaskResult, reason: FailureReason, message: &str) -> Com
         reason,
         classification: ProtocolFailureClass::Infrastructure,
         message: message.to_owned(),
-        diagnostics: Default::default(),
+        diagnostics: serde_json::Map::default(),
         retryable: false,
     });
     CommandError {
         code: reason.as_str().to_owned(),
         classification: ProtocolFailureClass::Infrastructure,
         message: message.to_owned(),
-        details: Default::default(),
+        details: serde_json::Map::default(),
         retryable: false,
     }
 }
@@ -988,7 +988,7 @@ async fn timeout_outweighs_zero_exit_and_unrelated_provider_diagnostics() {
             receipt.event("run.infrastructure_failure").await["attempts_used"],
             0
         );
-        assert!(receipt.notices().await.is_empty());
+        assert_eq!(receipt.notices().await.len(), 0);
         receipt.db.cleanup().await.unwrap();
     }
 }
@@ -1012,7 +1012,7 @@ async fn worktree_failure_with_an_unrelated_outer_marker_never_requests_provider
     assert_eq!(data["failure"]["reason"], "worktree_failed");
     assert_eq!(data["failure"]["provider_auth_required"], false);
     assert!(data.get("verify").is_none());
-    assert!(receipt.notices().await.is_empty());
+    assert_eq!(receipt.notices().await.len(), 0);
     receipt.db.cleanup().await.unwrap();
 }
 
@@ -1065,7 +1065,7 @@ async fn compacted_configuration_code_survives_each_copy_without_a_sign_in_notic
             receipt.evidence().await["failure"]["provider_auth_required"],
             false
         );
-        assert!(receipt.notices().await.is_empty());
+        assert_eq!(receipt.notices().await.len(), 0);
         receipt.db.cleanup().await.unwrap();
     }
 }

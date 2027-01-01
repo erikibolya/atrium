@@ -300,7 +300,7 @@ async fn feature_decision_session_and_pat_permissions() {
                 assert_eq!(reviewers, [account]);
                 assert_eq!(response.body["feature"]["status"], "blocked");
             } else {
-                assert!(reviewers.is_empty());
+                assert_eq!(reviewers.len(), 0);
             }
         }
     }

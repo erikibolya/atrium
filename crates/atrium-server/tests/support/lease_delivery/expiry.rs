@@ -184,7 +184,7 @@ async fn outage(allow_one: bool) {
     let url = format!("http://{}", socket.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let (runtime, root) = configure_worker(url, &token.token, AwaitLoss(tx));
+    let (runtime, root) = configure_worker(&url, &token.token, AwaitLoss(tx));
     let shutdown = Cancellation::new();
     let worker = tokio::spawn(runtime.run_with_shutdown(shutdown.clone()));
     let cancellation = tokio::time::timeout(Duration::from_secs(15), rx.recv()).await;
@@ -221,13 +221,14 @@ async fn outage(allow_one: bool) {
     );
     // Wire timestamps truncate to milliseconds.
     assert!(stopped + Span::MILLISECOND >= deadline);
-    assert!(
+    assert_eq!(
         queue
             .recover_expired(deadline - Span::MILLISECOND)
             .await
             .unwrap()
             .recovered_commands
-            .is_empty()
+            .len(),
+        0
     );
     let report = queue.recover_expired(deadline).await.unwrap();
     assert_eq!(report.recovered_commands.len(), 1);
@@ -242,13 +243,14 @@ async fn outage(allow_one: bool) {
     server.abort();
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(proxy.results.load(Ordering::SeqCst), 1);
-    assert!(
+    assert_eq!(
         queue
             .recover_expired(OffsetDateTime::now_utc())
             .await
             .unwrap()
             .recovered_commands
-            .is_empty()
+            .len(),
+        0
     );
     let state: Value = sqlx::query_scalar(
         "SELECT jsonb_build_array(t.status,t.attempts_used,t.infra_attempts,r.failure_class,r.failure_reason,

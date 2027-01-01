@@ -3028,6 +3028,7 @@ async fn wait_for_usage_retry(
     state.fatal().is_none()
 }
 
+#[allow(clippy::too_many_lines)]
 async fn submit_result_with_retry(
     client: &WorkerClient,
     command_id: CommandId,
@@ -3329,7 +3330,7 @@ async fn lease_renewal_task(inputs: Arc<LeaseRenewalInputs>) {
             tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return,
-                () = sleep_until(current_deadline) => continue,
+                () = sleep_until(current_deadline) => {}
                 result = &mut renewal => break result,
             }
         };
@@ -3681,6 +3682,7 @@ fn spawn_signal_listener(shutdown: Cancellation) -> JoinHandle<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::assert_is_empty)]
 mod verify_compaction {
     use super::*;
 
@@ -3703,6 +3705,7 @@ mod verify_compaction {
         assert_eq!(sanitize_event_payload(&redaction, &normal), normal);
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn oversized_request(details: Value) -> CommandResultRequest {
         let mut error = CommandError::new(
             "reviewer_config_failed",

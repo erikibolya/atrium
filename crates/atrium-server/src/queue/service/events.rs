@@ -12,7 +12,7 @@ use crate::queue::model::{
 };
 
 #[derive(serde::Serialize)]
-pub(super) struct Event<'a> {
+pub(super) struct NormalizedEvent<'a> {
     pub worker_seq: u64,
     pub event_type: &'a str,
     pub payload: Value,
@@ -21,7 +21,9 @@ pub(super) struct Event<'a> {
     pub occurred_at: OffsetDateTime,
 }
 
-pub(super) fn normalize(batch: &[WorkerEventInput]) -> Result<Vec<Event<'_>>, QueueError> {
+pub(super) fn normalize(
+    batch: &[WorkerEventInput],
+) -> Result<Vec<NormalizedEvent<'_>>, QueueError> {
     if batch.is_empty() || batch.len() > MAX_EVENT_BATCH_SIZE {
         return Err(QueueError::Validation(
             "Event batch must contain between 1 and 200 events.",
@@ -39,7 +41,7 @@ pub(super) fn normalize(batch: &[WorkerEventInput]) -> Result<Vec<Event<'_>>, Qu
             ));
         }
         validate_event_type(&event.event_type)?;
-        normalized.push(Event {
+        normalized.push(NormalizedEvent {
             worker_seq: event.worker_seq,
             event_type: &event.event_type,
             payload: normalize_object_payload(&event.payload, MAX_PAYLOAD_BYTES)?,
@@ -53,7 +55,7 @@ pub(super) fn normalize(batch: &[WorkerEventInput]) -> Result<Vec<Event<'_>>, Qu
 pub(super) async fn check_prefix(
     conn: &mut PgConnection,
     command: Uuid,
-    batch: &[Event<'_>],
+    batch: &[NormalizedEvent<'_>],
 ) -> Result<u64, QueueError> {
     // events_command_worker_seq_key supplies both the last sequence and the
     // individual replay lookups. A fresh batch never reads old log bodies.

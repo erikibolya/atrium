@@ -26,7 +26,7 @@ pub(super) fn evidence(input: &InsertReviewDecisionInput) -> Result<(Value, Valu
                 .map_err(|_| QueueError::Validation("Invalid reviewer findings."))?;
             policy["findings_count"] = json!(items.len());
             policy["findings_truncated"] = json!(true);
-            compact(items)?
+            compact(&items)?
         }
         other => other?,
     };
@@ -42,7 +42,7 @@ fn bytes(value: &Value) -> Result<usize, QueueError> {
         .map_err(|_| QueueError::Internal("review findings encoding"))
 }
 
-fn compact(items: Vec<ReviewFinding>) -> Result<Value, QueueError> {
+fn compact(items: &[ReviewFinding]) -> Result<Value, QueueError> {
     // Shorten comments first, retaining the original order. Always derive an
     // excerpt from the receipt, never from an already clipped display string.
     let significant =

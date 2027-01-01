@@ -161,7 +161,7 @@ async fn active_retry(legacy: bool) {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", socket.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
-    let (runtime, root) = configure_worker(url, &token.token, FailedVerify);
+    let (runtime, root) = configure_worker(&url, &token.token, FailedVerify);
     let shutdown = Cancellation::new();
     let worker = tokio::spawn(runtime.run_with_shutdown(shutdown.clone()));
     let replayed = tokio::time::timeout(Duration::from_secs(12), proxy.replayed.notified()).await;

@@ -401,7 +401,7 @@ async fn long_reviewer_json_survives_transcript_redaction_and_http_limits() {
     let verdict: Value = serde_json::from_str(&transcript.summary).expect("complete verdict JSON");
     assert_eq!(verdict["verdict"], "reject");
     let expected = format!("{feedback} {REDACTED} tail");
-    assert!(verdict["feedback"].as_str() == Some(expected.as_str()));
+    assert_eq!(verdict["feedback"].as_str(), Some(expected.as_str()));
     assert_eq!(verdict["findings"][0]["message"], "Fix the retry.");
 
     let mut limited = config;
@@ -433,7 +433,7 @@ async fn structured_transcript_preserves_large_reports_and_fenced_plans_only_on_
             .fetch_transcript("ses_fake_1", &CancelToken::new())
             .await
             .expect("structured transcript");
-        assert!(&transcript.summary == answer, "structured answer changed");
+        assert_eq!(&transcript.summary, answer, "structured answer changed");
     }
 
     for scenario in [FakeServerScenario::Success, FakeServerScenario::AgentError] {

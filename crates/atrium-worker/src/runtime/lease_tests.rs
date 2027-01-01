@@ -60,7 +60,8 @@ async fn expire_during_backoff(delivery: Delivery) {
     server.set_result_failures(1);
     let send = async {
         if matches!(delivery, Delivery::Event) {
-            let (sink, mut rx) = super::EventSink::channel(Default::default());
+            let (sink, mut rx) =
+                super::EventSink::channel(atrium_core::redaction::RedactionConfig::default());
             sink.emit_log("info", "before expiry").await;
             let mut events = vec![rx.recv().await.unwrap()];
             super::flush_event_batch(

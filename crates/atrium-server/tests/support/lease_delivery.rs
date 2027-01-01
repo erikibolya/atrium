@@ -155,7 +155,7 @@ async fn deploy_gap_and_post_commit_timeouts_preserve_sequence_and_result() {
     let url = format!("http://{}", socket.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
 
-    let (runtime, root) = configure_worker(url, &token.token, EmitTwoBatches);
+    let (runtime, root) = configure_worker(&url, &token.token, EmitTwoBatches);
     let shutdown = Cancellation::new();
     let stop = shutdown.clone();
     let worker = tokio::spawn(async move { runtime.run_with_shutdown(stop).await });
@@ -172,7 +172,7 @@ async fn deploy_gap_and_post_commit_timeouts_preserve_sequence_and_result() {
 }
 
 fn configure_worker(
-    url: String,
+    url: &str,
     token: &str,
     handler: impl CommandHandler,
 ) -> (WorkerRuntime, std::path::PathBuf) {
@@ -188,7 +188,7 @@ fn configure_worker(
     )
     .unwrap();
     let config = WorkerConfig::from_lookup(|key| match key {
-        SERVER_URL_ENV => Some(url.clone()),
+        SERVER_URL_ENV => Some(url.to_owned()),
         TOKEN_FILE_ENV => Some(file.to_string_lossy().into_owned()),
         DATA_DIR_ENV | TOOLCHAIN_PATH_ENV => Some(root.to_string_lossy().into_owned()),
         RUNTIME_ENV => Some("fake".into()),

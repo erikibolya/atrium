@@ -46,7 +46,7 @@ async fn queue_bytes_match_postgres_jsonb_text_and_compact_wire() {
             1.23,
             1.0e-5,
             1.0e-6,
-            1.0000000000000002e16
+            1.000_000_000_000_000_2e16
         ]),
         serde_json::json!(-0.0),
         serde_json::json!([

@@ -48,7 +48,7 @@ pub(super) fn sanitize_ai_usage_metadata(stats: &mut Map<String, Value>) {
 }
 
 fn session_id(value: &mut Value) {
-    if !value.is_null() && !value.as_str().is_some_and(|id| id.len() <= 512) {
+    if !value.is_null() && value.as_str().is_none_or(|id| id.len() > 512) {
         // Preserve the presence of the session without inventing a shorter ID.
         *value = Value::from(TRUNCATION_SUFFIX);
     }
