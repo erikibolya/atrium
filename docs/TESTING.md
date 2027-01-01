@@ -20,8 +20,11 @@ feature without an automated test; no bug fix without a regression test that fai
   `cargo test --locked --offline --workspace --all-targets` passed 285 suites,
   3223 tests, 22 ignored, 2030 test databases, no `SKIP`; `cargo fmt --all -- --check`
   and `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`
-  passed. Desktop Vitest passed 111 files and 1819 tests, plus production build
-  and raw-color lint. Integration, release and deployment remain separate steps.
+  passed. Desktop Vitest passed 111 files and 1819 tests, Playwright passed 54/54,
+  plus production build and raw-color lint. The native Hub harness passed EN/CS
+  including app/server restart, budget blocking and usage/verify evidence with
+  the rebuilt desktop binary. Integration, release and deployment remain separate
+  steps.
 
 ### Workspace and recovery regressions
 
