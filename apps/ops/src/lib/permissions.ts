@@ -24,6 +24,8 @@ export interface OpsPermissions {
   canManageAgentTokens: boolean;
   /** Update scheduling requires `ops:admin` (not `ops:action`) for PAT callers. */
   canManageUpdates: boolean;
+  /** Worker project-allowlist extension requires an interactive owner/admin session. */
+  canAllowWorkerProjects: boolean;
 }
 
 const NO_PERMISSIONS: OpsPermissions = {
@@ -39,6 +41,7 @@ const NO_PERMISSIONS: OpsPermissions = {
   canManageOwnPats: false,
   canManageAgentTokens: false,
   canManageUpdates: false,
+  canAllowWorkerProjects: false,
 };
 
 export function hasScope(session: SessionView, required: string): boolean {
@@ -79,6 +82,7 @@ export function deriveOpsPermissions(session: SessionView | null | undefined): O
   const canManageOwnPats = canView && !readOnly && tokenManageScope;
   const canManageAgentTokens = canView && !readOnly && tokenManageScope;
   const canManageUpdates = canReadAdminRoutes && !readOnly;
+  const canAllowWorkerProjects = canMutate && sessionMode;
   return {
     authenticated: true,
     globalAdmin,
@@ -93,5 +97,6 @@ export function deriveOpsPermissions(session: SessionView | null | undefined): O
     canManageOwnPats,
     canManageAgentTokens,
     canManageUpdates,
+    canAllowWorkerProjects,
   };
 }

@@ -184,6 +184,27 @@ or more than 5 s in the future is rejected.
   It does not configure WSL, shut it down or compact the disk. Use only with
   a trusted distro and a continuous publisher. The guest cannot supply commands.
 
+## Adding another project to an existing worker
+
+One trusted worker can serve multiple projects without replacing its token. In
+**Ops → Workers → worker detail → Project allowlist**, choose **Allow project**,
+select one active project outside the current list whose loop is paused or
+stopped, and type both the exact project name and worker name to confirm. The
+action requires an interactive owner/admin session with CSRF; read-only or
+service PATs cannot use it.
+
+The picker follows cursor pages until all loops are loaded and shows each
+candidate's project ID in the select list and confirmation step, so two projects
+with the same name remain distinguishable. Adding the project does **not** start
+its loop. First prepare the project's
+clone repository under the worker's configured repository root for that project
+id. Only after the clone is ready, start/resume the project loop separately in
+Ops or Hub. The existing token keeps its secret, scopes and expiry, and the
+worker keeps its registration and other projects. The next claim request
+automatically uses the new allowlist. If the target loop is active or draining,
+the worker is revoked, the token is revoked/expired/team-restricted or lacks
+`worker:claim`, the action is refused without changing anything.
+
 ## Local build/deploy
 
 `deploy-local.sh` is the portable local rebuild/replace path for Linux/WSL2/macOS Docker hosts

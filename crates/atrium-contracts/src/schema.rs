@@ -1223,6 +1223,35 @@ fn ops_worker_paths(doc: &mut OpenApiDoc) {
          Only an explicit update_recovery_available=true indicates the worker met the offline \
          and lease checks at as_of. This grants no permission. Abandon rechecks them under lock."
     ));
+    let allow = "/api/v1/ops/actions/workers/{worker_id}/project-allowlist";
+    doc.add_post::<crate::ops_actions::OpsWorkerProjectAllowRequest, crate::ops_actions::OpsWorkerProjectAllowResponse>(
+        allow,
+        "ops_worker_project_allowlist",
+        "ops",
+        "Allow one additional paused/stopped project for an existing worker without token rotation",
+        "200",
+    );
+    let op = &mut doc.paths[allow]["post"];
+    op["security"] = json!([{"sessionCookie":[]}]);
+    op["description"] = json!(
+        "Interactive global owner/admin cookie session with CSRF only; PATs, agent tokens and \
+         ordinary accounts are denied. Requires a typed reason, explicit project and worker name \
+         confirmations, Idempotency-Key replay support, and a single valid unrevoked/unexpired \
+         bound agent token with no team restriction and worker:claim scope. The target project \
+         must be active with a paused or stopped loop. Adds only one agent_token_projects row; \
+         never starts the loop, rotates the token, or changes scopes, expiry or worker identity."
+    );
+    let parameters = op["parameters"]
+        .as_array_mut()
+        .expect("worker_id path parameter");
+    parameters.push(json!({
+        "name":"Idempotency-Key","in":"header","required":false,
+        "schema":{"type":"string","minLength":1,"maxLength":200}
+    }));
+    for code in ["400", "401", "403", "404", "409", "422"] {
+        op["responses"][code] = json!({"$ref":"#/components/responses/ApiError"});
+    }
+    replay_header(doc, allow);
 }
 
 fn signed_update_paths(doc: &mut OpenApiDoc) {

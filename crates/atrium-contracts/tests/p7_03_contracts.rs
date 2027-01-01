@@ -561,6 +561,89 @@ fn worker_capacity_override_contract_is_three_state_strict_and_bounded() {
 }
 
 #[test]
+fn worker_project_allow_contract_requires_reason_and_exact_name_confirmations() {
+    let request: OpsWorkerProjectAllowRequest = serde_json::from_value(json!({
+        "reason_code": "maintenance",
+        "note": "add second trusted project",
+        "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+        "confirm_project_name": "Second Project",
+        "confirm_worker_name": "wsl-worker-1"
+    }))
+    .expect("worker project allow request");
+    assert!(request.validate().is_ok());
+    assert_roundtrip(&request);
+
+    assert!(
+        serde_json::from_value::<OpsWorkerProjectAllowRequest>(json!({
+            "reason_code": "maintenance",
+            "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+            "confirm_project_name": "Second Project"
+        }))
+        .is_err()
+    );
+    for invalid in [
+        json!({
+            "reason_code": "maintenance",
+            "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+            "confirm_project_name": "   ",
+            "confirm_worker_name": "wsl-worker-1"
+        }),
+        json!({
+            "reason_code": "maintenance",
+            "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+            "confirm_project_name": "x".repeat(OPS_WORKER_PROJECT_CONFIRM_MAX_CHARS + 1),
+            "confirm_worker_name": "wsl-worker-1"
+        }),
+        json!({
+            "reason_code": "maintenance",
+            "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+            "confirm_project_name": "bad\nname",
+            "confirm_worker_name": "wsl-worker-1"
+        }),
+    ] {
+        let parsed: OpsWorkerProjectAllowRequest =
+            serde_json::from_value(invalid.clone()).expect("valid shape");
+        assert!(
+            parsed.validate().is_err(),
+            "expected semantic rejection: {invalid}"
+        );
+    }
+    assert!(
+        serde_json::from_value::<OpsWorkerProjectAllowRequest>(json!({
+            "reason_code": "maintenance",
+            "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+            "confirm_project_name": "Second Project",
+            "confirm_worker_name": "wsl-worker-1",
+            "unexpected": true
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<OpsWorkerProjectAllowRequest>(json!({
+            "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+            "confirm_project_name": "Second Project",
+            "confirm_worker_name": "wsl-worker-1"
+        }))
+        .is_err()
+    );
+
+    let response = OpsWorkerProjectAllowResponse {
+        worker_id: atrium_contracts::ids::WorkerId::parse("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10")
+            .expect("worker"),
+        project_id: request.project_id,
+        project_name: "Second Project".to_owned(),
+        added: true,
+        allowlist_count: 2,
+        replayed: false,
+    };
+    assert_roundtrip(&response);
+    let text = serde_json::to_value(&response).unwrap().to_string();
+    assert!(!text.contains("token_hash"));
+    assert!(!text.contains("token_prefix"));
+    assert!(!text.contains("atr_agt_"));
+}
+
+#[test]
 fn ops_action_and_backup_dtos_generate_json_schemas() {
     let schemas = [
         serde_json::to_value(schemars::schema_for!(OpsLoopActionRequest)).unwrap(),
@@ -568,6 +651,8 @@ fn ops_action_and_backup_dtos_generate_json_schemas() {
         serde_json::to_value(schemars::schema_for!(OpsReasonedActionRequest)).unwrap(),
         serde_json::to_value(schemars::schema_for!(OpsWorkerCapacityRequest)).unwrap(),
         serde_json::to_value(schemars::schema_for!(OpsWorkerCapacityResponse)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(OpsWorkerProjectAllowRequest)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(OpsWorkerProjectAllowResponse)).unwrap(),
         serde_json::to_value(schemars::schema_for!(OpsBackupManifest)).unwrap(),
         serde_json::to_value(schemars::schema_for!(OpsBackupVerifyResult)).unwrap(),
         serde_json::to_value(schemars::schema_for!(OpsRestoreDrillPlanView)).unwrap(),

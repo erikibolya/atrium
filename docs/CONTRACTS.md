@@ -871,6 +871,34 @@ global owner or admin. A PAT needs `ops:read` or `ops:admin`. The detail's
 lease checks passed for the active job at the snapshot time. Check permissions
 separately. Treat an absent flag as false.
 
+`POST /api/v1/ops/actions/workers/{worker_id}/project-allowlist` extends one
+existing worker's agent-token project allowlist by exactly one project without
+rotating the token or restarting the worker. It accepts only an interactive
+global owner/admin cookie session with CSRF; PATs (even `ops:admin`), agent
+tokens and ordinary accounts are denied. The request carries a typed
+`reason_code`, optional bounded `note`, `project_id`, `confirm_project_name` and
+`confirm_worker_name`. The operator must first prepare the project clone on the
+worker, because adding the binding never starts the target loop. In one
+transaction the server locks the unrevoked worker, its single valid bound agent
+token (unrevoked, unexpired, no team restriction, valid scopes with
+`worker:claim`), the active non-deleted target project and its paused or stopped
+loop. Missing/ambiguous bindings, revoked/expired tokens, mismatched
+confirmations, active/draining loops and archived/deleted projects are refused
+with no changes. Only one `agent_token_projects` row is inserted (`ON CONFLICT
+DO NOTHING`); token secret, scopes, expiry, creation/update timestamps, worker
+registration and unrelated grants stay byte-for-byte unchanged. Action replay is
+safe: `Idempotency-Key` returns the stored response, a repeated logical call
+returns `added: false, replayed: true` with no duplicate row, and audit/event
+records (`ops.worker_project_allowed`) are redacted and secret-free. A normal
+`GET /api/v1/ops/workers/{worker_id}` shows the persisted allowlist immediately;
+the same worker token can claim the new project's work on its next request once
+the loop is started separately. Before commit the action re-checks the
+interactive session/account credential and the bound token expiry against the
+current clock; a credential or token that expires while waiting on locks causes
+the whole transaction (including audit, event and idempotency writes) to roll
+back. Idempotency replays also re-check the session/account before returning the
+stored response.
+
 If the worker can no longer report an interrupted update, an operator with
 the scheduling grant can close that one job. Stop the service and inspect the
 installation first. Use `GET /api/v1/ops/updates/{job_id}` to check its state.
