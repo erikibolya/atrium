@@ -15,7 +15,7 @@ Keep the relevant row current when changing a version. Each track advances indep
 
 | Track | Version | Sources compared |
 |---|---|---|
-| desktop | 0.1.8 | `@atrium/desktop`, Tauri config, `atrium-desktop` Cargo manifest and lock |
+| desktop | 0.1.9 | `@atrium/desktop`, Tauri config, `atrium-desktop` Cargo manifest and lock |
 | extension | 0.1.0 | `@atrium/extension` and Chrome MV3 manifest |
 | server | 0.1.0 | Workspace package, `atrium-server` inheritance and root Cargo lock |
 | ops | 0.1.0 | `@atrium/ops` web package |

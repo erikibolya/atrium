@@ -19,7 +19,7 @@ The name **Atrium** is the umbrella brand:
 
 ## Status
 
-[Desktop 0.1.8 on Linux](docs/release/0.1.8.md) supports screen and window recording.
+[Desktop 0.1.9 on Linux](docs/release/0.1.9.md) supports screen and window recording.
 Windows remains on 0.1.6. The [Windows recording backend](docs/runbooks/windows-capture.md)
 is disabled by default pending native verification. The [Capture extension](apps/extension/README.md)
 is available for private tests. Review its permissions before installation.
