@@ -543,8 +543,12 @@ impl RendererDispatchHandler {
             };
             match uploaded {
                 Ok(receipt) => {
-                    if receipt.artifact.sha256.as_str() != artifact.artifact.sha256.as_str()
-                        || receipt.artifact.size_bytes != artifact.artifact.size_bytes
+                    let mut worker_ref = receipt.artifact;
+                    if worker_ref.path != upload_path
+                        || worker_ref.kind != artifact_kind_wire(artifact.artifact.kind)
+                        || worker_ref.mime != artifact.artifact.mime
+                        || worker_ref.sha256 != artifact.artifact.sha256
+                        || worker_ref.size_bytes != artifact.artifact.size_bytes
                     {
                         return CommandExecutionResult::failed(CommandError::new(
                             "artifact_io_failed",
@@ -553,18 +557,9 @@ impl RendererDispatchHandler {
                             "Artifact upload receipt does not match the verified artifact.",
                         ));
                     }
-                    let receipt_path = if receipt.artifact.path.is_empty() {
-                        upload_path
-                    } else {
-                        receipt.artifact.path
-                    };
-                    let worker_ref = WorkerArtifactRef {
-                        kind: artifact_kind_wire(artifact.artifact.kind).to_owned(),
-                        path: receipt_path,
-                        sha256: artifact.artifact.sha256.clone(),
-                        size_bytes: artifact.artifact.size_bytes,
-                        mime: artifact.artifact.mime.clone(),
-                    };
+                    // Only uploads use the prefix. Design and preview rebuild resolve
+                    // declared references by exact path in the verified manifest.
+                    worker_ref.path.clone_from(&artifact.artifact.path);
                     context
                         .events
                         .emit(

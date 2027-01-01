@@ -485,9 +485,10 @@ struct RecordedUpload {
     content: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 enum UploaderMode {
     Success,
+    Mismatch(fn(&mut atrium_contracts::worker::WorkerArtifactRef)),
     Fail,
     Hang,
 }
@@ -521,11 +522,11 @@ impl RenderArtifactUploader for TestUploader {
     ) -> ArtifactUploadFuture<'a> {
         Box::pin(async move {
             self.attempts.fetch_add(1, Ordering::SeqCst);
-            if self.mode == UploaderMode::Hang {
+            if matches!(self.mode, UploaderMode::Hang) {
                 self.started.notify_one();
                 std::future::pending::<()>().await;
             }
-            if self.mode == UploaderMode::Fail {
+            if matches!(self.mode, UploaderMode::Fail) {
                 return Err(ArtifactUploadError::new("Simulated upload failure.", true));
             }
             let content = tokio::fs::read(&request.file_path)
@@ -564,7 +565,7 @@ impl RenderArtifactUploader for TestUploader {
                 RenderArtifactKind::Log => "log",
                 RenderArtifactKind::Metadata => "metadata",
             };
-            Ok(UploadedRenderArtifact {
+            let mut receipt = UploadedRenderArtifact {
                 artifact_id: None,
                 artifact: atrium_contracts::worker::WorkerArtifactRef {
                     kind: kind.to_owned(),
@@ -573,7 +574,11 @@ impl RenderArtifactUploader for TestUploader {
                     size_bytes: request.size_bytes,
                     mime: request.mime,
                 },
-            })
+            };
+            if let UploaderMode::Mismatch(change) = self.mode {
+                change(&mut receipt.artifact);
+            }
+            Ok(receipt)
         })
     }
 }
@@ -588,11 +593,24 @@ fn drain_events(rx: &mut tokio::sync::mpsc::Receiver<WorkerRunEvent>) -> Vec<Wor
 
 #[tokio::test]
 async fn worker_design_render_succeeds_uploads_and_returns_contract_result() {
+    check_render_paths("out").await;
+}
+
+#[tokio::test]
+async fn worker_design_render_default_prefix_stays_on_upload_only() {
+    check_render_paths(&format!("design/{PROJECT_ID}/{COMMAND_ID}")).await;
+}
+
+async fn check_render_paths(prefix: &str) {
     let fixture = WorkerFixture::new("success");
     let uploader = TestUploader::new(UploaderMode::Success);
     let inner_calls = Arc::new(AtomicUsize::new(0));
     let handler = fixture.handler(uploader.clone(), Arc::clone(&inner_calls));
-    let envelope = fixture.design_render_envelope("success", &[], RenderLimits::default());
+    let mut envelope = fixture.design_render_envelope("success", &[], RenderLimits::default());
+    let CommandPayload::DesignRender(command) = &mut envelope.payload else {
+        unreachable!()
+    };
+    prefix.clone_into(&mut command.output_prefix);
     assert!(envelope.validate().is_ok());
     let (context, mut rx) = context_for(&fixture, envelope, Cancellation::new());
     let result = handler.handle(context).await;
@@ -615,7 +633,23 @@ async fn worker_design_render_succeeds_uploads_and_returns_contract_result() {
     );
     assert_eq!(payload.artifacts.len(), 1);
     assert_eq!(result.artifacts.len(), 1);
-    assert_eq!(payload.artifacts[0].path, "out/variants/desktop/index.html");
+    assert_eq!(
+        payload.artifacts[0].path,
+        payload.manifest.artifacts[0].path
+    );
+    assert_eq!(result.artifacts, payload.artifacts);
+    assert_eq!(
+        payload.artifacts[0].size_bytes,
+        payload.manifest.artifacts[0].size_bytes
+    );
+    assert_eq!(
+        payload.artifacts[0].mime,
+        payload.manifest.artifacts[0].mime
+    );
+    assert_eq!(
+        payload.artifacts[0].sha256,
+        payload.manifest.artifacts[0].sha256
+    );
     assert_eq!(payload.artifacts[0].kind, "preview_html");
     assert_eq!(payload.adapter_versions.len(), 1);
     assert_eq!(
@@ -644,7 +678,10 @@ async fn worker_design_render_succeeds_uploads_and_returns_contract_result() {
     let uploads = uploader.uploads();
     assert_eq!(uploads.len(), 1);
     let upload = &uploads[0];
-    assert_eq!(upload.upload_path, "out/variants/desktop/index.html");
+    assert_eq!(
+        upload.upload_path,
+        format!("{prefix}/variants/desktop/index.html")
+    );
     assert_eq!(upload.artifact_path, "variants/desktop/index.html");
     assert_eq!(upload.kind, RenderArtifactKind::PreviewHtml);
     assert_eq!(upload.mime, "text/html");
@@ -652,7 +689,7 @@ async fn worker_design_render_succeeds_uploads_and_returns_contract_result() {
     assert_eq!(upload.project_id, ProjectId::parse(PROJECT_ID).unwrap());
     assert_eq!(upload.command_id, CommandId::parse(COMMAND_ID).unwrap());
     assert_eq!(upload.lease_id, LeaseId::parse(LEASE_ID).unwrap());
-    assert_eq!(upload.output_prefix, "out");
+    assert_eq!(upload.output_prefix, prefix);
     let html = String::from_utf8(upload.content.clone()).unwrap();
     assert!(!html.contains("<script"));
     assert!(!html.contains(LEASE_TOKEN));
@@ -685,10 +722,7 @@ async fn worker_design_render_succeeds_uploads_and_returns_contract_result() {
         .iter()
         .find(|event| event.event_type == WorkerRunEventType::RunArtifactDeclared)
         .unwrap();
-    assert_eq!(
-        declared.payload["path"],
-        json!("out/variants/desktop/index.html")
-    );
+    assert_eq!(declared.payload["path"], json!(payload.artifacts[0].path));
     assert_eq!(declared.payload["kind"], json!("preview_html"));
     for event in &events {
         let serialized = serde_json::to_string(&event.payload).unwrap();
@@ -846,6 +880,41 @@ async fn worker_design_render_maps_task_and_infrastructure_errors_without_upload
     assert!(error.message.contains("design.render"));
     assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
     assert_eq!(uploader.attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn worker_design_render_rejects_inconsistent_receipts_before_declaration() {
+    let fixture = WorkerFixture::new("bad-receipt");
+    for mode in [
+        UploaderMode::Mismatch(|r| r.path.clear()),
+        UploaderMode::Mismatch(|r| r.path = "variants/desktop/index.html".into()),
+        UploaderMode::Mismatch(|r| r.path = format!("other/{}", r.path)),
+        UploaderMode::Mismatch(|r| r.path = "out/variants/desktop/other.html".into()),
+        UploaderMode::Mismatch(|r| r.kind = "asset".into()),
+        UploaderMode::Mismatch(|r| r.mime = "text/plain".into()),
+        UploaderMode::Mismatch(|r| r.size_bytes += 1),
+        UploaderMode::Mismatch(|r| {
+            r.sha256 = Sha256Hash::parse(&atrium_core::renderer::sha256_wire(b"wrong")).unwrap()
+        }),
+    ] {
+        let uploader = TestUploader::new(mode);
+        let handler = fixture.handler(uploader.clone(), Arc::new(AtomicUsize::new(0)));
+        let envelope = fixture.design_render_envelope("success", &[], RenderLimits::default());
+        let (context, mut rx) = context_for(&fixture, envelope, Cancellation::new());
+        let result = handler.handle(context).await;
+        assert_eq!(uploader.uploads().len(), 1);
+        assert_eq!(result.status, CommandResultStatus::Failed);
+        assert!(result.result.is_none() && result.artifacts.is_empty());
+        let error = result.error.unwrap();
+        assert_eq!(error.code, "artifact_io_failed");
+        assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+        assert!(!error.retryable);
+        assert!(
+            !drain_events(&mut rx)
+                .iter()
+                .any(|e| e.event_type == WorkerRunEventType::RunArtifactDeclared)
+        );
+    }
 }
 
 #[tokio::test]

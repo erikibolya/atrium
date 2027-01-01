@@ -194,6 +194,13 @@ usage during cleanup. The loop's own deadline and worker lease still apply.
 
 ## Recover a missing preview
 
+The worker checks the logical upload path, project and file metadata before
+declaring an artifact. Both result lists use the paths in the manifest, including
+for a custom output prefix. A mismatched upload receipt is an infrastructure
+failure (`artifact_io_failed`). The static adapter labels `.md` and `.markdown`
+assets as `text/plain` regardless of case. Unknown binary extensions keep
+`application/octet-stream` and remain subject to the upload policy.
+
 1. Recheck the artifact. For a current ready or approved variant, a manager
    can choose **Request rebuild**. Recovery requires the successful original
    render plan, matching manifest, current round and a compatible renderer.
@@ -309,6 +316,13 @@ selection invalidates pending reads, starts and stops.
 
 ## Local verification
 
+`static_html_publishes_and_rebuilds_both_prefixes_across_restart` builds the
+checkout's adapter offline. It runs that subprocess through a test worker in
+process mode, sends real HTTP uploads and completions, rebuilds only the desktop
+variant and reopens the artifacts from a new server instance. It requires Git
+and a migrated PostgreSQL test database. Live renderer availability and browser
+frame behavior require separate checks.
+
 The P9-09 server scenario runs the supervisor, claims the job without an external
 renderer, posts lease-bound preview uploads and verifies the saved variant IDs. It
 then starts an Axum listener on loopback, fetches the descriptor, compares the
@@ -333,6 +347,8 @@ This does not certify the historical live study or a production renderer.
 ```sh
 cargo test -j 2 -p atrium-server --test design_team_scope -- --test-threads=2
 cargo test -j 2 -p atrium-renderer --test p4_02_sanitizer
+cargo test -j 2 -p atrium-renderer --test p4_03_static_html
+cargo test -j 2 -p atrium-server --test at_s02_worker_server_e2e -- static_html_publishes_and_rebuilds
 cargo test -j 2 -p atrium-server -p atrium-worker --test p9_08_design_study_lifecycle --test p9_09_design_generation --test p9_10_design_studio_e2e --test p4_02_worker_fake_adapter --test p4_02_worker_render -- --test-threads=2
 cargo test -j 2 --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
 npm test --prefix apps/desktop -- p6_04_studio --maxWorkers=2

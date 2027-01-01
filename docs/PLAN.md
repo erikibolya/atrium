@@ -252,6 +252,9 @@ Tasks:
   (bubblewrap/Docker/process rules), time/CPU/memory/address-space/file limits, source snapshot
   sanitization, no secrets, infrastructure classification; unit/containment tests.
 - [x] **P4-03 `static-html` adapter**: manifest validation, preview assets, security sanitization.
+- [x] **P4-02/03 Studio publication (local)**: validate upload receipts, publish manifest-relative
+  paths for both default and custom prefixes, and serve Markdown assets as plain text. Rebuild
+  one variant, replay both deliveries and reopen the saved previews with fresh server state.
 - [x] **P4-04 `playwright-web` adapter**: build/serve project profile, headless Chromium render
   at viewports, screenshot/PDF/HTML output, Tailwind/build from source, offline safety.
 - [x] **P4-05 `blazor-static` adapter**: .NET toolchain bridge, Razor component rendering,

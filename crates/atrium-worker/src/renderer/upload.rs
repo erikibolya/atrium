@@ -78,12 +78,12 @@ impl fmt::Debug for RenderArtifactUploadRequest {
     }
 }
 
-/// Successful upload receipt with the artifact reference reported in the command result.
+/// Successful upload receipt before conversion to a manifest-relative reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadedRenderArtifact {
     /// Server artifact metadata id when persisted.
     pub artifact_id: Option<ArtifactId>,
-    /// Worker artifact reference for the result envelope.
+    /// Upload reference with the exact logical upload path, including the prefix.
     pub artifact: WorkerArtifactRef,
 }
 
@@ -598,6 +598,9 @@ fn safe_upload_filename(artifact_path: &str) -> String {
 #[derive(Debug, Deserialize)]
 struct ArtifactUploadResponse {
     id: ArtifactId,
+    project_id: ProjectId,
+    kind: String,
+    mime: String,
     sha256: Sha256Hash,
     size_bytes: u64,
 }
@@ -626,7 +629,10 @@ fn map_artifact_response(
                     false,
                 )
             })?;
-            if parsed.sha256.as_str() != expected_hash.as_str()
+            if parsed.project_id != request.project_id
+                || parsed.kind != kind
+                || parsed.mime != request.mime
+                || parsed.sha256.as_str() != expected_hash.as_str()
                 || parsed.size_bytes != request.size_bytes
             {
                 return Err(ArtifactUploadError::new(
@@ -637,11 +643,11 @@ fn map_artifact_response(
             Ok(UploadedRenderArtifact {
                 artifact_id: Some(parsed.id),
                 artifact: WorkerArtifactRef {
-                    kind: kind.to_owned(),
+                    kind: parsed.kind,
                     path: request.upload_path.clone(),
-                    sha256: expected_hash.clone(),
-                    size_bytes: request.size_bytes,
-                    mime: request.mime.clone(),
+                    sha256: parsed.sha256,
+                    size_bytes: parsed.size_bytes,
+                    mime: parsed.mime,
                 },
             })
         }
@@ -906,6 +912,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn new_and_replayed_receipts_must_match_upload_metadata() {
+        let request = test_request(PathBuf::from("index.html"), b"preview");
+        let hash = Sha256Hash::parse(&request.sha256).unwrap();
+        let body = serde_json::json!({
+            "id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e22",
+            "project_id": request.project_id,
+            "kind": "preview_html",
+            "mime": request.mime,
+            "sha256": request.sha256,
+            "size_bytes": request.size_bytes,
+        });
+        let parse = |status, value: &serde_json::Value| {
+            map_artifact_response(
+                status,
+                &serde_json::to_vec(value).unwrap(),
+                &request,
+                "preview_html",
+                &hash,
+            )
+        };
+        let created = parse(201, &body).unwrap();
+        assert_eq!(parse(200, &body).unwrap(), created);
+        assert_eq!(created.artifact.path, request.upload_path);
+        for status in [200, 201] {
+            for (field, wrong) in [
+                ("kind", serde_json::json!("css")),
+                ("mime", serde_json::json!("text/plain")),
+                (
+                    "project_id",
+                    serde_json::json!("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01"),
+                ),
+                ("size_bytes", serde_json::json!(0)),
+                (
+                    "sha256",
+                    serde_json::json!(atrium_core::renderer::sha256_wire(b"other")),
+                ),
+            ] {
+                let mut inconsistent = body.clone();
+                inconsistent[field] = wrong;
+                assert!(parse(status, &inconsistent).is_err(), "{status} {field}");
+            }
+        }
+    }
+
     struct CapturedRequest {
         head: String,
         body: Vec<u8>,
@@ -995,8 +1046,8 @@ mod tests {
         )
         .unwrap();
         let response = format!(
-            r#"{{"id":"0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e22","sha256":"{}","size_bytes":{}}}"#,
-            request.sha256, request.size_bytes
+            r#"{{"id":"0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e22","project_id":"{}","sha256":"{}","size_bytes":{},"mime":"text/html","kind":"preview_html"}}"#,
+            request.project_id, request.sha256, request.size_bytes
         );
         let server = tokio::spawn(async move {
             let first = answer(&listener, 409, BUSY).await;
@@ -1229,8 +1280,8 @@ mod tests {
         std::fs::write(&file, content).expect("write artifact");
         let request = test_request(file.clone(), content);
         let response = format!(
-            r#"{{"id":"0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e22","sha256":"{}","size_bytes":{},"mime":"text/html","kind":"preview_html"}}"#,
-            request.sha256, request.size_bytes
+            r#"{{"id":"0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e22","project_id":"{}","sha256":"{}","size_bytes":{},"mime":"text/html","kind":"preview_html"}}"#,
+            request.project_id, request.sha256, request.size_bytes
         );
         let response: &'static str = Box::leak(response.into_boxed_str());
         let (addr, server) = serve_once(201, response).await;
