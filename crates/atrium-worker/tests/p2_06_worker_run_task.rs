@@ -569,6 +569,119 @@ async fn verify_failure_is_task_attributable_and_skips_reviewer() {
 }
 
 #[tokio::test]
+async fn verify_failure_preserves_stderr_diagnostic() {
+    let env = TestEnv::new("verify-stderr");
+    let _repo = env.init_repo(PROJECT_ID);
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        FakeScript::success("Implemented the feature.")
+            .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n"),
+        FakeScript::success(approve_json()),
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let command = if cfg!(windows) {
+        "echo verify-stderr-traceback 1>&2 & exit /b 1"
+    } else {
+        "echo verify-stderr-traceback >&2; exit 1"
+    };
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(command))),
+        Cancellation::new(),
+    );
+    let (execution, _events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    assert_eq!(
+        execution.error.as_ref().expect("error").code,
+        "verify_failed"
+    );
+    let result = expect_run_result(&execution);
+    let verify = result.verify.as_ref().expect("verify evidence");
+    assert!(
+        verify.output.contains("verify-stderr-traceback"),
+        "stderr diagnostic must not be dropped: {:?}",
+        verify.output
+    );
+    assert!(!verify.output_truncated);
+    assert!(result.reviewer.is_none());
+}
+
+#[tokio::test]
+async fn verify_unavailable_exit_75_and_marker_are_infrastructure() {
+    let cases = [
+        (
+            "verify-exit-75",
+            if cfg!(windows) {
+                "exit /b 75".to_owned()
+            } else {
+                "exit 75".to_owned()
+            },
+        ),
+        (
+            "verify-marker",
+            if cfg!(windows) {
+                "echo ATRIUM_VERIFY_UNAVAILABLE: verifier socket missing & exit /b 1".to_owned()
+            } else {
+                "echo 'ATRIUM_VERIFY_UNAVAILABLE: verifier socket missing'; exit 1".to_owned()
+            },
+        ),
+    ];
+    for (name, command) in cases {
+        let env = TestEnv::new(name);
+        let _repo = env.init_repo(PROJECT_ID);
+        let fake = Arc::new(FakeRuntime::with_scripts(vec![
+            FakeScript::success("Implemented the feature.")
+                .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n"),
+            FakeScript::success(approve_json()),
+        ]));
+        let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+        let services = env.services();
+        let (context, mut receiver) = context_for(
+            &services,
+            CommandPayload::RunTask(run_task_payload(Some(&command))),
+            Cancellation::new(),
+        );
+        let (execution, events) = run_context(
+            AtriumExecutor::with_runtime(runtime),
+            context,
+            &mut receiver,
+        )
+        .await;
+        assert_eq!(execution.status, CommandResultStatus::Failed, "{name}");
+        let error = execution.error.as_ref().expect("error");
+        assert_eq!(error.code, "verification_unavailable", "{name}");
+        assert_eq!(
+            error.classification,
+            ProtocolFailureClass::Infrastructure,
+            "{name}"
+        );
+        assert!(error.retryable, "{name}");
+        let result = expect_run_result(&execution);
+        let failure = result.failure.as_ref().expect("failure");
+        assert_eq!(
+            failure.reason,
+            WireFailureReason::VerificationUnavailable,
+            "{name}"
+        );
+        assert_eq!(
+            failure.classification,
+            ProtocolFailureClass::Infrastructure,
+            "{name}"
+        );
+        let verify = result.verify.as_ref().expect("verify");
+        assert_ne!(verify.exit_code, Some(0), "{name}");
+        assert!(result.reviewer.is_none(), "{name}");
+        assert_eq!(fake.recorded().sessions.len(), 1, "{name}");
+        assert!(!has_signal(&events, "reviewer.started"), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn verify_failure_with_msb_lock_marker_is_proposed_infrastructure() {
     let env = TestEnv::new("verify-lock-marker");
     let _repo = env.init_repo(PROJECT_ID);

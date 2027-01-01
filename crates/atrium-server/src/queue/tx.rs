@@ -3255,9 +3255,10 @@ fn loop_timestamp_payload(value: OffsetDateTime) -> Option<String> {
 /// `stopped_by_human`) and keeps the deadline as history. Any non-stopped transition clears the
 /// stop metadata. Transitioning to `active` sets the repeated-failure streak scope (`started_at`)
 /// when coming from a non-active state, applies an explicit `deadline_at` when supplied, and
-/// otherwise preserves a still-future deadline (shifted by the paused duration for `paused`) while
-/// clearing an elapsed deadline. A restricted task keeps its absolute deadline across pauses;
-/// after expiry a new deadline must be explicitly supplied before resuming the selected task.
+/// otherwise preserves a still-future deadline (absolute across `stopped`; shifted by the paused
+/// duration for `paused`) while clearing an elapsed deadline. A restricted task keeps its absolute
+/// deadline across pauses; after expiry a new deadline must be explicitly supplied before resuming
+/// the selected task.
 ///
 /// # Errors
 ///
@@ -3413,8 +3414,9 @@ pub async fn apply_project_loop_transition_in_tx(
                             deadline
                         }
                     }),
-                    ProjectLoopState::Active | ProjectLoopState::Draining => locked.deadline_at,
-                    ProjectLoopState::Stopped => None,
+                    ProjectLoopState::Active
+                    | ProjectLoopState::Draining
+                    | ProjectLoopState::Stopped => locked.deadline_at,
                 };
                 candidate.filter(|deadline| *deadline > now)
             }

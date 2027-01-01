@@ -204,9 +204,12 @@ pub(crate) fn verify_result(
         verify.is_some() || run.verify_command.is_some() || run.verify_exit_code.is_some();
     if !has_step
         && (run.verify_output.is_none()
-            || run
-                .failure_reason
-                .is_some_and(|reason| reason != FailureReason::VerifyFailed))
+            || run.failure_reason.is_some_and(|reason| {
+                !matches!(
+                    reason,
+                    FailureReason::VerifyFailed | FailureReason::VerificationUnavailable
+                )
+            }))
     {
         return None;
     }
@@ -228,7 +231,14 @@ pub(crate) fn verify_result(
     // printed: older transitions wrote a later diagnostic into the column.
     // Flat receipts relied on the column, as did verify-only failures.
     let column_output = match (nested, run.failure_reason) {
-        (Some(_), Some(reason)) if reason != FailureReason::VerifyFailed => None,
+        (Some(_), Some(reason))
+            if !matches!(
+                reason,
+                FailureReason::VerifyFailed | FailureReason::VerificationUnavailable
+            ) =>
+        {
+            None
+        }
         _ => run.verify_output.as_deref(),
     };
     let mut output_truncated = flag("output_truncated");

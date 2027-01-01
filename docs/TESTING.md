@@ -16,9 +16,18 @@ feature without an automated test; no bug fix without a regression test that fai
   feature, tied timestamps, scoped cursors, permissions and concurrent report review.
 - Desktop `hub_autonomy_session`, `hub_recovery_verify` and `hub_run_evidence`
   cover stale responses, actual unblock outcomes, usage and diagnostic rendering.
+- Verification availability: worker `p2_06_worker_run_task` proves stderr
+  diagnostics survive verify failures and that exit 75 or an
+  `ATRIUM_VERIFY_UNAVAILABLE:` line maps to `verification_unavailable`;
+  core `failure_and_attempts` and server `p3_02_gate_db` prove infrastructure
+  classification, refunded task attempts, no repeated-failure gate hit, and
+  exponential backoff (15 s up to 5 min) through
+  `worker_commands.available_at` (migration `0102_command_available_at.sql`).
+  `loop_safety_gates` proves Ops resume preserves a future absolute deadline,
+  and derived API/worker/MCP schemas are regenerated.
 - Verified locally on 2027-01-01 against isolated PostgreSQL 17.12:
   `cargo test --locked --offline --workspace --all-targets` passed 285 suites,
-  3223 tests, 22 ignored, 2030 test databases, no `SKIP`; `cargo fmt --all -- --check`
+  3228 tests, 22 ignored, 2031 test databases, no `SKIP`; `cargo fmt --all -- --check`
   and `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`
   passed. Desktop Vitest passed 111 files and 1819 tests, Playwright passed 54/54,
   plus production build and raw-color lint. The native Hub harness passed EN/CS

@@ -10,6 +10,7 @@ use atrium_contracts::worker::{CommandError, RunTaskFailure};
 use atrium_core::{
     AttemptBudget, FailureReason, RunFailureClassifier, RunStatus, TaskStatus,
     is_configuration_agent_error_code, is_provider_auth_error_code,
+    verification_unavailable_retry_delay_ms,
 };
 use serde_json::{Map, Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -724,6 +725,24 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
     {
         next_command_id = enqueue_retry_in_tx(tx, &mut updated_task, actor, now).await?;
     }
+    let retry_delay_ms = (reason == FailureReason::VerificationUnavailable
+        && next_command_id.is_some())
+    .then(|| verification_unavailable_retry_delay_ms(updated_task.infra_attempts));
+    let retry_available_at =
+        if let (Some(command_id), Some(delay_ms)) = (next_command_id, retry_delay_ms) {
+            let available_at = now + time::Duration::milliseconds(delay_ms);
+            sqlx::query(
+                "UPDATE worker_commands SET available_at = $1 \
+             WHERE id = $2 AND status = 'queued'",
+            )
+            .bind(available_at)
+            .bind(command_id)
+            .execute(tx.as_mut())
+            .await?;
+            Some(available_at)
+        } else {
+            None
+        };
     let outcome = if next_command_id.is_some() {
         "auto_takeover"
     } else if resolution.is_blocked() {
@@ -749,8 +768,14 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
             "task_status": updated_task.status.as_str(),
             "run_status": updated_run.status.as_str(),
             "next_command_id": next_command_id,
+            "retry_delay_ms": retry_delay_ms,
+            "retry_available_at_ms": retry_available_at.and_then(|at| {
+                i64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
+            }),
             "next_step": if outcome == "budget_blocked" {
                 "Infrastructure budget is exhausted and the task is blocked for a human. Check the worker/connection, then unblock the task."
+            } else if outcome == "auto_takeover" && retry_delay_ms.is_some() {
+                "The task was requeued automatically without consuming a task attempt; the verification step will retry after the backoff."
             } else if outcome == "auto_takeover" {
                 "The task was requeued automatically without consuming a task attempt; a worker will take over."
             } else if let Some(reason) = waiting_for_evidence {
@@ -781,6 +806,7 @@ pub(crate) async fn apply_infrastructure_failure_in_tx(
             "attempts_used": updated_task.attempts_used,
             "infra_attempts": updated_task.infra_attempts,
             "next_command_id": next_command_id,
+            "retry_delay_ms": retry_delay_ms,
         }),
     )
     .await?;

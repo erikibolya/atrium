@@ -9,7 +9,7 @@ use atrium_core::{
     is_provider_auth_error, is_task_attributable_failure,
 };
 
-const ALL_REASONS: [FailureReason; 20] = [
+const ALL_REASONS: [FailureReason; 21] = [
     FailureReason::WorkerOffline,
     FailureReason::OpencodeOffline,
     FailureReason::WorktreeFailed,
@@ -21,6 +21,7 @@ const ALL_REASONS: [FailureReason; 20] = [
     FailureReason::ArtifactIoFailed,
     FailureReason::Infrastructure,
     FailureReason::VerifyFailed,
+    FailureReason::VerificationUnavailable,
     FailureReason::VerifyDirtyTree,
     FailureReason::EmptyDiff,
     FailureReason::OpencodeFailed,
@@ -44,7 +45,8 @@ fn reason_class(reason: FailureReason) -> FailureClass {
         | FailureReason::SandboxUnavailable
         | FailureReason::RendererEnvironmentFailed
         | FailureReason::ArtifactIoFailed
-        | FailureReason::Infrastructure => Infrastructure,
+        | FailureReason::Infrastructure
+        | FailureReason::VerificationUnavailable => Infrastructure,
         FailureReason::VerifyFailed
         | FailureReason::VerifyDirtyTree
         | FailureReason::EmptyDiff
@@ -339,6 +341,58 @@ fn verify_failed_with_missing_toolchain_marker_is_reclassified_as_infrastructure
             Some("exit code Some(127)")
         ),
         FailureClass::Configuration
+    );
+}
+
+#[test]
+fn verification_unavailable_is_infrastructure_and_legacy_marker_is_reclassified() {
+    for output in [
+        "ATRIUM_VERIFY_UNAVAILABLE: verifier socket missing",
+        "  ATRIUM_VERIFY_UNAVAILABLE: check service unavailable\n",
+    ] {
+        assert!(atrium_core::contains_verify_unavailable_marker(output));
+        assert!(atrium_core::is_verify_unavailable(None, output));
+        assert_eq!(
+            classify_failure(FailureReason::VerifyFailed, Some(output)),
+            FailureClass::Infrastructure
+        );
+        assert!(!is_task_attributable_failure(
+            FailureReason::VerifyFailed,
+            Some(output)
+        ));
+    }
+    assert!(atrium_core::is_verify_unavailable(Some(75), ""));
+    assert!(!atrium_core::is_verify_unavailable(Some(1), "echo test"));
+    assert!(!atrium_core::contains_verify_unavailable_marker(
+        "assertion failed: text contains ATRIUM_VERIFY_UNAVAILABLE: not a marker"
+    ));
+    assert_eq!(
+        classify_failure(FailureReason::VerifyFailed, Some("assertion failed")),
+        FailureClass::TaskAttributable
+    );
+
+    let claimed = AttemptBudget::new(1, 4).claim().expect("last attempt");
+    let result = claimed.apply_failure(FailureReason::VerificationUnavailable, None);
+    assert_eq!(result.failure_class, FailureClass::Infrastructure);
+    assert_eq!(result.next_status, TaskStatus::Ready);
+    assert_eq!(result.budget.agent_attempts, 0);
+    assert_eq!(result.budget.infrastructure_attempts, 1);
+    assert!(
+        !RepeatedFailureGate::new(1)
+            .observe(FailureReason::VerificationUnavailable, None)
+            .is_tripped()
+    );
+    assert_eq!(
+        atrium_core::verification_unavailable_retry_delay_ms(1),
+        atrium_core::VERIFICATION_UNAVAILABLE_RETRY_BASE_MS
+    );
+    assert_eq!(
+        atrium_core::verification_unavailable_retry_delay_ms(2),
+        2 * atrium_core::VERIFICATION_UNAVAILABLE_RETRY_BASE_MS
+    );
+    assert_eq!(
+        atrium_core::verification_unavailable_retry_delay_ms(99),
+        atrium_core::VERIFICATION_UNAVAILABLE_RETRY_MAX_MS
     );
 }
 

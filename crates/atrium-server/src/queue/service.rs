@@ -551,6 +551,7 @@ impl QueueService {
             "SELECT c.id FROM worker_commands c ",
             "JOIN tasks t ON t.id = c.task_id AND t.deleted_at IS NULL ",
             "WHERE c.status = 'queued' ",
+            "AND (c.available_at IS NULL OR c.available_at <= $3) ",
             "AND c.dependency_deferred_at IS NULL ",
             "AND c.project_id = ANY($1) ",
             "AND c.kind = ANY($2) ",

@@ -172,6 +172,8 @@ wire_enum! {
         Infrastructure => "infrastructure" => Infrastructure,
         /// A real compile, build or test failure attributable to the task.
         VerifyFailed => "verify_failed" => VerifyFailed,
+        /// An essential verification dependency or service was unavailable.
+        VerificationUnavailable => "verification_unavailable" => VerificationUnavailable,
         /// The verify command left the worktree dirty.
         VerifyDirtyTree => "verify_dirty_tree" => VerifyDirtyTree,
         /// The run produced no diff while a non-empty diff is required.

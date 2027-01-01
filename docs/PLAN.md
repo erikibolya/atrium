@@ -7,8 +7,11 @@ requirements](tasks/BLOCKERS.md) are tracked separately.
 ## Working model
 
 - [x] **Reliability follow-up (local branch)**: full workspace and desktop checks
-  of lease expiry, delivery replay, review evidence, [usage](tasks/AT-S02.md)
-  and Autonomy report versions passed locally (2027-01-01). See
+  of lease expiry, delivery replay, review evidence, [usage](tasks/AT-S02.md),
+  Autonomy report versions and verification availability (worker stderr retained,
+  exit 75 or `ATRIUM_VERIFY_UNAVAILABLE:` classified as infrastructure with
+  exponential backoff, and Ops resume preserving a future absolute deadline)
+  passed locally (2027-01-01). See
   [targeted checks](TESTING.md#reliability-follow-up). Release and deployment
   require separate approval.
 

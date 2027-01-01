@@ -162,6 +162,7 @@ pub fn map_command_error_reason(error: &CommandError) -> FailureReason {
         | "reviewer_unavailable" => FailureReason::ReviewerConfigFailed,
         "dirty_worktree" | "worktree_left_dirty" => FailureReason::VerifyDirtyTree,
         "sandbox_start_failed" => FailureReason::SandboxUnavailable,
+        "verify_unavailable" => FailureReason::VerificationUnavailable,
         "oom" | "output_limit" | "infra" | "internal_error" | "cancelled" | "worker_shutdown"
         | "command_cancelled" => FailureReason::Infrastructure,
         "tests_failed" | "build_failed" | "compile_failed" | "verify_error" => {

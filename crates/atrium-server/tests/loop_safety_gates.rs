@@ -874,7 +874,8 @@ async fn manual_stop_persists_reason_detail_blocks_claims_and_resume_clears_it()
         .expect("resumed loop allows claims");
     assert_eq!(claimed.command.id, queued.command.id);
 
-    // Empty stop body defaults to stopped_by_human; /loop/start clears it like resume.
+    // Empty stop body defaults to stopped_by_human; /loop/start clears it like resume and
+    // preserves a still-future absolute deadline.
     let default_stop = send_json(
         &app,
         Method::POST,
@@ -900,9 +901,10 @@ async fn manual_stop_persists_reason_detail_blocks_claims_and_resume_clears_it()
     let (state, _, stop_reason, _, _, _, _, deadline_at, _) = read_loop(&app.pool, project).await;
     assert_eq!(state, "active");
     assert!(stop_reason.is_none());
-    assert!(
-        deadline_at.is_none(),
-        "start without explicit deadline clears elapsed deadline"
+    assert_eq!(
+        deadline_at,
+        Some(dt("2026-12-16T20:00:00.000Z")),
+        "start without explicit deadline preserves the future deadline"
     );
 
     // Validation: overly long detail or control characters rejected.
@@ -1072,6 +1074,76 @@ async fn deadline_gate_auto_stops_and_resume_semantics_are_explicit() {
     assert_eq!(state, "stopped");
     assert_eq!(reason.as_deref(), Some("deadline"));
 
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn ops_resume_from_stopped_preserves_future_deadline() {
+    let Some(db) =
+        migrated_test_db_or_skip("ops_resume_from_stopped_preserves_future_deadline").await
+    else {
+        return;
+    };
+    let app = TestApp::new(&db, dt("2026-12-16T10:00:00.000Z"));
+    let owner = seed_account(&app.pool, "lsg-ops-resume@example.test", "owner").await;
+    let project = seed_project(&app.pool, "lsg-ops-resume", "Ops Resume Project", owner).await;
+    let owner_session = login(&app, "lsg-ops-resume@example.test").await;
+    let _task = seed_task(&app.pool, project, "Ops resume task", "ready", 0, 0, 3, 5).await;
+
+    let with_deadline = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/loop/resume"),
+        owner_session.mutation_headers(),
+        Some(&json!({
+            "expected_revision": 1,
+            "deadline_at": "2026-12-16T11:00:00.000Z",
+        })),
+    )
+    .await;
+    assert_eq!(
+        with_deadline.status,
+        StatusCode::OK,
+        "{}",
+        with_deadline.text
+    );
+    let revision = with_deadline.body["revision"].as_u64().expect("revision");
+    let stopped = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/loop/stop"),
+        owner_session.mutation_headers(),
+        Some(&json!({
+            "expected_revision": revision,
+            "reason": "stopped_by_human",
+            "detail": "short maintenance",
+        })),
+    )
+    .await;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.text);
+    let stopped_revision = stopped.body["revision"].as_u64().expect("revision");
+    let resumed = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/ops/actions/loops/{project}/resume"),
+        owner_session.mutation_headers(),
+        Some(&json!({
+            "reason_code": "incident",
+            "note": "resume after maintenance",
+            "expected_revision": stopped_revision,
+        })),
+    )
+    .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.text);
+    assert_eq!(resumed.body["state"], "active");
+    let (state, _, stop_reason, _, _, _, _, deadline_at, _) = read_loop(&app.pool, project).await;
+    assert_eq!(state, "active");
+    assert!(stop_reason.is_none());
+    assert_eq!(
+        deadline_at,
+        Some(dt("2026-12-16T11:00:00.000Z")),
+        "Ops resume must preserve the absolute future deadline"
+    );
     db.cleanup().await.expect("cleanup");
 }
 

@@ -1637,6 +1637,7 @@ pub fn parse_failure_reason(value: &str) -> Option<FailureReason> {
         "artifact_io_failed" => Some(FailureReason::ArtifactIoFailed),
         "infrastructure" => Some(FailureReason::Infrastructure),
         "verify_failed" => Some(FailureReason::VerifyFailed),
+        "verification_unavailable" => Some(FailureReason::VerificationUnavailable),
         "verify_dirty_tree" => Some(FailureReason::VerifyDirtyTree),
         "empty_diff" => Some(FailureReason::EmptyDiff),
         "opencode_failed" => Some(FailureReason::OpencodeFailed),

@@ -1023,7 +1023,7 @@ pub(super) async fn execute(
         .build_environment()
         .cwd(&prepared.path)
         .timeout(Duration::from_millis(payload.limits.verify_timeout_ms))
-        .output_caps(OutputCaps::per_stream(max_output_bytes).with_total_bytes(max_output_bytes));
+        .output_caps(OutputCaps::per_stream(max_output_bytes));
     let verify_started = Instant::now();
     let verify_result = context
         .services
@@ -1139,12 +1139,23 @@ pub(super) async fn execute(
                 .await;
             }
             if !result.success() {
-                let missing_toolchain = result.exit.code == Some(127)
-                    || atrium_core::contains_missing_toolchain_marker(&output);
-                let (reason, code, message) = if missing_toolchain {
+                let verification_unavailable =
+                    atrium_core::is_verify_unavailable(result.exit.code, &output);
+                let missing_toolchain = !verification_unavailable
+                    && (result.exit.code == Some(127)
+                        || atrium_core::contains_missing_toolchain_marker(&output));
+                let (reason, code, retryable, message) = if verification_unavailable {
+                    (
+                        FailureReason::VerificationUnavailable,
+                        "verification_unavailable",
+                        true,
+                        "Project verification service is unavailable.".to_owned(),
+                    )
+                } else if missing_toolchain {
                     (
                         FailureReason::ConfigurationFailed,
                         "verify_command_unavailable",
+                        false,
                         format!(
                             "Project verify command could not find a required executable or toolchain (exit code {}).",
                             result
@@ -1157,10 +1168,11 @@ pub(super) async fn execute(
                     (
                         FailureReason::VerifyFailed,
                         "verify_failed",
+                        false,
                         "Project verify command failed.".to_owned(),
                     )
                 };
-                let mut failure = ExecFailure::new(reason, code, false, message, &redactor)
+                let mut failure = ExecFailure::new(reason, code, retryable, message, &redactor)
                     .with_diagnostic("stage", json!("verify"), &redactor)
                     .with_diagnostic("exit_code", json!(result.exit.code), &redactor)
                     .with_diagnostic(
@@ -1168,7 +1180,7 @@ pub(super) async fn execute(
                         json!(redactor.text(&output, 1000)),
                         &redactor,
                     );
-                if !missing_toolchain {
+                if !missing_toolchain && !verification_unavailable {
                     failure = failure.with_feedback(Some(&output));
                 }
                 acc.dirty_tree = context

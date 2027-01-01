@@ -9152,6 +9152,11 @@
                 "type": "string"
               },
               {
+                "const": "verification_unavailable",
+                "description": "An essential verification dependency or service was unavailable.",
+                "type": "string"
+              },
+              {
                 "const": "verify_dirty_tree",
                 "description": "The verify command left the worktree dirty.",
                 "type": "string"
@@ -10771,6 +10776,11 @@
                 "type": "string"
               },
               {
+                "const": "verification_unavailable",
+                "description": "An essential verification dependency or service was unavailable.",
+                "type": "string"
+              },
+              {
                 "const": "verify_dirty_tree",
                 "description": "The verify command left the worktree dirty.",
                 "type": "string"
@@ -11779,6 +11789,11 @@
               {
                 "const": "verify_failed",
                 "description": "A real compile, build or test failure attributable to the task.",
+                "type": "string"
+              },
+              {
+                "const": "verification_unavailable",
+                "description": "An essential verification dependency or service was unavailable.",
                 "type": "string"
               },
               {

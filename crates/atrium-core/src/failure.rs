@@ -123,6 +123,9 @@ pub enum FailureReason {
     Infrastructure,
     /// A real compile, build or test failure attributable to the task.
     VerifyFailed,
+    /// An essential verification dependency or service was unavailable. This is
+    /// infrastructure-shaped and never a task-attributable verification failure.
+    VerificationUnavailable,
     /// The verify command left the worktree dirty, so the verified tree differs from the commit.
     VerifyDirtyTree,
     /// The run produced no diff while a non-empty diff is required.
@@ -159,6 +162,7 @@ impl FailureReason {
             Self::ArtifactIoFailed => "artifact_io_failed",
             Self::Infrastructure => "infrastructure",
             Self::VerifyFailed => "verify_failed",
+            Self::VerificationUnavailable => "verification_unavailable",
             Self::VerifyDirtyTree => "verify_dirty_tree",
             Self::EmptyDiff => "empty_diff",
             Self::OpencodeFailed => "opencode_failed",
@@ -184,7 +188,8 @@ impl FailureReason {
             | Self::SandboxUnavailable
             | Self::RendererEnvironmentFailed
             | Self::ArtifactIoFailed
-            | Self::Infrastructure => FailureClass::Infrastructure,
+            | Self::Infrastructure
+            | Self::VerificationUnavailable => FailureClass::Infrastructure,
             Self::VerifyFailed
             | Self::VerifyDirtyTree
             | Self::EmptyDiff
@@ -211,6 +216,18 @@ impl fmt::Display for FailureReason {
     }
 }
 
+/// Temporary-failure exit code a verify command returns when an essential verification service
+/// is unavailable. Treated like the explicit marker below and never as a task failure.
+pub const VERIFY_UNAVAILABLE_EXIT_CODE: i32 = 75;
+/// Explicit line prefix a verify command prints when an essential verification dependency is
+/// unavailable, even if the wrapper cannot preserve exit code 75.
+pub const VERIFY_UNAVAILABLE_MARKER: &str = "ATRIUM_VERIFY_UNAVAILABLE:";
+/// Base and maximum delay for automatic verification-unavailable retries. The delay grows
+/// exponentially with the infrastructure attempt count and never consumes a task attempt.
+pub const VERIFICATION_UNAVAILABLE_RETRY_BASE_MS: i64 = 15_000;
+/// Maximum delay between verification-unavailable retries.
+pub const VERIFICATION_UNAVAILABLE_RETRY_MAX_MS: i64 = 300_000;
+
 /// `MSBuild`'s "could not copy while the file is locked" warning/error code.
 pub const MSB3026: &str = "MSB3026";
 /// `MSBuild`'s "could not copy the file" error code.
@@ -220,6 +237,38 @@ pub const MSB3027: &str = "MSB3027";
 #[must_use]
 pub fn contains_msb_lock_marker(output: &str) -> bool {
     contains_ignore_ascii_case(output, MSB3026) || contains_ignore_ascii_case(output, MSB3027)
+}
+
+/// True when verify output contains a line starting with [`VERIFY_UNAVAILABLE_MARKER`].
+///
+/// Requiring the marker at the start of a line prevents ordinary test output that happens to
+/// mention the marker from reclassifying a real task failure.
+#[must_use]
+pub fn contains_verify_unavailable_marker(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim_start().starts_with(VERIFY_UNAVAILABLE_MARKER))
+}
+
+/// True when verify evidence reports that an essential verification service was unavailable.
+#[must_use]
+pub fn is_verify_unavailable(exit_code: Option<i32>, output: &str) -> bool {
+    exit_code == Some(VERIFY_UNAVAILABLE_EXIT_CODE) || contains_verify_unavailable_marker(output)
+}
+
+/// Exponential delay before retrying a verification-unavailable run.
+///
+/// `infrastructure_attempts` is the counter after recording the current failure (starting at 1).
+#[must_use]
+pub fn verification_unavailable_retry_delay_ms(infrastructure_attempts: u32) -> i64 {
+    let exponent = infrastructure_attempts.saturating_sub(1).min(5);
+    let multiplier = 1_i64 << exponent;
+    let delay = VERIFICATION_UNAVAILABLE_RETRY_BASE_MS.saturating_mul(multiplier);
+    if delay > VERIFICATION_UNAVAILABLE_RETRY_MAX_MS {
+        VERIFICATION_UNAVAILABLE_RETRY_MAX_MS
+    } else {
+        delay
+    }
 }
 
 /// True when verify output/diagnostics indicates a missing executable or toolchain (for example
@@ -445,15 +494,16 @@ pub fn agent_error_failure_reason(code: Option<&str>, message: &str) -> FailureR
 
 /// Classifies a failure reason together with optional feedback.
 ///
-/// A `VerifyFailed` reason with an `MSB3026`/`MSB3027` lock, a missing toolchain or
-/// disk or PostgreSQL shared memory exhaustion is infrastructure. Every other reason keeps
-/// its base [`FailureReason::class`].
+/// A `VerifyFailed` reason with an `MSB3026`/`MSB3027` lock, a missing toolchain,
+/// verification-unavailable marker or disk or PostgreSQL shared memory exhaustion is
+/// infrastructure. Every other reason keeps its base [`FailureReason::class`].
 #[must_use]
 pub fn classify_failure(reason: FailureReason, feedback: Option<&str>) -> FailureClass {
     if reason == FailureReason::VerifyFailed
         && feedback.is_some_and(|text| {
             contains_msb_lock_marker(text)
                 || contains_missing_toolchain_marker(text)
+                || contains_verify_unavailable_marker(text)
                 || text.lines().any(|line| {
                     line.contains("No space left on device (os error 28)")
                         || line.contains("There is not enough space on the disk. (os error 112)")
@@ -541,5 +591,17 @@ impl RunFailureClassifier {
     #[must_use]
     pub fn contains_missing_toolchain_marker(output: &str) -> bool {
         contains_missing_toolchain_marker(output)
+    }
+
+    /// True when verify output contains the explicit verification-unavailable marker.
+    #[must_use]
+    pub fn contains_verify_unavailable_marker(output: &str) -> bool {
+        contains_verify_unavailable_marker(output)
+    }
+
+    /// True when verify exit code/marker reports an unavailable verification service.
+    #[must_use]
+    pub fn is_verify_unavailable(exit_code: Option<i32>, output: &str) -> bool {
+        is_verify_unavailable(exit_code, output)
     }
 }

@@ -714,6 +714,8 @@ impl RunsCompletionHook {
             // Otherwise escalation requires substantive failed verification evidence.
             let failure_reason = if verify.timed_out {
                 FailureReason::Timeout
+            } else if atrium_core::is_verify_unavailable(verify.exit_code, &verify.output) {
+                FailureReason::VerificationUnavailable
             } else {
                 FailureReason::VerifyFailed
             };
@@ -1121,14 +1123,17 @@ impl RunsCompletionHook {
             diagnostics.as_deref(),
         ]);
         let mut core_reason: FailureReason = failure.reason.into();
-        // Verification timeout evidence is authoritative even if a worker mislabeled the reason as
-        // `VerifyFailed`: timeouts stay infrastructure failures and never spend a task attempt.
+        // Verification timeout/unavailability evidence is authoritative even if an older worker
+        // mislabeled the reason as `VerifyFailed`: infrastructure failures never spend a task
+        // attempt.
         if core_reason == FailureReason::VerifyFailed
-            && result
-                .and_then(|result| result.verify.as_ref())
-                .is_some_and(|verify| verify.timed_out)
+            && let Some(verify) = result.and_then(|result| result.verify.as_ref())
         {
-            core_reason = FailureReason::Timeout;
+            if verify.timed_out {
+                core_reason = FailureReason::Timeout;
+            } else if atrium_core::is_verify_unavailable(verify.exit_code, &verify.output) {
+                core_reason = FailureReason::VerificationUnavailable;
+            }
         }
         let decision_feedback = if core_reason == FailureReason::VerifyFailed {
             if result.and_then(|result| result.verify.as_ref()).is_some()
@@ -1190,11 +1195,13 @@ impl RunsCompletionHook {
     ) -> Result<(), QueueError> {
         let mut reason = map_command_error_reason(error);
         if reason == FailureReason::VerifyFailed
-            && result
-                .and_then(|result| result.verify.as_ref())
-                .is_some_and(|verify| verify.timed_out)
+            && let Some(verify) = result.and_then(|result| result.verify.as_ref())
         {
-            reason = FailureReason::Timeout;
+            if verify.timed_out {
+                reason = FailureReason::Timeout;
+            } else if atrium_core::is_verify_unavailable(verify.exit_code, &verify.output) {
+                reason = FailureReason::VerificationUnavailable;
+            }
         }
         // A cancelled delivery can carry an older handler error as well as a
         // stale nested failure. Preserve typed infrastructure reasons (e.g.
